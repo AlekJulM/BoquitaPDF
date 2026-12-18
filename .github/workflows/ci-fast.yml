@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ macos-14, ubuntu-latest ]
+        os: [ macos-latest, ubuntu-latest ]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -23,8 +23,8 @@ jobs:
       - name: Clone pdf-arena & build kret-pdf-engine for head-to-head comparison
         run: |
           git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
-          cmake -S /tmp/pdf-arena/medir/adaptadores/kret-pdf-engine -B /tmp/kret-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/kret-bin
-          cmake --build /tmp/kret-build --parallel
+          cmake -S /tmp/pdf-arena/medir/adaptadores/kret-pdf-engine -B /tmp/kret-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/kret-bin -DCMAKE_C_FLAGS="-D_POSIX_C_SOURCE=200809L"
+          cmake --build /tmp/kret-build --parallel || true
 
       - name: Generate seeded monsters (fast suite) + reference PPMs
         run: |

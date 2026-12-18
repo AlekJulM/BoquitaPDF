@@ -10,7 +10,7 @@ on:
 
 jobs:
   bench-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
