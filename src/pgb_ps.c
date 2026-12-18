@@ -565,11 +565,16 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
                 a64(&em, 0x4E60E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
                 a64(&em, 0x6E205800u | ((uint32_t)mask_reg << 5) | (uint32_t)mask_reg);
             }
-            a64(&em, 0x9E660006u | ((uint32_t)mask_reg << 5)); /* fmov x6, d_mask */
-            a64(&em, 0x4E183C07u | ((uint32_t)mask_reg << 5)); /* umov x7, v_mask.d[1] */
-            a64(&em, 0xAA0700C6u); /* orr x6, x6, x7 */
+            /* Only pay cross-domain NEON->GP escape check every 8 iterations (7/8 skipped -> exact no-op via BIT!) */
+            a64(&em, 0xF240085Fu); /* tst x2, #7 */
+            int br_skip_esc = em.len;
+            a64(&em, 0x54000001u); /* b.ne skip_esc */
+            a64(&em, 0x5EF1B800u | ((uint32_t)mask_reg << 5) | (uint32_t)tmp2_reg); /* addp d_tmp2, v_mask.2d */
+            a64(&em, 0x9E660006u | ((uint32_t)tmp2_reg << 5)); /* fmov x6, d_tmp2 */
             br_exit_mask = em.len;
             a64(&em, 0xB4000006u); /* cbz x6, exit */
+            int esc_end = em.len;
+            em.buf[br_skip_esc] |= ((uint32_t)(esc_end - br_skip_esc) & 0x7FFFFu) << 5;
         } else {
             return false;
         }
@@ -594,9 +599,8 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
             a64(&em, 0x4E201C00u | ((uint32_t)tmp2_reg << 16) | ((uint32_t)tmp_reg << 5) | (uint32_t)tmp_reg); /* and.16b */
         }
         a64(&em, 0x4E201C00u | ((uint32_t)mask_reg << 16) | ((uint32_t)tmp_reg << 5) | (uint32_t)tmp_reg); /* must be alive! */
-        a64(&em, 0x9E660006u | ((uint32_t)tmp_reg << 5)); /* fmov x6, d_tmp (lane 0 hit) */
-        a64(&em, 0x4E183C07u | ((uint32_t)tmp_reg << 5)); /* umov x7, v_tmp.d[1] (lane 1 hit) */
-        a64(&em, 0xAA0700CBu); /* orr x11, x6, x7 */
+        a64(&em, 0x5EF1B800u | ((uint32_t)tmp_reg << 5) | (uint32_t)tmp2_reg); /* addp d_tmp2, v_tmp.2d */
+        a64(&em, 0x9E66000Bu | ((uint32_t)tmp2_reg << 5)); /* fmov x11, d_tmp2 */
         br_cycle_exit = em.len;
         a64(&em, 0xB500000Bu); /* cbnz x11, cycle_exit */
 
@@ -626,6 +630,8 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
     if (do_brent && br_cycle_exit >= 0) {
         int cyc_lbl = em.len;
         em.buf[br_cycle_exit] |= ((uint32_t)(cyc_lbl - br_cycle_exit) & 0x7FFFFu) << 5;
+        a64(&em, 0x9E660006u | ((uint32_t)tmp_reg << 5)); /* fmov x6, d_tmp (lane 0 hit) */
+        a64(&em, 0x4E183C07u | ((uint32_t)tmp_reg << 5)); /* umov x7, v_tmp.d[1] (lane 1 hit) */
         a64(&em, 0xD100044Au); /* sub x10, x2, #1 (rem iters) */
         a64(&em, 0x91000508u); /* add x8, x8, #1 (exact period) */
         a64(&em, 0xF9000068u); /* str x8, [x3, #0] */

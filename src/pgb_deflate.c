@@ -516,101 +516,97 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                     }
                 }
 
-                /* Hot fast-path loop when plenty of input & output space */
+                /* Hot fast-path loop with non-escaping local register variables (zero AppleClang stack spills!) */
                 if (PGB_LIKELY(br.p + 16 <= br.end && pos + 320 <= cap)) {
-                    for (;;) {
-                        /* Branchless 64-bit bitbuffer refill (guarantees >= 56 valid bits in 3 ops!) */
-                        br.buf |= load_le64(br.p) << br.bits;
-                        br.p += (63 - br.bits) >> 3;
-                        br.bits |= 56;
+                    uint64_t bitbuf = br.buf;
+                    int bitsleft = br.bits;
+                    const uint8_t *ip = br.p;
+                    const uint8_t * const iend_fast = br.end - 16;
+                    uint8_t *op = out + pos;
+                    uint8_t * const oend_fast = out + cap - 320;
+                    uint8_t * const out_end = out + cap;
+                    bool eob_hit = false;
+                    bool err_hit = false;
 
-                        uint32_t e = ltab[br.buf & PGB_FAST_MASK];
+                    while (ip <= iend_fast && op <= oend_fast) {
+                        bitbuf |= load_le64(ip) << bitsleft;
+                        ip += (63 - bitsleft) >> 3;
+                        bitsleft |= 56;
+
+                        uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
                         if (PGB_LIKELY((int32_t)e < 0)) {
-                            /* Literal #1 */
-                            out[pos++] = (uint8_t)(e >> 8);
-                            int l1 = e & 0xFF;
-                            br.buf >>= l1; br.bits -= l1;
-
-                            /* Literal #2 without refill! */
-                            e = ltab[br.buf & PGB_FAST_MASK];
+                            *op++ = (uint8_t)(e >> 8);
+                            int l1 = e & 0xFF; bitbuf >>= l1; bitsleft -= l1;
+                            e = ltab[bitbuf & PGB_FAST_MASK];
                             if (PGB_LIKELY((int32_t)e < 0)) {
-                                out[pos++] = (uint8_t)(e >> 8);
-                                int l2 = e & 0xFF;
-                                br.buf >>= l2; br.bits -= l2;
-
-                                /* Literal #3 without refill! */
-                                e = ltab[br.buf & PGB_FAST_MASK];
+                                *op++ = (uint8_t)(e >> 8);
+                                int l2 = e & 0xFF; bitbuf >>= l2; bitsleft -= l2;
+                                e = ltab[bitbuf & PGB_FAST_MASK];
                                 if (PGB_LIKELY((int32_t)e < 0)) {
-                                    out[pos++] = (uint8_t)(e >> 8);
-                                    int l3 = e & 0xFF;
-                                    br.buf >>= l3; br.bits -= l3;
-                                    if (PGB_UNLIKELY(br.p + 16 > br.end || pos + 320 > cap)) break;
-                                    continue;
+                                    *op++ = (uint8_t)(e >> 8);
+                                    int l3 = e & 0xFF; bitbuf >>= l3; bitsleft -= l3;
+                                    e = ltab[bitbuf & PGB_FAST_MASK];
+                                    if (PGB_LIKELY((int32_t)e < 0)) {
+                                        *op++ = (uint8_t)(e >> 8);
+                                        int l4 = e & 0xFF; bitbuf >>= l4; bitsleft -= l4;
+                                        continue;
+                                    }
                                 }
                             }
                         }
 
                         if (PGB_UNLIKELY(e & HUFF_SUB_FLAG)) {
-                            br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
-                            uint32_t sub_off = (e >> 8) & 0xFFFFu;
-                            uint32_t sb = e & 0xFFu;
-                            e = ltab[sub_off + (br.buf & ((1u << sb) - 1u))];
+                            bitbuf >>= PGB_FAST_BITS; bitsleft -= PGB_FAST_BITS;
+                            e = ltab[((e >> 8) & 0xFFFFu) + (bitbuf & ((1u << (e & 0xFFu)) - 1u))];
                         }
                         if (PGB_UNLIKELY(e & HUFF_EOB_FLAG)) {
-                            int l = e & 0xFF;
-                            br.buf >>= l; br.bits -= l;
-                            goto block_done;
+                            int l = e & 0xFF; bitbuf >>= l; bitsleft -= l;
+                            eob_hit = true;
+                            break;
                         }
-                        if (PGB_UNLIKELY(e & HUFF_BAD_FLAG)) return -1;
-
+                        if (PGB_UNLIKELY(e & HUFF_BAD_FLAG)) { err_hit = true; break; }
                         if (PGB_UNLIKELY((int32_t)e < 0)) {
-                            out[pos++] = (uint8_t)(e >> 8);
-                            int l = e & 0xFF;
-                            br.buf >>= l; br.bits -= l;
-                            if (PGB_UNLIKELY(br.p + 16 > br.end || pos + 320 > cap)) break;
+                            *op++ = (uint8_t)(e >> 8);
+                            int l = e & 0xFF; bitbuf >>= l; bitsleft -= l;
                             continue;
                         }
 
-                        /* Match length */
                         int ll_bits = e & 0xFF;
                         int le = (e >> 24) & 0xFu;
                         size_t mlen = (e >> 8) & 0xFFFFu;
-                        br.buf >>= ll_bits; br.bits -= ll_bits;
+                        bitbuf >>= ll_bits; bitsleft -= ll_bits;
                         if (le) {
-                            mlen += (size_t)(br.buf & ((1ULL << le) - 1ULL));
-                            br.buf >>= le; br.bits -= le;
+                            mlen += (size_t)(bitbuf & ((1ULL << le) - 1ULL));
+                            bitbuf >>= le; bitsleft -= le;
                         }
-
-                        /* Ensure >= 28 bits for distance symbol + extra (skipped if 0 literals preceded!) */
-                        if (br.bits < 28) {
-                            br.buf |= load_le64(br.p) << br.bits;
-                            br.p += (63 - br.bits) >> 3;
-                            br.bits |= 56;
+                        if (bitsleft < 28) {
+                            bitbuf |= load_le64(ip) << bitsleft;
+                            ip += (63 - bitsleft) >> 3;
+                            bitsleft |= 56;
                         }
-
-                        uint32_t de = dtab[br.buf & PGB_DIST_MASK];
+                        uint32_t de = dtab[bitbuf & PGB_DIST_MASK];
                         if (PGB_UNLIKELY(de & HUFF_SUB_FLAG)) {
-                            br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
-                            uint32_t sub_off = (de >> 8) & 0xFFFFu;
-                            uint32_t sb = de & 0xFFu;
-                            de = dtab[sub_off + (br.buf & ((1u << sb) - 1u))];
+                            bitbuf >>= PGB_DIST_BITS; bitsleft -= PGB_DIST_BITS;
+                            de = dtab[((de >> 8) & 0xFFFFu) + (bitbuf & ((1u << (de & 0xFFu)) - 1u))];
                         }
-                        if (PGB_UNLIKELY(de & HUFF_BAD_FLAG)) return -1;
-
+                        if (PGB_UNLIKELY(de & HUFF_BAD_FLAG)) { err_hit = true; break; }
                         int dl_bits = de & 0xFF;
                         int dex = (de >> 24) & 0xFu;
                         size_t dist = (de >> 8) & 0xFFFFu;
-                        br.buf >>= dl_bits; br.bits -= dl_bits;
+                        bitbuf >>= dl_bits; bitsleft -= dl_bits;
                         if (dex) {
-                            dist += (size_t)(br.buf & ((1ULL << dex) - 1ULL));
-                            br.buf >>= dex; br.bits -= dex;
+                            dist += (size_t)(bitbuf & ((1ULL << dex) - 1ULL));
+                            bitbuf >>= dex; bitsleft -= dex;
                         }
-                        if (PGB_UNLIKELY(dist == 0 || dist > pos)) return -1;
-
-                        pgb_copy_match(out + pos, dist, mlen, cap - pos);
-                        pos += mlen;
-                        if (PGB_UNLIKELY(br.p + 16 > br.end || pos + 320 > cap)) break;
+                        size_t cur_pos = (size_t)(op - out);
+                        if (PGB_UNLIKELY(dist == 0 || dist > cur_pos)) { err_hit = true; break; }
+                        pgb_copy_match(op, dist, mlen, (size_t)(out_end - op));
+                        op += mlen;
                     }
+                    br.buf = bitbuf; br.bits = bitsleft; br.p = ip;
+                    pos = (size_t)(op - out);
+                    if (err_hit) return -1;
+                    if (eob_hit) goto block_done;
                 }
 
                 /* Careful tail path */
@@ -1077,75 +1073,90 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         clean = nb; clean_cap = nc;
                     }
                     if (PGB_LIKELY(br.p + 16 <= br.end && clean_pos + 320 <= clean_cap)) {
-                        for (;;) {
-                            br.buf |= load_le64(br.p) << br.bits;
-                            br.p += (63 - br.bits) >> 3;
-                            br.bits |= 56;
+                        uint64_t bitbuf = br.buf;
+                        int bitsleft = br.bits;
+                        const uint8_t *ip = br.p;
+                        const uint8_t * const iend_fast = br.end - 16;
+                        uint8_t *op = clean + clean_pos;
+                        uint8_t * const oend_fast = clean + clean_cap - 320;
+                        uint8_t * const clean_end = clean + clean_cap;
+                        bool eob_hit = false, err_hit = false;
 
-                            uint32_t e = ltab[br.buf & PGB_FAST_MASK];
+                        while (ip <= iend_fast && op <= oend_fast) {
+                            bitbuf |= load_le64(ip) << bitsleft;
+                            ip += (63 - bitsleft) >> 3;
+                            bitsleft |= 56;
+
+                            uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
                             if (PGB_LIKELY((int32_t)e < 0)) {
-                                clean[clean_pos++] = (uint8_t)(e >> 8);
-                                int l1 = e & 0xFF; br.buf >>= l1; br.bits -= l1;
-                                e = ltab[br.buf & PGB_FAST_MASK];
+                                *op++ = (uint8_t)(e >> 8);
+                                int l1 = e & 0xFF; bitbuf >>= l1; bitsleft -= l1;
+                                e = ltab[bitbuf & PGB_FAST_MASK];
                                 if (PGB_LIKELY((int32_t)e < 0)) {
-                                    clean[clean_pos++] = (uint8_t)(e >> 8);
-                                    int l2 = e & 0xFF; br.buf >>= l2; br.bits -= l2;
-                                    e = ltab[br.buf & PGB_FAST_MASK];
+                                    *op++ = (uint8_t)(e >> 8);
+                                    int l2 = e & 0xFF; bitbuf >>= l2; bitsleft -= l2;
+                                    e = ltab[bitbuf & PGB_FAST_MASK];
                                     if (PGB_LIKELY((int32_t)e < 0)) {
-                                        clean[clean_pos++] = (uint8_t)(e >> 8);
-                                        int l3 = e & 0xFF; br.buf >>= l3; br.bits -= l3;
-                                        if (PGB_UNLIKELY(br.p + 16 > br.end || clean_pos + 320 > clean_cap)) break;
-                                        continue;
+                                        *op++ = (uint8_t)(e >> 8);
+                                        int l3 = e & 0xFF; bitbuf >>= l3; bitsleft -= l3;
+                                        e = ltab[bitbuf & PGB_FAST_MASK];
+                                        if (PGB_LIKELY((int32_t)e < 0)) {
+                                            *op++ = (uint8_t)(e >> 8);
+                                            int l4 = e & 0xFF; bitbuf >>= l4; bitsleft -= l4;
+                                            continue;
+                                        }
                                     }
                                 }
                             }
                             if (PGB_UNLIKELY(e & HUFF_SUB_FLAG)) {
-                                br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
-                                e = ltab[((e >> 8) & 0xFFFFu) + (br.buf & ((1u << (e & 0xFFu)) - 1u))];
+                                bitbuf >>= PGB_FAST_BITS; bitsleft -= PGB_FAST_BITS;
+                                e = ltab[((e >> 8) & 0xFFFFu) + (bitbuf & ((1u << (e & 0xFFu)) - 1u))];
                             }
                             if (PGB_UNLIKELY(e & HUFF_EOB_FLAG)) {
-                                int l = e & 0xFF; br.buf >>= l; br.bits -= l;
-                                goto spec_block_done;
+                                int l = e & 0xFF; bitbuf >>= l; bitsleft -= l;
+                                eob_hit = true; break;
                             }
-                            if (PGB_UNLIKELY(e & HUFF_BAD_FLAG)) goto spec_fail;
+                            if (PGB_UNLIKELY(e & HUFF_BAD_FLAG)) { err_hit = true; break; }
                             if (PGB_UNLIKELY((int32_t)e < 0)) {
-                                clean[clean_pos++] = (uint8_t)(e >> 8);
-                                int l = e & 0xFF; br.buf >>= l; br.bits -= l;
-                                if (PGB_UNLIKELY(br.p + 16 > br.end || clean_pos + 320 > clean_cap)) break;
+                                *op++ = (uint8_t)(e >> 8);
+                                int l = e & 0xFF; bitbuf >>= l; bitsleft -= l;
                                 continue;
                             }
                             int ll_b = e & 0xFF;
                             int le = (e >> 24) & 0xFu;
                             size_t mlen = (e >> 8) & 0xFFFFu;
-                            br.buf >>= ll_b; br.bits -= ll_b;
+                            bitbuf >>= ll_b; bitsleft -= ll_b;
                             if (le) {
-                                mlen += (size_t)(br.buf & ((1ULL << le) - 1ULL));
-                                br.buf >>= le; br.bits -= le;
+                                mlen += (size_t)(bitbuf & ((1ULL << le) - 1ULL));
+                                bitbuf >>= le; bitsleft -= le;
                             }
-                            if (br.bits < 28) {
-                                br.buf |= load_le64(br.p) << br.bits;
-                                br.p += (63 - br.bits) >> 3;
-                                br.bits |= 56;
+                            if (bitsleft < 28) {
+                                bitbuf |= load_le64(ip) << bitsleft;
+                                ip += (63 - bitsleft) >> 3;
+                                bitsleft |= 56;
                             }
-                            uint32_t de = dtab[br.buf & PGB_DIST_MASK];
+                            uint32_t de = dtab[bitbuf & PGB_DIST_MASK];
                             if (PGB_UNLIKELY(de & HUFF_SUB_FLAG)) {
-                                br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
-                                de = dtab[((de >> 8) & 0xFFFFu) + (br.buf & ((1u << (de & 0xFFu)) - 1u))];
+                                bitbuf >>= PGB_DIST_BITS; bitsleft -= PGB_DIST_BITS;
+                                de = dtab[((de >> 8) & 0xFFFFu) + (bitbuf & ((1u << (de & 0xFFu)) - 1u))];
                             }
-                            if (PGB_UNLIKELY(de & HUFF_BAD_FLAG)) goto spec_fail;
+                            if (PGB_UNLIKELY(de & HUFF_BAD_FLAG)) { err_hit = true; break; }
                             int dl_b = de & 0xFF;
                             int dex = (de >> 24) & 0xFu;
                             size_t dist = (de >> 8) & 0xFFFFu;
-                            br.buf >>= dl_b; br.bits -= dl_b;
+                            bitbuf >>= dl_b; bitsleft -= dl_b;
                             if (dex) {
-                                dist += (size_t)(br.buf & ((1ULL << dex) - 1ULL));
-                                br.buf >>= dex; br.bits -= dex;
+                                dist += (size_t)(bitbuf & ((1ULL << dex) - 1ULL));
+                                bitbuf >>= dex; bitsleft -= dex;
                             }
-                            if (PGB_UNLIKELY(dist == 0 || dist > clean_pos)) goto spec_fail;
-                            pgb_copy_match(clean + clean_pos, dist, mlen, clean_cap - clean_pos);
-                            clean_pos += mlen;
-                            if (PGB_UNLIKELY(br.p + 16 > br.end || clean_pos + 320 > clean_cap)) break;
+                            if (PGB_UNLIKELY(dist == 0 || dist > (size_t)(op - clean))) { err_hit = true; break; }
+                            pgb_copy_match(op, dist, mlen, (size_t)(clean_end - op));
+                            op += mlen;
                         }
+                        br.buf = bitbuf; br.bits = bitsleft; br.p = ip;
+                        clean_pos = (size_t)(op - clean);
+                        if (err_hit) goto spec_fail;
+                        if (eob_hit) goto spec_block_done;
                     }
                     /* Tail path in clean mode */
                     bitr_refill(&br);
@@ -1204,84 +1215,99 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         pre = np; pre_cap = nc;
                     }
                     if (PGB_LIKELY(pre_len >= 32768 && br.p + 16 <= br.end && pre_len + 320 <= pre_cap)) {
-                        size_t check_at = pre_len + 65536;
-                        for (;;) {
-                            br.buf |= load_le64(br.p) << br.bits;
-                            br.p += (63 - br.bits) >> 3;
-                            br.bits |= 56;
+                        uint64_t bitbuf = br.buf;
+                        int bitsleft = br.bits;
+                        const uint8_t *ip = br.p;
+                        const uint8_t * const iend_fast = br.end - 16;
+                        uint16_t *op = pre + pre_len;
+                        uint16_t * const oend_fast = pre + pre_cap - 320;
+                        uint16_t * const pre_end = pre + pre_cap;
+                        uint16_t *check_ptr = op + 131072;
+                        bool eob_hit = false, err_hit = false;
 
-                            uint32_t e = ltab[br.buf & PGB_FAST_MASK];
+                        while (ip <= iend_fast && op <= oend_fast) {
+                            bitbuf |= load_le64(ip) << bitsleft;
+                            ip += (63 - bitsleft) >> 3;
+                            bitsleft |= 56;
+
+                            uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
                             if (PGB_LIKELY((int32_t)e < 0)) {
-                                pre[pre_len++] = (uint16_t)((e >> 8) & 0xFFu);
-                                int l1 = e & 0xFF; br.buf >>= l1; br.bits -= l1;
-                                e = ltab[br.buf & PGB_FAST_MASK];
+                                *op++ = (uint16_t)((e >> 8) & 0xFFu);
+                                int l1 = e & 0xFF; bitbuf >>= l1; bitsleft -= l1;
+                                e = ltab[bitbuf & PGB_FAST_MASK];
                                 if (PGB_LIKELY((int32_t)e < 0)) {
-                                    pre[pre_len++] = (uint16_t)((e >> 8) & 0xFFu);
-                                    int l2 = e & 0xFF; br.buf >>= l2; br.bits -= l2;
-                                    e = ltab[br.buf & PGB_FAST_MASK];
+                                    *op++ = (uint16_t)((e >> 8) & 0xFFu);
+                                    int l2 = e & 0xFF; bitbuf >>= l2; bitsleft -= l2;
+                                    e = ltab[bitbuf & PGB_FAST_MASK];
                                     if (PGB_LIKELY((int32_t)e < 0)) {
-                                        pre[pre_len++] = (uint16_t)((e >> 8) & 0xFFu);
-                                        int l3 = e & 0xFF; br.buf >>= l3; br.bits -= l3;
-                                        if (PGB_UNLIKELY(br.p + 16 > br.end || pre_len + 320 > pre_cap)) break;
-                                        continue;
+                                        *op++ = (uint16_t)((e >> 8) & 0xFFu);
+                                        int l3 = e & 0xFF; bitbuf >>= l3; bitsleft -= l3;
+                                        e = ltab[bitbuf & PGB_FAST_MASK];
+                                        if (PGB_LIKELY((int32_t)e < 0)) {
+                                            *op++ = (uint16_t)((e >> 8) & 0xFFu);
+                                            int l4 = e & 0xFF; bitbuf >>= l4; bitsleft -= l4;
+                                            continue;
+                                        }
                                     }
                                 }
                             }
                             if (PGB_UNLIKELY(e & HUFF_SUB_FLAG)) {
-                                br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
-                                e = ltab[((e >> 8) & 0xFFFFu) + (br.buf & ((1u << (e & 0xFFu)) - 1u))];
+                                bitbuf >>= PGB_FAST_BITS; bitsleft -= PGB_FAST_BITS;
+                                e = ltab[((e >> 8) & 0xFFFFu) + (bitbuf & ((1u << (e & 0xFFu)) - 1u))];
                             }
                             if (PGB_UNLIKELY(e & HUFF_EOB_FLAG)) {
-                                int l = e & 0xFF; br.buf >>= l; br.bits -= l;
-                                goto spec_block_done;
+                                int l = e & 0xFF; bitbuf >>= l; bitsleft -= l;
+                                eob_hit = true; break;
                             }
-                            if (PGB_UNLIKELY(e & HUFF_BAD_FLAG)) goto spec_fail;
+                            if (PGB_UNLIKELY(e & HUFF_BAD_FLAG)) { err_hit = true; break; }
                             if (PGB_UNLIKELY((int32_t)e < 0)) {
-                                pre[pre_len++] = (uint16_t)((e >> 8) & 0xFFu);
-                                int l = e & 0xFF; br.buf >>= l; br.bits -= l;
-                                if (PGB_UNLIKELY(br.p + 16 > br.end || pre_len + 320 > pre_cap)) break;
+                                *op++ = (uint16_t)((e >> 8) & 0xFFu);
+                                int l = e & 0xFF; bitbuf >>= l; bitsleft -= l;
                                 continue;
                             }
                             int ll_b = e & 0xFF;
                             int le = (e >> 24) & 0xFu;
                             size_t mlen = (e >> 8) & 0xFFFFu;
-                            br.buf >>= ll_b; br.bits -= ll_b;
+                            bitbuf >>= ll_b; bitsleft -= ll_b;
                             if (le) {
-                                mlen += (size_t)(br.buf & ((1ULL << le) - 1ULL));
-                                br.buf >>= le; br.bits -= le;
+                                mlen += (size_t)(bitbuf & ((1ULL << le) - 1ULL));
+                                bitbuf >>= le; bitsleft -= le;
                             }
-                            if (br.bits < 28) {
-                                br.buf |= load_le64(br.p) << br.bits;
-                                br.p += (63 - br.bits) >> 3;
-                                br.bits |= 56;
+                            if (bitsleft < 28) {
+                                bitbuf |= load_le64(ip) << bitsleft;
+                                ip += (63 - bitsleft) >> 3;
+                                bitsleft |= 56;
                             }
-                            uint32_t de = dtab[br.buf & PGB_DIST_MASK];
+                            uint32_t de = dtab[bitbuf & PGB_DIST_MASK];
                             if (PGB_UNLIKELY(de & HUFF_SUB_FLAG)) {
-                                br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
-                                de = dtab[((de >> 8) & 0xFFFFu) + (br.buf & ((1u << (de & 0xFFu)) - 1u))];
+                                bitbuf >>= PGB_DIST_BITS; bitsleft -= PGB_DIST_BITS;
+                                de = dtab[((de >> 8) & 0xFFFFu) + (bitbuf & ((1u << (de & 0xFFu)) - 1u))];
                             }
-                            if (PGB_UNLIKELY(de & HUFF_BAD_FLAG)) goto spec_fail;
+                            if (PGB_UNLIKELY(de & HUFF_BAD_FLAG)) { err_hit = true; break; }
                             int dl_b = de & 0xFF;
                             int dex = (de >> 24) & 0xFu;
                             size_t dist = (de >> 8) & 0xFFFFu;
-                            br.buf >>= dl_b; br.bits -= dl_b;
+                            bitbuf >>= dl_b; bitsleft -= dl_b;
                             if (dex) {
-                                dist += (size_t)(br.buf & ((1ULL << dex) - 1ULL));
-                                br.buf >>= dex; br.bits -= dex;
+                                dist += (size_t)(bitbuf & ((1ULL << dex) - 1ULL));
+                                bitbuf >>= dex; bitsleft -= dex;
                             }
-                            if (PGB_UNLIKELY(dist == 0 || dist > 32768)) goto spec_fail;
-                            pgb_copy_match_u16(pre + pre_len, dist, mlen, pre_cap - pre_len);
-                            pre_len += mlen;
-                            if (PGB_UNLIKELY(pre_len >= check_at)) {
-                                if (pre_tail_is_clean(pre + pre_len - 32768)) {
-                                    for (size_t i = 0; i < 32768; i++) clean[i] = (uint8_t)pre[pre_len - 32768 + i];
+                            if (PGB_UNLIKELY(dist == 0 || dist > 32768)) { err_hit = true; break; }
+                            pgb_copy_match_u16(op, dist, mlen, (size_t)(pre_end - op));
+                            op += mlen;
+                            if (PGB_UNLIKELY(op >= check_ptr)) {
+                                if (pre_tail_is_clean(op - 32768)) {
+                                    for (size_t i = 0; i < 32768; i++) clean[i] = (uint8_t)op[i - 32768];
                                     in_pre = false;
                                     break;
                                 }
-                                check_at = pre_len + 65536;
+                                check_ptr = op + 131072;
                             }
-                            if (PGB_UNLIKELY(br.p + 16 > br.end || pre_len + 320 > pre_cap)) break;
                         }
+                        br.buf = bitbuf; br.bits = bitsleft; br.p = ip;
+                        pre_len = (size_t)(op - pre);
+                        if (err_hit) goto spec_fail;
+                        if (eob_hit) goto spec_block_done;
                         if (!in_pre) continue;
                     }
                     bitr_refill(&br);
@@ -1425,54 +1451,31 @@ typedef struct pgb_resolve_ctx {
     int n_chunks;
 } pgb_resolve_ctx;
 
+/* ZERO-BRANCH 64 KiB LUT resolver: resolves uint16_t markers -> uint8_t at pure RAM bandwidth! */
 static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
                                      const uint8_t *win, uint8_t *dst) {
+    if (plen < 4096) {
+        for (size_t k = 0; k < plen; k++) {
+            uint16_t x = pre[k];
+            dst[k] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
+        }
+        return;
+    }
+    uint8_t lut[65536];
+    for (int i = 0; i < 256; i++) lut[i] = (uint8_t)i;
+    for (int i = 0; i < 32768; i++) lut[0x8000 + i] = win[32767 - i];
     size_t k = 0;
-#if PGB_ARM64
-    for (; k + 16 <= plen; k += 16) {
-        uint16x8_t v0 = vld1q_u16(pre + k);
-        uint16x8_t v1 = vld1q_u16(pre + k + 8);
-        uint16x8_t vu = vorrq_u16(v0, v1);
-        if (PGB_LIKELY((vmaxvq_u16(vu) & 0x8000u) == 0)) {
-            vst1q_u8(dst + k, vcombine_u8(vmovn_u16(v0), vmovn_u16(v1)));
-        } else {
-            for (int j = 0; j < 16; j++) {
-                uint16_t x = pre[k + j];
-                dst[k + j] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
-            }
-        }
-    }
     for (; k + 8 <= plen; k += 8) {
-        uint16x8_t v = vld1q_u16(pre + k);
-        if (PGB_LIKELY((vmaxvq_u16(v) & 0x8000u) == 0)) {
-            vst1_u8(dst + k, vmovn_u16(v));
-        } else {
-            for (int j = 0; j < 8; j++) {
-                uint16_t x = pre[k + j];
-                dst[k + j] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
-            }
-        }
+        dst[k + 0] = lut[pre[k + 0]];
+        dst[k + 1] = lut[pre[k + 1]];
+        dst[k + 2] = lut[pre[k + 2]];
+        dst[k + 3] = lut[pre[k + 3]];
+        dst[k + 4] = lut[pre[k + 4]];
+        dst[k + 5] = lut[pre[k + 5]];
+        dst[k + 6] = lut[pre[k + 6]];
+        dst[k + 7] = lut[pre[k + 7]];
     }
-#else
-    for (; k + 8 <= plen; k += 8) {
-        uint16_t m = pre[k] | pre[k+1] | pre[k+2] | pre[k+3] | pre[k+4] | pre[k+5] | pre[k+6] | pre[k+7];
-        if (PGB_LIKELY((m & 0x8000u) == 0)) {
-            dst[k+0] = (uint8_t)pre[k+0]; dst[k+1] = (uint8_t)pre[k+1];
-            dst[k+2] = (uint8_t)pre[k+2]; dst[k+3] = (uint8_t)pre[k+3];
-            dst[k+4] = (uint8_t)pre[k+4]; dst[k+5] = (uint8_t)pre[k+5];
-            dst[k+6] = (uint8_t)pre[k+6]; dst[k+7] = (uint8_t)pre[k+7];
-        } else {
-            for (int j = 0; j < 8; j++) {
-                uint16_t x = pre[k + j];
-                dst[k + j] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
-            }
-        }
-    }
-#endif
-    for (; k < plen; k++) {
-        uint16_t x = pre[k];
-        dst[k] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
-    }
+    for (; k < plen; k++) dst[k] = lut[pre[k]];
 }
 
 static void resolve_chunk_task(int idx, int wid, void *v) {
