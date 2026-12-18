@@ -151,10 +151,14 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
                                      int nthreads,
                                      pgb_inflate_chunk_cb cb, void *ctx);
 
-/* Bounded-RAM pread()-backed parallel single-stream DEFLATE (keeps RSS < 80 MB on multi-GB PDFs!). */
+/* Bounded-RAM pread()-backed parallel single-stream DEFLATE (keeps RSS < 120 MB on multi-GB PDFs!). */
 int pgb_inflate_zlib_parallel_stream_fd(int fd, size_t file_off, size_t src_len,
                                         int nthreads,
                                         pgb_inflate_chunk_cb cb, void *ctx);
+
+/* 2-thread producer/consumer pipelined zlib stream (2 MB ring buffer, overlaps inflate with serial parser!). */
+int pgb_inflate_zlib_pipelined_fd(int fd, size_t file_off, size_t src_len,
+                                  pgb_inflate_chunk_cb cb, void *ctx);
 
 /* Parallel single-stream DEFLATE into a single contiguous buffer (for large XRef / content streams). */
 int pgb_inflate_zlib_parallel(const uint8_t *src, size_t src_len,

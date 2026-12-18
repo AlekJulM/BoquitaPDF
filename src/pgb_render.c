@@ -1599,8 +1599,9 @@ static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
     /* Stream directly through parallel DEFLATE for huge content streams (e.g. abismo 100 MB -> < 35 MB RAM!) */
     if (pgb_stream_is_flate(stm, &pred, NULL, NULL, NULL) && pred <= 1 && stm->u.stm.data_len >= 1536 * 1024) {
         if (rc->doc->fd >= 0) {
-            pgb_inflate_zlib_parallel_stream_fd(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
-                                                rc->nthreads, content_stream_cb, rc);
+            /* 2-thread pipelined Apple libz ring-buffer: overlaps inflate with serial content parsing in 2 MB RAM! */
+            pgb_inflate_zlib_pipelined_fd(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
+                                          content_stream_cb, rc);
         } else {
             const uint8_t *raw = rc->doc->map + stm->u.stm.data_off;
             pgb_inflate_zlib_parallel_stream(raw, stm->u.stm.data_len, rc->nthreads, content_stream_cb, rc);
