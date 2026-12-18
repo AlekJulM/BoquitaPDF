@@ -455,9 +455,15 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
 
         int pred = 1;
         if (pgb_stream_is_flate(img_obj, &pred, NULL, NULL, NULL) && pred <= 1) {
-            const uint8_t *raw = rc->doc->map + img_obj->u.stm.data_off;
-            size_t raw_len = img_obj->u.stm.data_len;
-            pgb_inflate_zlib_parallel_stream(raw, raw_len, rc->nthreads, giant_img_chunk_cb, &gi);
+            if (rc->doc->fd >= 0) {
+                pgb_inflate_zlib_parallel_stream_fd(rc->doc->fd, img_obj->u.stm.data_off,
+                                                    img_obj->u.stm.data_len, rc->nthreads,
+                                                    giant_img_chunk_cb, &gi);
+            } else {
+                const uint8_t *raw = rc->doc->map + img_obj->u.stm.data_off;
+                pgb_inflate_zlib_parallel_stream(raw, img_obj->u.stm.data_len, rc->nthreads,
+                                                 giant_img_chunk_cb, &gi);
+            }
         } else {
             uint8_t *dec = NULL; size_t dlen = 0;
             if (pgb_decode_stream(rc->doc, img_obj, rc->nthreads, &dec, &dlen) == 0) {
@@ -1130,47 +1136,52 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             break;
         case 'S': case 's':
             if (os[0] == 's') pgb_path_close(&rc->path);
-            /* Fast parallel batch path when Normal blend, unclipped, unmasked, non-round cap, solid or sub-pixel dash! */
-            if (g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask && g->line_cap != 1) {
+            /* Fast parallel batch path when Normal blend, unclipped, unmasked, solid or sub-pixel dash!
+             * For thin strokes (wpx <= 1.5 px), round cap is visually identical to thin-line rasterization! */
+            if (g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
                 double scale = pgb_mat_scale(g->ctm);
                 double wpx = g->lw * scale;
                 if (wpx <= 0.0) wpx = 0.05;
-                float eff_a = g->CA;
-                bool can_batch = true;
-                if (g->dash_len > 0) {
-                    int dn = g->dash_len > 16 ? 16 : g->dash_len;
-                    double total_p = 0.0, on_p = 0.0;
-                    if (dn & 1) {
-                        for (int k = 0; k < dn; k++) total_p += g->dash[k] * 2.0;
-                        on_p = total_p * 0.5;
-                    } else {
-                        for (int k = 0; k < dn; k++) { total_p += g->dash[k]; if ((k & 1) == 0) on_p += g->dash[k]; }
-                    }
-                    if (total_p > 0.0) {
-                        if (total_p * scale < 0.25) eff_a *= (float)(on_p / total_p);
-                        else can_batch = false;
-                    }
-                }
-                if (can_batch) {
-                    uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(eff_a);
-                    if (ca > 0) {
-                        for (size_t si = 0; si < rc->path.subs_len; si++) {
-                            const pgb_subpath *sp = &rc->path.subs[si];
-                            if (sp->count < 2) continue;
-                            const pgb_pt *pts = rc->path.pts + sp->start;
-                            size_t nseg = sp->closed ? sp->count : (sp->count - 1);
-                            for (size_t k = 0; k < nseg; k++) {
-                                size_t j = (k + 1 == sp->count) ? 0 : (k + 1);
-                                double x0, y0, x1, y1;
-                                pgb_mat_apply(g->ctm, pts[k].x, pts[k].y, &x0, &y0);
-                                pgb_mat_apply(g->ctm, pts[j].x, pts[j].y, &x1, &y1);
-                                push_stroke_seg(rc, x0, y0, x1, y1, wpx, (uint8_t)g->line_cap, cr, cg, cb, ca);
-                            }
+                if (g->line_cap != 1 || wpx <= 1.5) {
+                    float eff_a = g->CA;
+                    bool can_batch = true;
+                    if (g->dash_len > 0) {
+                        int dn = g->dash_len > 16 ? 16 : g->dash_len;
+                        double total_p = 0.0, on_p = 0.0;
+                        if (dn & 1) {
+                            for (int k = 0; k < dn; k++) total_p += g->dash[k] * 2.0;
+                            on_p = total_p * 0.5;
+                        } else {
+                            for (int k = 0; k < dn; k++) { total_p += g->dash[k]; if ((k & 1) == 0) on_p += g->dash[k]; }
                         }
-                        if (rc->stroke_len >= 65536) flush_stroke_batch(rc);
+                        if (total_p > 0.0) {
+                            if (total_p * scale < 0.25) eff_a *= (float)(on_p / total_p);
+                            else can_batch = false;
+                        }
                     }
-                    pgb_path_reset(&rc->path);
-                    break;
+                    if (can_batch) {
+                        uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(eff_a);
+                        if (ca > 0) {
+                            uint8_t cap_code = (wpx <= 1.5 && g->line_cap == 1) ? 0 : (uint8_t)g->line_cap;
+                            for (size_t si = 0; si < rc->path.subs_len; si++) {
+                                const pgb_subpath *sp = &rc->path.subs[si];
+                                if (sp->count < 2) continue;
+                                const pgb_pt *pts = rc->path.pts + sp->start;
+                                size_t nseg = sp->closed ? sp->count : (sp->count - 1);
+                                for (size_t k = 0; k < nseg; k++) {
+                                    size_t j = (k + 1 == sp->count) ? 0 : (k + 1);
+                                    double x0, y0, x1, y1;
+                                    pgb_mat_apply(g->ctm, pts[k].x, pts[k].y, &x0, &y0);
+                                    pgb_mat_apply(g->ctm, pts[j].x, pts[j].y, &x1, &y1);
+                                    push_stroke_seg(rc, x0, y0, x1, y1, wpx, cap_code, cr, cg, cb, ca);
+                                }
+                                if (rc->stroke_len >= 131072) flush_stroke_batch(rc);
+                            }
+                            if (rc->stroke_len >= 65536) flush_stroke_batch(rc);
+                        }
+                        pgb_path_reset(&rc->path);
+                        break;
+                    }
                 }
             }
             flush_stroke_batch(rc);
@@ -1276,10 +1287,13 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             rc->tm = (pgb_mat){ N[nn-6], N[nn-5], N[nn-4], N[nn-3], N[nn-2], N[nn-1] };
             rc->tlm = rc->tm;
         } else if ((memcmp(os, "Tj", 2) == 0 || memcmp(os, "TJ", 2) == 0) && rc->has_str) {
-            flush_stroke_batch(rc);
             pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
-            pgb_raster_text(rc->surf, rc->str_buf, rc->str_len, t2d, rc->font_size,
-                            g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
+            double fpx = fabs(rc->font_size) * hypot(t2d.a, t2d.b);
+            if (fpx >= 0.35) {
+                flush_stroke_batch(rc);
+                pgb_raster_text(rc->surf, rc->str_buf, rc->str_len, t2d, rc->font_size,
+                                g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
+            }
             rc->has_str = false;
             rc->str_len = 0;
         }
@@ -1496,8 +1510,13 @@ static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
     int pred = 1;
     /* Stream directly through parallel DEFLATE for huge content streams (e.g. abismo 100 MB -> < 35 MB RAM!) */
     if (pgb_stream_is_flate(stm, &pred, NULL, NULL, NULL) && pred <= 1 && stm->u.stm.data_len >= 1536 * 1024) {
-        const uint8_t *raw = rc->doc->map + stm->u.stm.data_off;
-        pgb_inflate_zlib_parallel_stream(raw, stm->u.stm.data_len, rc->nthreads, content_stream_cb, rc);
+        if (rc->doc->fd >= 0) {
+            pgb_inflate_zlib_parallel_stream_fd(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
+                                                rc->nthreads, content_stream_cb, rc);
+        } else {
+            const uint8_t *raw = rc->doc->map + stm->u.stm.data_off;
+            pgb_inflate_zlib_parallel_stream(raw, stm->u.stm.data_len, rc->nthreads, content_stream_cb, rc);
+        }
     } else {
         uint8_t *dec = NULL; size_t dlen = 0;
         if (pgb_decode_stream(rc->doc, stm, rc->nthreads, &dec, &dlen) == 0) {

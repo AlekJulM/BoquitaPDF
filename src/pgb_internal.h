@@ -151,6 +151,11 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
                                      int nthreads,
                                      pgb_inflate_chunk_cb cb, void *ctx);
 
+/* Bounded-RAM pread()-backed parallel single-stream DEFLATE (keeps RSS < 80 MB on multi-GB PDFs!). */
+int pgb_inflate_zlib_parallel_stream_fd(int fd, size_t file_off, size_t src_len,
+                                        int nthreads,
+                                        pgb_inflate_chunk_cb cb, void *ctx);
+
 /* Parallel single-stream DEFLATE into a single contiguous buffer (for large XRef / content streams). */
 int pgb_inflate_zlib_parallel(const uint8_t *src, size_t src_len,
                               int nthreads,
@@ -215,18 +220,22 @@ typedef struct pgb_objstm_cache_slot {
     uint64_t last_used;
 } pgb_objstm_cache_slot;
 
-/* Fast indexed /Pages node for deep trees */
-typedef struct pgb_pnode_fast {
-    int32_t page_kid;     /* direct /Page kid if leaf-like or first kid */
-    int32_t next_node;    /* next /Pages kid if binary/chain */
-    int32_t parent;
-    int32_t count;
+/* Compact attribute side-table for /Pages nodes that override MediaBox/Rotate/Resources */
+typedef struct pgb_pnode_attr {
     double mb[4];
+    int32_t res_ref;
     int16_t rotate;
     uint8_t has_mb;
     uint8_t has_rot;
-    int32_t res_ref;      /* indirect /Resources ref if any */
-    uint8_t valid;
+} pgb_pnode_attr;
+
+/* Compact 16-byte indexed /Pages node for deep trees (4x less RAM -> ~16-32 MB RSS for 1M pages!)
+ * attr_idx: 0 = invalid, 1 = valid with no attrs, >= 2 = valid with doc->fast_attrs[attr_idx - 2]. */
+typedef struct pgb_pnode_fast {
+    int32_t page_kid;     /* direct /Page kid if leaf-like or first kid */
+    int32_t next_node;    /* next /Pages kid if binary/chain */
+    int32_t count;
+    int32_t attr_idx;
 } pgb_pnode_fast;
 
 /* Cached rendered Form XObject or Shading */
@@ -276,9 +285,12 @@ struct pgb_doc {
     pgb_objstm_cache_slot objstm_cache[PGB_OBJSTM_CACHE_SIZE];
     uint64_t cache_clock;
 
-    /* Fast deep page-tree index (built lazily in parallel if depth > 64) */
+    /* Fast deep page-tree index (built lazily in parallel if depth > 8) */
     pgb_pnode_fast *fast_nodes;
     int fast_nodes_cap;
+    pgb_pnode_attr *fast_attrs;
+    int fast_attrs_len;
+    int fast_attrs_cap;
     bool fast_index_built;
 
     /* Texture cache for Form XObjects and Shadings */

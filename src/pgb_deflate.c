@@ -1,4 +1,5 @@
 #include "pgb_internal.h"
+#include <unistd.h>
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
 #include <zlib.h>
 #endif
@@ -885,16 +886,35 @@ static inline bool fast_cl_kraft_ok(const uint8_t *raw, size_t raw_len, uint64_t
     return (kraft == 128) || (nonzero == 1 && kraft == 64);
 }
 
-/* Search forward from start_bit up to max_bit for a valid dynamic Huffman block start. */
+/* SWAR 64-bit accelerated search forward from start_bit up to max_bit for a valid dynamic block start. */
 static bool find_dynamic_block(const uint8_t *raw, size_t raw_len,
                                uint64_t start_bit, uint64_t max_bit, uint64_t *found_bit) {
     if (max_bit > (uint64_t)raw_len * 8u - 128u) {
         if ((uint64_t)raw_len * 8u <= 128u) return false;
         max_bit = (uint64_t)raw_len * 8u - 128u;
     }
-    for (uint64_t b = start_bit; b < max_bit; b++) {
+    uint64_t b = start_bit;
+    while (b + 64u <= max_bit) {
+        size_t bo = (size_t)(b >> 3);
+        int sh = (int)(b & 7u);
+        uint64_t w = load_le64(raw + bo) >> sh;
+        /* Simultaneously test 48 bit positions for (BFINAL=0, BTYPE=2) => 3-bit pattern 100b */
+        uint64_t cand = (~w) & (~(w >> 1)) & (w >> 2) & 0xFFFFFFFFFFFFULL;
+        while (cand) {
+            int k = __builtin_ctzll(cand);
+            cand &= cand - 1ULL;
+            uint64_t cb = b + (uint64_t)k;
+            if (!fast_cl_kraft_ok(raw, raw_len, cb)) continue;
+            if (verify_block_candidate(raw, raw_len, cb, 256)) {
+                *found_bit = cb;
+                return true;
+            }
+        }
+        b += 48u;
+    }
+    for (; b < max_bit; b++) {
         if (!fast_cl_kraft_ok(raw, raw_len, b)) continue;
-        if (verify_block_candidate(raw, raw_len, b, 512)) {
+        if (verify_block_candidate(raw, raw_len, b, 256)) {
             *found_bit = b;
             return true;
         }
@@ -1046,6 +1066,118 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
         if (stop_bit != UINT64_MAX && cur_bit > stop_bit) {
             goto spec_fail;
         }
+
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+        /* Hybrid Bulk Z_NO_FLUSH + Tail Z_BLOCK handoff to Apple's hand-assembled ARM64 libz!
+         * Runs 99.99% of the chunk in ONE uninterrupted Z_NO_FLUSH pass (full ARM64 inflate_fast speed!)
+         * and ONLY uses Z_BLOCK on the final 128 bytes to land bit-exact on stop_bit! */
+        if (!in_pre && (stop_bit == UINT64_MAX || stop_bit - cur_bit >= 131072u)) {
+            z_stream zs;
+            memset(&zs, 0, sizeof(zs));
+            if (inflateInit2(&zs, -15) == Z_OK) {
+                size_t b_off = (size_t)(cur_bit >> 3);
+                int b_rem = (int)(cur_bit & 7u);
+                if (b_rem != 0) {
+                    inflatePrime(&zs, 8 - b_rem, (int)(raw[b_off] >> b_rem));
+                    b_off++;
+                }
+                inflateSetDictionary(&zs, clean + clean_pos - 32768, 32768);
+
+                size_t in_end = (stop_bit == UINT64_MAX) ? raw_len : ((size_t)((stop_bit + 7u) >> 3) + 16u);
+                if (in_end > raw_len) in_end = raw_len;
+                size_t bulk_end;
+                if (stop_bit == UINT64_MAX) {
+                    bulk_end = in_end;
+                } else {
+                    size_t sb_byte = (size_t)(stop_bit >> 3);
+                    bulk_end = (sb_byte > b_off + 128u) ? (sb_byte - 128u) : b_off;
+                }
+
+                int zrc = Z_OK;
+                bool z_done = false;
+                bool z_bfinal = false;
+                uint64_t z_bit = cur_bit;
+
+                /* Phase A: Uninterrupted Bulk Z_NO_FLUSH across 99.99% of the chunk */
+                zs.next_in = (Bytef *)(raw + b_off);
+                size_t bulk_rem = (bulk_end > b_off) ? (bulk_end - b_off) : 0;
+                zs.avail_in = (uInt)(bulk_rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : bulk_rem);
+
+                while (zs.avail_in > 0 && zrc == Z_OK) {
+                    if (clean_pos + 262144 > clean_cap) {
+                        size_t nc = clean_cap * 2;
+                        while (nc < clean_pos + 524288) nc *= 2;
+                        uint8_t *nb = (uint8_t *)realloc(clean, nc);
+                        if (!nb) { zrc = Z_MEM_ERROR; break; }
+                        clean = nb; clean_cap = nc;
+                    }
+                    zs.next_out = clean + clean_pos;
+                    size_t oavail = clean_cap - clean_pos;
+                    zs.avail_out = (uInt)(oavail > 0x7FFFFFFFu ? 0x7FFFFFFFu : oavail);
+                    zrc = inflate(&zs, Z_NO_FLUSH);
+                    clean_pos = (size_t)(zs.next_out - clean);
+                    if (zrc == Z_STREAM_END) {
+                        z_bit = (uint64_t)(zs.next_in - raw) * 8u - (uint64_t)(zs.data_type & 63u);
+                        z_done = true;
+                        z_bfinal = true;
+                        break;
+                    }
+                    if (zrc == Z_BUF_ERROR && zs.avail_in == 0) {
+                        zrc = Z_OK;
+                        break;
+                    }
+                }
+
+                /* Phase B: Exact bit-level tail sync via Z_BLOCK on the final ~128 bytes */
+                if (!z_done && zrc == Z_OK && stop_bit != UINT64_MAX) {
+                    size_t cur_in = (size_t)(zs.next_in - raw);
+                    size_t tail_rem = (in_end > cur_in) ? (in_end - cur_in) : 0;
+                    zs.avail_in = (uInt)(tail_rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : tail_rem);
+                    while (zrc == Z_OK) {
+                        if (clean_pos + 262144 > clean_cap) {
+                            size_t nc = clean_cap * 2;
+                            while (nc < clean_pos + 524288) nc *= 2;
+                            uint8_t *nb = (uint8_t *)realloc(clean, nc);
+                            if (!nb) { zrc = Z_MEM_ERROR; break; }
+                            clean = nb; clean_cap = nc;
+                        }
+                        zs.next_out = clean + clean_pos;
+                        size_t oavail = clean_cap - clean_pos;
+                        zs.avail_out = (uInt)(oavail > 0x7FFFFFFFu ? 0x7FFFFFFFu : oavail);
+                        zrc = inflate(&zs, Z_BLOCK);
+                        clean_pos = (size_t)(zs.next_out - clean);
+                        if (zrc == Z_STREAM_END) {
+                            z_bit = (uint64_t)(zs.next_in - raw) * 8u - (uint64_t)(zs.data_type & 63u);
+                            z_done = true;
+                            z_bfinal = true;
+                            break;
+                        }
+                        if (zrc != Z_OK) break;
+                        if (zs.data_type & 128) {
+                            z_bit = (uint64_t)(zs.next_in - raw) * 8u - (uint64_t)(zs.data_type & 63u);
+                            if (z_bit == stop_bit) {
+                                z_done = true;
+                                break;
+                            }
+                            if (z_bit > stop_bit) {
+                                zrc = Z_DATA_ERROR;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                inflateEnd(&zs);
+                if (z_done) {
+                    out->ok = true;
+                    out->hit_bfinal = z_bfinal;
+                    out->actual_end_bit = z_bit;
+                    break;
+                }
+                goto spec_fail;
+            }
+        }
+#endif
 
         bitr_refill(&br);
         if (br.bits < 3) goto spec_fail;
@@ -1481,13 +1613,7 @@ static void decode_chunk_task(int idx, int wid, void *v) {
                              &w->results[idx]);
 }
 
-typedef struct pgb_resolve_ctx {
-    pgb_chunk_res *results;
-    uint8_t (*wins)[32768];
-    int n_chunks;
-} pgb_resolve_ctx;
-
-/* ZERO-BRANCH 64 KiB LUT resolver: resolves uint16_t markers -> uint8_t at pure RAM bandwidth! */
+/* SIMD-accelerated + ZERO-BRANCH 64 KiB LUT resolver: resolves uint16_t markers -> uint8_t at RAM bandwidth! */
 static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
                                      const uint8_t *win, uint8_t *dst) {
     if (plen < 4096) {
@@ -1501,6 +1627,17 @@ static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
     for (int i = 0; i < 256; i++) lut[i] = (uint8_t)i;
     for (int i = 0; i < 32768; i++) lut[0x8000 + i] = win[32767 - i];
     size_t k = 0;
+#if PGB_ARM64
+    for (; k + 16 <= plen; k += 16) {
+        uint16x8_t v0 = vld1q_u16(pre + k);
+        uint16x8_t v1 = vld1q_u16(pre + k + 8);
+        if (PGB_LIKELY((vmaxvq_u16(vorrq_u16(v0, v1)) & 0x8000u) == 0)) {
+            vst1q_u8(dst + k, vcombine_u8(vmovn_u16(v0), vmovn_u16(v1)));
+        } else {
+            for (size_t j = 0; j < 16; j++) dst[k + j] = lut[pre[k + j]];
+        }
+    }
+#endif
     for (; k + 8 <= plen; k += 8) {
         dst[k + 0] = lut[pre[k + 0]];
         dst[k + 1] = lut[pre[k + 1]];
@@ -1514,49 +1651,66 @@ static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
     for (; k < plen; k++) dst[k] = lut[pre[k]];
 }
 
-static void resolve_chunk_task(int idx, int wid, void *v) {
+typedef struct pgb_res_slice {
+    const uint16_t *pre;
+    uint8_t *dst;
+    const uint8_t *win;
+    size_t len;
+} pgb_res_slice;
+
+typedef struct pgb_res_slices_ctx {
+    pgb_res_slice *slices;
+    int n_slices;
+} pgb_res_slices_ctx;
+
+static void resolve_slice_task(int idx, int wid, void *v) {
     (void)wid;
-    pgb_resolve_ctx *rc = (pgb_resolve_ctx *)v;
-    pgb_chunk_res *r = &rc->results[idx];
-    if (r->pre_len == 0) return;
-    if (r->pre_len > r->resolved_cap) {
-        size_t nc = r->pre_len + 65536;
-        uint8_t *nb = (uint8_t *)realloc(r->resolved, nc);
-        if (!nb) return;
-        r->resolved = nb;
-        r->resolved_cap = nc;
-    }
-    resolve_u16_slice(r->pre, r->pre_len, rc->wins[idx], r->resolved);
+    pgb_res_slices_ctx *sc = (pgb_res_slices_ctx *)v;
+    pgb_res_slice *s = &sc->slices[idx];
+    resolve_u16_slice(s->pre, s->len, s->win, s->dst);
 }
 
-int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
-                                     int nthreads,
-                                     pgb_inflate_chunk_cb cb, void *ctx) {
-    pthread_once(&g_fixed_once, init_fixed_tables);
-    int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
-
-    /* For small streams (< 1.5 MB compressed) or 1 thread, single-thread is faster (zero setup) */
-    if (nt <= 1 || src_len < 1536 * 1024) {
-        uint8_t *data = NULL;
-        size_t len = 0;
-        if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
-        int rc = cb(data, len, 0, ctx);
-        free(data);
-        return rc;
+static bool pread_full(int fd, uint8_t *buf, size_t len, off_t off) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = pread(fd, buf + got, len - got, off + (off_t)got);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        got += (size_t)n;
     }
+    return true;
+}
 
-    ptrdiff_t hdr = skip_zlib_header(src, src_len);
-    if (hdr < 0) return -1;
-    const uint8_t *raw = src + hdr;
-    size_t raw_len = src_len - (size_t)hdr;
-
-    /* Bounded-RAM wave pipeline: 2 MiB compressed chunks with persistent reusable worker buffers */
+static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
+                                        size_t raw_file_off, size_t raw_len,
+                                        int nthreads,
+                                        pgb_inflate_chunk_cb cb, void *ctx) {
+    int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
-    size_t cbytes = raw_len / (size_t)max_wave;
-    if (cbytes > 2 * 1024 * 1024) cbytes = 2 * 1024 * 1024;
+
+    /* On Apple Silicon with libz, Chunk 0 has a known window (~2x faster than speculative chunks),
+     * so weight Chunk 0 = 2x and Chunks 1..n-1 = 1x for perfect core load-balancing! */
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    const int c0_weight = 2;
+#else
+    const int c0_weight = 1;
+#endif
+    int total_weight = c0_weight + (max_wave - 1);
+    size_t cbytes = raw_len / (size_t)total_weight;
+    size_t max_cbytes = (raw_len >= 64 * 1024 * 1024) ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
+    /* Keep total wave compressed size <= 24 MiB so bounded RAM stays < 80 MB even on 16-core machines */
+    if (max_cbytes * (size_t)total_weight > 24 * 1024 * 1024) {
+        max_cbytes = (24 * 1024 * 1024) / (size_t)total_weight;
+    }
+    if (cbytes > max_cbytes) cbytes = max_cbytes;
     const size_t min_chunk = 512 * 1024;
     if (cbytes < min_chunk) cbytes = min_chunk;
+
+    uint8_t *wave_in_buf = NULL;
+    size_t wave_in_cap = 0;
 
     uint8_t window[32768];
     memset(window, 0, sizeof(window));
@@ -1578,14 +1732,52 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
     struct timespec ts0, ts1;
 
     while (!finished) {
+        size_t wave_byte_base = (fd >= 0) ? (size_t)(cur_bit >> 3) : 0;
         size_t rem_bytes = raw_len - (size_t)(cur_bit >> 3);
-        int n_chunks = (int)(rem_bytes / cbytes);
-        if (n_chunks < 1) n_chunks = 1;
-        if (n_chunks > max_wave) n_chunks = max_wave;
 
-        if (n_chunks == 1 || rem_bytes < min_chunk * 2) {
+        /* Compute how many chunks fit in rem_bytes with weighted Chunk 0 */
+        int n_chunks = 0;
+        size_t wave_span = 0;
+        for (int i = 0; i < max_wave; i++) {
+            size_t sz = (i == 0) ? (cbytes * (size_t)c0_weight) : cbytes;
+            if (i > 0 && wave_span + min_chunk > rem_bytes) break;
+            wave_span += sz;
+            n_chunks++;
+            if (wave_span >= rem_bytes) break;
+        }
+        if (n_chunks < 1) n_chunks = 1;
+
+        /* Acquire local raw slice (zero-copy mmap OR bounded-RAM pread()!) */
+        const uint8_t *local_raw = mem_raw;
+        size_t local_len = raw_len;
+        bool covers_eof = true;
+        if (fd >= 0) {
+            size_t need_read = wave_span + 640 * 1024;
+            if (wave_byte_base + need_read >= raw_len) {
+                need_read = raw_len - wave_byte_base;
+                covers_eof = true;
+            } else {
+                covers_eof = false;
+            }
+            if (need_read > wave_in_cap) {
+                size_t nc = need_read + 65536;
+                uint8_t *nb = (uint8_t *)realloc(wave_in_buf, nc);
+                if (!nb) { final_rc = -1; goto cleanup; }
+                wave_in_buf = nb;
+                wave_in_cap = nc;
+            }
+            if (!pread_full(fd, wave_in_buf, need_read, (off_t)(raw_file_off + wave_byte_base))) {
+                final_rc = -1;
+                goto cleanup;
+            }
+            local_raw = wave_in_buf;
+            local_len = need_read;
+        }
+        uint64_t local_start_bit = cur_bit - (uint64_t)wave_byte_base * 8u;
+
+        if ((n_chunks == 1 || rem_bytes < min_chunk * 2) && covers_eof) {
             pgb_chunk_res *r = &results[0];
-            decode_speculative_chunk(raw, raw_len, cur_bit, UINT64_MAX, true, window, r);
+            decode_speculative_chunk(local_raw, local_len, local_start_bit, UINT64_MAX, true, window, r);
             if (!r->ok) { final_rc = -1; goto cleanup; }
             if (r->clean_len > 0) {
                 int rc = cb(r->clean + 32768, r->clean_len, out_offset, ctx);
@@ -1597,26 +1789,34 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
             break;
         }
 
-        boundaries[0] = cur_bit;
+        boundaries[0] = local_start_bit;
+        uint64_t acc_bits = local_start_bit;
+        int actual_n = 1;
         for (int i = 1; i < n_chunks; i++) {
-            uint64_t g = cur_bit + (uint64_t)i * (uint64_t)cbytes * 8ULL;
-            if (g >= (uint64_t)raw_len * 8u - 65536u) {
-                n_chunks = i;
+            uint64_t chunk_bits = (uint64_t)((i == 1) ? (cbytes * (size_t)c0_weight) : cbytes) * 8ULL;
+            acc_bits += chunk_bits;
+            if (acc_bits >= (uint64_t)local_len * 8u - 65536u) {
                 break;
             }
-            boundaries[i] = g;
+            boundaries[actual_n++] = acc_bits;
         }
-        bool last_wave = (cur_bit + (uint64_t)n_chunks * (uint64_t)cbytes * 8ULL + 512ULL * 1024ULL * 8ULL >= (uint64_t)raw_len * 8u);
+        n_chunks = actual_n;
+        uint64_t end_guess = acc_bits + (uint64_t)((n_chunks == 1) ? (cbytes * (size_t)c0_weight) : cbytes) * 8ULL;
+        bool last_wave = covers_eof && (end_guess + 512ULL * 1024ULL * 8ULL >= (uint64_t)local_len * 8u);
         int n_find = last_wave ? (n_chunks - 1) : n_chunks;
         if (!last_wave) {
-            boundaries[n_chunks] = cur_bit + (uint64_t)n_chunks * (uint64_t)cbytes * 8ULL;
+            if (end_guess >= (uint64_t)local_len * 8u - 65536u) {
+                end_guess = (uint64_t)local_len * 8u - 576ULL * 1024ULL * 8ULL;
+                if (end_guess <= boundaries[n_chunks - 1]) end_guess = boundaries[n_chunks - 1] + 65536u;
+            }
+            boundaries[n_chunks] = end_guess;
         } else {
             boundaries[n_chunks] = UINT64_MAX;
         }
 
-        pgb_wave_ctx wctx = { raw, raw_len, boundaries, n_chunks, window, true, results };
+        pgb_wave_ctx wctx = { local_raw, local_len, boundaries, n_chunks, window, true, results };
 
-        /* Phase 1: Find real DEFLATE block boundaries in parallel (~0.08 ms) */
+        /* Phase 1: Find real DEFLATE block boundaries in parallel */
         if (dbg_prof) clock_gettime(CLOCK_MONOTONIC, &ts0);
         if (n_find > 0) {
             pgb_parallel_for(n_find, nt, find_boundary_task, &wctx);
@@ -1642,6 +1842,11 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
             }
         }
         if (valid_chunks == 0) {
+            if (!covers_eof) {
+                /* Rare: no boundary found within wave_span; double cbytes once and retry */
+                cbytes *= 2;
+                continue;
+            }
             clean_b[1] = UINT64_MAX;
             valid_chunks = 1;
             last_wave = true;
@@ -1661,7 +1866,7 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
 
         /* Fast check: did every chunk align cleanly? (99.9%+ of waves!) */
         bool all_ok = (wave_wins != NULL);
-        uint64_t exp_b = cur_bit;
+        uint64_t exp_b = local_start_bit;
         int active_chunks = 0;
         if (all_ok) {
             for (int i = 0; i < valid_chunks; i++) {
@@ -1680,7 +1885,6 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
                 pgb_chunk_res *r = &results[i];
                 memcpy(wave_wins[i], window, 32768);
                 if (r->pre_len > 0) any_pre = true;
-                /* Advance `window` using ONLY trailing <= 32 KiB of chunk i! */
                 if (r->clean_len >= 32768) {
                     memcpy(window, r->clean + 32768 + r->clean_len - 32768, 32768);
                 } else {
@@ -1700,11 +1904,38 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
                 }
             }
 
-            /* Phase 3b (PARALLEL across all cores!): resolve any tainted prefixes in parallel! */
+            /* Phase 3b (ALL-CORE PARALLEL!): split tainted prefixes across ALL nt cores! */
             if (dbg_prof) clock_gettime(CLOCK_MONOTONIC, &ts0);
             if (any_pre) {
-                pgb_resolve_ctx rctx = { results, wave_wins, active_chunks };
-                pgb_parallel_for(active_chunks, nt, resolve_chunk_task, &rctx);
+                pgb_res_slice slices[64];
+                int n_slices = 0;
+                for (int i = 0; i < active_chunks; i++) {
+                    pgb_chunk_res *r = &results[i];
+                    if (r->pre_len == 0) continue;
+                    if (r->pre_len > r->resolved_cap) {
+                        size_t nc = r->pre_len + 65536;
+                        uint8_t *nb = (uint8_t *)realloc(r->resolved, nc);
+                        if (!nb) { final_rc = -1; goto cleanup; }
+                        r->resolved = nb;
+                        r->resolved_cap = nc;
+                    }
+                    int parts = (r->pre_len >= 512 * 1024 && nt > 1) ? nt : 1;
+                    if (n_slices + parts > 64) parts = 64 - n_slices;
+                    if (parts < 1) parts = 1;
+                    for (int p = 0; p < parts; p++) {
+                        size_t s0 = (r->pre_len * (size_t)p) / (size_t)parts;
+                        size_t s1 = (r->pre_len * (size_t)(p + 1)) / (size_t)parts;
+                        if (s1 > s0) {
+                            slices[n_slices++] = (pgb_res_slice){
+                                r->pre + s0, r->resolved + s0, wave_wins[i], s1 - s0
+                            };
+                        }
+                    }
+                }
+                if (n_slices > 0) {
+                    pgb_res_slices_ctx sctx = { slices, n_slices };
+                    pgb_parallel_for(n_slices, nt, resolve_slice_task, &sctx);
+                }
             }
             if (dbg_prof) {
                 clock_gettime(CLOCK_MONOTONIC, &ts1);
@@ -1729,7 +1960,7 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
                     out_offset += r->clean_len;
                     if (rc != 0) { final_rc = rc; goto cleanup; }
                 }
-                cur_bit = r->actual_end_bit;
+                cur_bit = (uint64_t)wave_byte_base * 8u + r->actual_end_bit;
                 if (r->hit_bfinal) {
                     finished = true;
                     break;
@@ -1743,15 +1974,16 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
         }
 
         /* Rare fallback path if any boundary misaligned */
+        uint64_t local_cur = local_start_bit;
         for (int i = 0; i < valid_chunks; i++) {
             pgb_chunk_res *r = &results[i];
-            if (!r->ok || r->start_bit != cur_bit) {
+            if (!r->ok || r->start_bit != local_cur) {
                 dbg_fb++;
-                decode_speculative_chunk(raw, raw_len, cur_bit, boundaries[i + 1], true, window, r);
+                decode_speculative_chunk(local_raw, local_len, local_cur, boundaries[i + 1], true, window, r);
                 if (!r->ok) {
                     uint64_t fallback_stop = (i + 1 < valid_chunks && results[i + 1].ok)
                                              ? results[i + 1].start_bit : UINT64_MAX;
-                    decode_speculative_chunk(raw, raw_len, cur_bit, fallback_stop, true, window, r);
+                    decode_speculative_chunk(local_raw, local_len, local_cur, fallback_stop, true, window, r);
                     if (!r->ok) { final_rc = -1; goto cleanup; }
                 }
             } else {
@@ -1793,7 +2025,8 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
                 if (rc != 0) { final_rc = rc; goto cleanup; }
             }
 
-            cur_bit = r->actual_end_bit;
+            local_cur = r->actual_end_bit;
+            cur_bit = (uint64_t)wave_byte_base * 8u + local_cur;
             if (r->hit_bfinal) {
                 finished = true;
                 break;
@@ -1805,6 +2038,7 @@ cleanup:
     for (int j = 0; j < max_wave; j++) chunk_res_free(&results[j]);
     free(wave_wins);
     free(resolved_tmp);
+    free(wave_in_buf);
     if (dbg_prof) {
         fprintf(stderr, "DEFLATE_PAR raw=%zu waves=%d ok=%d fb=%d pre=%llu clean=%llu out=%llu | find=%.1fms dec=%.1fms res=%.1fms cb=%.1fms\n",
                 raw_len, dbg_waves, dbg_ok, dbg_fb,
@@ -1812,6 +2046,50 @@ cleanup:
                 (unsigned long long)out_offset, t_find_ms, t_dec_ms, t_res_ms, t_cb_ms);
     }
     return final_rc;
+}
+
+int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
+                                     int nthreads,
+                                     pgb_inflate_chunk_cb cb, void *ctx) {
+    pthread_once(&g_fixed_once, init_fixed_tables);
+    int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
+    if (nt <= 1 || src_len < 1536 * 1024) {
+        uint8_t *data = NULL;
+        size_t len = 0;
+        if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
+        int rc = cb(data, len, 0, ctx);
+        free(data);
+        return rc;
+    }
+    ptrdiff_t hdr = skip_zlib_header(src, src_len);
+    if (hdr < 0) return -1;
+    return inflate_parallel_stream_core(src + hdr, -1, 0, src_len - (size_t)hdr, nt, cb, ctx);
+}
+
+int pgb_inflate_zlib_parallel_stream_fd(int fd, size_t file_off, size_t src_len,
+                                        int nthreads,
+                                        pgb_inflate_chunk_cb cb, void *ctx) {
+    pthread_once(&g_fixed_once, init_fixed_tables);
+    int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
+    if (fd < 0 || src_len < 16) return -1;
+    if (nt <= 1 || src_len < 1536 * 1024) {
+        uint8_t *raw = (uint8_t *)malloc(src_len);
+        if (!raw) return -1;
+        if (!pread_full(fd, raw, src_len, (off_t)file_off)) { free(raw); return -1; }
+        uint8_t *data = NULL;
+        size_t len = 0;
+        int rc = pgb_inflate_zlib(raw, src_len, &data, &len, 0);
+        free(raw);
+        if (rc != 0) return -1;
+        rc = cb(data, len, 0, ctx);
+        free(data);
+        return rc;
+    }
+    uint8_t hdr_buf[16];
+    if (!pread_full(fd, hdr_buf, 16, (off_t)file_off)) return -1;
+    ptrdiff_t hdr = skip_zlib_header(hdr_buf, 16);
+    if (hdr < 0 || (size_t)hdr >= src_len) return -1;
+    return inflate_parallel_stream_core(NULL, fd, file_off + (size_t)hdr, src_len - (size_t)hdr, nt, cb, ctx);
 }
 
 typedef struct pgb_collect_ctx {

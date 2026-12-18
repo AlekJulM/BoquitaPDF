@@ -257,6 +257,36 @@ typedef struct mesh_stream_state {
     uint32_t *out_rgba; /* W * H premultiplied RGBA8 (0xFFBBGGRR or 0) */
 } mesh_stream_state;
 
+typedef struct mesh_merge_ctx {
+    mesh_strip_out *strips;
+    int n_strips;
+    uint32_t *out_rgba;
+    int W, y0, y1, n_bands;
+} mesh_merge_ctx;
+
+static void mesh_merge_band_task(int bidx, int wid, void *v) {
+    (void)wid;
+    mesh_merge_ctx *m = (mesh_merge_ctx *)v;
+    int total_h = m->y1 - m->y0;
+    int ry0 = m->y0 + (total_h * bidx) / m->n_bands;
+    int ry1 = m->y0 + (total_h * (bidx + 1)) / m->n_bands;
+    for (int s = 0; s < m->n_strips; s++) {
+        int sy0 = m->strips[s].y0, sy1 = m->strips[s].y1;
+        if (sy0 >= sy1 || !m->strips[s].px) continue;
+        int y_lo = sy0 > ry0 ? sy0 : ry0;
+        int y_hi = sy1 < ry1 ? sy1 : ry1;
+        if (y_lo >= y_hi) continue;
+        const uint32_t *src = m->strips[s].px;
+        for (int y = y_lo; y < y_hi; y++) {
+            uint32_t *dst = m->out_rgba + (size_t)y * (size_t)m->W;
+            const uint32_t *sr = src + (size_t)(y - sy0) * (size_t)m->W;
+            for (int x = 0; x < m->W; x++) {
+                if (sr[x]) dst[x] = sr[x];
+            }
+        }
+    }
+}
+
 static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int n_new_rows) {
     if (n_new_rows <= 0) return;
     int total_rows = n_new_rows + (st->has_prev_row ? 1 : 0);
@@ -331,15 +361,22 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
         }
     }
     if (merge_y0 < merge_y1) {
-        for (int s = 0; s < n_strips; s++) {
-            int y0 = st->strips[s].y0, y1 = st->strips[s].y1;
-            if (y0 >= y1 || !st->strips[s].px) continue;
-            const uint32_t *src = st->strips[s].px;
-            for (int y = y0; y < y1; y++) {
-                uint32_t *dst = st->out_rgba + (size_t)y * (size_t)st->W;
-                const uint32_t *sr = src + (size_t)(y - y0) * (size_t)st->W;
-                for (int x = 0; x < st->W; x++) {
-                    if (sr[x]) dst[x] = sr[x];
+        int nb = st->nthreads > 0 ? st->nthreads * 2 : pgb_num_cpus() * 2;
+        if (nb > merge_y1 - merge_y0) nb = merge_y1 - merge_y0;
+        if (nb > 1 && (merge_y1 - merge_y0) >= 32) {
+            mesh_merge_ctx mctx = { st->strips, n_strips, st->out_rgba, st->W, merge_y0, merge_y1, nb };
+            pgb_parallel_for(nb, st->nthreads, mesh_merge_band_task, &mctx);
+        } else {
+            for (int s = 0; s < n_strips; s++) {
+                int y0 = st->strips[s].y0, y1 = st->strips[s].y1;
+                if (y0 >= y1 || !st->strips[s].px) continue;
+                const uint32_t *src = st->strips[s].px;
+                for (int y = y0; y < y1; y++) {
+                    uint32_t *dst = st->out_rgba + (size_t)y * (size_t)st->W;
+                    const uint32_t *sr = src + (size_t)(y - y0) * (size_t)st->W;
+                    for (int x = 0; x < st->W; x++) {
+                        if (sr[x]) dst[x] = sr[x];
+                    }
                 }
             }
         }
@@ -443,9 +480,15 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         int pred = 1;
         bool is_flate = pgb_stream_is_flate(sh_obj, &pred, NULL, NULL, NULL);
         if (is_flate && pred <= 1) {
-            const uint8_t *raw = doc->map + sh_obj->u.stm.data_off;
-            size_t raw_len = sh_obj->u.stm.data_len;
-            pgb_inflate_zlib_parallel_stream(raw, raw_len, nthreads, mesh_chunk_cb, &st);
+            if (doc->fd >= 0) {
+                pgb_inflate_zlib_parallel_stream_fd(doc->fd, sh_obj->u.stm.data_off,
+                                                    sh_obj->u.stm.data_len, nthreads,
+                                                    mesh_chunk_cb, &st);
+            } else {
+                const uint8_t *raw = doc->map + sh_obj->u.stm.data_off;
+                pgb_inflate_zlib_parallel_stream(raw, sh_obj->u.stm.data_len, nthreads,
+                                                 mesh_chunk_cb, &st);
+            }
         } else {
             uint8_t *dec = NULL;
             size_t dlen = 0;

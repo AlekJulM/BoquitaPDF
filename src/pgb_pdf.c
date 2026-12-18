@@ -3,6 +3,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+#include <zlib.h>
+#endif
 
 /* ============================================================================
  * Fast PDF decimal number parser (handles +1.2, .5, 5., 6e19, 60000000000000000000.0)
@@ -523,6 +526,27 @@ static void apply_png_predictor(uint8_t *data, size_t len, int predictor, int co
     *out_len = nrows * row_bytes;
 }
 
+typedef struct xref_collect_ctx {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+} xref_collect_ctx;
+
+static int xref_collect_cb(const uint8_t *data, size_t len, uint64_t off, void *v) {
+    (void)off;
+    xref_collect_ctx *c = (xref_collect_ctx *)v;
+    if (c->len + len > c->cap) {
+        size_t nc = c->cap ? c->cap * 2 : (len * 2 + 65536);
+        while (nc < c->len + len) nc *= 2;
+        uint8_t *nb = (uint8_t *)realloc(c->buf, nc);
+        if (!nb) return -1;
+        c->buf = nb; c->cap = nc;
+    }
+    memcpy(c->buf + c->len, data, len);
+    c->len += len;
+    return 0;
+}
+
 static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, int depth) {
     if (depth > 32 || xref_off >= doc->file_size) return -1;
     const uint8_t *buf = doc->map;
@@ -640,7 +664,18 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, int dep
     }
 
     if (is_flate) {
-        if (pgb_inflate_zlib_parallel(buf + pos, (size_t)slen, pgb_num_cpus(), &raw, &raw_len) != 0) {
+        if (slen >= 1536 * 1024 && doc->fd >= 0) {
+            xref_collect_ctx xc = { NULL, 0, (size_t)slen * 3 + 65536 };
+            xc.buf = (uint8_t *)malloc(xc.cap);
+            if (!xc.buf || pgb_inflate_zlib_parallel_stream_fd(doc->fd, pos, (size_t)slen,
+                                                               pgb_num_cpus(), xref_collect_cb, &xc) != 0) {
+                free(xc.buf);
+                pgb_obj_free(dict);
+                return -1;
+            }
+            raw = xc.buf;
+            raw_len = xc.len;
+        } else if (pgb_inflate_zlib_parallel(buf + pos, (size_t)slen, pgb_num_cpus(), &raw, &raw_len) != 0) {
             pgb_obj_free(dict);
             return -1;
         }
@@ -903,18 +938,45 @@ size_t pgb_stream_raw_len(pgb_doc *doc, const pgb_obj *stm_obj) {
     return stm_obj->u.stm.data_len;
 }
 
+static bool pdf_pread_full(int fd, uint8_t *buf, size_t len, off_t off) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = pread(fd, buf + got, len - got, off + (off_t)got);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        got += (size_t)n;
+    }
+    return true;
+}
+
 int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
                       int nthreads, uint8_t **out_data, size_t *out_len) {
     if (!stm_obj || stm_obj->type != PGB_OBJ_STREAM) return -1;
-    const uint8_t *raw = doc->map + stm_obj->u.stm.data_off;
+    size_t raw_off = stm_obj->u.stm.data_off;
     size_t raw_len = stm_obj->u.stm.data_len;
+    uint8_t *raw_tmp = NULL;
+    const uint8_t *raw = doc->map + raw_off;
+    if (raw_len >= 64 * 1024 && doc->fd >= 0) {
+        raw_tmp = (uint8_t *)malloc(raw_len);
+        if (raw_tmp) {
+            if (pdf_pread_full(doc->fd, raw_tmp, raw_len, (off_t)raw_off)) {
+                raw = raw_tmp;
+            } else {
+                free(raw_tmp);
+                raw_tmp = NULL;
+            }
+        }
+    }
 
     pgb_obj *flt = pgb_dict_get(stm_obj, "Filter");
     if (!flt) {
         uint8_t *cp = (uint8_t *)malloc(raw_len + 16);
-        if (!cp) return -1;
+        if (!cp) { free(raw_tmp); return -1; }
         memcpy(cp, raw, raw_len);
         cp[raw_len] = 0;
+        free(raw_tmp);
         *out_data = cp;
         *out_len = raw_len;
         return 0;
@@ -927,6 +989,7 @@ int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
         int rc = (nthreads > 1 && raw_len >= 1536 * 1024)
                  ? pgb_inflate_zlib_parallel(raw, raw_len, nthreads, &dec, &dlen)
                  : pgb_inflate_zlib(raw, raw_len, &dec, &dlen, 0);
+        free(raw_tmp);
         if (rc != 0) return -1;
         if (pred >= 10) apply_png_predictor(dec, dlen, pred, colors, bpc, cols, &dec, &dlen);
         *out_data = dec;
@@ -946,8 +1009,9 @@ int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
     }
 
     uint8_t *cur = (uint8_t *)malloc(raw_len + 16);
-    if (!cur) return -1;
+    if (!cur) { free(raw_tmp); return -1; }
     memcpy(cur, raw, raw_len);
+    free(raw_tmp);
     size_t cur_len = raw_len;
 
     for (int f = 0; f < nf; f++) {
@@ -1020,7 +1084,8 @@ static inline const uint8_t *parse_int_ptr(const uint8_t *p, const uint8_t *end,
 }
 
 /* Ultra-fast zero-alloc scanner for a single `/Type /Pages` dictionary inside an ObjStm! */
-static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end, pgb_pnode_fast *out) {
+static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end,
+                                  pgb_pnode_fast *out, pgb_pnode_attr *attr_out, bool *has_attr) {
     /* Quick pre-filter: must contain "/Pages" somewhere! Rejects /Outlines and /Page in ~5 ns! */
     const uint8_t *pages_hit = (const uint8_t *)memmem(p, (size_t)(end - p), "/Pages", 6);
     if (!pages_hit) return false;
@@ -1029,6 +1094,9 @@ static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end, pgb_pnod
 
     pgb_pnode_fast n;
     memset(&n, 0, sizeof(n));
+    pgb_pnode_attr a;
+    memset(&a, 0, sizeof(a));
+    bool any_attr = false;
     bool is_pages_type = false;
 
     p = skip_ws_ptr(p, end);
@@ -1058,15 +1126,15 @@ static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end, pgb_pnod
         } else if (klen == 6 && memcmp(ks, "Rotate", 6) == 0) {
             int rot = 0;
             p = parse_int_ptr(p, end, &rot);
-            n.rotate = (int16_t)rot;
-            n.has_rot = 1;
+            a.rotate = (int16_t)rot;
+            a.has_rot = 1;
+            any_attr = true;
         } else if (klen == 6 && memcmp(ks, "Parent", 6) == 0) {
             int ref = 0, gen = 0;
             p = parse_int_ptr(p, end, &ref);
             p = parse_int_ptr(p, end, &gen);
             p = skip_ws_ptr(p, end);
             if (p < end && *p == 'R') p++;
-            n.parent = ref;
         } else if (klen == 9 && memcmp(ks, "Resources", 9) == 0) {
             if (p < end && *p >= '0' && *p <= '9') {
                 int ref = 0, gen = 0;
@@ -1074,26 +1142,23 @@ static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end, pgb_pnod
                 p = parse_int_ptr(p, end, &gen);
                 p = skip_ws_ptr(p, end);
                 if (p < end && *p == 'R') p++;
-                n.res_ref = ref;
+                a.res_ref = ref;
+                any_attr = true;
             } else {
-                /* Skip inline dict */
-                int depth = 0;
-                while (p < end) {
-                    if (p + 1 < end && p[0] == '<' && p[1] == '<') { depth++; p += 2; }
-                    else if (p + 1 < end && p[0] == '>' && p[1] == '>') { depth--; p += 2; if (depth <= 0) break; }
-                    else p++;
-                }
+                /* Inline Resources dict: fall back to general loader for this rare node */
+                return false;
             }
         } else if (klen == 8 && memcmp(ks, "MediaBox", 8) == 0) {
             if (p < end && *p == '[') {
                 p++;
                 for (int j = 0; j < 4; j++) {
                     p = skip_ws_ptr(p, end);
-                    p = pgb_fast_parse_double(p, end, &n.mb[j]);
+                    p = pgb_fast_parse_double(p, end, &a.mb[j]);
                 }
                 while (p < end && *p != ']') p++;
                 if (p < end) p++;
-                n.has_mb = 1;
+                a.has_mb = 1;
+                any_attr = true;
             }
         } else if (klen == 4 && memcmp(ks, "Kids", 4) == 0) {
             if (p < end && *p == '[') {
@@ -1134,7 +1199,6 @@ static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end, pgb_pnod
                 }
             } else {
                 while (p < end && !is_ws(*p) && !is_delim(*p)) p++;
-                /* Possibly followed by `0 R` */
                 const uint8_t *s = skip_ws_ptr(p, end);
                 if (s < end && *s >= '0' && *s <= '9') {
                     const uint8_t *s2 = s;
@@ -1147,97 +1211,191 @@ static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end, pgb_pnod
     }
 
     if (!is_pages_type) return false;
-    n.valid = 1;
+    n.attr_idx = 1;
     *out = n;
+    *attr_out = a;
+    *has_attr = any_attr;
     return true;
+}
+
+typedef struct objstm_item {
+    int stm_num;
+    size_t off;
+} objstm_item;
+
+static int cmp_objstm_item(const void *a, const void *b) {
+    size_t oa = ((const objstm_item *)a)->off;
+    size_t ob = ((const objstm_item *)b)->off;
+    return (oa > ob) - (oa < ob);
 }
 
 typedef struct pgb_objstm_scan_ctx {
     pgb_doc *doc;
-    int *stm_nums;
+    const objstm_item *items;
     int n_stms;
+    int n_slices;
     pgb_pnode_fast *nodes;
     int max_obj;
 } pgb_objstm_scan_ctx;
 
-static void scan_objstm_task(int idx, int wid, void *v) {
+/* Worker-sliced sequential pread() + reusable z_stream ObjStm scanner:
+ * Zero mmap RSS bloat (keeps infinito < 55 MB!) and zero malloc/free per ObjStm! */
+static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
     (void)wid;
     pgb_objstm_scan_ctx *c = (pgb_objstm_scan_ctx *)v;
-    int stm_num = c->stm_nums[idx];
-    pgb_xref_entry e = pgb_xref_lookup(c->doc, stm_num);
-    if (e.type != 1) return;
+    int i0 = (int)(((int64_t)c->n_stms * slice_idx) / c->n_slices);
+    int i1 = (int)(((int64_t)c->n_stms * (slice_idx + 1)) / c->n_slices);
+    if (i0 >= i1) return;
 
-    /* Fast header parse directly from mmap without allocating pgb_obj dicts! */
-    const uint8_t *buf = c->doc->map;
+    int fd = c->doc->fd;
     size_t flen = c->doc->file_size;
-    size_t pos = (size_t)e.f1;
-    if (pos >= flen) return;
-    /* Find `stream\n` within first 512 bytes */
-    size_t scan_lim = (pos + 512 < flen) ? 512 : (flen - pos);
-    const uint8_t *s_hdr = buf + pos;
-    const uint8_t *stm_kw = (const uint8_t *)memmem(s_hdr, scan_lim, "stream", 6);
-    if (!stm_kw) return;
-    const uint8_t *data_start = stm_kw + 6;
-    if (data_start < buf + flen && *data_start == '\r') data_start++;
-    if (data_start < buf + flen && *data_start == '\n') data_start++;
 
-    /* Extract /N, /First, /Length from header */
-    int n_objs = 0, first = 0, slen = 0;
-    const uint8_t *p_n = (const uint8_t *)memmem(s_hdr, (size_t)(stm_kw - s_hdr), "/N", 2);
-    const uint8_t *p_f = (const uint8_t *)memmem(s_hdr, (size_t)(stm_kw - s_hdr), "/First", 6);
-    const uint8_t *p_l = (const uint8_t *)memmem(s_hdr, (size_t)(stm_kw - s_hdr), "/Length", 7);
-    if (!p_n || !p_f || !p_l) return;
-    /* Make sure /N is exact key `/N ` not `/Next` */
-    while (p_n && p_n + 2 < stm_kw && !is_ws(p_n[2]) && !(p_n[2] >= '0' && p_n[2] <= '9')) {
-        p_n = (const uint8_t *)memmem(p_n + 2, (size_t)(stm_kw - (p_n + 2)), "/N", 2);
-    }
-    if (!p_n) return;
-    parse_int_ptr(p_n + 2, stm_kw, &n_objs);
-    parse_int_ptr(p_f + 6, stm_kw, &first);
-    parse_int_ptr(p_l + 7, stm_kw, &slen);
-    if (n_objs <= 0 || first <= 0 || slen <= 0 || (size_t)(data_start - buf) + (size_t)slen > flen) return;
+    size_t in_cap = 512 * 1024;
+    uint8_t *in_buf = (uint8_t *)malloc(in_cap);
+    size_t out_cap = 1024 * 1024;
+    uint8_t *out_buf = (uint8_t *)malloc(out_cap);
+    if (!in_buf || !out_buf) { free(in_buf); free(out_buf); return; }
 
-    /* Inflate ObjStm directly into a small temporary buffer and immediately free after scanning! */
-    uint8_t *dec = NULL;
-    size_t dlen = 0;
-    if (pgb_inflate_zlib(data_start, (size_t)slen, &dec, &dlen, (size_t)slen * 4 + 4096) != 0) {
-        return;
-    }
-    if ((size_t)first >= dlen) { free(dec); return; }
-
-    /* Parse offset table using stack arrays for typical ObjStms (<= 4096 objs -> zero malloc!) */
     int stack_nums[4096], stack_offs[4096];
-    int *onums = (n_objs <= 4096) ? stack_nums : (int *)malloc((size_t)n_objs * sizeof(int));
-    int *ooffs = (n_objs <= 4096) ? stack_offs : (int *)malloc((size_t)n_objs * sizeof(int));
-    if (!onums || !ooffs) {
+
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    bool zs_ok = (inflateInit2(&zs, 15) == Z_OK);
+#endif
+
+    for (int idx = i0; idx < i1; idx++) {
+        size_t pos = c->items[idx].off;
+        if (pos >= flen) continue;
+
+        /* Read 512-byte header via pread (never touches mmap!) */
+        uint8_t hdr[512];
+        size_t hdr_len = (pos + 512 <= flen) ? 512 : (flen - pos);
+        if (!pdf_pread_full(fd, hdr, hdr_len, (off_t)pos)) continue;
+
+        const uint8_t *stm_kw = (const uint8_t *)memmem(hdr, hdr_len, "stream", 6);
+        if (!stm_kw) continue;
+        size_t data_rel = (size_t)(stm_kw - hdr) + 6u;
+        if (data_rel < hdr_len && hdr[data_rel] == '\r') data_rel++;
+        if (data_rel < hdr_len && hdr[data_rel] == '\n') data_rel++;
+
+        int n_objs = 0, first = 0, slen = 0;
+        const uint8_t *p_n = (const uint8_t *)memmem(hdr, (size_t)(stm_kw - hdr), "/N", 2);
+        const uint8_t *p_f = (const uint8_t *)memmem(hdr, (size_t)(stm_kw - hdr), "/First", 6);
+        const uint8_t *p_l = (const uint8_t *)memmem(hdr, (size_t)(stm_kw - hdr), "/Length", 7);
+        if (!p_n || !p_f || !p_l) continue;
+        while (p_n && p_n + 2 < stm_kw && !is_ws(p_n[2]) && !(p_n[2] >= '0' && p_n[2] <= '9')) {
+            p_n = (const uint8_t *)memmem(p_n + 2, (size_t)(stm_kw - (p_n + 2)), "/N", 2);
+        }
+        if (!p_n) continue;
+        parse_int_ptr(p_n + 2, stm_kw, &n_objs);
+        parse_int_ptr(p_f + 6, stm_kw, &first);
+        parse_int_ptr(p_l + 7, stm_kw, &slen);
+        size_t data_file_off = pos + data_rel;
+        if (n_objs <= 0 || first <= 0 || slen <= 0 || data_file_off + (size_t)slen > flen) continue;
+
+        if ((size_t)slen > in_cap) {
+            size_t nc = (size_t)slen + 65536;
+            uint8_t *nb = (uint8_t *)realloc(in_buf, nc);
+            if (!nb) continue;
+            in_buf = nb; in_cap = nc;
+        }
+        if (!pdf_pread_full(fd, in_buf, (size_t)slen, (off_t)data_file_off)) continue;
+
+        uint8_t *dec = NULL;
+        size_t dlen = 0;
+        bool dec_owned = false;
+
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+        if (zs_ok) {
+            inflateReset(&zs);
+            zs.next_in = (Bytef *)in_buf;
+            zs.avail_in = (uInt)slen;
+            size_t opos = 0;
+            int zrc = Z_OK;
+            while (zrc == Z_OK) {
+                if (opos + 65536 > out_cap) {
+                    size_t nc = out_cap * 2;
+                    while (nc < opos + 131072) nc *= 2;
+                    uint8_t *nb = (uint8_t *)realloc(out_buf, nc);
+                    if (!nb) { zrc = Z_MEM_ERROR; break; }
+                    out_buf = nb; out_cap = nc;
+                }
+                zs.next_out = out_buf + opos;
+                zs.avail_out = (uInt)(out_cap - opos);
+                zrc = inflate(&zs, Z_NO_FLUSH);
+                opos = (size_t)(zs.next_out - out_buf);
+            }
+            if (zrc == Z_STREAM_END) {
+                dec = out_buf;
+                dlen = opos;
+            }
+        }
+#endif
+        if (!dec) {
+            if (pgb_inflate_zlib(in_buf, (size_t)slen, &dec, &dlen, (size_t)slen * 4 + 4096) != 0) {
+                continue;
+            }
+            dec_owned = true;
+        }
+        if ((size_t)first >= dlen) { if (dec_owned) free(dec); continue; }
+
+        int *onums = (n_objs <= 4096) ? stack_nums : (int *)malloc((size_t)n_objs * sizeof(int));
+        int *ooffs = (n_objs <= 4096) ? stack_offs : (int *)malloc((size_t)n_objs * sizeof(int));
+        if (!onums || !ooffs) {
+            if (onums != stack_nums) free(onums);
+            if (ooffs != stack_offs) free(ooffs);
+            if (dec_owned) free(dec);
+            continue;
+        }
+
+        const uint8_t *hp = dec;
+        const uint8_t *hend = dec + first;
+        for (int i = 0; i < n_objs; i++) {
+            hp = parse_int_ptr(hp, hend, &onums[i]);
+            hp = parse_int_ptr(hp, hend, &ooffs[i]);
+        }
+
+        for (int i = 0; i < n_objs; i++) {
+            int onum = onums[i];
+            if (onum <= 0 || onum >= c->max_obj) continue;
+            size_t s0 = (size_t)first + (size_t)ooffs[i];
+            size_t s1 = (i + 1 < n_objs) ? ((size_t)first + (size_t)ooffs[i + 1]) : dlen;
+            if (s0 >= dlen || s1 > dlen || s1 <= s0) continue;
+            pgb_pnode_fast node;
+            pgb_pnode_attr attr;
+            bool has_attr = false;
+            if (fast_parse_pages_node(dec + s0, dec + s1, &node, &attr, &has_attr)) {
+                if (has_attr) {
+                    pthread_mutex_lock(&c->doc->cache_mu);
+                    if (c->doc->fast_attrs_len == c->doc->fast_attrs_cap) {
+                        int nc = c->doc->fast_attrs_cap ? c->doc->fast_attrs_cap * 2 : 512;
+                        pgb_pnode_attr *na = (pgb_pnode_attr *)realloc(c->doc->fast_attrs, (size_t)nc * sizeof(pgb_pnode_attr));
+                        if (na) { c->doc->fast_attrs = na; c->doc->fast_attrs_cap = nc; }
+                    }
+                    if (c->doc->fast_attrs_len < c->doc->fast_attrs_cap) {
+                        int aidx = c->doc->fast_attrs_len++;
+                        c->doc->fast_attrs[aidx] = attr;
+                        node.attr_idx = 2 + aidx;
+                    } else {
+                        node.attr_idx = 0;
+                    }
+                    pthread_mutex_unlock(&c->doc->cache_mu);
+                }
+                c->nodes[onum] = node; /* Lock-free: every obj_num is globally unique! */
+            }
+        }
+
         if (onums != stack_nums) free(onums);
         if (ooffs != stack_offs) free(ooffs);
-        free(dec);
-        return;
+        if (dec_owned) free(dec);
     }
 
-    const uint8_t *hp = dec;
-    const uint8_t *hend = dec + first;
-    for (int i = 0; i < n_objs; i++) {
-        hp = parse_int_ptr(hp, hend, &onums[i]);
-        hp = parse_int_ptr(hp, hend, &ooffs[i]);
-    }
-
-    for (int i = 0; i < n_objs; i++) {
-        int onum = onums[i];
-        if (onum <= 0 || onum >= c->max_obj) continue;
-        size_t s0 = (size_t)first + (size_t)ooffs[i];
-        size_t s1 = (i + 1 < n_objs) ? ((size_t)first + (size_t)ooffs[i + 1]) : dlen;
-        if (s0 >= dlen || s1 > dlen || s1 <= s0) continue;
-        pgb_pnode_fast node;
-        if (fast_parse_pages_node(dec + s0, dec + s1, &node)) {
-            c->nodes[onum] = node; /* Lock-free: every obj_num is globally unique! */
-        }
-    }
-
-    if (onums != stack_nums) free(onums);
-    if (ooffs != stack_offs) free(ooffs);
-    free(dec);
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    if (zs_ok) inflateEnd(&zs);
+#endif
+    free(in_buf);
+    free(out_buf);
 }
 
 static void build_fast_page_index(pgb_doc *doc) {
@@ -1247,11 +1405,11 @@ static void build_fast_page_index(pgb_doc *doc) {
     int max_obj = doc->has_raw_xref ? (doc->xref_index_start + doc->xref_size) : doc->xref_cap;
     if (max_obj <= 0 || max_obj > 20000000) return;
 
-    /* Collect all unique ObjStm numbers from XRef in one tight scan (~2 ms for 4M entries!) */
+    /* Collect all unique ObjStm numbers + file offsets from XRef in one tight scan (~2 ms for 4M entries!) */
     uint8_t *seen = (uint8_t *)calloc((size_t)(max_obj + 7) / 8 + 1, 1);
-    int *stm_nums = (int *)malloc(16384 * sizeof(int));
+    objstm_item *items = (objstm_item *)malloc(16384 * sizeof(objstm_item));
     int stm_cap = 16384, n_stms = 0;
-    if (!seen || !stm_nums) { free(seen); free(stm_nums); return; }
+    if (!seen || !items) { free(seen); free(items); return; }
 
     if (doc->has_raw_xref) {
         const uint8_t *p = doc->raw_xref;
@@ -1264,11 +1422,14 @@ static void build_fast_page_index(pgb_doc *doc) {
                 if (snum > 0 && snum < max_obj) {
                     if (!(seen[snum >> 3] & (1u << (snum & 7)))) {
                         seen[snum >> 3] |= (uint8_t)(1u << (snum & 7));
-                        if (n_stms == stm_cap) {
-                            stm_cap *= 2;
-                            stm_nums = (int *)realloc(stm_nums, (size_t)stm_cap * sizeof(int));
+                        pgb_xref_entry se = pgb_xref_lookup(doc, snum);
+                        if (se.type == 1) {
+                            if (n_stms == stm_cap) {
+                                stm_cap *= 2;
+                                items = (objstm_item *)realloc(items, (size_t)stm_cap * sizeof(objstm_item));
+                            }
+                            items[n_stms++] = (objstm_item){ snum, (size_t)se.f1 };
                         }
-                        stm_nums[n_stms++] = snum;
                     }
                 }
             }
@@ -1279,26 +1440,36 @@ static void build_fast_page_index(pgb_doc *doc) {
                 int snum = (int)doc->xref[i].f1;
                 if (snum > 0 && snum < max_obj && !(seen[snum >> 3] & (1u << (snum & 7)))) {
                     seen[snum >> 3] |= (uint8_t)(1u << (snum & 7));
-                    if (n_stms == stm_cap) {
-                        stm_cap *= 2;
-                        stm_nums = (int *)realloc(stm_nums, (size_t)stm_cap * sizeof(int));
+                    pgb_xref_entry se = pgb_xref_lookup(doc, snum);
+                    if (se.type == 1) {
+                        if (n_stms == stm_cap) {
+                            stm_cap *= 2;
+                            items = (objstm_item *)realloc(items, (size_t)stm_cap * sizeof(objstm_item));
+                        }
+                        items[n_stms++] = (objstm_item){ snum, (size_t)se.f1 };
                     }
-                    stm_nums[n_stms++] = snum;
                 }
             }
         }
     }
     free(seen);
 
-    if (n_stms == 0) { free(stm_nums); return; }
+    if (n_stms == 0) { free(items); return; }
+
+    /* Sort ObjStms by file offset so pread() streams sequentially at peak SSD bandwidth! */
+    qsort(items, (size_t)n_stms, sizeof(objstm_item), cmp_objstm_item);
 
     pgb_pnode_fast *nodes = (pgb_pnode_fast *)calloc((size_t)max_obj, sizeof(pgb_pnode_fast));
-    if (!nodes) { free(stm_nums); return; }
+    if (!nodes) { free(items); return; }
 
-    pgb_objstm_scan_ctx sctx = { doc, stm_nums, n_stms, nodes, max_obj };
-    pgb_parallel_for(n_stms, pgb_num_cpus(), scan_objstm_task, &sctx);
+    int nt = pgb_num_cpus();
+    int n_slices = nt * 2;
+    if (n_slices > n_stms) n_slices = n_stms;
+    if (n_slices < 1) n_slices = 1;
+    pgb_objstm_scan_ctx sctx = { doc, items, n_stms, n_slices, nodes, max_obj };
+    pgb_parallel_for(n_slices, nt, scan_objstm_slice_task, &sctx);
 
-    free(stm_nums);
+    free(items);
     doc->fast_nodes = nodes;
     doc->fast_nodes_cap = max_obj;
 }
@@ -1336,11 +1507,14 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
             build_fast_page_index(doc);
         }
 
-        if (doc->fast_nodes && cur_num < doc->fast_nodes_cap && doc->fast_nodes[cur_num].valid) {
+        if (doc->fast_nodes && cur_num < doc->fast_nodes_cap && doc->fast_nodes[cur_num].attr_idx != 0) {
             const pgb_pnode_fast *fn = &doc->fast_nodes[cur_num];
-            if (fn->has_mb) { memcpy(inh_mb, fn->mb, sizeof(inh_mb)); has_mb = true; }
-            if (fn->has_rot) inh_rot = fn->rotate;
-            if (fn->res_ref > 0) { inh_res_ref = fn->res_ref; inh_res_inline = NULL; }
+            if (fn->attr_idx >= 2) {
+                const pgb_pnode_attr *fa = &doc->fast_attrs[fn->attr_idx - 2];
+                if (fa->has_mb) { memcpy(inh_mb, fa->mb, sizeof(inh_mb)); has_mb = true; }
+                if (fa->has_rot) inh_rot = fa->rotate;
+                if (fa->res_ref > 0) { inh_res_ref = fa->res_ref; inh_res_inline = NULL; }
+            }
 
             if (fn->next_node == 0) {
                 if (rem == 0) { target_page_num = fn->page_kid; break; }
@@ -1349,7 +1523,7 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
             /* Check if kid[0] is a /Page (not in fast_nodes) or a /Pages node */
             int k0 = fn->page_kid;
             int k1 = fn->next_node;
-            bool k0_is_pages = (k0 > 0 && k0 < doc->fast_nodes_cap && doc->fast_nodes[k0].valid);
+            bool k0_is_pages = (k0 > 0 && k0 < doc->fast_nodes_cap && doc->fast_nodes[k0].attr_idx != 0);
             int k0_cnt = k0_is_pages ? doc->fast_nodes[k0].count : 1;
             if (rem < k0_cnt) {
                 if (!k0_is_pages) { target_page_num = k0; break; }
@@ -1413,7 +1587,7 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
             pgb_obj *kref = kids->u.arr.items[i];
             if (!kref || kref->type != PGB_OBJ_REF) continue;
             int knum = kref->u.ref.num;
-            if (doc->fast_nodes && knum > 0 && knum < doc->fast_nodes_cap && doc->fast_nodes[knum].valid) {
+            if (doc->fast_nodes && knum > 0 && knum < doc->fast_nodes_cap && doc->fast_nodes[knum].attr_idx != 0) {
                 int kc = doc->fast_nodes[knum].count;
                 if (rem < kc) { next_num = knum; break; }
                 rem -= kc;
@@ -1511,6 +1685,9 @@ pgb_doc *pgb_open_file(const char *path, char *err, size_t err_cap) {
         if (err && err_cap) snprintf(err, err_cap, "cannot open file: %s", strerror(errno));
         return NULL;
     }
+#if PGB_APPLE
+    fcntl(fd, F_RDAHEAD, 1);
+#endif
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < 16) {
         close(fd);
@@ -1606,6 +1783,7 @@ void pgb_close(pgb_doc *doc) {
     }
     pgb_obj_free(doc->last_res_inline);
     free(doc->fast_nodes);
+    free(doc->fast_attrs);
     free(doc->raw_xref);
     free(doc->xref);
     pthread_mutex_destroy(&doc->cache_mu);

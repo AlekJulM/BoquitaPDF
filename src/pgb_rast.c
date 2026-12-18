@@ -994,19 +994,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         return;
     }
 
-    /* Count total row-edge spans so we can build a flat per-row bucket list in O(spans) */
-    uint32_t *row_head = (uint32_t *)malloc((size_t)H * sizeof(uint32_t));
-    size_t total_spans = 0;
-    for (size_t i = 0; i < ne; i++) {
-        int r0 = (int)floorf(edges[i].y0); if (r0 < 0) r0 = 0;
-        int r1 = (int)ceilf(edges[i].y1);  if (r1 > H) r1 = H;
-        if (r1 > r0) total_spans += (size_t)(r1 - r0);
-    }
-
-    /* Store (edge_index, next_ptr) entries? Wait: edge_next indexed by node id!
-     * For compact single-level indexing, store uint32_t node_edge[total_spans], node_next[total_spans].
-     * Actually we can reuse scan_ctx if we store edges_expanded or keep a 2-array bucket! */
-    /* Simpler & zero extra indirection: flat CSR `row_cnt[H]`, `row_off[H+1]`, `row_edges[total_spans]`! */
+    /* Build flat CSR `row_cnt[H]`, `row_off[H+1]`, `row_edges[total_spans]`! */
     uint32_t *row_cnt = (uint32_t *)calloc((size_t)(H + 1), sizeof(uint32_t));
     for (size_t i = 0; i < ne; i++) {
         int r0 = (int)floorf(edges[i].y0); if (r0 < 0) r0 = 0;
@@ -1025,7 +1013,6 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         for (int y = r0; y < r1; y++) row_edges[row_cnt[y]++] = (uint32_t)i;
     }
     free(row_cnt);
-    free(row_head);
 
     /* If creating a clip mask and y_min > 0 or y_max < H, zero out-of-range rows */
     if (out_mask) {
@@ -1035,7 +1022,6 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
 
     /* Run exact analytical scanline rasterizer */
     (void)nthreads;
-    (void)total_spans;
     float *cov = (float *)malloc((size_t)(W + 2) * sizeof(float));
     float *area = (float *)malloc((size_t)(W + 2) * sizeof(float));
     for (int y = y_min; y < y_max; y++) {
