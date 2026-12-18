@@ -17,7 +17,7 @@ El motor está organizado en 9 módulos dentro de `src/`:
 
 - `src/pgb_deflate.c`: descompresor RFC 1951 paralelo sobre un único stream DEFLATE. Localiza fronteras de bloques dinámicos en paralelo mediante filtrado SWAR de 64 bits y validación de Kraft, decodifica de forma especulativa en oleadas leídas con `pread()` asíncrono en doble búfer y entrega bloques resueltos en franjas de 32 KiB residentes en caché L1 sin búferes intermedios en RAM. En macOS combina la ruta de ventana conocida con `libz` del sistema y un búfer circular de 2 MB entre productor y consumidor para streams de contenido muy grandes.
 - `src/pgb_pdf.c`: analizador de estructura PDF, indexación O(1) sobre streams `/Type /XRef` sin desempaquetar millones de entradas en memoria, lectura acotada de `/ObjStm` con caché LRU e indexación paralela con work-stealing para árboles `/Pages` profundos.
-- `src/pgb_ps.c`: compilador para funciones PostScript tipo 4. Ejecuta la pila simbólicamente hacia una representación SSA canónica, pliega condicionales repetidos en bucles, detecta ciclos exactos en IEEE-754 mediante Brent sobre recurrencias puras y genera código máquina nativo ARM64 o x86_64 para el bucle interno.
+- `src/pgb_ps.c`: compilador para funciones PostScript tipo 4. Ejecuta la pila simbólicamente hacia una representación SSA canónica, pliega condicionales simples y secuencias repetidas multi-bloque en bucles, detecta ciclos exactos en IEEE-754 mediante Brent con delta exacto de contadores, aplica cortocircuito estático de rangos acotados y genera código máquina nativo ARM64 NEON (incluida trigonometría en grados sin ramas) o x86_64 AVX2, evaluando cada píxel de forma exacta sin heurísticas de relleno por bordes.
 - `src/pgb_rast.c`: rasterizador de cobertura analítica exacta, integración analítica de trazos discontinuos por dos momentos ($D_0, D_1$) independiente del número de periodos, acumulación paralela por bandas para geometría más fina que un píxel, modos de fusión ISO 32000 y fuente vectorial integrada.
 - `src/pgb_mesh.c`: evaluación en streaming de sombreados de malla Gouraud tipo 5 en orden inverso del pintor con máscara jerárquica de visibilidad 8x8 de 64 bits para descartar sombreado ocluido sin alterar el resultado final, más caché para reutilización en máscaras.
 - `src/pgb_pattern.c`: evaluador DAG de patrones de mosaico tipo 1 con cálculo bottom-up de color medio ponderado por área y salto exacto de niveles cuando toda la vista cae dentro de una sola celda.
@@ -46,7 +46,7 @@ include(FetchContent)
 FetchContent_Declare(
   boquitapdf
   GIT_REPOSITORY https://github.com/AlekJulM/BoquitaPDF.git
-  GIT_TAG v1.2.0
+  GIT_TAG v1.3.0
   GIT_SHALLOW ON
 )
 set(BOQUITA_BUILD_CLI OFF CACHE BOOL "" FORCE)
@@ -79,27 +79,28 @@ if (doc) {
 
 ## Pruebas de estrés
 
-Para validar corrección, tiempo de respuesta y consumo de memoria bajo casos límite, la CI ejecuta la batería pública de [pdf-arena](https://github.com/devruso-php-caca/pdf-arena) con semillas aleatorias nuevas en cada corrida (9 documentos generados dinámicamente que cubren imágenes de 46k x 46k px, 1 millón de páginas anidadas, 36 millones de triángulos en mallas Gouraud, patrones de 42 niveles con zoom 10^20, funciones PostScript de 410k operadores y trazos sub-píxel).
+Para validar corrección, tiempo de respuesta y consumo de memoria bajo casos límite, la CI ejecuta la batería pública de [pdf-arena](https://github.com/devruso-php-caca/pdf-arena) con semillas aleatorias nuevas en cada corrida (10 documentos generados dinámicamente que cubren imágenes de 46k x 46k px, 1 millón de páginas anidadas, 36 millones de triángulos en mallas Gouraud, patrones de 42 niveles con zoom 10^20, funciones PostScript de hasta 570k operadores con trampas trigonométricas y trazos sub-píxel).
 
-Medición de `v1.2.0` sobre los 9 documentos a tamaño completo (~3 GB en total, semilla `860008013`) en una VM `macos-latest` de GitHub Actions (Apple Silicon arm64, 3 vCPU):
+Medición de `v1.3.0` sobre los 10 documentos a tamaño completo (~3 GB en total, semilla `860008013`) en una VM `macos-latest` de GitHub Actions (Apple Silicon arm64, 3 vCPU):
 
 | Caso de estrés | Tiempo (ms) | CPU (ms) | Pico RSS |
 | :--- | ---: | ---: | ---: |
-| `fractal/portada` (Form XObjects recursivos) | 41.5 | 83 | 37.1 MB |
-| `gigapixel/portada` (imagen RGB de 2.5 GB) | 7805.7 | 17 802 | 144.7 MB |
-| `abismo/portada` (plano de 100 MB, 381 km) | 818.9 | 1315 | 90.1 MB |
-| `malla/portada` (36M triángulos Gouraud, 106 MB) | 552.7 | 1261 | 94.3 MB |
-| `infinito/portada` (1M páginas, 330 MB) | 90.7 | 95 | 74.8 MB |
-| `infinito/aleatoria` (página 982 335) | 491.7 | 1061 | 95.5 MB |
-| `infinito/honda` (página 999 999) | 475.0 | 1056 | 88.8 MB |
-| `babel/portada` (patrones anidados, 42 niveles) | 95.4 | 92 | 13.3 MB |
-| `babel/zoom` (ampliación 10^20) | 38.6 | 95 | 13.3 MB |
-| `oraculo/portada` (PostScript tipo 4, 410k ops) | 168.5 | 455 | 25.9 MB |
-| `guiones/portada` (10^13 guiones sub-píxel) | 13.3 | 22 | 9.6 MB |
-| `ovillo/portada` (1M aristas sub-píxel) | 161.0 | 342 | 42.2 MB |
-| **Total (12 sesiones, todas verificadas)** | **10 752.9** | **23 679** | **<= 144.7 MB** |
+| `fractal/portada` (Form XObjects recursivos) | 45.6 | 81 | 37.1 MB |
+| `gigapixel/portada` (imagen RGB de 2.5 GB) | 6281.0 | 15 215 | 148.0 MB |
+| `abismo/portada` (plano de 100 MB, 381 km) | 734.0 | 1188 | 90.1 MB |
+| `malla/portada` (36M triángulos Gouraud, 106 MB) | 688.5 | 1651 | 96.0 MB |
+| `infinito/portada` (1M páginas, 330 MB) | 121.2 | 136 | 74.8 MB |
+| `infinito/aleatoria` (página 982 335) | 787.0 | 1576 | 95.9 MB |
+| `infinito/honda` (página 999 999) | 644.8 | 1455 | 88.8 MB |
+| `babel/portada` (patrones anidados, 42 niveles) | 41.2 | 98 | 13.3 MB |
+| `babel/zoom` (ampliación 10^20) | 50.3 | 127 | 13.3 MB |
+| `oraculo/portada` (PostScript tipo 4, 410k ops) | 234.8 | 664 | 25.9 MB |
+| `firmamento/portada` (PostScript tipo 4, trampas sin) | 588.6 | 1700 | 33.3 MB |
+| `guiones/portada` (10^13 guiones sub-píxel) | 19.9 | 39 | 9.6 MB |
+| `ovillo/portada` (1M aristas sub-píxel) | 171.5 | 412 | 42.2 MB |
+| **Total (13 sesiones, todas verificadas)** | **10 408.3** | **24 342** | **<= 148.0 MB** |
 
-En la suite de CI (tanto en macOS arm64 como en Ubuntu x86_64, generando semillas aleatorias en cada corrida) las 12 sesiones pasan con cero avisos de compilación tanto en AppleClang como en GCC. El adaptador listo para usar el motor dentro de `pdf-arena` está en [adapters/pdf-arena/](adapters/pdf-arena/).
+En la suite de CI (tanto en macOS arm64 como en Ubuntu x86_64, generando semillas aleatorias en cada corrida) las 13 sesiones pasan con cero avisos de compilación tanto en AppleClang como en GCC (`firmamento` con MAE `0.01` contra la referencia exacta). El adaptador listo para usar el motor dentro de `pdf-arena` está en [adapters/pdf-arena/](adapters/pdf-arena/).
 
 ## Licencia
 
