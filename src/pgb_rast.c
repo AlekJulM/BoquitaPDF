@@ -205,7 +205,7 @@ void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb
     float cbg = pgb_clampf(dst[1] * b_scale, 0.0f, 1.0f);
     float cbb = pgb_clampf(dst[2] * b_scale, 0.0f, 1.0f);
 
-    float br, bg, bb;
+    float br = 0.0f, bg = 0.0f, bb = 0.0f;
     pdf_blend_rgb(bm, cbr, cbg, cbb, csr, csg, csb, &br, &bg, &bb);
 
     float ab_as = ab * as;
@@ -743,8 +743,10 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             float dx = ma * px + mc * py + me;
             float dy = mb * px + md * py + mf;
             tx[i] = dx; ty[i] = dy;
-            if (dx < minx) minx = dx; if (dx > maxx) maxx = dx;
-            if (dy < miny) miny = dy; if (dy > maxy) maxy = dy;
+            if (dx < minx) minx = dx;
+            if (dx > maxx) maxx = dx;
+            if (dy < miny) miny = dy;
+            if (dy > maxy) maxy = dy;
         }
         if (maxx <= 0.0f || minx >= (float)W || maxy <= 0.0f || miny >= (float)H) return;
 
@@ -923,12 +925,6 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                 if (nbands < 1) nbands = 1;
                 thin_band_ctx tctx = { tpolys, np, surf, r, g, b, alpha, bm, smask, nbands };
                 pgb_parallel_for(nbands, nthreads, thin_band_task, &tctx);
-                if (getenv("PGB_DEBUG_OVILLO")) {
-                    double sw = 0, sl = 0;
-                    for (size_t k = 0; k < np; k++) { sw += tpolys[k].width; sl += hypot(tpolys[k].x1 - tpolys[k].x0, tpolys[k].y1 - tpolys[k].y0); }
-                    fprintf(stderr, "OVILLO subs=%zu np=%zu avg_w=%.6f avg_l=%.2f est_area=%.1f\n",
-                            path->subs_len, np, np ? sw/np : 0, np ? sl/np : 0, 0.5 * sw * (np ? sl/np : 0));
-                }
                 free(tpolys);
                 return;
             }

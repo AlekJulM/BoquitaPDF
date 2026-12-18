@@ -31,15 +31,28 @@ static int save_ppm_from_rgba(const char *path, const uint8_t *rgba, int w, int 
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
     if (fprintf(f, "P6\n%d %d\n255\n", w, h) <= 0) { fclose(f); return 0; }
-    size_t npx = (size_t)w * (size_t)h;
-    uint8_t *rgb = (uint8_t *)malloc(npx * 3u);
-    if (!rgb) { fclose(f); return 0; }
-    const uint8_t *s = rgba;
-    uint8_t *d = rgb;
-    for (size_t i = 0; i < npx; i++, s += 4, d += 3) {
-        d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+    int block_rows = h < 64 ? h : 64;
+    size_t block_px = (size_t)w * (size_t)block_rows;
+    uint8_t *rgb = (uint8_t *)malloc(block_px * 3u);
+    int ok = 1;
+    if (!rgb) {
+        size_t total = (size_t)w * (size_t)h;
+        for (size_t i = 0; i < total; i++) {
+            if (fwrite(rgba + i * 4u, 1, 3, f) != 3) { ok = 0; break; }
+        }
+        return !fclose(f) && ok;
     }
-    int ok = (fwrite(rgb, 1, npx * 3u, f) == npx * 3u);
+    for (int y = 0; y < h; y += block_rows) {
+        int rows = h - y;
+        if (rows > block_rows) rows = block_rows;
+        size_t npx = (size_t)w * (size_t)rows;
+        const uint8_t *s = rgba + (size_t)y * (size_t)w * 4u;
+        uint8_t *d = rgb;
+        for (size_t i = 0; i < npx; i++, s += 4, d += 3) {
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+        }
+        if (fwrite(rgb, 1, npx * 3u, f) != npx * 3u) { ok = 0; break; }
+    }
     free(rgb);
     return !fclose(f) && ok;
 }

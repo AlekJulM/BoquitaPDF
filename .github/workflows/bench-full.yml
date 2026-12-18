@@ -43,9 +43,7 @@ jobs:
           /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py
           ls -lh /tmp/pdf-arena/out
 
-      - name: Run full 12-session head-to-head benchmark — Pass 1 (verify + profile)
-        env:
-          PGB_DEBUG_OVILLO: "1"
+      - name: Run full 12-session head-to-head benchmark — Pass 1 (cold cache)
         run: |
           /tmp/venv/bin/python3 tests/verify.py \
             --pgb ./build/pdfgobrrr \
@@ -55,7 +53,7 @@ jobs:
             --out /tmp/bench_ppms \
             --infinito-pages 1000000
 
-      - name: Run full 12-session head-to-head benchmark — Pass 2 (warm cache, clean)
+      - name: Run full 12-session head-to-head benchmark — Pass 2 (warm cache)
         run: |
           /tmp/venv/bin/python3 tests/verify.py \
             --pgb ./build/pdfgobrrr \

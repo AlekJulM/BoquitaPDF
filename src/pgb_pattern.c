@@ -245,8 +245,10 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
             if (cur_npts >= 3 && n_rects < 64) {
                 double minx = cur_pts_x[0], maxx = cur_pts_x[0], miny = cur_pts_y[0], maxy = cur_pts_y[0];
                 for (int k = 1; k < cur_npts; k++) {
-                    if (cur_pts_x[k] < minx) minx = cur_pts_x[k]; if (cur_pts_x[k] > maxx) maxx = cur_pts_x[k];
-                    if (cur_pts_y[k] < miny) miny = cur_pts_y[k]; if (cur_pts_y[k] > maxy) maxy = cur_pts_y[k];
+                    if (cur_pts_x[k] < minx) minx = cur_pts_x[k];
+                    if (cur_pts_x[k] > maxx) maxx = cur_pts_x[k];
+                    if (cur_pts_y[k] < miny) miny = cur_pts_y[k];
+                    if (cur_pts_y[k] > maxy) maxy = cur_pts_y[k];
                 }
                 rects[n_rects++] = (rect_d){ minx, miny, maxx, maxy };
             }
@@ -259,8 +261,10 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
             if (cur_npts >= 3 && n_rects < 64) {
                 double minx = cur_pts_x[0], maxx = cur_pts_x[0], miny = cur_pts_y[0], maxy = cur_pts_y[0];
                 for (int k = 1; k < cur_npts; k++) {
-                    if (cur_pts_x[k] < minx) minx = cur_pts_x[k]; if (cur_pts_x[k] > maxx) maxx = cur_pts_x[k];
-                    if (cur_pts_y[k] < miny) miny = cur_pts_y[k]; if (cur_pts_y[k] > maxy) maxy = cur_pts_y[k];
+                    if (cur_pts_x[k] < minx) minx = cur_pts_x[k];
+                    if (cur_pts_x[k] > maxx) maxx = cur_pts_x[k];
+                    if (cur_pts_y[k] < miny) miny = cur_pts_y[k];
+                    if (cur_pts_y[k] > maxy) maxy = cur_pts_y[k];
                 }
                 rects[n_rects++] = (rect_d){ minx, miny, maxx, maxy };
             }
@@ -270,8 +274,10 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
             if (cur_npts >= 3 && n_rects < 64) {
                 double minx = cur_pts_x[0], maxx = cur_pts_x[0], miny = cur_pts_y[0], maxy = cur_pts_y[0];
                 for (int k = 1; k < cur_npts; k++) {
-                    if (cur_pts_x[k] < minx) minx = cur_pts_x[k]; if (cur_pts_x[k] > maxx) maxx = cur_pts_x[k];
-                    if (cur_pts_y[k] < miny) miny = cur_pts_y[k]; if (cur_pts_y[k] > maxy) maxy = cur_pts_y[k];
+                    if (cur_pts_x[k] < minx) minx = cur_pts_x[k];
+                    if (cur_pts_x[k] > maxx) maxx = cur_pts_x[k];
+                    if (cur_pts_y[k] < miny) miny = cur_pts_y[k];
+                    if (cur_pts_y[k] > maxy) maxy = cur_pts_y[k];
                 }
                 rects[n_rects++] = (rect_d){ minx, miny, maxx, maxy };
             }
@@ -361,7 +367,7 @@ static void compute_avg_rgb(pat_dag *dag, int idx) {
         double v = y0 + (j + 0.5) * dy;
         for (int i = 0; i < G; i++) {
             double u = x0 + (i + 0.5) * dx;
-            float rgb[3];
+            float rgb[3] = { 0.0f, 0.0f, 0.0f };
             int hit = eval_cell_cmds(pn, u, v, rgb);
             if (hit == -2) {
                 sr += rgb[0]; sg += rgb[1]; sb += rgb[2];
@@ -493,7 +499,7 @@ static void pat_coarse_band_task(int tile_idx, int wid, void *v) {
         double bx = m.c * py + m.e + m.a * 0.5;
         double by = m.d * py + m.f + m.b * 0.5;
         for (int x = 0; x < W; x++, bx += m.a, by += m.b) {
-            float rgb[3];
+            float rgb[3] = { 0.0f, 0.0f, 0.0f };
             sample_pattern_pt(c->dag, c->start_pat, bx, by, px_sz, rgb);
             out[x * 3 + 0] = (uint8_t)(rgb[0] * 255.0f + 0.5f);
             out[x * 3 + 1] = (uint8_t)(rgb[1] * 255.0f + 0.5f);
@@ -721,8 +727,10 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
             double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
             for (int i = 0; i < 4; i++) {
                 double dx, dy; pgb_mat_apply(ctm, p[i].x, p[i].y, &dx, &dy);
-                if (dx < x0) x0 = dx; if (dx > x1) x1 = dx;
-                if (dy < y0) y0 = dy; if (dy > y1) y1 = dy;
+                if (dx < x0) x0 = dx;
+                if (dx > x1) x1 = dx;
+                if (dy < y0) y0 = dy;
+                if (dy > y1) y1 = dy;
             }
             if (x0 <= 0.001 && y0 <= 0.001 && x1 >= dst->w - 0.001 && y1 >= dst->h - 0.001) {
                 covers_all = true;
