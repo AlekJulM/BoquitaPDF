@@ -1033,30 +1033,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         if (y_max < H) memset(out_mask + (size_t)y_max * (size_t)W, 0, (size_t)(H - y_max) * (size_t)W);
     }
 
-    /* Run exact analytical scanline rasterizer (parallelized if enough work!) */
-    /* Reuse a compact CSR scanline context */
-    typedef struct csr_scan_ctx {
-        const rast_edge *edges;
-        const uint32_t *row_off;
-        const uint32_t *row_edges;
-        int W, H, y_min, y_max;
-        bool even_odd;
-        pgb_surface *surf;
-        uint8_t *out_mask;
-        bool mask_intersect;
-        float r, g, b, alpha;
-        pgb_blend_mode bm;
-        const uint8_t *smask;
-    } csr_scan_ctx;
-
-    /* Execute bands inline or via parallel_for */
-    int n_rows = y_max - y_min;
-    int ntasks = (n_rows + 15) / 16;
-    bool parallel = (nthreads > 1 && ntasks >= 4 && total_spans >= 4096);
-
-    /* Helper lambda-style function defined right below via static function? Let's call directly! */
-    /* Wait: C11 doesn't have nested functions in strict Clang — let's put the CSR scanline loop cleanly in a static helper! */
-    (void)parallel;
+    /* Run exact analytical scanline rasterizer */
+    (void)nthreads;
+    (void)total_spans;
     float *cov = (float *)malloc((size_t)(W + 2) * sizeof(float));
     float *area = (float *)malloc((size_t)(W + 2) * sizeof(float));
     for (int y = y_min; y < y_max; y++) {
