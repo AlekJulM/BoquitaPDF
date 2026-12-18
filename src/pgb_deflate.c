@@ -1429,6 +1429,19 @@ static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
                                      const uint8_t *win, uint8_t *dst) {
     size_t k = 0;
 #if PGB_ARM64
+    for (; k + 16 <= plen; k += 16) {
+        uint16x8_t v0 = vld1q_u16(pre + k);
+        uint16x8_t v1 = vld1q_u16(pre + k + 8);
+        uint16x8_t vu = vorrq_u16(v0, v1);
+        if (PGB_LIKELY((vmaxvq_u16(vu) & 0x8000u) == 0)) {
+            vst1q_u8(dst + k, vcombine_u8(vmovn_u16(v0), vmovn_u16(v1)));
+        } else {
+            for (int j = 0; j < 16; j++) {
+                uint16_t x = pre[k + j];
+                dst[k + j] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
+            }
+        }
+    }
     for (; k + 8 <= plen; k += 8) {
         uint16x8_t v = vld1q_u16(pre + k);
         if (PGB_LIKELY((vmaxvq_u16(v) & 0x8000u) == 0)) {
@@ -1521,6 +1534,9 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
     uint8_t (*wave_wins)[32768] = (uint8_t (*)[32768])malloc((size_t)max_wave * 32768u);
     int dbg_waves = 0, dbg_ok = 0, dbg_fb = 0;
     uint64_t dbg_pre_bytes = 0, dbg_clean_bytes = 0;
+    bool dbg_prof = (getenv("PGB_DEBUG_OVILLO") != NULL);
+    double t_find_ms = 0, t_dec_ms = 0, t_res_ms = 0, t_cb_ms = 0;
+    struct timespec ts0, ts1;
 
     while (!finished) {
         size_t rem_bytes = raw_len - (size_t)(cur_bit >> 3);
@@ -1562,8 +1578,13 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
         pgb_wave_ctx wctx = { raw, raw_len, boundaries, n_chunks, window, true, results };
 
         /* Phase 1: Find real DEFLATE block boundaries in parallel (~0.08 ms) */
+        if (dbg_prof) clock_gettime(CLOCK_MONOTONIC, &ts0);
         if (n_find > 0) {
             pgb_parallel_for(n_find, nt, find_boundary_task, &wctx);
+        }
+        if (dbg_prof) {
+            clock_gettime(CLOCK_MONOTONIC, &ts1);
+            t_find_ms += (ts1.tv_sec - ts0.tv_sec) * 1e3 + (ts1.tv_nsec - ts0.tv_nsec) * 1e-6;
         }
 
         int valid_chunks = 0;
@@ -1590,7 +1611,12 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
         wctx.n_chunks = valid_chunks;
 
         /* Phase 2: Speculatively decode all chunks of the wave in parallel into persistent buffers! */
+        if (dbg_prof) clock_gettime(CLOCK_MONOTONIC, &ts0);
         pgb_parallel_for(valid_chunks, nt, decode_chunk_task, &wctx);
+        if (dbg_prof) {
+            clock_gettime(CLOCK_MONOTONIC, &ts1);
+            t_dec_ms += (ts1.tv_sec - ts0.tv_sec) * 1e3 + (ts1.tv_nsec - ts0.tv_nsec) * 1e-6;
+        }
 
         dbg_waves++;
 
@@ -1636,12 +1662,18 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
             }
 
             /* Phase 3b (PARALLEL across all cores!): resolve any tainted prefixes in parallel! */
+            if (dbg_prof) clock_gettime(CLOCK_MONOTONIC, &ts0);
             if (any_pre) {
                 pgb_resolve_ctx rctx = { results, wave_wins, active_chunks };
                 pgb_parallel_for(active_chunks, nt, resolve_chunk_task, &rctx);
             }
+            if (dbg_prof) {
+                clock_gettime(CLOCK_MONOTONIC, &ts1);
+                t_res_ms += (ts1.tv_sec - ts0.tv_sec) * 1e3 + (ts1.tv_nsec - ts0.tv_nsec) * 1e-6;
+            }
 
             /* Phase 3c: emit resolved & clean bytes in exact stream order */
+            if (dbg_prof) clock_gettime(CLOCK_MONOTONIC, &ts0);
             for (int i = 0; i < active_chunks; i++) {
                 pgb_chunk_res *r = &results[i];
                 dbg_ok++;
@@ -1663,6 +1695,10 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
                     finished = true;
                     break;
                 }
+            }
+            if (dbg_prof) {
+                clock_gettime(CLOCK_MONOTONIC, &ts1);
+                t_cb_ms += (ts1.tv_sec - ts0.tv_sec) * 1e3 + (ts1.tv_nsec - ts0.tv_nsec) * 1e-6;
             }
             continue;
         }
@@ -1730,11 +1766,11 @@ cleanup:
     for (int j = 0; j < max_wave; j++) chunk_res_free(&results[j]);
     free(wave_wins);
     free(resolved_tmp);
-    if (getenv("PGB_DEBUG_OVILLO")) {
-        fprintf(stderr, "DEFLATE_PAR raw=%zu waves=%d ok=%d fb=%d pre=%llu clean=%llu out=%llu\n",
+    if (dbg_prof) {
+        fprintf(stderr, "DEFLATE_PAR raw=%zu waves=%d ok=%d fb=%d pre=%llu clean=%llu out=%llu | find=%.1fms dec=%.1fms res=%.1fms cb=%.1fms\n",
                 raw_len, dbg_waves, dbg_ok, dbg_fb,
                 (unsigned long long)dbg_pre_bytes, (unsigned long long)dbg_clean_bytes,
-                (unsigned long long)out_offset);
+                (unsigned long long)out_offset, t_find_ms, t_dec_ms, t_res_ms, t_cb_ms);
     }
     return final_rc;
 }

@@ -34,9 +34,9 @@ void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx)
         return;
     }
     if (nt > count) nt = count;
-    /* Use dispatch_apply_f on macOS: zero thread-spawn overhead, native Apple Silicon P-core scheduling! */
+    /* Use dispatch_apply_f on macOS with USER_INTERACTIVE QoS: pins directly to Apple Silicon P-cores! */
     pgb_gcd_ctx g = { fn, ctx, count, nt };
-    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_apply_f((size_t)count, q, &g, pgb_gcd_trampoline);
 }
 #else

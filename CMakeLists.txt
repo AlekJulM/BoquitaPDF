@@ -37,7 +37,9 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         -Wall -Wextra -Wno-unused-function -Wno-unused-parameter
         $<$<CONFIG:Release>:-O3 -fno-math-errno -fno-trapping-math>
     )
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+        target_compile_options(pdfgobrrr PRIVATE $<$<CONFIG:Release>:-mcpu=apple-m1>)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         include(CheckCCompilerFlag)
         check_c_compiler_flag("-mavx2" COMPILER_HAS_AVX2)
         if(COMPILER_HAS_AVX2)

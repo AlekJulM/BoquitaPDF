@@ -1316,7 +1316,7 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
     if (page_index < 0 || page_index >= doc->page_count) return -1;
 
     double inh_mb[4] = {0, 0, 612, 792};
-    bool has_mb = false;
+    bool has_mb = false; (void)has_mb;
     int inh_rot = 0;
     int inh_res_ref = 0;
     pgb_obj *inh_res_inline = NULL;
