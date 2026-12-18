@@ -1,5 +1,5 @@
-#ifndef PDFGOBRRR_H
-#define PDFGOBRRR_H
+#ifndef BOQUITAPDF_H
+#define BOQUITAPDF_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -42,4 +42,4 @@ int pgb_render_page_rgba(pgb_doc *doc, int page_index, int w, int h,
 }
 #endif
 
-#endif /* PDFGOBRRR_H */
+#endif /* BOQUITAPDF_H */

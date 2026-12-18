@@ -2,7 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "pdfgobrrr.h"
+#include "boquitapdf.h"
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
     const char *prefix = argv[3];
     if (lado <= 0 || lado > 16384) return 2;
 
-    printf("{\"paso\":\"motor\",\"nombre\":"); json_str("PDF Go Brrr");
+    printf("{\"paso\":\"motor\",\"nombre\":"); json_str("BoquitaPDF");
     printf(",\"version\":"); json_str(pgb_version()); printf("}\n");
     fflush(stdout);
 

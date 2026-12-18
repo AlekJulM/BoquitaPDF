@@ -15,17 +15,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build PDF Go Brrr (Release)
+      - name: Build BoquitaPDF (Release)
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
 
-      - name: Clone pdf-arena, build pdf-go-brrr adapter & kret-pdf-engine
+      - name: Clone pdf-arena, build boquitapdf adapter & kret-pdf-engine
         run: |
           git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
-          cp -r adapters/pdf-arena /tmp/pdf-arena/medir/adaptadores/pdf-go-brrr
-          cmake -S /tmp/pdf-arena/medir/adaptadores/pdf-go-brrr -B /tmp/pgb-adapter-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/pgb-bin -DPDF_GO_BRRR_FUENTE="$PWD"
-          cmake --build /tmp/pgb-adapter-build --parallel
+          cp -r adapters/pdf-arena /tmp/pdf-arena/medir/adaptadores/boquitapdf
+          cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-adapter-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/boquita-bin -DBOQUITAPDF_FUENTE="$PWD"
+          cmake --build /tmp/boquita-adapter-build --parallel
           cmake -S /tmp/pdf-arena/medir/adaptadores/kret-pdf-engine -B /tmp/kret-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/kret-bin -DCMAKE_C_FLAGS="-D_POSIX_C_SOURCE=200809L"
           cmake --build /tmp/kret-build --parallel || true
 
@@ -50,7 +50,7 @@ jobs:
       - name: Verify accuracy & head-to-head benchmark vs kret-pdf-engine
         run: |
           /tmp/venv/bin/python3 tests/verify.py \
-            --pgb /tmp/pgb-bin/pdf-go-brrr \
+            --pgb /tmp/boquita-bin/boquitapdf \
             --kret /tmp/kret-bin/kret-pdf-engine \
             --pdfs /tmp/pdfs \
             --refs /tmp/pdf-arena/out/medidas \

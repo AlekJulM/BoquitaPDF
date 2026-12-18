@@ -8,7 +8,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "pdfgobrrr.h"
+#include "boquitapdf.h"
 
 #include <ctype.h>
 #include <errno.h>

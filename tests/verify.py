@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head verifier & benchmark for PDF Go Brrr vs referencia.py and kret-pdf-engine."""
+"""Head-to-head verifier & benchmark for BoquitaPDF vs referencia.py and kret-pdf-engine."""
 import argparse
 import json
 import os
@@ -74,7 +74,7 @@ def mae_diff(a, b):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pgb", required=True, help="Path to pdfgobrrr binary")
+    ap.add_argument("--pgb", required=True, help="Path to boquitapdf binary")
     ap.add_argument("--kret", default="", help="Optional path to kret-pdf-engine binary")
     ap.add_argument("--pdfs", required=True, help="Directory with singularidad_*.pdf")
     ap.add_argument("--refs", default="", help="Directory with referencia_*.ppm")
@@ -116,7 +116,7 @@ def main():
             continue
         label = f"{pdf}/{sess}"
 
-        # Run PDF Go Brrr
+        # Run BoquitaPDF
         rc1, w1, c1, r1, out1, err1, ppm1 = run_one_rusage(
             args.pgb, pdf_path, args.side, os.path.join(args.out, f"pgb_{pdf}_{sess}"), page
         )

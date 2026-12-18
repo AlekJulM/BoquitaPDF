@@ -1,4 +1,4 @@
-// Adaptador de PDF Go Brrr para pdf-arena (API en C: pdfgobrrr.h). Protocolo: ver ../comun.h.
+// Adaptador de BoquitaPDF para pdf-arena (API en C: boquitapdf.h). Protocolo: ver ../comun.h.
 // Se compila con `medir/arena.py compilar` (ver CMakeLists.txt de esta carpeta).
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "pdfgobrrr.h"
+#include "boquitapdf.h"
 #include "comun.h"
 
 enum { MAX_LADO = 16384 };
@@ -71,11 +71,11 @@ int main(int argc, char **argv) {
     char *fin = NULL;
     long lado = strtol(argv[2], &fin, 10);
     if (!fin || *fin != '\0' || lado <= 0 || lado > MAX_LADO) {
-        fprintf(stderr, "pdf-go-brrr: el lado debe estar entre 1 y %d\n", MAX_LADO);
+        fprintf(stderr, "boquitapdf: el lado debe estar entre 1 y %d\n", MAX_LADO);
         return 2;
     }
 
-    evento_motor("pdf-go-brrr", pgb_version());
+    evento_motor("BoquitaPDF", pgb_version());
 
     char err[256] = {0};
     double t = ahora();
@@ -146,14 +146,14 @@ int main(int argc, char **argv) {
 
         char ppm[4096];
         if (strlen(prefijo) + 24 >= sizeof(ppm)) {
-            fprintf(stderr, "pdf-go-brrr: ruta de salida demasiado larga\n");
+            fprintf(stderr, "boquitapdf: ruta de salida demasiado larga\n");
             free(rgba);
             errores++;
             continue;
         }
         ruta_ppm(ppm, sizeof(ppm), prefijo, n);
         if (!guardar_ppm_desde_rgba(ppm, rgba, wpx, hpx)) {
-            fprintf(stderr, "pdf-go-brrr: no se pudo escribir %s\n", ppm);
+            fprintf(stderr, "boquitapdf: no se pudo escribir %s\n", ppm);
             errores++;
         }
         free(rgba);

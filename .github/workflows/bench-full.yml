@@ -21,7 +21,7 @@ jobs:
           sysctl -n hw.ncpu hw.memsize
           df -h
 
-      - name: Build PDF Go Brrr (Release, Apple Silicon arm64)
+      - name: Build BoquitaPDF (Release, Apple Silicon arm64)
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
@@ -46,7 +46,7 @@ jobs:
       - name: Run full 12-session head-to-head benchmark — Pass 1 (cold cache)
         run: |
           /tmp/venv/bin/python3 tests/verify.py \
-            --pgb ./build/pdfgobrrr \
+            --pgb ./build/boquitapdf \
             --kret /tmp/kret-bin/kret-pdf-engine \
             --pdfs /tmp/pdf-arena/out \
             --refs /tmp/pdf-arena/out/medidas \
@@ -56,7 +56,7 @@ jobs:
       - name: Run full 12-session head-to-head benchmark — Pass 2 (warm cache)
         run: |
           /tmp/venv/bin/python3 tests/verify.py \
-            --pgb ./build/pdfgobrrr \
+            --pgb ./build/boquitapdf \
             --kret /tmp/kret-bin/kret-pdf-engine \
             --pdfs /tmp/pdf-arena/out \
             --refs /tmp/pdf-arena/out/medidas \

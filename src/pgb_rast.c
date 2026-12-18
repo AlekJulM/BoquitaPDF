@@ -1776,6 +1776,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     double d_arr[32];
     int d_cnt = 0;
     pgb_dash_moments dm;
+    memset(&dm, 0, sizeof(dm));
     pgb_mat inv_ctm = pgb_mat_ident();
     double det_abs = fabs(ctm.a * ctm.d - ctm.b * ctm.c);
 
