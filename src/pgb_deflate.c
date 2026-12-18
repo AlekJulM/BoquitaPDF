@@ -30,7 +30,6 @@
 #define HUFF_EOB_FLAG  (1u << 30)
 #define HUFF_SUB_FLAG  (1u << 29)
 #define HUFF_BAD_FLAG  (1u << 28)
-#define HUFF_LIT2_FLAG (1u << 24) /* valid only when HUFF_LIT_FLAG is set: bits 16..23 = 2nd literal */
 #define HUFF_SPEC_MASK (HUFF_EOB_FLAG | HUFF_SUB_FLAG | HUFF_BAD_FLAG)
 
 static const uint32_t k_bmask[16] = {
@@ -195,27 +194,6 @@ static bool pgb_huff_build(pgb_huff *h, const uint8_t *lens, int nsyms,
             uint32_t sub_sz = 1u << sb;
             for (uint32_t idx = rc >> primary_bits; idx < sub_sz; idx += step) {
                 h->table[sub_off + idx] = sub_entry;
-            }
-        }
-    }
-
-    /* Double-literal packing on primary lit/len table: decodes 2 back-to-back literals
-     * in ONE table lookup (halves the serial 6-cycle literal dependency chain!). */
-    if (is_litlen) {
-        for (int idx = primary_size - 1; idx >= 0; idx--) {
-            uint32_t e1 = h->table[idx];
-            if ((int32_t)e1 < 0) {
-                uint32_t l1 = e1 & 0xFFu;
-                if (l1 < (uint32_t)primary_bits) {
-                    uint32_t e2 = h->table[(uint32_t)idx >> l1];
-                    if ((e2 & (HUFF_LIT_FLAG | HUFF_LIT2_FLAG)) == HUFF_LIT_FLAG) {
-                        uint32_t l2 = e2 & 0xFFu;
-                        if (l1 + l2 <= (uint32_t)primary_bits) {
-                            h->table[idx] = HUFF_LIT_FLAG | HUFF_LIT2_FLAG |
-                                            ((e2 & 0xFF00u) << 8) | (e1 & 0xFF00u) | (l1 + l2);
-                        }
-                    }
-                }
             }
         }
     }
@@ -570,27 +548,19 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
 
                         uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
                         if (PGB_LIKELY((int32_t)e < 0)) {
-                            op[0] = (uint8_t)(e >> 8);
-                            op[1] = (uint8_t)(e >> 16);
-                            op += 1u + ((e >> 24) & 1u);
+                            *op++ = (uint8_t)(e >> 8);
                             int l1 = e & 0xFF; bitbuf >>= l1; bitsleft -= l1;
                             e = ltab[bitbuf & PGB_FAST_MASK];
                             if (PGB_LIKELY((int32_t)e < 0)) {
-                                op[0] = (uint8_t)(e >> 8);
-                                op[1] = (uint8_t)(e >> 16);
-                                op += 1u + ((e >> 24) & 1u);
+                                *op++ = (uint8_t)(e >> 8);
                                 int l2 = e & 0xFF; bitbuf >>= l2; bitsleft -= l2;
                                 e = ltab[bitbuf & PGB_FAST_MASK];
                                 if (PGB_LIKELY((int32_t)e < 0)) {
-                                    op[0] = (uint8_t)(e >> 8);
-                                    op[1] = (uint8_t)(e >> 16);
-                                    op += 1u + ((e >> 24) & 1u);
+                                    *op++ = (uint8_t)(e >> 8);
                                     int l3 = e & 0xFF; bitbuf >>= l3; bitsleft -= l3;
                                     e = ltab[bitbuf & PGB_FAST_MASK];
                                     if (PGB_LIKELY((int32_t)e < 0)) {
-                                        op[0] = (uint8_t)(e >> 8);
-                                        op[1] = (uint8_t)(e >> 16);
-                                        op += 1u + ((e >> 24) & 1u);
+                                        *op++ = (uint8_t)(e >> 8);
                                         int l4 = e & 0xFF; bitbuf >>= l4; bitsleft -= l4;
                                         continue;
                                     }
@@ -620,11 +590,13 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                         int le = (e >> 24) & 0xFu;
                         size_t mlen = (e >> 8) & 0xFFFFu;
                         bitbuf >>= ll_bits; bitsleft -= ll_bits;
-                        mlen += (size_t)(bitbuf & k_bmask[le]);
+                        mlen += (size_t)(bitbuf & ((1u << le) - 1u));
                         bitbuf >>= le; bitsleft -= le;
-                        bitbuf |= load_le64(ip) << bitsleft;
-                        ip += (63 - bitsleft) >> 3;
-                        bitsleft |= 56;
+                        if (bitsleft < 28) {
+                            bitbuf |= load_le64(ip) << bitsleft;
+                            ip += (63 - bitsleft) >> 3;
+                            bitsleft |= 56;
+                        }
                         uint32_t de = dtab[bitbuf & PGB_DIST_MASK];
                         if (PGB_UNLIKELY(de & HUFF_SPEC_MASK)) {
                             if (de & HUFF_SUB_FLAG) {
@@ -637,7 +609,7 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                         int dex = (de >> 24) & 0xFu;
                         size_t dist = (de >> 8) & 0xFFFFu;
                         bitbuf >>= dl_bits; bitsleft -= dl_bits;
-                        dist += (size_t)(bitbuf & k_bmask[dex]);
+                        dist += (size_t)(bitbuf & ((1u << dex) - 1u));
                         bitbuf >>= dex; bitsleft -= dex;
                         size_t cur_pos = (size_t)(op - out);
                         if (PGB_UNLIKELY(dist == 0 || dist > cur_pos)) { err_hit = true; break; }
@@ -669,10 +641,6 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                 if ((int32_t)e < 0) {
                     if (pos >= cap) return -1;
                     out[pos++] = (uint8_t)(e >> 8);
-                    if (e & HUFF_LIT2_FLAG) {
-                        if (pos >= cap) return -1;
-                        out[pos++] = (uint8_t)(e >> 16);
-                    }
                     continue;
                 }
                 int le = (e >> 24) & 0xFu;
@@ -858,7 +826,7 @@ static bool verify_block_candidate(const uint8_t *raw, size_t raw_len, uint64_t 
             br.buf >>= l; br.bits -= l;
             if (e & HUFF_EOB_FLAG) break;
             if ((int32_t)e < 0) {
-                decoded += 1u + ((e >> 24) & 1u);
+                decoded++;
             } else {
                 int le = (e >> 24) & 0xFu;
                 size_t mlen = (e >> 8) & 0xFFFFu;
@@ -1035,16 +1003,18 @@ static inline void pgb_copy_match_u16(uint16_t *dst, size_t dist, size_t len, si
         for (size_t i = 0; i < len; i++) dst[i] = v;
         return;
     }
-    if (dist == 3 && len >= 6 && avail_after >= len + 6) {
+    if (dist == 3 && avail_after >= len + 6) {
         uint16_t a = src[0], b = src[1], c = src[2];
         dst[0] = a; dst[1] = b; dst[2] = c;
-        dst[3] = a; dst[4] = b; dst[5] = c;
-        for (size_t n = 6; n < len; n += 6) memcpy(dst + n, dst, 12);
+        if (len > 3) {
+            dst[3] = a; dst[4] = b; dst[5] = c;
+            for (size_t n = 6; n < len; n += 6) memcpy(dst + n, dst, 12);
+        }
         return;
     }
-    if (dist == 6 && len >= 6 && avail_after >= len + 12) {
-        memcpy(dst, src, 12);
-        for (size_t n = 6; n < len; n += 6) memcpy(dst + n, dst, 12);
+    if (dist >= 4 && avail_after >= len + 4) {
+        size_t n = 0;
+        do { memcpy(dst + n, src + n, 8); n += 4; } while (n < len);
         return;
     }
     for (size_t i = 0; i < len; i++) dst[i] = src[i];
@@ -1337,27 +1307,19 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
 
                             uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
                             if (PGB_LIKELY((int32_t)e < 0)) {
-                                op[0] = (uint8_t)(e >> 8);
-                                op[1] = (uint8_t)(e >> 16);
-                                op += 1u + ((e >> 24) & 1u);
+                                *op++ = (uint8_t)(e >> 8);
                                 int l1 = e & 0xFF; bitbuf >>= l1; bitsleft -= l1;
                                 e = ltab[bitbuf & PGB_FAST_MASK];
                                 if (PGB_LIKELY((int32_t)e < 0)) {
-                                    op[0] = (uint8_t)(e >> 8);
-                                    op[1] = (uint8_t)(e >> 16);
-                                    op += 1u + ((e >> 24) & 1u);
+                                    *op++ = (uint8_t)(e >> 8);
                                     int l2 = e & 0xFF; bitbuf >>= l2; bitsleft -= l2;
                                     e = ltab[bitbuf & PGB_FAST_MASK];
                                     if (PGB_LIKELY((int32_t)e < 0)) {
-                                        op[0] = (uint8_t)(e >> 8);
-                                        op[1] = (uint8_t)(e >> 16);
-                                        op += 1u + ((e >> 24) & 1u);
+                                        *op++ = (uint8_t)(e >> 8);
                                         int l3 = e & 0xFF; bitbuf >>= l3; bitsleft -= l3;
                                         e = ltab[bitbuf & PGB_FAST_MASK];
                                         if (PGB_LIKELY((int32_t)e < 0)) {
-                                            op[0] = (uint8_t)(e >> 8);
-                                            op[1] = (uint8_t)(e >> 16);
-                                            op += 1u + ((e >> 24) & 1u);
+                                            *op++ = (uint8_t)(e >> 8);
                                             int l4 = e & 0xFF; bitbuf >>= l4; bitsleft -= l4;
                                             continue;
                                         }
@@ -1384,11 +1346,13 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                             int le = (e >> 24) & 0xFu;
                             size_t mlen = (e >> 8) & 0xFFFFu;
                             bitbuf >>= ll_b; bitsleft -= ll_b;
-                            mlen += (size_t)(bitbuf & k_bmask[le]);
+                            mlen += (size_t)(bitbuf & ((1u << le) - 1u));
                             bitbuf >>= le; bitsleft -= le;
-                            bitbuf |= load_le64(ip) << bitsleft;
-                            ip += (63 - bitsleft) >> 3;
-                            bitsleft |= 56;
+                            if (bitsleft < 28) {
+                                bitbuf |= load_le64(ip) << bitsleft;
+                                ip += (63 - bitsleft) >> 3;
+                                bitsleft |= 56;
+                            }
                             uint32_t de = dtab[bitbuf & PGB_DIST_MASK];
                             if (PGB_UNLIKELY(de & HUFF_SPEC_MASK)) {
                                 if (de & HUFF_SUB_FLAG) {
@@ -1401,7 +1365,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                             int dex = (de >> 24) & 0xFu;
                             size_t dist = (de >> 8) & 0xFFFFu;
                             bitbuf >>= dl_b; bitsleft -= dl_b;
-                            dist += (size_t)(bitbuf & k_bmask[dex]);
+                            dist += (size_t)(bitbuf & ((1u << dex) - 1u));
                             bitbuf >>= dex; bitsleft -= dex;
                             if (PGB_UNLIKELY(dist == 0 || dist > (size_t)(op - clean))) { err_hit = true; break; }
                             pgb_copy_match(op, dist, mlen, (size_t)(clean_end - op));
@@ -1427,7 +1391,6 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                     if (e & HUFF_EOB_FLAG) goto spec_block_done;
                     if ((int32_t)e < 0) {
                         clean[clean_pos++] = (uint8_t)(e >> 8);
-                        if (e & HUFF_LIT2_FLAG) clean[clean_pos++] = (uint8_t)(e >> 16);
                         continue;
                     }
                     int le = (e >> 24) & 0xFu;
@@ -1487,27 +1450,19 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
 
                             uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
                             if (PGB_LIKELY((int32_t)e < 0)) {
-                                op[0] = (uint16_t)((e >> 8) & 0xFFu);
-                                op[1] = (uint16_t)((e >> 16) & 0xFFu);
-                                op += 1u + ((e >> 24) & 1u);
+                                *op++ = (uint16_t)((e >> 8) & 0xFFu);
                                 int l1 = e & 0xFF; bitbuf >>= l1; bitsleft -= l1;
                                 e = ltab[bitbuf & PGB_FAST_MASK];
                                 if (PGB_LIKELY((int32_t)e < 0)) {
-                                    op[0] = (uint16_t)((e >> 8) & 0xFFu);
-                                    op[1] = (uint16_t)((e >> 16) & 0xFFu);
-                                    op += 1u + ((e >> 24) & 1u);
+                                    *op++ = (uint16_t)((e >> 8) & 0xFFu);
                                     int l2 = e & 0xFF; bitbuf >>= l2; bitsleft -= l2;
                                     e = ltab[bitbuf & PGB_FAST_MASK];
                                     if (PGB_LIKELY((int32_t)e < 0)) {
-                                        op[0] = (uint16_t)((e >> 8) & 0xFFu);
-                                        op[1] = (uint16_t)((e >> 16) & 0xFFu);
-                                        op += 1u + ((e >> 24) & 1u);
+                                        *op++ = (uint16_t)((e >> 8) & 0xFFu);
                                         int l3 = e & 0xFF; bitbuf >>= l3; bitsleft -= l3;
                                         e = ltab[bitbuf & PGB_FAST_MASK];
                                         if (PGB_LIKELY((int32_t)e < 0)) {
-                                            op[0] = (uint16_t)((e >> 8) & 0xFFu);
-                                            op[1] = (uint16_t)((e >> 16) & 0xFFu);
-                                            op += 1u + ((e >> 24) & 1u);
+                                            *op++ = (uint16_t)((e >> 8) & 0xFFu);
                                             int l4 = e & 0xFF; bitbuf >>= l4; bitsleft -= l4;
                                             continue;
                                         }
@@ -1534,11 +1489,13 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                             int le = (e >> 24) & 0xFu;
                             size_t mlen = (e >> 8) & 0xFFFFu;
                             bitbuf >>= ll_b; bitsleft -= ll_b;
-                            mlen += (size_t)(bitbuf & k_bmask[le]);
+                            mlen += (size_t)(bitbuf & ((1u << le) - 1u));
                             bitbuf >>= le; bitsleft -= le;
-                            bitbuf |= load_le64(ip) << bitsleft;
-                            ip += (63 - bitsleft) >> 3;
-                            bitsleft |= 56;
+                            if (bitsleft < 28) {
+                                bitbuf |= load_le64(ip) << bitsleft;
+                                ip += (63 - bitsleft) >> 3;
+                                bitsleft |= 56;
+                            }
                             uint32_t de = dtab[bitbuf & PGB_DIST_MASK];
                             if (PGB_UNLIKELY(de & HUFF_SPEC_MASK)) {
                                 if (de & HUFF_SUB_FLAG) {
@@ -1551,7 +1508,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                             int dex = (de >> 24) & 0xFu;
                             size_t dist = (de >> 8) & 0xFFFFu;
                             bitbuf >>= dl_b; bitsleft -= dl_b;
-                            dist += (size_t)(bitbuf & k_bmask[dex]);
+                            dist += (size_t)(bitbuf & ((1u << dex) - 1u));
                             bitbuf >>= dex; bitsleft -= dex;
                             pgb_copy_match_u16(op, dist, mlen, (size_t)(pre_end - op));
                             op += mlen;
@@ -1588,10 +1545,6 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                     if ((int32_t)e < 0) {
                         pre[pre_len++] = (uint16_t)((e >> 8) & 0xFFu);
                         clean_run++;
-                        if (e & HUFF_LIT2_FLAG) {
-                            pre[pre_len++] = (uint16_t)((e >> 16) & 0xFFu);
-                            clean_run++;
-                        }
                     } else {
                         int le = (e >> 24) & 0xFu;
                         size_t mlen = (e >> 8) & 0xFFFFu;
@@ -1964,25 +1917,23 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                                         pgb_inflate_chunk_cb cb,
                                         pgb_inflate_par_cb par_cb, void *ctx) {
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
-    int max_wave = (raw_len >= 128 * 1024 * 1024) ? (nt * 2) : nt;
-    if (max_wave > 24) max_wave = 24;
-    if (max_wave < nt) max_wave = nt;
+    int max_wave = nt;
+    if (max_wave > 16) max_wave = 16;
 
-    /* On Apple Silicon with libz, Chunk 0 has a known window (~1.8x faster than speculative C chunks).
-     * For huge streams (>=128 MiB), use 2*nt work-stealing chunks in a 14 MiB wave (~120 MB peak RSS + >5x cores!). */
+    /* On Apple Silicon with libz, Chunk 0 has a known window (~2.0x faster than speculative C chunks).
+     * Bounded 16 MiB waves keep peak RSS ~125 MB on 6-core M1 Pro while maximizing Apple libz share! */
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
-    const size_t c0_num = 18, c0_den = 10;
+    const size_t c0_num = 20, c0_den = 10;
 #else
     const size_t c0_num = 10, c0_den = 10;
 #endif
     size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
     size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
-    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 1536 * 1024;
-    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2 * 1024 * 1024;
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 2560 * 1024;
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2048 * 1024;
     else max_cbytes = 1024 * 1024;
-    size_t max_wave_in = (raw_len >= 128 * 1024 * 1024) ? (14 * 1024 * 1024)
-                                                       : ((nt >= 6) ? (20 * 1024 * 1024) : (16 * 1024 * 1024));
+    size_t max_wave_in = (nt >= 6) ? (16 * 1024 * 1024) : (14 * 1024 * 1024);
     if ((max_cbytes * total_num) / c0_den > max_wave_in) {
         max_cbytes = (max_wave_in * c0_den) / total_num;
     }

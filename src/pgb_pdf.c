@@ -1424,20 +1424,6 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
     free(out_buf);
 }
 
-typedef struct pgb_zero_ctx {
-    uint8_t *buf;
-    size_t total;
-    int n_slices;
-} pgb_zero_ctx;
-
-static void zero_buf_slice_task(int idx, int wid, void *v) {
-    (void)wid;
-    pgb_zero_ctx *z = (pgb_zero_ctx *)v;
-    size_t s0 = (z->total * (size_t)idx) / (size_t)z->n_slices;
-    size_t s1 = (z->total * (size_t)(idx + 1)) / (size_t)z->n_slices;
-    if (s1 > s0) memset(z->buf + s0, 0, s1 - s0);
-}
-
 static void build_fast_page_index(pgb_doc *doc) {
     if (doc->fast_index_built) return;
     doc->fast_index_built = true;
@@ -1499,17 +1485,10 @@ static void build_fast_page_index(pgb_doc *doc) {
     /* Sort ObjStms by file offset so batched 4 MiB pread() streams sequentially at peak SSD bandwidth! */
     qsort(items, (size_t)n_stms, sizeof(objstm_item), cmp_objstm_item);
 
-    int nt = pgb_num_cpus();
-    size_t nodes_bytes = (size_t)max_obj * sizeof(pgb_pnode_fast);
-    pgb_pnode_fast *nodes = (pgb_pnode_fast *)malloc(nodes_bytes);
+    pgb_pnode_fast *nodes = (pgb_pnode_fast *)calloc((size_t)max_obj, sizeof(pgb_pnode_fast));
     if (!nodes) { free(items); return; }
-    if (nodes_bytes >= 1024 * 1024 && nt > 1) {
-        pgb_zero_ctx zctx = { (uint8_t *)nodes, nodes_bytes, nt };
-        pgb_parallel_for(nt, nt, zero_buf_slice_task, &zctx);
-    } else {
-        memset(nodes, 0, nodes_bytes);
-    }
 
+    int nt = pgb_num_cpus();
     int n_workers = nt > n_stms ? n_stms : nt;
     if (n_workers < 1) n_workers = 1;
     pgb_objstm_scan_ctx sctx = { doc, items, n_stms, 0, nodes, max_obj };
