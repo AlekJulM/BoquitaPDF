@@ -391,20 +391,20 @@ void pgb_path_free(pgb_path *p) { free(p->pts); free(p->subs); memset(p, 0, size
 
 static inline void path_push_pt(pgb_path *p, double x, double y) {
     if (PGB_UNLIKELY(p->pts_len >= p->pts_cap)) {
-        size_t nc = p->pts_cap ? p->pts_cap * 2 : 256;
+        size_t nc = p->pts_cap ? (p->pts_cap + (p->pts_cap >> 1) + 64) : 256;
         p->pts = (pgb_pt *)realloc(p->pts, nc * sizeof(pgb_pt));
         p->pts_cap = nc;
     }
-    p->pts[p->pts_len++] = (pgb_pt){ x, y };
+    p->pts[p->pts_len++] = (pgb_pt){ (float)x, (float)y };
 }
 
 void pgb_path_moveto(pgb_path *p, double x, double y) {
     if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) {
-        size_t nc = p->subs_cap ? p->subs_cap * 2 : 32;
+        size_t nc = p->subs_cap ? (p->subs_cap + (p->subs_cap >> 1) + 32) : 32;
         p->subs = (pgb_subpath *)realloc(p->subs, nc * sizeof(pgb_subpath));
         p->subs_cap = nc;
     }
-    p->subs[p->subs_len++] = (pgb_subpath){ p->pts_len, 1, false };
+    p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 1u, false };
     path_push_pt(p, x, y);
     p->cur_x = p->start_x = x;
     p->cur_y = p->start_y = y;

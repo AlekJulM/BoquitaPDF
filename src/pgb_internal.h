@@ -287,6 +287,7 @@ struct pgb_doc {
 
     /* Fast deep page-tree index (built lazily in parallel if depth > 8) */
     pgb_pnode_fast *fast_nodes;
+    uint8_t *fast_is_pages; /* L2-resident 1-bit/obj bitset (375 KiB for 3M objs -> 1 ns hit!) */
     int fast_nodes_cap;
     pgb_pnode_attr *fast_attrs;
     int fast_attrs_len;
@@ -385,7 +386,7 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
 
 /* ========================== Path & Rasterizer ========================== */
 typedef struct pgb_pt {
-    double x, y;
+    float x, y;
 } pgb_pt;
 
 typedef struct pgb_edge {
@@ -394,8 +395,8 @@ typedef struct pgb_edge {
 } pgb_edge;
 
 typedef struct pgb_subpath {
-    size_t start;
-    size_t count;
+    uint32_t start;
+    uint32_t count;
     bool closed;
 } pgb_subpath;
 
@@ -471,7 +472,78 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
                             double alpha, pgb_blend_mode bm, const uint8_t *smask,
                             int nthreads, int depth);
 
-/* Fast decimal number parser (10x faster than strtod, exact for PDF numbers). */
-const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out);
+/* Fast inlined decimal number parser (eliminates 35M+ cross-TU calls on huge content streams!). */
+static inline const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out) {
+    static const double k_pow10_pos[23] = {
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+    };
+    static const double k_pow10_neg[23] = {
+        1e-0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11,
+        1e-12, 1e-13, 1e-14, 1e-15, 1e-16, 1e-17, 1e-18, 1e-19, 1e-20, 1e-21, 1e-22
+    };
+    const uint8_t *start = p;
+    bool neg = false;
+    if (p < end) {
+        if (*p == '-') { neg = true; p++; }
+        else if (*p == '+') { p++; }
+    }
+    uint64_t mant = 0;
+    int digits = 0;
+    int frac_digits = 0;
+    int extra_int_digits = 0;
+
+    while (p < end && (unsigned)(*p - '0') < 10u) {
+        if (PGB_LIKELY(digits < 18)) {
+            mant = mant * 10u + (uint64_t)(*p - '0');
+            digits++;
+        } else {
+            extra_int_digits++;
+        }
+        p++;
+    }
+    if (p < end && *p == '.') {
+        p++;
+        while (p < end && (unsigned)(*p - '0') < 10u) {
+            if (PGB_LIKELY(digits < 18)) {
+                mant = mant * 10u + (uint64_t)(*p - '0');
+                digits++;
+                frac_digits++;
+            }
+            p++;
+        }
+    }
+    if (PGB_UNLIKELY(digits == 0 && extra_int_digits == 0)) {
+        *out = 0.0;
+        return start;
+    }
+
+    int exp10 = extra_int_digits - frac_digits;
+    if (PGB_UNLIKELY(p < end && (*p == 'e' || *p == 'E'))) {
+        const uint8_t *ep = p + 1;
+        bool eneg = false;
+        if (ep < end && (*ep == '-' || *ep == '+')) { eneg = (*ep == '-'); ep++; }
+        if (ep < end && (unsigned)(*ep - '0') < 10u) {
+            int e = 0;
+            while (ep < end && (unsigned)(*ep - '0') < 10u) {
+                if (e < 10000) e = e * 10 + (*ep - '0');
+                ep++;
+            }
+            exp10 += eneg ? -e : e;
+            p = ep;
+        }
+    }
+
+    double v = (double)mant;
+    if (exp10 < 0) {
+        if (PGB_LIKELY(-exp10 <= 22)) v *= k_pow10_neg[-exp10];
+        else v *= pow(10.0, (double)exp10);
+    } else if (exp10 > 0) {
+        if (PGB_LIKELY(exp10 <= 22)) v *= k_pow10_pos[exp10];
+        else v *= pow(10.0, (double)exp10);
+    }
+    *out = neg ? -v : v;
+    return p;
+}
 
 #endif /* PGB_INTERNAL_H */

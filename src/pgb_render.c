@@ -1431,6 +1431,22 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
         if (c == '(') {
             p++;
             int parens = 1;
+            gs_state *g_cur = &rc->stk[rc->sp];
+            bool skip_tiny = false;
+            if (rc->in_text) {
+                double a = rc->tm.a * g_cur->ctm.a + rc->tm.b * g_cur->ctm.c;
+                double b = rc->tm.a * g_cur->ctm.b + rc->tm.b * g_cur->ctm.d;
+                if (fabs(rc->font_size) * hypot(a, b) < 0.35) skip_tiny = true;
+            }
+            if (skip_tiny) {
+                while (p < end && parens > 0) {
+                    uint8_t ch = *p++;
+                    if (ch == '\\' && p < end) p++;
+                    else if (ch == '(') parens++;
+                    else if (ch == ')') parens--;
+                }
+                continue;
+            }
             if (!rc->in_array) rc->str_len = 0;
             while (p < end && parens > 0) {
                 uint8_t ch = *p++;
@@ -1465,6 +1481,16 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 continue;
             }
             p++;
+            gs_state *g_cur = &rc->stk[rc->sp];
+            if (rc->in_text) {
+                double a = rc->tm.a * g_cur->ctm.a + rc->tm.b * g_cur->ctm.c;
+                double b = rc->tm.a * g_cur->ctm.b + rc->tm.b * g_cur->ctm.d;
+                if (fabs(rc->font_size) * hypot(a, b) < 0.35) {
+                    const uint8_t *gt = (const uint8_t *)memchr(p, '>', (size_t)(end - p));
+                    p = gt ? (gt + 1) : end;
+                    continue;
+                }
+            }
             if (!rc->in_array) rc->str_len = 0;
             int hi = -1;
             while (p < end && *p != '>') {
@@ -1482,13 +1508,49 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             continue;
         }
 
-        /* Operator token */
+        /* Operator token (inlined hot path operators m/l/h/re/rg for 400 MB content streams!) */
         const uint8_t *os = p;
         while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' && *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') {
             p++;
         }
         size_t olen = (size_t)(p - os);
-        if (olen > 0) {
+        if (olen == 1) {
+            uint8_t oc = os[0];
+            if (oc == 'l' && rc->n_nums >= 2) {
+                pgb_path_lineto(&rc->path, rc->nums[rc->n_nums - 2], rc->nums[rc->n_nums - 1]);
+                rc->n_nums = 0;
+                continue;
+            }
+            if (oc == 'm' && rc->n_nums >= 2) {
+                pgb_path_moveto(&rc->path, rc->nums[rc->n_nums - 2], rc->nums[rc->n_nums - 1]);
+                rc->n_nums = 0;
+                continue;
+            }
+            if (oc == 'h') {
+                pgb_path_close(&rc->path);
+                rc->n_nums = 0;
+                continue;
+            }
+            dispatch_op(rc, os, 1);
+        } else if (olen == 2) {
+            if (os[0] == 'r' && os[1] == 'e' && rc->n_nums >= 4) {
+                int nn = rc->n_nums;
+                pgb_path_rect(&rc->path, rc->nums[nn - 4], rc->nums[nn - 3], rc->nums[nn - 2], rc->nums[nn - 1]);
+                rc->n_nums = 0;
+                continue;
+            }
+            if (os[0] == 'r' && os[1] == 'g' && rc->n_nums >= 3) {
+                int nn = rc->n_nums;
+                gs_state *g = &rc->stk[rc->sp];
+                g->fr = (float)pgb_clampd(rc->nums[nn - 3], 0.0, 1.0);
+                g->fg = (float)pgb_clampd(rc->nums[nn - 2], 0.0, 1.0);
+                g->fb = (float)pgb_clampd(rc->nums[nn - 1], 0.0, 1.0);
+                g->fill_is_pat = false;
+                rc->n_nums = 0;
+                continue;
+            }
+            dispatch_op(rc, os, 2);
+        } else if (olen > 0) {
             dispatch_op(rc, os, olen);
         } else {
             p++;

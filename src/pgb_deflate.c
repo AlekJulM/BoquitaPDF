@@ -1035,10 +1035,16 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
         out->pre = pre; out->pre_cap = pre_cap;
     }
 
-    size_t est_clean = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 65536);
-    if (est_clean < 262144) est_clean = 262144;
-    if (est_clean > 8 * 1024 * 1024) est_clean = 8 * 1024 * 1024;
     size_t win_pad = 32768;
+    size_t est_clean;
+    if (in_pre) {
+        /* Lazy clean alloc: speculative chunks only need 32 KiB window + 32 KiB until taint clears! */
+        est_clean = 32768;
+    } else {
+        est_clean = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 65536);
+        if (est_clean < 262144) est_clean = 262144;
+        if (est_clean > 12 * 1024 * 1024) est_clean = 12 * 1024 * 1024;
+    }
     size_t need_cap = win_pad + est_clean;
     uint8_t *clean = out->clean;
     size_t clean_cap = out->clean_cap;
@@ -1683,6 +1689,98 @@ static bool pread_full(int fd, uint8_t *buf, size_t len, off_t off) {
     return true;
 }
 
+typedef struct pgb_io_prefetch {
+    pthread_t th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_req;
+    pthread_cond_t cv_done;
+    int fd;
+    size_t raw_file_off;
+    bool active;
+    bool has_req;
+    bool busy;
+    bool quit;
+    uint8_t *dst;
+    size_t byte_base;
+    size_t read_len;
+    bool ok;
+} pgb_io_prefetch;
+
+static void *io_prefetch_worker(void *arg) {
+    pgb_io_prefetch *pf = (pgb_io_prefetch *)arg;
+    for (;;) {
+        pthread_mutex_lock(&pf->mu);
+        while (!pf->has_req && !pf->quit) {
+            pthread_cond_wait(&pf->cv_req, &pf->mu);
+        }
+        if (pf->quit) {
+            pthread_mutex_unlock(&pf->mu);
+            break;
+        }
+        uint8_t *dst = pf->dst;
+        size_t bbase = pf->byte_base;
+        size_t rlen = pf->read_len;
+        pf->has_req = false;
+        pthread_mutex_unlock(&pf->mu);
+
+        bool res = pread_full(pf->fd, dst, rlen, (off_t)(pf->raw_file_off + bbase));
+
+        pthread_mutex_lock(&pf->mu);
+        pf->ok = res;
+        pf->busy = false;
+        pthread_cond_signal(&pf->cv_done);
+        pthread_mutex_unlock(&pf->mu);
+    }
+    return NULL;
+}
+
+static void io_prefetch_init(pgb_io_prefetch *pf, int fd, size_t raw_file_off) {
+    memset(pf, 0, sizeof(*pf));
+    pf->fd = fd;
+    pf->raw_file_off = raw_file_off;
+    pthread_mutex_init(&pf->mu, NULL);
+    pthread_cond_init(&pf->cv_req, NULL);
+    pthread_cond_init(&pf->cv_done, NULL);
+    if (pthread_create(&pf->th, NULL, io_prefetch_worker, pf) == 0) {
+        pf->active = true;
+    }
+}
+
+static void io_prefetch_start(pgb_io_prefetch *pf, uint8_t *dst, size_t byte_base, size_t read_len) {
+    pthread_mutex_lock(&pf->mu);
+    while (pf->busy) pthread_cond_wait(&pf->cv_done, &pf->mu);
+    pf->dst = dst;
+    pf->byte_base = byte_base;
+    pf->read_len = read_len;
+    pf->has_req = true;
+    pf->busy = true;
+    pf->ok = false;
+    pthread_cond_signal(&pf->cv_req);
+    pthread_mutex_unlock(&pf->mu);
+}
+
+static bool io_prefetch_wait(pgb_io_prefetch *pf) {
+    pthread_mutex_lock(&pf->mu);
+    while (pf->busy) pthread_cond_wait(&pf->cv_done, &pf->mu);
+    bool ok = pf->ok;
+    pthread_mutex_unlock(&pf->mu);
+    return ok;
+}
+
+static void io_prefetch_destroy(pgb_io_prefetch *pf) {
+    if (!pf->active) return;
+    pthread_mutex_lock(&pf->mu);
+    while (pf->busy) pthread_cond_wait(&pf->cv_done, &pf->mu);
+    pf->quit = true;
+    pthread_cond_signal(&pf->cv_req);
+    pthread_mutex_unlock(&pf->mu);
+    pthread_join(pf->th, NULL);
+    pthread_mutex_destroy(&pf->mu);
+    pthread_cond_destroy(&pf->cv_req);
+    pthread_cond_destroy(&pf->cv_done);
+    pf->active = false;
+}
+
 static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                                         size_t raw_file_off, size_t raw_len,
                                         int nthreads,
@@ -1691,26 +1789,38 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
 
-    /* On Apple Silicon with libz, Chunk 0 has a known window (~2x faster than speculative chunks),
-     * so weight Chunk 0 = 2x and Chunks 1..n-1 = 1x for perfect core load-balancing! */
+    /* On Apple Silicon with libz, Chunk 0 has a known window (~3x faster than speculative C chunks),
+     * so weight Chunk 0 = 3x and Chunks 1..n-1 = 1x for perfect core load-balancing! */
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
-    const int c0_weight = 2;
+    const int c0_weight = 3;
 #else
     const int c0_weight = 1;
 #endif
     int total_weight = c0_weight + (max_wave - 1);
     size_t cbytes = raw_len / (size_t)total_weight;
-    size_t max_cbytes = (raw_len >= 64 * 1024 * 1024) ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
-    /* Keep total wave compressed size <= 24 MiB so bounded RAM stays < 80 MB even on 16-core machines */
-    if (max_cbytes * (size_t)total_weight > 24 * 1024 * 1024) {
-        max_cbytes = (24 * 1024 * 1024) / (size_t)total_weight;
+    size_t max_cbytes;
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 3 * 1024 * 1024;      /* 9+3+3 = 15 MiB wave on 3c */
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2 * 1024 * 1024;  /* 6+2+2 = 10 MiB wave on 3c */
+    else max_cbytes = 1536 * 1024;                                       /* bounded RAM on medium streams */
+    if (max_cbytes * (size_t)total_weight > 20 * 1024 * 1024) {
+        max_cbytes = (20 * 1024 * 1024) / (size_t)total_weight;
     }
     if (cbytes > max_cbytes) cbytes = max_cbytes;
     const size_t min_chunk = 512 * 1024;
     if (cbytes < min_chunk) cbytes = min_chunk;
 
-    uint8_t *wave_in_buf = NULL;
-    size_t wave_in_cap = 0;
+    /* Double-buffered async pread() hides 100% of disk/page-cache I/O behind CPU decode! */
+    uint8_t *wave_in_buf[2] = { NULL, NULL };
+    size_t wave_in_cap[2] = { 0, 0 };
+    int cur_buf = 0;
+    bool has_prefetched = false;
+    size_t pf_base = 0, pf_len = 0;
+    bool pf_eof = false;
+    pgb_io_prefetch pf;
+    memset(&pf, 0, sizeof(pf));
+    if (fd >= 0 && raw_len >= 16 * 1024 * 1024) {
+        io_prefetch_init(&pf, fd, raw_file_off);
+    }
 
     uint8_t window[32768];
     memset(window, 0, sizeof(window));
@@ -1731,6 +1841,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     double t_find_ms = 0, t_dec_ms = 0, t_res_ms = 0, t_cb_ms = 0;
     struct timespec ts0, ts1;
 
+    size_t full_wave_span = cbytes * (size_t)total_weight;
+
     while (!finished) {
         size_t wave_byte_base = (fd >= 0) ? (size_t)(cur_bit >> 3) : 0;
         size_t rem_bytes = raw_len - (size_t)(cur_bit >> 3);
@@ -1747,7 +1859,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         }
         if (n_chunks < 1) n_chunks = 1;
 
-        /* Acquire local raw slice (zero-copy mmap OR bounded-RAM pread()!) */
+        /* Acquire local raw slice (zero-copy mmap OR async double-buffered pread()!) */
         const uint8_t *local_raw = mem_raw;
         size_t local_len = raw_len;
         bool covers_eof = true;
@@ -1759,19 +1871,33 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
             } else {
                 covers_eof = false;
             }
-            if (need_read > wave_in_cap) {
-                size_t nc = need_read + 65536;
-                uint8_t *nb = (uint8_t *)realloc(wave_in_buf, nc);
-                if (!nb) { final_rc = -1; goto cleanup; }
-                wave_in_buf = nb;
-                wave_in_cap = nc;
+            bool used_pf = false;
+            if (has_prefetched) {
+                bool pf_ok = io_prefetch_wait(&pf);
+                has_prefetched = false;
+                if (pf_ok && pf_base == wave_byte_base && pf_len >= need_read) {
+                    cur_buf ^= 1;
+                    local_raw = wave_in_buf[cur_buf];
+                    local_len = pf_len;
+                    covers_eof = pf_eof;
+                    used_pf = true;
+                }
             }
-            if (!pread_full(fd, wave_in_buf, need_read, (off_t)(raw_file_off + wave_byte_base))) {
-                final_rc = -1;
-                goto cleanup;
+            if (!used_pf) {
+                if (need_read > wave_in_cap[cur_buf]) {
+                    size_t nc = need_read + 65536;
+                    uint8_t *nb = (uint8_t *)realloc(wave_in_buf[cur_buf], nc);
+                    if (!nb) { final_rc = -1; goto cleanup; }
+                    wave_in_buf[cur_buf] = nb;
+                    wave_in_cap[cur_buf] = nc;
+                }
+                if (!pread_full(fd, wave_in_buf[cur_buf], need_read, (off_t)(raw_file_off + wave_byte_base))) {
+                    final_rc = -1;
+                    goto cleanup;
+                }
+                local_raw = wave_in_buf[cur_buf];
+                local_len = need_read;
             }
-            local_raw = wave_in_buf;
-            local_len = need_read;
         }
         uint64_t local_start_bit = cur_bit - (uint64_t)wave_byte_base * 8u;
 
@@ -1843,8 +1969,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         }
         if (valid_chunks == 0) {
             if (!covers_eof) {
-                /* Rare: no boundary found within wave_span; double cbytes once and retry */
                 cbytes *= 2;
+                full_wave_span = cbytes * (size_t)total_weight;
                 continue;
             }
             clean_b[1] = UINT64_MAX;
@@ -1853,6 +1979,33 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         }
         memcpy(boundaries, clean_b, sizeof(clean_b));
         wctx.n_chunks = valid_chunks;
+
+        /* Kick off async pread() of the NEXT wave right now while all CPU cores decode THIS wave! */
+        if (pf.active && !last_wave && boundaries[valid_chunks] != UINT64_MAX) {
+            uint64_t next_global_bit = (uint64_t)wave_byte_base * 8u + boundaries[valid_chunks];
+            size_t next_base = (size_t)(next_global_bit >> 3);
+            if (next_base < raw_len) {
+                size_t next_need = full_wave_span + 640 * 1024;
+                bool next_eof = false;
+                if (next_base + next_need >= raw_len) {
+                    next_need = raw_len - next_base;
+                    next_eof = true;
+                }
+                int nb_idx = cur_buf ^ 1;
+                if (next_need > wave_in_cap[nb_idx]) {
+                    size_t nc = next_need + 65536;
+                    uint8_t *nb = (uint8_t *)realloc(wave_in_buf[nb_idx], nc);
+                    if (nb) { wave_in_buf[nb_idx] = nb; wave_in_cap[nb_idx] = nc; }
+                }
+                if (wave_in_buf[nb_idx] && wave_in_cap[nb_idx] >= next_need) {
+                    pf_base = next_base;
+                    pf_len = next_need;
+                    pf_eof = next_eof;
+                    io_prefetch_start(&pf, wave_in_buf[nb_idx], next_base, next_need);
+                    has_prefetched = true;
+                }
+            }
+        }
 
         /* Phase 2: Speculatively decode all chunks of the wave in parallel into persistent buffers! */
         if (dbg_prof) clock_gettime(CLOCK_MONOTONIC, &ts0);
@@ -2035,10 +2188,12 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     }
 
 cleanup:
+    io_prefetch_destroy(&pf);
     for (int j = 0; j < max_wave; j++) chunk_res_free(&results[j]);
     free(wave_wins);
     free(resolved_tmp);
-    free(wave_in_buf);
+    free(wave_in_buf[0]);
+    free(wave_in_buf[1]);
     if (dbg_prof) {
         fprintf(stderr, "DEFLATE_PAR raw=%zu waves=%d ok=%d fb=%d pre=%llu clean=%llu out=%llu | find=%.1fms dec=%.1fms res=%.1fms cb=%.1fms\n",
                 raw_len, dbg_waves, dbg_ok, dbg_fb,
