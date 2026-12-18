@@ -19,7 +19,8 @@ typedef struct gs_state {
     pgb_blend_mode bm;
     bool fill_is_pat;
     char fill_pat_name[64];
-    uint8_t *smask;       /* owned W*H luminosity/alpha mask (0..255), or NULL */
+    uint8_t *smask;       /* W*H luminosity/alpha mask (0..255), or NULL (may borrow from doc->smask_cache!) */
+    bool smask_owned;
     uint8_t *saved_clip;  /* owned copy of surf->clip saved on `q` */
 } gs_state;
 
@@ -89,18 +90,22 @@ static inline void push_stroke_seg(render_ctx *rc, double x0, double y0, double 
 
 static void gs_copy(gs_state *dst, const gs_state *src, size_t surf_px) {
     *dst = *src;
-    dst->smask = NULL;
     dst->saved_clip = NULL;
-    if (src->smask) {
+    if (src->smask && src->smask_owned) {
         dst->smask = (uint8_t *)malloc(surf_px);
         if (dst->smask) memcpy(dst->smask, src->smask, surf_px);
+        dst->smask_owned = true;
+    } else {
+        dst->smask = src->smask;
+        dst->smask_owned = false;
     }
 }
 
 static void gs_cleanup(gs_state *g) {
-    free(g->smask);
+    if (g->smask_owned) free(g->smask);
     free(g->saved_clip);
     g->smask = NULL;
+    g->smask_owned = false;
     g->saved_clip = NULL;
 }
 
@@ -761,7 +766,8 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
             bool sm_owned = false;
             sm = pgb_resolve(rc->doc, sm, &sm_owned);
             if (sm && sm->type == PGB_OBJ_NAME && strcmp(sm->u.name, "None") == 0) {
-                free(st->smask); st->smask = NULL;
+                if (st->smask_owned) free(st->smask);
+                st->smask = NULL; st->smask_owned = false;
             } else if (sm && sm->type == PGB_OBJ_DICT) {
                 pgb_obj *sub = pgb_dict_get(sm, "S");
                 bool is_lum = (sub && sub->type == PGB_OBJ_NAME && strcmp(sub->u.name, "Luminosity") == 0);
@@ -772,7 +778,7 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                 if (gform && gform->type == PGB_OBJ_STREAM) {
                     int W = rc->surf->w, H = rc->surf->h;
                     size_t npx = (size_t)W * (size_t)H;
-                    /* Check doc->smask_cache first! (Eliminates 10/11 redundant radial SMask renders on fractal!) */
+                    /* Check doc->smask_cache first! Zero-copy borrow -> zero malloc/memcpy/free! */
                     uint8_t *cached_m = NULL;
                     if (gnum > 0) {
                         for (int ci = 0; ci < rc->doc->smask_cache_len; ci++) {
@@ -783,32 +789,37 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                             }
                         }
                     }
-                    free(st->smask);
-                    st->smask = (uint8_t *)malloc(npx);
-                    if (cached_m && st->smask) {
-                        memcpy(st->smask, cached_m, npx);
-                    } else if (st->smask) {
-                        pgb_surface msurf = pgb_surface_create(W, H, is_lum ? 0x000000FFu : 0x00000000u);
-                        pgb_render_form_xobject(rc->doc, gnum, gform, st->ctm, &msurf,
-                                                1.0, PGB_BM_NORMAL, NULL, rc->nthreads, rc->depth + 1);
-                        for (size_t i = 0; i < npx; i++) {
-                            if (is_lum) {
-                                uint32_t r = msurf.rgba[i * 4 + 0];
-                                uint32_t gr = msurf.rgba[i * 4 + 1];
-                                uint32_t b = msurf.rgba[i * 4 + 2];
-                                st->smask[i] = (uint8_t)((77u * r + 151u * gr + 28u * b + 128u) >> 8);
-                            } else {
-                                st->smask[i] = msurf.rgba[i * 4 + 3];
+                    if (st->smask_owned) free(st->smask);
+                    st->smask = NULL; st->smask_owned = false;
+                    if (cached_m) {
+                        st->smask = cached_m;
+                        st->smask_owned = false;
+                    } else {
+                        uint8_t *mbuf = (uint8_t *)malloc(npx);
+                        if (mbuf) {
+                            pgb_surface msurf = pgb_surface_create(W, H, is_lum ? 0x000000FFu : 0x00000000u);
+                            pgb_render_form_xobject(rc->doc, gnum, gform, st->ctm, &msurf,
+                                                    1.0, PGB_BM_NORMAL, NULL, rc->nthreads, rc->depth + 1);
+                            for (size_t i = 0; i < npx; i++) {
+                                if (is_lum) {
+                                    uint32_t r = msurf.rgba[i * 4 + 0];
+                                    uint32_t gr = msurf.rgba[i * 4 + 1];
+                                    uint32_t b = msurf.rgba[i * 4 + 2];
+                                    mbuf[i] = (uint8_t)((77u * r + 151u * gr + 28u * b + 128u) >> 8);
+                                } else {
+                                    mbuf[i] = msurf.rgba[i * 4 + 3];
+                                }
                             }
-                        }
-                        pgb_surface_free(&msurf);
-                        if (gnum > 0 && rc->doc->smask_cache_len < PGB_SMASK_CACHE_MAX) {
-                            uint8_t *cp = (uint8_t *)malloc(npx);
-                            if (cp) {
-                                memcpy(cp, st->smask, npx);
+                            pgb_surface_free(&msurf);
+                            if (gnum > 0 && rc->doc->smask_cache_len < PGB_SMASK_CACHE_MAX) {
                                 rc->doc->smask_cache[rc->doc->smask_cache_len++] = (pgb_smask_cache_entry){
-                                    gnum, W, H, is_lum, cp
+                                    gnum, W, H, is_lum, mbuf
                                 };
+                                st->smask = mbuf;
+                                st->smask_owned = false;
+                            } else {
+                                st->smask = mbuf;
+                                st->smask_owned = true;
                             }
                         }
                     }
@@ -895,7 +906,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
             memset(&sub, 0, sizeof(sub));
             sub.doc = doc; sub.surf = dst; sub.resources = res;
             sub.page_to_dev = full_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
-            sub.stk[0] = (gs_state){ full_ctm, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, NULL };
+            sub.stk[0] = (gs_state){ full_ctm, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, false, NULL };
             pgb_path_init(&sub.path);
             exec_content_bytes(&sub, code, clen, true);
             flush_stroke_batch(&sub);
@@ -950,7 +961,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
             memset(&sub, 0, sizeof(sub));
             sub.doc = doc; sub.surf = &tex; sub.resources = res;
             sub.page_to_dev = form_to_tex; sub.nthreads = nthreads; sub.depth = depth + 1;
-            sub.stk[0] = (gs_state){ form_to_tex, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, NULL };
+            sub.stk[0] = (gs_state){ form_to_tex, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, false, NULL };
             pgb_path_init(&sub.path);
             exec_content_bytes(&sub, code, clen, true);
             flush_stroke_batch(&sub);
@@ -1308,21 +1319,34 @@ static inline int hex_nibble(uint8_t c) {
     return -1;
 }
 
-/* Streaming zero-alloc content stream parser: handles arbitrarily huge streams in ~2-4 MB chunks! */
+/* Streaming zero-alloc content stream parser: splices tail in-place on stack (zero 8 MB memcpy!) */
 static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chunk_len, bool is_final) {
-    /* Combine tail from previous chunk with new chunk safely without copying the whole 4 MB chunk! */
+    /* If there is a small leftover tail from the previous chunk, splice ONLY up to the first
+     * safe whitespace/newline boundary in `chunk` on the stack, execute it, and stream the rest ZERO-COPY! */
+    if (rc->tail_len > 0) {
+        size_t take = 0;
+        while (take < chunk_len && take < 4096 && chunk[take] != '\n' && chunk[take] != '\r' && chunk[take] != ' ') {
+            take++;
+        }
+        if (take < chunk_len && (chunk[take] == '\n' || chunk[take] == '\r' || chunk[take] == ' ')) take++;
+        if (rc->tail_len + take <= sizeof(rc->tail)) {
+            uint8_t splice_buf[8192];
+            size_t slen = rc->tail_len + take;
+            memcpy(splice_buf, rc->tail, rc->tail_len);
+            if (take > 0) memcpy(splice_buf + rc->tail_len, chunk, take);
+            rc->tail_len = 0;
+            chunk += take;
+            chunk_len -= take;
+            if (chunk_len == 0) {
+                exec_content_bytes(rc, splice_buf, slen, is_final);
+                return;
+            }
+            exec_content_bytes(rc, splice_buf, slen, true);
+        }
+    }
     const uint8_t *buf = chunk;
     size_t len = chunk_len;
     uint8_t *merged = NULL;
-    if (rc->tail_len > 0) {
-        merged = (uint8_t *)malloc(rc->tail_len + chunk_len + 1);
-        if (!merged) return;
-        memcpy(merged, rc->tail, rc->tail_len);
-        if (chunk_len > 0) memcpy(merged + rc->tail_len, chunk, chunk_len);
-        len = rc->tail_len + chunk_len;
-        buf = merged;
-        rc->tail_len = 0;
-    }
 
     /* When not final, leave a tiny safe margin (up to 512 bytes back to last whitespace/newline)
      * so we never split a number, string, comment, or operator in half across chunks! */
@@ -1531,7 +1555,7 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
     rc.nthreads = nthreads > 0 ? nthreads : pgb_num_cpus();
     rc.stk[0] = (gs_state){
         page_to_dev, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0,
-        PGB_BM_NORMAL, false, {0}, NULL, NULL
+        PGB_BM_NORMAL, false, {0}, NULL, false, NULL
     };
     pgb_path_init(&rc.path);
 

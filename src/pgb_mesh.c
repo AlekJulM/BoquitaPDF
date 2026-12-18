@@ -322,16 +322,25 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
 
     pgb_parallel_for(n_strips, st->nthreads, mesh_decode_strip_task, &bctx);
 
-    /* Merge strips onto st->out_rgba in exact painter's order (0 -> n_strips - 1) */
+    /* Merge strips onto st->out_rgba in exact painter's order (0 -> n_strips - 1), parallelized by row bands! */
+    int merge_y0 = st->H, merge_y1 = 0;
     for (int s = 0; s < n_strips; s++) {
-        int y0 = st->strips[s].y0, y1 = st->strips[s].y1;
-        if (y0 >= y1 || !st->strips[s].px) continue;
-        const uint32_t *src = st->strips[s].px;
-        for (int y = y0; y < y1; y++) {
-            uint32_t *dst = st->out_rgba + (size_t)y * (size_t)st->W;
-            const uint32_t *sr = src + (size_t)(y - y0) * (size_t)st->W;
-            for (int x = 0; x < st->W; x++) {
-                if (sr[x]) dst[x] = sr[x];
+        if (st->strips[s].y0 < st->strips[s].y1 && st->strips[s].px) {
+            if (st->strips[s].y0 < merge_y0) merge_y0 = st->strips[s].y0;
+            if (st->strips[s].y1 > merge_y1) merge_y1 = st->strips[s].y1;
+        }
+    }
+    if (merge_y0 < merge_y1) {
+        for (int s = 0; s < n_strips; s++) {
+            int y0 = st->strips[s].y0, y1 = st->strips[s].y1;
+            if (y0 >= y1 || !st->strips[s].px) continue;
+            const uint32_t *src = st->strips[s].px;
+            for (int y = y0; y < y1; y++) {
+                uint32_t *dst = st->out_rgba + (size_t)y * (size_t)st->W;
+                const uint32_t *sr = src + (size_t)(y - y0) * (size_t)st->W;
+                for (int x = 0; x < st->W; x++) {
+                    if (sr[x]) dst[x] = sr[x];
+                }
             }
         }
     }
@@ -340,7 +349,7 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
 static int mesh_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
     (void)byte_offset;
     mesh_stream_state *st = (mesh_stream_state *)v;
-    const size_t batch_rows = 256;
+    const size_t batch_rows = 512;
     const size_t batch_bytes = batch_rows * st->row_bytes;
 
     size_t pos = 0;

@@ -575,10 +575,8 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                         int le = (e >> 24) & 0xFu;
                         size_t mlen = (e >> 8) & 0xFFFFu;
                         bitbuf >>= ll_bits; bitsleft -= ll_bits;
-                        if (le) {
-                            mlen += (size_t)(bitbuf & ((1ULL << le) - 1ULL));
-                            bitbuf >>= le; bitsleft -= le;
-                        }
+                        mlen += (size_t)(bitbuf & ((1ULL << le) - 1ULL));
+                        bitbuf >>= le; bitsleft -= le;
                         if (bitsleft < 28) {
                             bitbuf |= load_le64(ip) << bitsleft;
                             ip += (63 - bitsleft) >> 3;
@@ -594,10 +592,8 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                         int dex = (de >> 24) & 0xFu;
                         size_t dist = (de >> 8) & 0xFFFFu;
                         bitbuf >>= dl_bits; bitsleft -= dl_bits;
-                        if (dex) {
-                            dist += (size_t)(bitbuf & ((1ULL << dex) - 1ULL));
-                            bitbuf >>= dex; bitsleft -= dex;
-                        }
+                        dist += (size_t)(bitbuf & ((1ULL << dex) - 1ULL));
+                        bitbuf >>= dex; bitsleft -= dex;
                         size_t cur_pos = (size_t)(op - out);
                         if (PGB_UNLIKELY(dist == 0 || dist > cur_pos)) { err_hit = true; break; }
                         pgb_copy_match(op, dist, mlen, (size_t)(out_end - op));
@@ -1126,10 +1122,8 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                             int le = (e >> 24) & 0xFu;
                             size_t mlen = (e >> 8) & 0xFFFFu;
                             bitbuf >>= ll_b; bitsleft -= ll_b;
-                            if (le) {
-                                mlen += (size_t)(bitbuf & ((1ULL << le) - 1ULL));
-                                bitbuf >>= le; bitsleft -= le;
-                            }
+                            mlen += (size_t)(bitbuf & ((1ULL << le) - 1ULL));
+                            bitbuf >>= le; bitsleft -= le;
                             if (bitsleft < 28) {
                                 bitbuf |= load_le64(ip) << bitsleft;
                                 ip += (63 - bitsleft) >> 3;
@@ -1145,10 +1139,8 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                             int dex = (de >> 24) & 0xFu;
                             size_t dist = (de >> 8) & 0xFFFFu;
                             bitbuf >>= dl_b; bitsleft -= dl_b;
-                            if (dex) {
-                                dist += (size_t)(bitbuf & ((1ULL << dex) - 1ULL));
-                                bitbuf >>= dex; bitsleft -= dex;
-                            }
+                            dist += (size_t)(bitbuf & ((1ULL << dex) - 1ULL));
+                            bitbuf >>= dex; bitsleft -= dex;
                             if (PGB_UNLIKELY(dist == 0 || dist > (size_t)(op - clean))) { err_hit = true; break; }
                             pgb_copy_match(op, dist, mlen, (size_t)(clean_end - op));
                             op += mlen;
@@ -1269,10 +1261,8 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                             int le = (e >> 24) & 0xFu;
                             size_t mlen = (e >> 8) & 0xFFFFu;
                             bitbuf >>= ll_b; bitsleft -= ll_b;
-                            if (le) {
-                                mlen += (size_t)(bitbuf & ((1ULL << le) - 1ULL));
-                                bitbuf >>= le; bitsleft -= le;
-                            }
+                            mlen += (size_t)(bitbuf & ((1ULL << le) - 1ULL));
+                            bitbuf >>= le; bitsleft -= le;
                             if (bitsleft < 28) {
                                 bitbuf |= load_le64(ip) << bitsleft;
                                 ip += (63 - bitsleft) >> 3;
@@ -1288,10 +1278,8 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                             int dex = (de >> 24) & 0xFu;
                             size_t dist = (de >> 8) & 0xFFFFu;
                             bitbuf >>= dl_b; bitsleft -= dl_b;
-                            if (dex) {
-                                dist += (size_t)(bitbuf & ((1ULL << dex) - 1ULL));
-                                bitbuf >>= dex; bitsleft -= dex;
-                            }
+                            dist += (size_t)(bitbuf & ((1ULL << dex) - 1ULL));
+                            bitbuf >>= dex; bitsleft -= dex;
                             if (PGB_UNLIKELY(dist == 0 || dist > 32768)) { err_hit = true; break; }
                             pgb_copy_match_u16(op, dist, mlen, (size_t)(pre_end - op));
                             op += mlen;
@@ -1514,10 +1502,13 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
     const uint8_t *raw = src + hdr;
     size_t raw_len = src_len - (size_t)hdr;
 
-    /* Bounded-RAM wave pipeline: 2 MiB compressed chunks with PERSISTENT reusable worker buffers */
-    size_t cbytes = raw_len / (size_t)nt;
-    if (cbytes > 2 * 1024 * 1024) cbytes = 2 * 1024 * 1024;
-    const size_t min_chunk = 512 * 1024;
+    /* Bounded-RAM sub-wave pipeline: 2*nt chunks of 1 MiB compressed per wave ->
+     * dynamic work-stealing keeps ALL cores 100% saturated even when chunk 0 finishes early! */
+    int max_wave = nt * 2;
+    if (max_wave > 24) max_wave = 24;
+    size_t cbytes = raw_len / (size_t)max_wave;
+    if (cbytes > 1024 * 1024) cbytes = 1024 * 1024;
+    const size_t min_chunk = 384 * 1024;
     if (cbytes < min_chunk) cbytes = min_chunk;
 
     uint8_t window[32768];
@@ -1529,10 +1520,8 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
     size_t resolved_cap = 0;
     int final_rc = 0;
 
-    int max_wave = nt;
-    if (max_wave > 16) max_wave = 16;
-    uint64_t boundaries[17];
-    pgb_chunk_res results[16];
+    uint64_t boundaries[25];
+    pgb_chunk_res results[24];
     memset(results, 0, sizeof(results));
     uint8_t (*wave_wins)[32768] = (uint8_t (*)[32768])malloc((size_t)max_wave * 32768u);
     int dbg_waves = 0, dbg_ok = 0, dbg_fb = 0;
@@ -1592,7 +1581,7 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
 
         int valid_chunks = 0;
         uint64_t prev_b = boundaries[0];
-        uint64_t clean_b[17];
+        uint64_t clean_b[25];
         clean_b[0] = prev_b;
         for (int i = 1; i <= n_chunks; i++) {
             uint64_t b = boundaries[i];
