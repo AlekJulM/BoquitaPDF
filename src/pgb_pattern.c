@@ -515,14 +515,48 @@ static void pat_refine_band_task(int tile_idx, int wid, void *v) {
             }
 
             const uint8_t *me = cur_r + x * 3;
-            bool is_edge = (x > 0 && px_diff_gt1(me, cur_r + (x - 1) * 3)) ||
-                           (x + 1 < W && px_diff_gt1(me, cur_r + (x + 1) * 3)) ||
-                           px_diff_gt1(me, up_r + x * 3) ||
-                           px_diff_gt1(me, dn_r + x * 3);
+            int dmax = 0;
+            if (x > 0) {
+                const uint8_t *nb = cur_r + (x - 1) * 3;
+                int d = abs((int)me[0] - (int)nb[0]) + abs((int)me[1] - (int)nb[1]) + abs((int)me[2] - (int)nb[2]);
+                if (d > dmax) dmax = d;
+            }
+            if (x + 1 < W) {
+                const uint8_t *nb = cur_r + (x + 1) * 3;
+                int d = abs((int)me[0] - (int)nb[0]) + abs((int)me[1] - (int)nb[1]) + abs((int)me[2] - (int)nb[2]);
+                if (d > dmax) dmax = d;
+            }
+            {
+                const uint8_t *nb = up_r + x * 3;
+                int d = abs((int)me[0] - (int)nb[0]) + abs((int)me[1] - (int)nb[1]) + abs((int)me[2] - (int)nb[2]);
+                if (d > dmax) dmax = d;
+            }
+            {
+                const uint8_t *nb = dn_r + x * 3;
+                int d = abs((int)me[0] - (int)nb[0]) + abs((int)me[1] - (int)nb[1]) + abs((int)me[2] - (int)nb[2]);
+                if (d > dmax) dmax = d;
+            }
 
             uint8_t pr, pg, pb;
-            if (PGB_LIKELY(!is_edge)) {
+            if (PGB_LIKELY(dmax <= 3)) {
                 pr = me[0]; pg = me[1]; pb = me[2];
+            } else if (dmax <= 40) {
+                /* 2x2 supersampling on low-contrast edges (4x faster than 4x4!) */
+                static const double k2[2] = { 0.25, 0.75 };
+                float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+                for (int sy_i = 0; sy_i < 2; sy_i++) {
+                    double py = (double)y + k2[sy_i];
+                    double cy = m.c * py + m.e, cv = m.d * py + m.f;
+                    for (int sx_i = 0; sx_i < 2; sx_i++) {
+                        double px = (double)x + k2[sx_i];
+                        float rgb[3];
+                        sample_pattern_pt(c->dag, c->start_pat, m.a * px + cy, m.b * px + cv, px_sz, rgb);
+                        sr += rgb[0]; sg += rgb[1]; sb += rgb[2];
+                    }
+                }
+                pr = (uint8_t)(sr * (255.0f / 4.0f) + 0.5f);
+                pg = (uint8_t)(sg * (255.0f / 4.0f) + 0.5f);
+                pb = (uint8_t)(sb * (255.0f / 4.0f) + 0.5f);
             } else {
                 float sr = 0.0f, sg = 0.0f, sb = 0.0f;
                 for (int sy_i = 0; sy_i < 4; sy_i++) {

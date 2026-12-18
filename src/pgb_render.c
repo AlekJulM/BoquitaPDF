@@ -55,10 +55,37 @@ typedef struct render_ctx {
     size_t str_len;
     bool has_str;
 
+    /* Deferred stroke batch for parallel band rasterization (guiones + abismo!) */
+    pgb_stroke_seg *stroke_batch;
+    size_t stroke_len, stroke_cap;
+
     /* Leftover tail bytes from previous streaming chunk */
     uint8_t tail[8192];
     size_t tail_len;
 } render_ctx;
+
+static inline void flush_stroke_batch(render_ctx *rc) {
+    if (rc->stroke_len > 0) {
+        pgb_raster_stroke_batch(rc->surf, rc->stroke_batch, rc->stroke_len, rc->nthreads);
+        rc->stroke_len = 0;
+    }
+}
+
+static inline void push_stroke_seg(render_ctx *rc, double x0, double y0, double x1, double y1,
+                                   double wpx, uint8_t cap, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (PGB_UNLIKELY(rc->stroke_len >= rc->stroke_cap)) {
+        size_t nc = rc->stroke_cap ? rc->stroke_cap * 2 : 1024;
+        rc->stroke_batch = (pgb_stroke_seg *)realloc(rc->stroke_batch, nc * sizeof(pgb_stroke_seg));
+        rc->stroke_cap = nc;
+    }
+    float pad = (float)(0.5 * wpx + 1.5);
+    float fy0 = (float)y0, fy1 = (float)y1;
+    rc->stroke_batch[rc->stroke_len++] = (pgb_stroke_seg){
+        (float)x0, fy0, (float)x1, fy1, (float)wpx,
+        (fy0 < fy1 ? fy0 : fy1) - pad, (fy0 > fy1 ? fy0 : fy1) + pad,
+        cap, r, g, b, a
+    };
+}
 
 static void gs_copy(gs_state *dst, const gs_state *src, size_t surf_px) {
     *dst = *src;
@@ -858,6 +885,8 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
             sub.stk[0] = (gs_state){ full_ctm, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, NULL };
             pgb_path_init(&sub.path);
             exec_content_bytes(&sub, code, clen, true);
+            flush_stroke_batch(&sub);
+            free(sub.stroke_batch);
             for (int i = 0; i <= sub.sp; i++) gs_cleanup(&sub.stk[i]);
             pgb_path_free(&sub.path);
             free(code);
@@ -911,6 +940,8 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
             sub.stk[0] = (gs_state){ form_to_tex, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, NULL };
             pgb_path_init(&sub.path);
             exec_content_bytes(&sub, code, clen, true);
+            flush_stroke_batch(&sub);
+            free(sub.stroke_batch);
             for (int i = 0; i <= sub.sp; i++) gs_cleanup(&sub.stk[i]);
             pgb_path_free(&sub.path);
             free(code);
@@ -961,6 +992,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             }
             break;
         case 'Q':
+            flush_stroke_batch(rc);
             if (rc->sp > 0) {
                 free(rc->surf->clip);
                 rc->surf->clip = g->saved_clip;
@@ -1044,6 +1076,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             pgb_path_reset(&rc->path);
             break;
         case 'f': case 'F':
+            flush_stroke_batch(rc);
             if (g->fill_is_pat && rc->resources && g->fill_pat_name[0]) {
                 pgb_obj *pd = pgb_dict_get(rc->resources, "Pattern");
                 bool pd_o = false; pd = pgb_resolve(rc->doc, pd, &pd_o);
@@ -1073,6 +1106,50 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             break;
         case 'S': case 's':
             if (os[0] == 's') pgb_path_close(&rc->path);
+            /* Fast parallel batch path when Normal blend, unclipped, unmasked, non-round cap, solid or sub-pixel dash! */
+            if (g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask && g->line_cap != 1) {
+                double scale = pgb_mat_scale(g->ctm);
+                double wpx = g->lw * scale;
+                if (wpx <= 0.0) wpx = 0.05;
+                float eff_a = g->CA;
+                bool can_batch = true;
+                if (g->dash_len > 0) {
+                    int dn = g->dash_len > 16 ? 16 : g->dash_len;
+                    double total_p = 0.0, on_p = 0.0;
+                    if (dn & 1) {
+                        for (int k = 0; k < dn; k++) total_p += g->dash[k] * 2.0;
+                        on_p = total_p * 0.5;
+                    } else {
+                        for (int k = 0; k < dn; k++) { total_p += g->dash[k]; if ((k & 1) == 0) on_p += g->dash[k]; }
+                    }
+                    if (total_p > 0.0) {
+                        if (total_p * scale < 0.25) eff_a *= (float)(on_p / total_p);
+                        else can_batch = false;
+                    }
+                }
+                if (can_batch) {
+                    uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(eff_a);
+                    if (ca > 0) {
+                        for (size_t si = 0; si < rc->path.subs_len; si++) {
+                            const pgb_subpath *sp = &rc->path.subs[si];
+                            if (sp->count < 2) continue;
+                            const pgb_pt *pts = rc->path.pts + sp->start;
+                            size_t nseg = sp->closed ? sp->count : (sp->count - 1);
+                            for (size_t k = 0; k < nseg; k++) {
+                                size_t j = (k + 1 == sp->count) ? 0 : (k + 1);
+                                double x0, y0, x1, y1;
+                                pgb_mat_apply(g->ctm, pts[k].x, pts[k].y, &x0, &y0);
+                                pgb_mat_apply(g->ctm, pts[j].x, pts[j].y, &x1, &y1);
+                                push_stroke_seg(rc, x0, y0, x1, y1, wpx, (uint8_t)g->line_cap, cr, cg, cb, ca);
+                            }
+                        }
+                        if (rc->stroke_len >= 65536) flush_stroke_batch(rc);
+                    }
+                    pgb_path_reset(&rc->path);
+                    break;
+                }
+            }
+            flush_stroke_batch(rc);
             pgb_raster_stroke(rc->surf, &rc->path, g->ctm, g->lw, g->line_cap, g->line_join,
                               g->dash, g->dash_len, g->dash_phase,
                               g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, rc->nthreads);
@@ -1127,8 +1204,10 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         } else if (memcmp(os, "gs", 2) == 0) {
             apply_extgstate(rc, rc->last_name);
         } else if (memcmp(os, "sh", 2) == 0) {
+            flush_stroke_batch(rc);
             render_shading(rc, rc->last_name);
         } else if (memcmp(os, "Do", 2) == 0) {
+            flush_stroke_batch(rc);
             if (rc->resources && rc->last_name[0]) {
                 pgb_obj *xod = pgb_dict_get(rc->resources, "XObject");
                 bool xd_o = false; xod = pgb_resolve(rc->doc, xod, &xd_o);
@@ -1173,6 +1252,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             rc->tm = (pgb_mat){ N[nn-6], N[nn-5], N[nn-4], N[nn-3], N[nn-2], N[nn-1] };
             rc->tlm = rc->tm;
         } else if ((memcmp(os, "Tj", 2) == 0 || memcmp(os, "TJ", 2) == 0) && rc->has_str) {
+            flush_stroke_batch(rc);
             pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
             pgb_raster_text(rc->surf, rc->str_buf, rc->str_len, t2d, rc->font_size,
                             g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
@@ -1456,11 +1536,13 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
                 if (s_owned) pgb_obj_free(stm);
             }
         }
-        /* Flush any remaining tail tokens! */
+        /* Flush any remaining tail tokens & deferred strokes! */
         exec_content_bytes(&rc, NULL, 0, true);
+        flush_stroke_batch(&rc);
     }
     if (c_owned) pgb_obj_free(contents);
 
+    free(rc.stroke_batch);
     for (int i = 0; i <= rc.sp; i++) gs_cleanup(&rc.stk[i]);
     pgb_path_free(&rc.path);
 

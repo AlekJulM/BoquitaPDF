@@ -126,6 +126,8 @@ def main():
         if not ok1 or unif1:
             failures += 1
             print(f"FAIL PGB {label}: rc={rc1} unif={unif1} out={out1.strip()} err={err1.strip()}")
+        elif err1.strip():
+            print(f"  [dbg {label}] {err1.strip()}")
 
         # Run kret-pdf-engine if provided
         img2 = None

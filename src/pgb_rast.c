@@ -141,15 +141,32 @@ static inline void pdf_blend_rgb(pgb_blend_mode bm,
     }
 }
 
-/* Composite premultiplied source (sr, sg, sb, sa) onto premultiplied dst[4] */
+static const float k_inv_u8[256] = {
+    0.0f,
+    255.0f/1,255.0f/2,255.0f/3,255.0f/4,255.0f/5,255.0f/6,255.0f/7,255.0f/8,255.0f/9,255.0f/10,255.0f/11,255.0f/12,255.0f/13,255.0f/14,255.0f/15,
+    255.0f/16,255.0f/17,255.0f/18,255.0f/19,255.0f/20,255.0f/21,255.0f/22,255.0f/23,255.0f/24,255.0f/25,255.0f/26,255.0f/27,255.0f/28,255.0f/29,255.0f/30,255.0f/31,
+    255.0f/32,255.0f/33,255.0f/34,255.0f/35,255.0f/36,255.0f/37,255.0f/38,255.0f/39,255.0f/40,255.0f/41,255.0f/42,255.0f/43,255.0f/44,255.0f/45,255.0f/46,255.0f/47,
+    255.0f/48,255.0f/49,255.0f/50,255.0f/51,255.0f/52,255.0f/53,255.0f/54,255.0f/55,255.0f/56,255.0f/57,255.0f/58,255.0f/59,255.0f/60,255.0f/61,255.0f/62,255.0f/63,
+    255.0f/64,255.0f/65,255.0f/66,255.0f/67,255.0f/68,255.0f/69,255.0f/70,255.0f/71,255.0f/72,255.0f/73,255.0f/74,255.0f/75,255.0f/76,255.0f/77,255.0f/78,255.0f/79,
+    255.0f/80,255.0f/81,255.0f/82,255.0f/83,255.0f/84,255.0f/85,255.0f/86,255.0f/87,255.0f/88,255.0f/89,255.0f/90,255.0f/91,255.0f/92,255.0f/93,255.0f/94,255.0f/95,
+    255.0f/96,255.0f/97,255.0f/98,255.0f/99,255.0f/100,255.0f/101,255.0f/102,255.0f/103,255.0f/104,255.0f/105,255.0f/106,255.0f/107,255.0f/108,255.0f/109,255.0f/110,255.0f/111,
+    255.0f/112,255.0f/113,255.0f/114,255.0f/115,255.0f/116,255.0f/117,255.0f/118,255.0f/119,255.0f/120,255.0f/121,255.0f/122,255.0f/123,255.0f/124,255.0f/125,255.0f/126,255.0f/127,
+    255.0f/128,255.0f/129,255.0f/130,255.0f/131,255.0f/132,255.0f/133,255.0f/134,255.0f/135,255.0f/136,255.0f/137,255.0f/138,255.0f/139,255.0f/140,255.0f/141,255.0f/142,255.0f/143,
+    255.0f/144,255.0f/145,255.0f/146,255.0f/147,255.0f/148,255.0f/149,255.0f/150,255.0f/151,255.0f/152,255.0f/153,255.0f/154,255.0f/155,255.0f/156,255.0f/157,255.0f/158,255.0f/159,
+    255.0f/160,255.0f/161,255.0f/162,255.0f/163,255.0f/164,255.0f/165,255.0f/166,255.0f/167,255.0f/168,255.0f/169,255.0f/170,255.0f/171,255.0f/172,255.0f/173,255.0f/174,255.0f/175,
+    255.0f/176,255.0f/177,255.0f/178,255.0f/179,255.0f/180,255.0f/181,255.0f/182,255.0f/183,255.0f/184,255.0f/185,255.0f/186,255.0f/187,255.0f/188,255.0f/189,255.0f/190,255.0f/191,
+    255.0f/192,255.0f/193,255.0f/194,255.0f/195,255.0f/196,255.0f/197,255.0f/198,255.0f/199,255.0f/200,255.0f/201,255.0f/202,255.0f/203,255.0f/204,255.0f/205,255.0f/206,255.0f/207,
+    255.0f/208,255.0f/209,255.0f/210,255.0f/211,255.0f/212,255.0f/213,255.0f/214,255.0f/215,255.0f/216,255.0f/217,255.0f/218,255.0f/219,255.0f/220,255.0f/221,255.0f/222,255.0f/223,
+    255.0f/224,255.0f/225,255.0f/226,255.0f/227,255.0f/228,255.0f/229,255.0f/230,255.0f/231,255.0f/232,255.0f/233,255.0f/234,255.0f/235,255.0f/236,255.0f/237,255.0f/238,255.0f/239,
+    255.0f/240,255.0f/241,255.0f/242,255.0f/243,255.0f/244,255.0f/245,255.0f/246,255.0f/247,255.0f/248,255.0f/249,255.0f/250,255.0f/251,255.0f/252,255.0f/253,255.0f/254,1.0f
+};
+
+/* Composite premultiplied source (sr, sg, sb, sa) onto premultiplied dst[4] (division-free!) */
 void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa,
                                 pgb_blend_mode bm) {
     if (sa == 0) return;
     if (bm == PGB_BM_NORMAL) {
-        if (sa == 255) {
-            dst[0] = sr; dst[1] = sg; dst[2] = sb; dst[3] = 255;
-            return;
-        }
+        if (sa == 255) { dst[0] = sr; dst[1] = sg; dst[2] = sb; dst[3] = 255; return; }
         uint32_t inv = 255u - sa;
         dst[0] = (uint8_t)(sr + ((dst[0] * inv + 127u) / 255u));
         dst[1] = (uint8_t)(sg + ((dst[1] * inv + 127u) / 255u));
@@ -157,24 +174,36 @@ void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb
         dst[3] = (uint8_t)(sa + ((dst[3] * inv + 127u) / 255u));
         return;
     }
-
     uint8_t da = dst[3];
-    if (da == 0) {
-        dst[0] = sr; dst[1] = sg; dst[2] = sb; dst[3] = sa;
+    if (da == 0) { dst[0] = sr; dst[1] = sg; dst[2] = sb; dst[3] = sa; return; }
+
+    /* Fast exact integer path for Multiply and Screen (hot in fractal!) */
+    if (bm == PGB_BM_MULTIPLY) {
+        uint32_t inv_s = 255u - sa, inv_d = 255u - da;
+        dst[0] = (uint8_t)((dst[0] * inv_s + sr * inv_d + sr * dst[0] + 127u) / 255u);
+        dst[1] = (uint8_t)((dst[1] * inv_s + sg * inv_d + sg * dst[1] + 127u) / 255u);
+        dst[2] = (uint8_t)((dst[2] * inv_s + sb * inv_d + sb * dst[2] + 127u) / 255u);
+        dst[3] = (uint8_t)(da + sa - ((da * sa + 127u) / 255u));
+        return;
+    }
+    if (bm == PGB_BM_SCREEN) {
+        dst[0] = (uint8_t)(dst[0] + sr - ((dst[0] * sr + 127u) / 255u));
+        dst[1] = (uint8_t)(dst[1] + sg - ((dst[1] * sg + 127u) / 255u));
+        dst[2] = (uint8_t)(dst[2] + sb - ((dst[2] * sb + 127u) / 255u));
+        dst[3] = (uint8_t)(da + sa - ((da * sa + 127u) / 255u));
         return;
     }
 
     const float inv255 = 1.0f / 255.0f;
-    float as = sa * inv255;
-    float ab = da * inv255;
-    float inv_as = 1.0f / as;
-    float inv_ab = 1.0f / ab;
-    float csr = pgb_clampf(sr * inv255 * inv_as, 0.0f, 1.0f);
-    float csg = pgb_clampf(sg * inv255 * inv_as, 0.0f, 1.0f);
-    float csb = pgb_clampf(sb * inv255 * inv_as, 0.0f, 1.0f);
-    float cbr = pgb_clampf(dst[0] * inv255 * inv_ab, 0.0f, 1.0f);
-    float cbg = pgb_clampf(dst[1] * inv255 * inv_ab, 0.0f, 1.0f);
-    float cbb = pgb_clampf(dst[2] * inv255 * inv_ab, 0.0f, 1.0f);
+    float as = sa * inv255, ab = da * inv255;
+    float s_scale = inv255 * k_inv_u8[sa];
+    float b_scale = inv255 * k_inv_u8[da];
+    float csr = pgb_clampf(sr * s_scale, 0.0f, 1.0f);
+    float csg = pgb_clampf(sg * s_scale, 0.0f, 1.0f);
+    float csb = pgb_clampf(sb * s_scale, 0.0f, 1.0f);
+    float cbr = pgb_clampf(dst[0] * b_scale, 0.0f, 1.0f);
+    float cbg = pgb_clampf(dst[1] * b_scale, 0.0f, 1.0f);
+    float cbb = pgb_clampf(dst[2] * b_scale, 0.0f, 1.0f);
 
     float br, bg, bb;
     pdf_blend_rgb(bm, cbr, cbg, cbb, csr, csg, csb, &br, &bg, &bb);
@@ -182,15 +211,10 @@ void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb
     float ab_as = ab * as;
     float c1 = (1.0f - as) * ab;
     float c2 = (1.0f - ab) * as;
-    float rr = c1 * cbr + c2 * csr + ab_as * br;
-    float rg = c1 * cbg + c2 * csg + ab_as * bg;
-    float rb = c1 * cbb + c2 * csb + ab_as * bb;
-    float ra = ab + as - ab_as;
-
-    dst[0] = pgb_f2u8(rr);
-    dst[1] = pgb_f2u8(rg);
-    dst[2] = pgb_f2u8(rb);
-    dst[3] = pgb_f2u8(ra);
+    dst[0] = pgb_f2u8(c1 * cbr + c2 * csr + ab_as * br);
+    dst[1] = pgb_f2u8(c1 * cbg + c2 * csg + ab_as * bg);
+    dst[2] = pgb_f2u8(c1 * cbb + c2 * csb + ab_as * bb);
+    dst[3] = pgb_f2u8(ab + as - ab_as);
 }
 
 static inline void blend_unpremul_cov(uint8_t *dst, float r, float g, float b, float alpha,
@@ -1251,6 +1275,151 @@ static void draw_segment_analytic(pgb_surface *surf,
             if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
             blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
         }
+    }
+}
+
+/* Parallel horizontal-band batch stroke rasterizer (crushes guiones AND abismo block grids!) */
+typedef struct stroke_batch_ctx {
+    pgb_surface *surf;
+    const pgb_stroke_seg *segs;
+    size_t n_segs;
+    int n_bands;
+} stroke_batch_ctx;
+
+static void stroke_batch_band_task(int bidx, int wid, void *v) {
+    (void)wid;
+    stroke_batch_ctx *c = (stroke_batch_ctx *)v;
+    int W = c->surf->w, H = c->surf->h;
+    int by0 = (bidx * H) / c->n_bands;
+    int by1 = ((bidx + 1) * H) / c->n_bands;
+    if (by0 >= by1) return;
+
+    const pgb_stroke_seg *segs = c->segs;
+    size_t ns = c->n_segs;
+    uint8_t *rgba = c->surf->rgba;
+
+    for (size_t k = 0; k < ns; k++) {
+        const pgb_stroke_seg *s = &segs[k];
+        if (s->maxy < (float)by0 || s->miny >= (float)by1) continue;
+        double x0 = s->x0, y0 = s->y0, x1 = s->x1, y1 = s->y1;
+        double dx = x1 - x0, dy = y1 - y0;
+        double len = hypot(dx, dy);
+        if (len < 1e-9) continue;
+
+        double wpx = s->wpx;
+        if (wpx < 1.0) {
+            /* Fast sub-pixel segment clipped to [by0, by1) */
+            double tmin = 0.0, tmax = 1.0;
+            if (fabs(dy) > 1e-7) {
+                double ta = ((double)by0 - y0) / dy, tb = ((double)by1 - y0) / dy;
+                if (ta > tb) { double tmp = ta; ta = tb; tb = tmp; }
+                if (ta > tmin) tmin = ta;
+                if (tb < tmax) tmax = tb;
+                if (tmin >= tmax) continue;
+            }
+            double cx0 = x0 + dx * tmin, cy0 = y0 + dy * tmin;
+            double cx1 = x0 + dx * tmax, cy1 = y0 + dy * tmax;
+            double cdx = cx1 - cx0, cdy = cy1 - cy0;
+            double clen = hypot(cdx, cdy);
+            double steps = ceil(fmax(fabs(cdx), fabs(cdy)));
+            if (steps < 1.0) steps = 1.0;
+            double seg_cov = (clen / steps) * wpx;
+            if (seg_cov > 1.0) seg_cov = 1.0;
+            uint32_t sa = (uint32_t)(seg_cov * (double)s->a + 0.5);
+            if (sa == 0) continue;
+            uint32_t inv = 255u - sa;
+            uint32_t sr = ((uint32_t)s->r * sa + 127u) / 255u;
+            uint32_t sg = ((uint32_t)s->g * sa + 127u) / 255u;
+            uint32_t sb = ((uint32_t)s->b * sa + 127u) / 255u;
+            double sx = cdx / steps, sy = cdy / steps;
+            double cx = cx0 + 0.5 * sx, cy = cy0 + 0.5 * sy;
+            int nsteps = (int)steps;
+            for (int i = 0; i < nsteps; i++, cx += sx, cy += sy) {
+                int ix = (int)floor(cx), iy = (int)floor(cy);
+                if ((unsigned)ix < (unsigned)W && iy >= by0 && iy < by1) {
+                    uint8_t *dp = rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
+                    dp[0] = (uint8_t)(sr + ((dp[0] * inv + 127u) / 255u));
+                    dp[1] = (uint8_t)(sg + ((dp[1] * inv + 127u) / 255u));
+                    dp[2] = (uint8_t)(sb + ((dp[2] * inv + 127u) / 255u));
+                    dp[3] = (uint8_t)(sa + ((dp[3] * inv + 127u) / 255u));
+                }
+            }
+            continue;
+        }
+
+        /* Thick analytical rotated-box stroke clipped to [by0, by1) */
+        double half_w = 0.5 * wpx;
+        double pad = half_w + 1.5;
+        int ix0 = (int)floor(fmin(x0, x1) - pad); if (ix0 < 0) ix0 = 0;
+        int ix1 = (int)ceil (fmax(x0, x1) + pad); if (ix1 > W) ix1 = W;
+        int iy0 = (int)floor(fmin(y0, y1) - pad); if (iy0 < by0) iy0 = by0;
+        int iy1 = (int)ceil (fmax(y0, y1) + pad); if (iy1 > by1) iy1 = by1;
+        if (ix0 >= ix1 || iy0 >= iy1) continue;
+
+        double ux = dx / len, uy = dy / len;
+        double nx = -uy, ny = ux;
+        double cap_ext = (s->cap == 2) ? half_w : 0.0;
+        double inv_nx = fabs(nx) > 0.05 ? (1.0 / nx) : 0.0;
+        double hw_in = half_w - 0.5, hw_out = half_w + 0.5;
+        uint32_t base_a = s->a, base_inv = 255u - base_a;
+        uint32_t base_sr = ((uint32_t)s->r * base_a + 127u) / 255u;
+        uint32_t base_sg = ((uint32_t)s->g * base_a + 127u) / 255u;
+        uint32_t base_sb = ((uint32_t)s->b * base_a + 127u) / 255u;
+
+        for (int y = iy0; y < iy1; y++) {
+            double py = (double)y + 0.5 - y0;
+            int rx0 = ix0, rx1 = ix1;
+            if (inv_nx != 0.0) {
+                double c_val = -ny * py;
+                double bound = half_w + 0.85;
+                double xa = (c_val - bound) * inv_nx + x0;
+                double xb = (c_val + bound) * inv_nx + x0;
+                if (xa > xb) { double t = xa; xa = xb; xb = t; }
+                int nxa = (int)floor(xa); if (nxa > rx0) rx0 = nxa;
+                int nxb = (int)ceil(xb);  if (nxb < rx1) rx1 = nxb;
+            }
+            if (rx0 >= rx1) continue;
+            uint8_t *drow = rgba + (size_t)y * (size_t)W * 4u;
+            double px0 = (double)rx0 + 0.5 - x0;
+            double along = px0 * ux + py * uy;
+            double perp_s = px0 * nx + py * ny;
+            for (int x = rx0; x < rx1; x++, along += ux, perp_s += nx) {
+                double ap = fabs(perp_s);
+                if (ap >= hw_out) continue;
+                if (along <= -cap_ext - 0.5 || along >= len + cap_ext + 0.5) continue;
+                uint8_t *dp = drow + x * 4;
+                if (ap <= hw_in && along >= -cap_ext + 0.5 && along <= len + cap_ext - 0.5) {
+                    dp[0] = (uint8_t)(base_sr + ((dp[0] * base_inv + 127u) / 255u));
+                    dp[1] = (uint8_t)(base_sg + ((dp[1] * base_inv + 127u) / 255u));
+                    dp[2] = (uint8_t)(base_sb + ((dp[2] * base_inv + 127u) / 255u));
+                    dp[3] = (uint8_t)(base_a  + ((dp[3] * base_inv + 127u) / 255u));
+                } else {
+                    double cp = hw_out - ap; if (cp > 1.0) cp = 1.0;
+                    double cs = along + cap_ext + 0.5; if (cs > 1.0) cs = 1.0;
+                    double ce = len + cap_ext - along + 0.5; if (ce > 1.0) ce = 1.0;
+                    double cov = cp * (cs < ce ? cs : ce);
+                    uint32_t sa = (uint32_t)(cov * (double)base_a + 0.5);
+                    if (sa == 0) continue;
+                    uint32_t inv = 255u - sa;
+                    dp[0] = (uint8_t)((((uint32_t)s->r * sa + 127u) / 255u) + ((dp[0] * inv + 127u) / 255u));
+                    dp[1] = (uint8_t)((((uint32_t)s->g * sa + 127u) / 255u) + ((dp[1] * inv + 127u) / 255u));
+                    dp[2] = (uint8_t)((((uint32_t)s->b * sa + 127u) / 255u) + ((dp[2] * inv + 127u) / 255u));
+                    dp[3] = (uint8_t)(sa + ((dp[3] * inv + 127u) / 255u));
+                }
+            }
+        }
+    }
+}
+
+void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads) {
+    if (n_segs == 0) return;
+    int nbands = nthreads > 1 ? nthreads * 2 : 1;
+    if (nbands > 32) nbands = 32;
+    stroke_batch_ctx ctx = { surf, segs, n_segs, nbands };
+    if (nbands <= 1 || n_segs < 8) {
+        stroke_batch_band_task(0, 0, &ctx);
+    } else {
+        pgb_parallel_for(nbands, nthreads, stroke_batch_band_task, &ctx);
     }
 }
 

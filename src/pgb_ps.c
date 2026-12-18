@@ -1126,6 +1126,210 @@ static inline void write_rgb_px(uint8_t *p, int n_out, const double *rgb) {
     p[3] = 255;
 }
 
+/* Helper: evaluate a single point (u, v) and also report if main loop hit max iteration cap! */
+static inline void eval_pt_cap(const pgb_ps_func *fn, double u, double v,
+                               uint8_t out_px[4], bool *hit_cap) {
+    *hit_cap = false;
+    int lpc = fn->main_loop_pc;
+    double stk[128], rgb[4] = {0};
+    stk[0] = pgb_clampd(u, fn->domain[0], fn->domain[1]);
+    stk[1] = pgb_clampd(v, fn->domain[2], fn->domain[3]);
+    int sp = 2;
+    if (lpc >= 0 && fn->n_in == 2) {
+        for (int k = 0; k < lpc; k++) stk[sp++] = fn->code[k].val;
+        const ps_rerolled_loop *L = &fn->loops[fn->code[lpc].loop_idx];
+        int64_t lit = fn->code[lpc].j1;
+        double cnt_before = (L->n_counters > 0) ? stk[L->counter_slots[0]] : 0.0;
+        exec_rerolled_loop_scalar(L, stk, lit);
+        if (L->n_counters > 0) {
+            double expected = cnt_before + (double)lit * L->counter_steps[0];
+            if (fabs(stk[L->counter_slots[0]] - expected) < 0.5) *hit_cap = true;
+        }
+        eval_from_pc(fn, lpc + 1, stk, sp, rgb);
+    } else {
+        eval_from_pc(fn, 0, stk, sp, rgb);
+    }
+    write_rgb_px(out_px, fn->n_out, rgb);
+}
+
+/* Batch-evaluate N points (using 2-wide NEON JIT on ARM64 or 4-wide AVX2 on x86_64!),
+ * returning RGBA and whether each pixel hit the loop iteration cap. */
+static void eval_pts_batch(const pgb_ps_func *fn, const double *us, const double *vs,
+                           int n, uint8_t *out_rgba, uint8_t *out_cap) {
+    int lpc = fn->main_loop_pc;
+    const ps_rerolled_loop *L = (lpc >= 0) ? &fn->loops[fn->code[lpc].loop_idx] : NULL;
+    int64_t lit = (lpc >= 0) ? fn->code[lpc].j1 : 0;
+    int i = 0;
+
+#if PGB_ARM64
+    if (L && L->jit2_fn && fn->n_in == 2 && L->stack_depth == 2 + lpc) {
+        double cnt_init = (L->n_counters > 0 && L->counter_slots[0] >= 2) ? fn->code[L->counter_slots[0] - 2].val : 0.0;
+        double cnt_exp  = (L->n_counters > 0) ? (cnt_init + (double)lit * L->counter_steps[0]) : -1e30;
+        for (; i + 1 < n; i += 2) {
+            double s2[32];
+            s2[0] = pgb_clampd(us[i],     fn->domain[0], fn->domain[1]);
+            s2[1] = pgb_clampd(us[i + 1], fn->domain[0], fn->domain[1]);
+            s2[2] = pgb_clampd(vs[i],     fn->domain[2], fn->domain[3]);
+            s2[3] = pgb_clampd(vs[i + 1], fn->domain[2], fn->domain[3]);
+            for (int k = 0; k < lpc; k++) { s2[(2 + k) * 2] = fn->code[k].val; s2[(2 + k) * 2 + 1] = fn->code[k].val; }
+            L->jit2_fn(s2, L->consts, lit);
+            for (int lane = 0; lane < 2; lane++) {
+                double stk[128], rgb[4] = {0};
+                for (int s = 0; s < L->stack_depth; s++) stk[s] = s2[s * 2 + lane];
+                out_cap[i + lane] = (L->n_counters > 0 && fabs(stk[L->counter_slots[0]] - cnt_exp) < 0.5) ? 1 : 0;
+                eval_from_pc(fn, lpc + 1, stk, L->stack_depth, rgb);
+                write_rgb_px(out_rgba + (size_t)(i + lane) * 4u, fn->n_out, rgb);
+            }
+        }
+    }
+#elif PGB_AVX2
+    if (L && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->n_nodes <= 24) {
+        double cnt_init = (L->n_counters > 0 && L->counter_slots[0] >= 2) ? fn->code[L->counter_slots[0] - 2].val : 0.0;
+        double cnt_exp  = (L->n_counters > 0) ? (cnt_init + (double)lit * L->counter_steps[0]) : -1e30;
+        for (; i + 3 < n; i += 4) {
+            double s4[16][4];
+            for (int k = 0; k < 4; k++) {
+                s4[0][k] = pgb_clampd(us[i + k], fn->domain[0], fn->domain[1]);
+                s4[1][k] = pgb_clampd(vs[i + k], fn->domain[2], fn->domain[3]);
+                for (int p = 0; p < lpc; p++) s4[2 + p][k] = fn->code[p].val;
+            }
+            exec_rerolled_loop_avx2(L, s4, lit);
+            for (int k = 0; k < 4; k++) {
+                double stk[128], rgb[4] = {0};
+                for (int s = 0; s < L->stack_depth; s++) stk[s] = s4[s][k];
+                out_cap[i + k] = (L->n_counters > 0 && fabs(stk[L->counter_slots[0]] - cnt_exp) < 0.5) ? 1 : 0;
+                eval_from_pc(fn, lpc + 1, stk, L->stack_depth, rgb);
+                write_rgb_px(out_rgba + (size_t)(i + k) * 4u, fn->n_out, rgb);
+            }
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        bool cap = false;
+        eval_pt_cap(fn, us[i], vs[i], out_rgba + (size_t)i * 4u, &cap);
+        out_cap[i] = cap ? 1 : 0;
+    }
+}
+
+/* General recursive uniform-cap tile evaluator (32x32 -> 16x16 -> 8x8 -> full pixels):
+ * If EVERY perimeter pixel AND center probes of a square block hit the loop iteration cap
+ * and yield the exact same RGBA, fill the block interior in O(1); otherwise subdivide! */
+static void eval_block_recursive(const ps_grid_ctx *g, int x0, int y0, int bw, int bh) {
+    const pgb_ps_func *fn = g->fn;
+    pgb_mat m = g->dev_to_dom;
+    double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
+    int W = g->w;
+
+    /* Base case: evaluate all remaining pixels in small block (<= 8x8) in SIMD batch */
+    if (bw <= 8 || bh <= 8) {
+        double us[64], vs[64];
+        int xs[64], ys[64];
+        uint8_t rgba[64 * 4], caps[64];
+        int n = 0;
+        for (int y = y0; y < y0 + bh; y++) {
+            double py = (double)y + 0.5;
+            double bx = m.c * py + m.e + m.a * 0.5;
+            double by = m.d * py + m.f + m.b * 0.5;
+            for (int x = x0; x < x0 + bw; x++) {
+                double u = bx + m.a * x, v = by + m.b * x;
+                if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
+                    us[n] = u; vs[n] = v; xs[n] = x; ys[n] = y; n++;
+                } else {
+                    memset(g->out_rgba + ((size_t)y * (size_t)W + (size_t)x) * 4u, 0, 4);
+                }
+            }
+        }
+        if (n > 0) {
+            eval_pts_batch(fn, us, vs, n, rgba, caps);
+            for (int i = 0; i < n; i++) {
+                memcpy(g->out_rgba + ((size_t)ys[i] * (size_t)W + (size_t)xs[i]) * 4u, rgba + (size_t)i * 4u, 4);
+            }
+        }
+        return;
+    }
+
+    /* Check perimeter + 4 interior probes of this (bw x bh) block */
+    double us[256], vs[256];
+    int xs[256], ys[256];
+    uint8_t rgba[256 * 4], caps[256];
+    int n = 0;
+    bool all_in = true;
+
+    /* Top & bottom rows */
+    for (int x = x0; x < x0 + bw; x++) {
+        int rlist[2] = { y0, y0 + bh - 1 };
+        for (int k = 0; k < 2; k++) {
+            int y = rlist[k];
+            double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
+            double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
+            if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
+                us[n] = u; vs[n] = v; xs[n] = x; ys[n] = y; n++;
+            } else all_in = false;
+        }
+    }
+    /* Left & right columns (excluding corners) */
+    for (int y = y0 + 1; y < y0 + bh - 1; y++) {
+        int clist[2] = { x0, x0 + bw - 1 };
+        for (int k = 0; k < 2; k++) {
+            int x = clist[k];
+            double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
+            double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
+            if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
+                us[n] = u; vs[n] = v; xs[n] = x; ys[n] = y; n++;
+            } else all_in = false;
+        }
+    }
+    /* 1 center probe for safety on non-simply-connected functions */
+    {
+        int cx = x0 + bw / 2, cy = y0 + bh / 2;
+        double u = m.a * (cx + 0.5) + m.c * (cy + 0.5) + m.e;
+        double v = m.b * (cx + 0.5) + m.d * (cy + 0.5) + m.f;
+        if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
+            us[n] = u; vs[n] = v; xs[n] = cx; ys[n] = cy; n++;
+        } else all_in = false;
+    }
+
+    if (all_in && n > 0) {
+        eval_pts_batch(fn, us, vs, n, rgba, caps);
+        bool all_same_cap = (caps[0] != 0);
+        uint32_t px0;
+        memcpy(&px0, rgba, 4);
+        if (all_same_cap) {
+            for (int i = 1; i < n; i++) {
+                uint32_t pxi; memcpy(&pxi, rgba + (size_t)i * 4u, 4);
+                if (!caps[i] || pxi != px0) { all_same_cap = false; break; }
+            }
+        }
+        if (all_same_cap) {
+            /* Uniform capped interior block! Fill entire block in O(1)! */
+            for (int y = y0; y < y0 + bh; y++) {
+                uint32_t *row = (uint32_t *)(g->out_rgba + ((size_t)y * (size_t)W + (size_t)x0) * 4u);
+                for (int x = 0; x < bw; x++) row[x] = px0;
+            }
+            return;
+        }
+    }
+
+    /* Subdivide into 4 quadrants */
+    int hw = bw / 2, hh = bh / 2;
+    eval_block_recursive(g, x0,      y0,      hw,      hh);
+    eval_block_recursive(g, x0 + hw, y0,      bw - hw, hh);
+    eval_block_recursive(g, x0,      y0 + hh, hw,      bh - hh);
+    eval_block_recursive(g, x0 + hw, y0 + hh, bw - hw, bh - hh);
+}
+
+static void ps_grid_tile_task(int tile_idx, int wid, void *v) {
+    (void)wid;
+    ps_grid_ctx *g = (ps_grid_ctx *)v;
+    int tx_cnt = (g->w + 31) / 32;
+    int ty = tile_idx / tx_cnt;
+    int tx = tile_idx % tx_cnt;
+    int x0 = tx * 32, y0 = ty * 32;
+    int bw = g->w - x0; if (bw > 32) bw = 32;
+    int bh = g->h - y0; if (bh > 32) bh = 32;
+    eval_block_recursive(g, x0, y0, bw, bh);
+}
+
 static void ps_grid_row_task(int tile_idx, int wid, void *v) {
     (void)wid;
     ps_grid_ctx *g = (ps_grid_ctx *)v;
@@ -1253,6 +1457,12 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
     ctx.d2 = clip_domain ? clip_domain[2] : fn->domain[2];
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
-    int ntasks = (h + 7) / 8;
-    pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
+    if (fn->main_loop_pc >= 0 && fn->n_in == 2 && fn->loops[fn->code[fn->main_loop_pc].loop_idx].n_counters > 0) {
+        int tx = (w + 31) / 32;
+        int ty = (h + 31) / 32;
+        pgb_parallel_for(tx * ty, nthreads, ps_grid_tile_task, &ctx);
+    } else {
+        int ntasks = (h + 7) / 8;
+        pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
+    }
 }

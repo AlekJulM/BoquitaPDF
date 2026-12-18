@@ -1294,6 +1294,7 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
     if (max_wave > 16) max_wave = 16;
     uint64_t boundaries[17];
     pgb_chunk_res results[16];
+    int dbg_waves = 0, dbg_ok = 0, dbg_fb = 0;
 
     while (!finished) {
         size_t rem_bytes = raw_len - (size_t)(cur_bit >> 3);
@@ -1377,9 +1378,11 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
         pgb_parallel_for(valid_chunks, nt, decode_chunk_task, &wctx);
 
         /* Phase 3: Ordered retirement — resolve tiny tainted prefix, emit bytes, update 32 KiB window */
+        dbg_waves++;
         for (int i = 0; i < valid_chunks; i++) {
             pgb_chunk_res *r = &results[i];
             if (!r->ok || r->start_bit != cur_bit) {
+                dbg_fb++;
                 /* Seamless exact fallback for this chunk using known window & exact cur_bit */
                 chunk_res_free(r);
                 decode_speculative_chunk(raw, raw_len, cur_bit, boundaries[i + 1], true, window, r);
@@ -1395,6 +1398,8 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
                         return -1;
                     }
                 }
+            } else {
+                dbg_ok++;
             }
 
             /* Resolve tainted prefix (if any) using exact trailing 32 KiB `window` */
@@ -1466,6 +1471,10 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
         }
     }
 
+    if (getenv("PGB_DEBUG_OVILLO")) {
+        fprintf(stderr, "DEFLATE_PAR raw=%zu waves=%d ok=%d fb=%d out=%llu\n",
+                raw_len, dbg_waves, dbg_ok, dbg_fb, (unsigned long long)out_offset);
+    }
     free(resolved_tmp);
     return 0;
 }

@@ -413,6 +413,17 @@ void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
 void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
                           int w, int h, uint8_t *mask, bool intersect);
 
+/* Batched device-space stroke segment for parallel band rasterization (guiones + abismo!) */
+typedef struct pgb_stroke_seg {
+    float x0, y0, x1, y1;
+    float wpx;
+    float miny, maxy;
+    uint8_t cap;
+    uint8_t r, g, b, a;
+} pgb_stroke_seg;
+
+void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads);
+
 /* Rasterize stroked path (handles sub-pixel strokes & sub-pixel dash duty-cycle!). */
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                        double line_width, int line_cap, int line_join,
