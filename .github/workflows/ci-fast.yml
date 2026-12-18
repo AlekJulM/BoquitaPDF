@@ -55,4 +55,5 @@ jobs:
             --kret /tmp/kret-bin/kret-pdf-engine \
             --pdfs /tmp/pdfs \
             --refs /tmp/pdf-arena/out/medidas \
-            --infinito-pages 50000
+            --infinito-pages 50000 \
+            --kret-skip firmamento

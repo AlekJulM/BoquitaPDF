@@ -87,6 +87,11 @@ typedef struct ps_rerolled_loop {
     uint64_t sig_hash;
 } ps_rerolled_loop;
 
+/* 2-wide NEON SIMD JIT signature for multi-step PS_REPEAT_SEQ on ARM64:
+ * out_info[0]=period, [1]=lane0_hit, [2]=lane1_hit, [3..4]=delta_c0 (2 doubles); returns rem iters */
+typedef int64_t (*ps_seq_jit2_fn)(double *slots_2x, const double *consts, int64_t iters,
+                                  int64_t *out_info, const double *trig_consts_2x);
+
 typedef struct ps_seq_loop {
     int k;
     int loop_ids[4];
@@ -96,6 +101,12 @@ typedef struct ps_seq_loop {
     int counter_slots[16];
     int n_counters;
     bool can_cycle_detect;
+
+    double *consts;
+    int n_consts;
+    void *jit_mem;
+    size_t jit_size;
+    ps_seq_jit2_fn jit2_fn;
 } ps_seq_loop;
 
 typedef struct ps_inst {
@@ -694,6 +705,401 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
     L->jit2_fn = (ps_loop_jit2_fn)mem;
     return true;
 }
+
+/* 16-byte aligned duplicated constant pairs for branchless 2-wide NEON sin/cos in degrees */
+typedef union pgb_trig_pair {
+    double d[2];
+    uint64_t u[2];
+} pgb_trig_pair;
+
+static const pgb_trig_pair k_arm64_trig_2x[21] = {
+    { .d = {  1.0 / 90.0,                      1.0 / 90.0 } },                      /* [0]  1/90 */
+    { .d = {  90.0,                            90.0 } },                            /* [1]  90.0 */
+    { .d = {  3.14159265358979323846 / 180.0,  3.14159265358979323846 / 180.0 } },  /* [2]  pi/180 */
+    { .d = { -1.66666666666666657415e-01,     -1.66666666666666657415e-01 } },      /* [3]  s1 */
+    { .d = {  8.33333333333333321769e-03,      8.33333333333333321769e-03 } },      /* [4]  s2 */
+    { .d = { -1.98412698412698412525e-04,     -1.98412698412698412525e-04 } },      /* [5]  s3 */
+    { .d = {  2.75573192239858925106e-06,      2.75573192239858925106e-06 } },      /* [6]  s4 */
+    { .d = { -2.50521083854417202242e-08,     -2.50521083854417202242e-08 } },      /* [7]  s5 */
+    { .d = {  1.60590438368216133406e-10,      1.60590438368216133406e-10 } },      /* [8]  s6 */
+    { .d = { -7.64716373181981641227e-13,     -7.64716373181981641227e-13 } },      /* [9]  s7 */
+    { .d = { -5.00000000000000000000e-01,     -5.00000000000000000000e-01 } },      /* [10] c1 */
+    { .d = {  4.16666666666666643537e-02,      4.16666666666666643537e-02 } },      /* [11] c2 */
+    { .d = { -1.38888888888888894189e-03,     -1.38888888888888894189e-03 } },      /* [12] c3 */
+    { .d = {  2.48015873015873015657e-05,      2.48015873015873015657e-05 } },      /* [13] c4 */
+    { .d = { -2.75573192239858925106e-07,     -2.75573192239858925106e-07 } },      /* [14] c5 */
+    { .d = {  2.08767569878681001869e-09,      2.08767569878681001869e-09 } },      /* [15] c6 */
+    { .d = { -1.14707455977297245290e-11,     -1.14707455977297245290e-11 } },      /* [16] c7 */
+    { .d = {  1.0,                             1.0 } },                             /* [17] 1.0 */
+    { .u = {  1ULL,                            1ULL } },                            /* [18] int64(1) */
+    { .u = {  2ULL,                            2ULL } },                            /* [19] int64(2) */
+    { .u = {  0x8000000000000000ULL,           0x8000000000000000ULL } }            /* [20] sign bit */
+};
+
+/* Emit branchless 2-wide NEON sin/cos(deg) into `rd` from `rn` using scratch regs t0..t3 and [x4] table */
+static void emit_arm64_sin_cos_v2(arm64_emit *em, int rd, int rn, bool is_cos,
+                                  int t0, int t1, int t2, int t3) {
+    /* t0 = rint(rn * (1/90)), t1 = int64(t0) (+1 if cos) */
+    a64(em, 0x3DC00080u | (0u << 10) | (uint32_t)t0); /* ldr q_t0, [x4, #0] */
+    a64(em, 0x6E60DC00u | ((uint32_t)t0 << 16) | ((uint32_t)rn << 5) | (uint32_t)t0); /* fmul t0, rn, t0 */
+    a64(em, 0x4E618800u | ((uint32_t)t0 << 5) | (uint32_t)t0); /* frintn t0.2d, t0.2d */
+    a64(em, 0x4EE1B800u | ((uint32_t)t0 << 5) | (uint32_t)t1); /* fcvtzs t1.2d, t0.2d */
+    if (is_cos) {
+        a64(em, 0x3DC00080u | (18u << 10) | (uint32_t)t2); /* ldr q_t2, [x4, #18*16] */
+        a64(em, 0x4EE08400u | ((uint32_t)t2 << 16) | ((uint32_t)t1 << 5) | (uint32_t)t1); /* add t1.2d, t1.2d, t2.2d */
+    }
+    /* rd = (rn - t0 * 90) * (pi/180), t0 = rd * rd */
+    if (rd != rn) {
+        a64(em, 0x4EA01C00u | ((uint32_t)rn << 16) | ((uint32_t)rn << 5) | (uint32_t)rd); /* mov rd, rn */
+    }
+    a64(em, 0x3DC00080u | (1u << 10) | (uint32_t)t2); /* ldr q_t2, [x4, #1*16] (90.0) */
+    a64(em, 0x4EE0CC00u | ((uint32_t)t2 << 16) | ((uint32_t)t0 << 5) | (uint32_t)rd); /* fmls rd, t0, t2 */
+    a64(em, 0x3DC00080u | (2u << 10) | (uint32_t)t2); /* ldr q_t2, [x4, #2*16] (pi/180) */
+    a64(em, 0x6E60DC00u | ((uint32_t)t2 << 16) | ((uint32_t)rd << 5) | (uint32_t)rd); /* fmul rd, rd, t2 (r) */
+    a64(em, 0x6E60DC00u | ((uint32_t)rd << 16) | ((uint32_t)rd << 5) | (uint32_t)t0); /* fmul t0, rd, rd (r2) */
+
+    /* sin(r) = rd * (1 + r2 * (s1 + r2 * (... + r2 * s7))) using ping-pong (cur, nxt) in {t2, t3} */
+    int cur = t2, nxt = t3;
+    a64(em, 0x3DC00080u | (9u << 10) | (uint32_t)cur); /* s7 */
+    for (uint32_t idx = 8; idx >= 3; idx--) {
+        a64(em, 0x3DC00080u | (idx << 10) | (uint32_t)nxt);
+        a64(em, 0x4E60CC00u | ((uint32_t)t0 << 16) | ((uint32_t)cur << 5) | (uint32_t)nxt); /* fmla nxt, cur, r2 */
+        int tmp = cur; cur = nxt; nxt = tmp;
+    }
+    a64(em, 0x3DC00080u | (17u << 10) | (uint32_t)nxt); /* 1.0 */
+    a64(em, 0x4E60CC00u | ((uint32_t)t0 << 16) | ((uint32_t)cur << 5) | (uint32_t)nxt);
+    a64(em, 0x6E60DC00u | ((uint32_t)nxt << 16) | ((uint32_t)rd << 5) | (uint32_t)rd); /* rd = sin(r) */
+
+    /* cos(r) = 1 + r2 * (c1 + r2 * (... + r2 * c7)) */
+    cur = t2; nxt = t3;
+    a64(em, 0x3DC00080u | (16u << 10) | (uint32_t)cur); /* c7 */
+    for (uint32_t idx = 15; idx >= 10; idx--) {
+        a64(em, 0x3DC00080u | (idx << 10) | (uint32_t)nxt);
+        a64(em, 0x4E60CC00u | ((uint32_t)t0 << 16) | ((uint32_t)cur << 5) | (uint32_t)nxt);
+        int tmp = cur; cur = nxt; nxt = tmp;
+    }
+    a64(em, 0x3DC00080u | (17u << 10) | (uint32_t)nxt); /* 1.0 */
+    a64(em, 0x4E60CC00u | ((uint32_t)t0 << 16) | ((uint32_t)cur << 5) | (uint32_t)nxt); /* nxt = cos(r) */
+    int cos_reg = nxt;
+    int free_reg = cur;
+
+    /* Select (qi & 1) ? cos(r) : sin(r), then flip sign if (qi & 2) */
+    a64(em, 0x3DC00080u | (18u << 10) | (uint32_t)t0); /* int64(1) */
+    a64(em, 0x4EE08C00u | ((uint32_t)t0 << 16) | ((uint32_t)t1 << 5) | (uint32_t)t0); /* cmtst t0, t1, #1 */
+    a64(em, 0x6EA01C00u | ((uint32_t)t0 << 16) | ((uint32_t)cos_reg << 5) | (uint32_t)rd); /* bit rd, cos, t0 */
+    a64(em, 0x3DC00080u | (19u << 10) | (uint32_t)t0); /* int64(2) */
+    a64(em, 0x4EE08C00u | ((uint32_t)t0 << 16) | ((uint32_t)t1 << 5) | (uint32_t)t0); /* cmtst t0, t1, #2 */
+    a64(em, 0x3DC00080u | (20u << 10) | (uint32_t)free_reg); /* signbit */
+    a64(em, 0x4E201C00u | ((uint32_t)free_reg << 16) | ((uint32_t)t0 << 5) | (uint32_t)t0); /* and t0, t0, signbit */
+    a64(em, 0x6E201C00u | ((uint32_t)t0 << 16) | ((uint32_t)rd << 5) | (uint32_t)rd); /* eor rd, rd, t0 */
+}
+
+/* Native 2-wide NEON ARM64 JIT for multi-step PS_REPEAT_SEQ (with inline sin/cos, short-circuit,
+ * frozen-state early exit, and inline Brent cycle detection with exact counter deltas!) */
+static bool jit_compile_seq_arm64_simd2(ps_seq_loop *S, const ps_rerolled_loop *loops) {
+    if (S->k < 2 || S->k > 4 || S->stack_depth <= 0 || S->stack_depth > 8) return false;
+    int total_consts = 0;
+    for (int j = 0; j < S->k; j++) {
+        const ps_rerolled_loop *L = &loops[S->loop_ids[j]];
+        if (L->cond_node < 0 || L->n_nodes > 48) return false;
+        for (int i = 0; i < L->n_nodes; i++) {
+            ssa_op op = L->nodes[i].op;
+            if (op == SSA_CONST) total_consts++;
+            else if (op != SSA_INPUT && op != SSA_ADD && op != SSA_SUB && op != SSA_MUL &&
+                     op != SSA_DIV && op != SSA_NEG && op != SSA_ABS && op != SSA_SQRT &&
+                     op != SSA_SIN && op != SSA_COS &&
+                     op != SSA_LT && op != SSA_LE && op != SSA_EQ && op != SSA_NE) {
+                return false;
+            }
+            if ((op == SSA_LT || op == SSA_LE || op == SSA_EQ || op == SSA_NE) && i != L->cond_node) {
+                return false;
+            }
+        }
+    }
+
+    /* Caller-saved NEON pool: v0..v7, v16..v25 (18 regs); fixed: v26..v29=trig/scratch, v30=any_mask, v31=mask */
+    static const int pool[18] = { 0,1,2,3,4,5,6,7, 16,17,18,19,20,21,22,23,24,25 };
+    const int t0 = 26, t1 = 27, t2 = 28, t3 = 29, any_mask = 30, mask_reg = 31;
+
+    bool do_brent = (S->can_cycle_detect && S->n_state >= 1 && S->n_state <= 2 && S->n_counters == 1);
+    int next_p = 0;
+    int slot_reg[8], snap_reg[2] = {0}, snap_cnt_reg = 0;
+    for (int s = 0; s < S->stack_depth; s++) slot_reg[s] = pool[next_p++];
+    if (do_brent) {
+        if (next_p + S->n_state + 1 + total_consts + 3 > 18) do_brent = false;
+        else {
+            for (int m = 0; m < S->n_state; m++) snap_reg[m] = pool[next_p++];
+            snap_cnt_reg = pool[next_p++];
+        }
+    }
+    if (next_p + total_consts + 3 > 18) return false;
+
+    /* Assign persistent regs for ALL constants across all k sub-loops */
+    int sub_node_reg[4][48];
+    int const_p_start = next_p;
+    int ci_total = 0;
+    for (int j = 0; j < S->k; j++) {
+        const ps_rerolled_loop *L = &loops[S->loop_ids[j]];
+        for (int i = 0; i < L->n_nodes; i++) {
+            if (L->nodes[i].op == SSA_CONST) {
+                sub_node_reg[j][i] = pool[const_p_start + ci_total];
+                ci_total++;
+            } else if (L->nodes[i].op == SSA_INPUT) {
+                sub_node_reg[j][i] = slot_reg[L->nodes[i].a];
+            } else {
+                sub_node_reg[j][i] = -1;
+            }
+        }
+    }
+    int temp_p_start = const_p_start + ci_total;
+
+    /* Allocate temps independently for each sub-loop j (sub-loops without trig can also use v26..v28!) */
+    for (int j = 0; j < S->k; j++) {
+        const ps_rerolled_loop *L = &loops[S->loop_ids[j]];
+        bool has_trig = false;
+        int last_use[48];
+        for (int i = 0; i < L->n_nodes; i++) {
+            last_use[i] = i;
+            if (L->nodes[i].op == SSA_SIN || L->nodes[i].op == SSA_COS) has_trig = true;
+        }
+        for (int i = 0; i < L->n_nodes; i++) {
+            if (L->nodes[i].op != SSA_INPUT && L->nodes[i].op != SSA_CONST) {
+                if (L->nodes[i].a >= 0 && last_use[L->nodes[i].a] < i) last_use[L->nodes[i].a] = i;
+                if (L->nodes[i].b >= 0 && last_use[L->nodes[i].b] < i) last_use[L->nodes[i].b] = i;
+            }
+        }
+        for (int s = 0; s < L->stack_depth; s++) last_use[L->out_nodes[s]] = L->n_nodes;
+
+        int tpool[18], ntpool = 0;
+        for (int p = temp_p_start; p < 18; p++) tpool[ntpool++] = pool[p];
+        if (!has_trig) { tpool[ntpool++] = t0; tpool[ntpool++] = t1; tpool[ntpool++] = t2; }
+
+        uint32_t busy = 0;
+        int node_tidx[48];
+        for (int i = 0; i < L->n_nodes; i++) node_tidx[i] = -1;
+        for (int i = 0; i < L->n_nodes; i++) {
+            if (L->nodes[i].op == SSA_INPUT || L->nodes[i].op == SSA_CONST) continue;
+            if (i == L->cond_node) {
+                sub_node_reg[j][i] = mask_reg;
+            } else {
+                int chosen = -1;
+                for (int r = 0; r < ntpool; r++) if (!(busy & (1u << r))) { chosen = r; break; }
+                if (chosen < 0) return false;
+                busy |= (1u << chosen);
+                node_tidx[i] = chosen;
+                sub_node_reg[j][i] = tpool[chosen];
+            }
+            for (int u = 0; u < i; u++) {
+                if (node_tidx[u] >= 0 && last_use[u] == i) {
+                    busy &= ~(1u << node_tidx[u]);
+                    node_tidx[u] = -1;
+                }
+            }
+        }
+    }
+
+    uint32_t code[1024];
+    arm64_emit em = { code, 0, 1024 };
+
+    /* ABI: x0=slots_2x, x1=consts, x2=iters, x3=out_info[5], x4=k_arm64_trig_2x; returns x0=rem */
+    a64(&em, 0xD280000Au); /* mov x10, #0 */
+    for (int s = 0; s < S->stack_depth; s++) {
+        a64(&em, 0x3DC00000u | ((uint32_t)s << 10) | (uint32_t)slot_reg[s]); /* ldr q_r, [x0, #s*16] */
+    }
+    for (int ci = 0; ci < ci_total; ci++) {
+        int rd = pool[const_p_start + ci];
+        a64(&em, 0xFD400020u | ((uint32_t)ci << 10) | (uint32_t)rd); /* ldr d_rd, [x1, #ci*8] */
+        a64(&em, 0x4E080400u | ((uint32_t)rd << 5) | (uint32_t)rd);  /* dup v_rd.2d, v_rd.d[0] */
+    }
+    if (do_brent) {
+        a64(&em, 0xD2800008u); /* mov x8, #0 (step) */
+        a64(&em, 0xD2800029u); /* mov x9, #1 (lim = 1 -> catches converged fixed points on iter 0!) */
+        for (int m = 0; m < S->n_state; m++) {
+            int sr = slot_reg[S->state_slots[m]];
+            a64(&em, 0x4EA01C00u | ((uint32_t)sr << 16) | ((uint32_t)sr << 5) | (uint32_t)snap_reg[m]);
+        }
+        int cr = slot_reg[S->counter_slots[0]];
+        a64(&em, 0x4EA01C00u | ((uint32_t)cr << 16) | ((uint32_t)cr << 5) | (uint32_t)snap_cnt_reg);
+    }
+
+    a64(&em, 0xF100005Fu); /* cmp x2, #0 */
+    int br_exit0 = em.len;
+    a64(&em, 0x5400000Du); /* b.le exit_lbl */
+
+    int loop_top = em.len;
+    a64(&em, 0x6E201C00u | ((uint32_t)any_mask << 16) | ((uint32_t)any_mask << 5) | (uint32_t)any_mask); /* eor any_mask, any_mask, any_mask */
+
+    for (int j = 0; j < S->k; j++) {
+        const ps_rerolled_loop *L = &loops[S->loop_ids[j]];
+        int br_sc = -1, br_cond = -1;
+        for (int i = 0; i < L->n_nodes; i++) {
+            const ssa_node *n = &L->nodes[i];
+            if (n->op == SSA_INPUT || n->op == SSA_CONST) continue;
+            int rd = sub_node_reg[j][i];
+            int rn = sub_node_reg[j][n->a];
+            int rm = (n->b >= 0) ? sub_node_reg[j][n->b] : 0;
+
+            if (n->op == SSA_ADD)      a64(&em, 0x4E60D400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            else if (n->op == SSA_SUB) a64(&em, 0x4EE0D400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            else if (n->op == SSA_MUL) a64(&em, 0x6E60DC00u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            else if (n->op == SSA_DIV) a64(&em, 0x6E60FC00u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            else if (n->op == SSA_NEG) a64(&em, 0x6EE0F800u | ((uint32_t)rn << 5) | (uint32_t)rd);
+            else if (n->op == SSA_ABS) a64(&em, 0x4EE0F800u | ((uint32_t)rn << 5) | (uint32_t)rd);
+            else if (n->op == SSA_SQRT) a64(&em, 0x6EE1F800u | ((uint32_t)rn << 5) | (uint32_t)rd);
+            else if (n->op == SSA_SIN) emit_arm64_sin_cos_v2(&em, rd, rn, false, t0, t1, t2, t3);
+            else if (n->op == SSA_COS) emit_arm64_sin_cos_v2(&em, rd, rn, true, t0, t1, t2, t3);
+            else if (i == L->cond_node) {
+                if (n->op == SSA_LT)      a64(&em, 0x6EE0E400u | ((uint32_t)rn << 16) | ((uint32_t)rm << 5) | (uint32_t)mask_reg);
+                else if (n->op == SSA_LE) a64(&em, 0x6E60E400u | ((uint32_t)rn << 16) | ((uint32_t)rm << 5) | (uint32_t)mask_reg);
+                else if (n->op == SSA_EQ) a64(&em, 0x4E60E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
+                else {
+                    a64(&em, 0x4E60E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
+                    a64(&em, 0x6E205800u | ((uint32_t)mask_reg << 5) | (uint32_t)mask_reg);
+                }
+                /* If both lanes are false for this sub-loop, skip body + commit! */
+                a64(&em, 0x5EF1B800u | ((uint32_t)mask_reg << 5) | (uint32_t)t3); /* addp d_t3, mask.2d */
+                a64(&em, 0x9E660006u | ((uint32_t)t3 << 5)); /* fmov x6, d_t3 */
+                br_cond = em.len;
+                a64(&em, 0xB4000006u); /* cbz x6, subloop_done */
+                a64(&em, 0x4EA01C00u | ((uint32_t)mask_reg << 16) | ((uint32_t)any_mask << 5) | (uint32_t)any_mask); /* orr any_mask, any_mask, mask */
+            }
+
+            /* Static range short-circuit: if |rd| <= thr in BOTH lanes, skip remainder of sub-loop! */
+            if (i == L->sc_check_node && br_sc < 0) {
+                int thr_reg = sub_node_reg[j][L->nodes[L->cond_node].a];
+                a64(&em, 0x4EE0F800u | ((uint32_t)rd << 5) | (uint32_t)t3); /* fabs t3.2d, rd.2d */
+                if (L->sc_strict) {
+                    a64(&em, 0x6EE0E400u | ((uint32_t)thr_reg << 16) | ((uint32_t)t3 << 5) | (uint32_t)t3); /* fcmgt t3, t3, thr */
+                } else {
+                    a64(&em, 0x6E60E400u | ((uint32_t)thr_reg << 16) | ((uint32_t)t3 << 5) | (uint32_t)t3); /* fcmge t3, t3, thr */
+                }
+                a64(&em, 0x5EF1B800u | ((uint32_t)t3 << 5) | (uint32_t)t3); /* addp d_t3, t3.2d */
+                a64(&em, 0x9E660006u | ((uint32_t)t3 << 5)); /* fmov x6, d_t3 */
+                br_sc = em.len;
+                a64(&em, 0xB4000006u); /* cbz x6, subloop_done */
+            }
+        }
+        /* Masked commit of non-invariant slots for sub-loop j */
+        for (int s = 0; s < L->stack_depth; s++) {
+            int out_n = L->out_nodes[s];
+            if (L->nodes[out_n].op == SSA_INPUT && L->nodes[out_n].a == s) continue;
+            a64(&em, 0x6EA01C00u | ((uint32_t)mask_reg << 16) | ((uint32_t)sub_node_reg[j][out_n] << 5) | (uint32_t)slot_reg[s]);
+        }
+        int sub_done = em.len;
+        if (br_sc >= 0)   em.buf[br_sc]   |= ((uint32_t)(sub_done - br_sc)   & 0x7FFFFu) << 5;
+        if (br_cond >= 0) em.buf[br_cond] |= ((uint32_t)(sub_done - br_cond) & 0x7FFFFu) << 5;
+    }
+
+    /* Frozen-state early exit: if NO sub-loop fired in EITHER lane, break! */
+    a64(&em, 0x5EF1B800u | ((uint32_t)any_mask << 5) | (uint32_t)t3);
+    a64(&em, 0x9E660006u | ((uint32_t)t3 << 5));
+    int br_frozen = em.len;
+    a64(&em, 0xB4000006u); /* cbz x6, exit_lbl */
+
+    int br_cycle_exit = -1;
+    if (do_brent) {
+        int s0 = slot_reg[S->state_slots[0]];
+        a64(&em, 0x4E60E400u | ((uint32_t)snap_reg[0] << 16) | ((uint32_t)s0 << 5) | (uint32_t)t0); /* fcmeq t0, s0, snap0 */
+        for (int m = 1; m < S->n_state; m++) {
+            int sk = slot_reg[S->state_slots[m]];
+            a64(&em, 0x4E60E400u | ((uint32_t)snap_reg[m] << 16) | ((uint32_t)sk << 5) | (uint32_t)t3);
+            a64(&em, 0x4E201C00u | ((uint32_t)t3 << 16) | ((uint32_t)t0 << 5) | (uint32_t)t0);
+        }
+        a64(&em, 0x4E201C00u | ((uint32_t)any_mask << 16) | ((uint32_t)t0 << 5) | (uint32_t)t0); /* lane must be active */
+        a64(&em, 0x5EF1B800u | ((uint32_t)t0 << 5) | (uint32_t)t3);
+        a64(&em, 0x9E66000Bu | ((uint32_t)t3 << 5)); /* fmov x11, d_t3 */
+        br_cycle_exit = em.len;
+        a64(&em, 0xB500000Bu); /* cbnz x11, cyc_lbl */
+
+        a64(&em, 0x91000508u); /* add x8, x8, #1 */
+        a64(&em, 0xEB09011Fu); /* cmp x8, x9 */
+        int br_skip_snap = em.len;
+        a64(&em, 0x54000001u); /* b.ne skip_snap */
+        a64(&em, 0xD2800008u); /* mov x8, #0 */
+        a64(&em, 0x8B090129u); /* add x9, x9, x9 */
+        for (int m = 0; m < S->n_state; m++) {
+            int sr = slot_reg[S->state_slots[m]];
+            a64(&em, 0x4EA01C00u | ((uint32_t)sr << 16) | ((uint32_t)sr << 5) | (uint32_t)snap_reg[m]);
+        }
+        int cr = slot_reg[S->counter_slots[0]];
+        a64(&em, 0x4EA01C00u | ((uint32_t)cr << 16) | ((uint32_t)cr << 5) | (uint32_t)snap_cnt_reg);
+        int snap_end = em.len;
+        em.buf[br_skip_snap] |= ((uint32_t)(snap_end - br_skip_snap) & 0x7FFFFu) << 5;
+    }
+
+    a64(&em, 0xF1000442u); /* subs x2, x2, #1 */
+    {
+        int disp = loop_top - em.len;
+        a64(&em, 0x54000001u | (((uint32_t)disp & 0x7FFFFu) << 5)); /* b.ne loop_top */
+    }
+    int br_normal_done = em.len;
+    a64(&em, 0x14000000u); /* b exit_lbl */
+
+    if (do_brent && br_cycle_exit >= 0) {
+        int cyc_lbl = em.len;
+        em.buf[br_cycle_exit] |= ((uint32_t)(cyc_lbl - br_cycle_exit) & 0x7FFFFu) << 5;
+        a64(&em, 0x9E660006u | ((uint32_t)t0 << 5)); /* fmov x6, d_t0 (lane 0 hit) */
+        a64(&em, 0x4E183C07u | ((uint32_t)t0 << 5)); /* umov x7, v_t0.d[1] (lane 1 hit) */
+        a64(&em, 0xD100044Au); /* sub x10, x2, #1 (rem iters) */
+        a64(&em, 0x91000508u); /* add x8, x8, #1 (exact period) */
+        a64(&em, 0xF9000068u); /* str x8, [x3, #0] */
+        a64(&em, 0xF9000466u); /* str x6, [x3, #8] */
+        a64(&em, 0xF9000867u); /* str x7, [x3, #16] */
+        /* Exact counter delta for both lanes: t1 = cur_cnt - snap_cnt -> store to [x3, #24] */
+        int cr = slot_reg[S->counter_slots[0]];
+        a64(&em, 0x4EE0D400u | ((uint32_t)snap_cnt_reg << 16) | ((uint32_t)cr << 5) | (uint32_t)t1); /* fsub t1, cr, snap_cnt */
+        a64(&em, 0xFD000C60u | (uint32_t)t1); /* str d_t1, [x3, #24] (lane 0 dc) */
+        a64(&em, 0x4E183C07u | ((uint32_t)t1 << 5)); /* umov x7, v_t1.d[1] */
+        a64(&em, 0xF9001067u); /* str x7, [x3, #32] (lane 1 dc) */
+    }
+
+    int exit_lbl = em.len;
+    em.buf[br_exit0]       |= ((uint32_t)(exit_lbl - br_exit0)  & 0x7FFFFu) << 5;
+    em.buf[br_frozen]      |= ((uint32_t)(exit_lbl - br_frozen) & 0x7FFFFu) << 5;
+    em.buf[br_normal_done] |= (uint32_t)(exit_lbl - br_normal_done) & 0x03FFFFFFu;
+
+    for (int s = 0; s < S->stack_depth; s++) {
+        a64(&em, 0x3D800000u | ((uint32_t)s << 10) | (uint32_t)slot_reg[s]); /* str q_r, [x0, #s*16] */
+    }
+    a64(&em, 0xAA0A03E0u); /* mov x0, x10 */
+    a64(&em, 0xD65F03C0u); /* ret */
+
+    if (em.len >= em.cap) return false;
+    double *consts = (double *)malloc((size_t)(ci_total + 1) * sizeof(double));
+    if (!consts) return false;
+    int ci_w = 0;
+    for (int j = 0; j < S->k; j++) {
+        const ps_rerolled_loop *L = &loops[S->loop_ids[j]];
+        for (int i = 0; i < L->n_nodes; i++) {
+            if (L->nodes[i].op == SSA_CONST) consts[ci_w++] = L->nodes[i].val;
+        }
+    }
+
+    size_t sz = (size_t)em.len * 4u;
+    size_t alloc_sz = (sz + 4095u) & ~4095u;
+#if PGB_APPLE
+    void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (mem == MAP_FAILED) { free(consts); return false; }
+    pthread_jit_write_protect_np(0);
+    memcpy(mem, code, sz);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(mem, sz);
+#else
+    void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) { free(consts); return false; }
+    memcpy(mem, code, sz);
+    if (mprotect(mem, alloc_sz, PROT_READ | PROT_EXEC) != 0) { munmap(mem, alloc_sz); free(consts); return false; }
+    __builtin___clear_cache((char *)mem, (char *)mem + sz);
+#endif
+    S->consts = consts;
+    S->n_consts = ci_total;
+    S->jit_mem = mem;
+    S->jit_size = alloc_sz;
+    S->jit2_fn = (ps_seq_jit2_fn)mem;
+    return true;
+}
 #endif /* PGB_ARM64 */
 
 #if PGB_AVX2 && defined(__linux__)
@@ -733,16 +1139,18 @@ static bool jit_compile_loop_x86_avx2(ps_rerolled_loop *L) {
     for (int s = 0; s < L->stack_depth; s++) last_use[L->out_nodes[s]] = L->n_nodes;
 
     int mask_reg = 15; /* ymm15 */
-    int zero_reg = 14; /* ymm14 (for SSA_NEG) */
+    bool has_neg = false;
+    for (int i = 0; i < L->n_nodes; i++) if (L->nodes[i].op == SSA_NEG) has_neg = true;
+    int top_reg = has_neg ? 14 : 15;
+    int zero_reg = 14; /* ymm14 (only reserved if SSA_NEG is present) */
     bool do_brent = (L->can_cycle_detect && L->n_state >= 1 && L->n_state <= 2);
-    int tmp_reg = 13;  /* ymm13 (for Brent cmp) */
-    int snap_reg[2] = { 11, 12 };
+    int snap_reg[2] = { 13, 14 };
     int slot_reg[16], node_reg[64], node_pidx[64];
 
 retry_alloc:;
-    int max_pool = do_brent ? (13 - L->n_state) : 14;
+    int max_pool = do_brent ? (top_reg - L->n_state) : top_reg;
     if (do_brent) {
-        for (int k = 0; k < L->n_state; k++) snap_reg[k] = 13 - L->n_state + k;
+        for (int k = 0; k < L->n_state; k++) snap_reg[k] = top_reg - L->n_state + k;
     }
     uint32_t busy = 0;
     int next_r = 0;
@@ -763,6 +1171,8 @@ retry_alloc:;
         }
     }
     int temp_start = next_r;
+    if (do_brent && temp_start >= max_pool) { do_brent = false; goto retry_alloc; }
+    int tmp_reg = temp_start; /* Safe after loop body: all temps are dead before Brent cmp! */
     for (int i = 0; i < L->n_nodes; i++) {
         if (L->nodes[i].op == SSA_INPUT || L->nodes[i].op == SSA_CONST) continue;
         if (i == L->cond_node) {
@@ -805,7 +1215,7 @@ retry_alloc:;
             ci++;
         }
     }
-    x64_vrr(&em, 0x57, zero_reg, zero_reg, zero_reg); /* vxorpd ymm14, ymm14, ymm14 */
+    if (has_neg) x64_vrr(&em, 0x57, zero_reg, zero_reg, zero_reg); /* vxorpd ymm14, ymm14, ymm14 */
 
     if (do_brent) {
         /* r8 = 0 (step), r9 = 16 (limit), snap_reg[k] = initial state */
@@ -961,32 +1371,24 @@ retry_alloc:;
 }
 #endif /* PGB_AVX2 && __linux__ */
 
-/* Exact degree-based sin/cos (< 1 ULP on |deg| < 1e12 via exact integer 90-deg quadrant reduction) */
+/* Branchless exact degree-based sin/cos (< 1 ULP on |deg| < 1e12 via Estrin parallel polynomials) */
 static inline double fast_sin_deg(double deg) {
     if (!(fabs(deg) < 1e12)) return sin(deg * (M_PI / 180.0));
     double qd = rint(deg * (1.0 / 90.0));
     uint64_t qu = (uint64_t)(int64_t)qd;
     double r = (deg - qd * 90.0) * (M_PI / 180.0);
     double r2 = r * r;
-    double res;
-    if ((qu & 1u) == 0u) {
-        res = r * (1.0 + r2 * (-1.66666666666666657415e-01
-                      + r2 * ( 8.33333333333333321769e-03
-                      + r2 * (-1.98412698412698412525e-04
-                      + r2 * ( 2.75573192239858925106e-06
-                      + r2 * (-2.50521083854417202242e-08
-                      + r2 * ( 1.60590438368216133406e-10
-                      + r2 * (-7.64716373181981641227e-13))))))));
-    } else {
-        res = 1.0 + r2 * (-5.00000000000000000000e-01
-                  + r2 * ( 4.16666666666666643537e-02
-                  + r2 * (-1.38888888888888894189e-03
-                  + r2 * ( 2.48015873015873015657e-05
-                  + r2 * (-2.75573192239858925106e-07
-                  + r2 * ( 2.08767569878681001869e-09
-                  + r2 * (-1.14707455977297245290e-11
-                  + r2 * ( 4.77947733238738525464e-14))))))));
-    }
+    double r4 = r2 * r2;
+    double r8 = r4 * r4;
+    double sr = r * ((1.0 + r2 * -1.66666666666666657415e-01)
+                   + r4 * (8.33333333333333321769e-03 + r2 * -1.98412698412698412525e-04)
+                   + r8 * ((2.75573192239858925106e-06 + r2 * -2.50521083854417202242e-08)
+                         + r4 * (1.60590438368216133406e-10 + r2 * -7.64716373181981641227e-13)));
+    double cr = (1.0 + r2 * -5.00000000000000000000e-01)
+              + r4 * (4.16666666666666643537e-02 + r2 * -1.38888888888888894189e-03)
+              + r8 * ((2.48015873015873015657e-05 + r2 * -2.75573192239858925106e-07)
+                    + r4 * (2.08767569878681001869e-09 + r2 * -1.14707455977297245290e-11));
+    double res = (qu & 1u) ? cr : sr;
     return (qu & 2u) ? -res : res;
 }
 
@@ -996,25 +1398,17 @@ static inline double fast_cos_deg(double deg) {
     uint64_t qu = (uint64_t)((int64_t)qd + 1);
     double r = (deg - qd * 90.0) * (M_PI / 180.0);
     double r2 = r * r;
-    double res;
-    if ((qu & 1u) == 0u) {
-        res = r * (1.0 + r2 * (-1.66666666666666657415e-01
-                      + r2 * ( 8.33333333333333321769e-03
-                      + r2 * (-1.98412698412698412525e-04
-                      + r2 * ( 2.75573192239858925106e-06
-                      + r2 * (-2.50521083854417202242e-08
-                      + r2 * ( 1.60590438368216133406e-10
-                      + r2 * (-7.64716373181981641227e-13))))))));
-    } else {
-        res = 1.0 + r2 * (-5.00000000000000000000e-01
-                  + r2 * ( 4.16666666666666643537e-02
-                  + r2 * (-1.38888888888888894189e-03
-                  + r2 * ( 2.48015873015873015657e-05
-                  + r2 * (-2.75573192239858925106e-07
-                  + r2 * ( 2.08767569878681001869e-09
-                  + r2 * (-1.14707455977297245290e-11
-                  + r2 * ( 4.77947733238738525464e-14))))))));
-    }
+    double r4 = r2 * r2;
+    double r8 = r4 * r4;
+    double sr = r * ((1.0 + r2 * -1.66666666666666657415e-01)
+                   + r4 * (8.33333333333333321769e-03 + r2 * -1.98412698412698412525e-04)
+                   + r8 * ((2.75573192239858925106e-06 + r2 * -2.50521083854417202242e-08)
+                         + r4 * (1.60590438368216133406e-10 + r2 * -7.64716373181981641227e-13)));
+    double cr = (1.0 + r2 * -5.00000000000000000000e-01)
+              + r4 * (4.16666666666666643537e-02 + r2 * -1.38888888888888894189e-03)
+              + r8 * ((2.48015873015873015657e-05 + r2 * -2.75573192239858925106e-07)
+                    + r4 * (2.08767569878681001869e-09 + r2 * -1.14707455977297245290e-11));
+    double res = (qu & 1u) ? cr : sr;
     return (qu & 2u) ? -res : res;
 }
 
@@ -1734,6 +2128,9 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     for (int i = 0; i < pb.n_loops; i++) {
         jit_compile_loop_arm64_simd2(&pb.loops[i]);
     }
+    for (int i = 0; i < pb.n_seqs; i++) {
+        jit_compile_seq_arm64_simd2(&pb.seqs[i], pb.loops);
+    }
 #elif PGB_AVX2 && defined(__linux__)
     for (int i = 0; i < pb.n_loops; i++) {
         jit_compile_loop_x86_avx2(&pb.loops[i]);
@@ -1770,6 +2167,10 @@ void pgb_ps_free(pgb_ps_func *fn) {
         if (fn->loops[i].jit_mem) munmap(fn->loops[i].jit_mem, fn->loops[i].jit_size);
     }
     free(fn->loops);
+    for (int i = 0; i < fn->n_seqs; i++) {
+        free(fn->seqs[i].consts);
+        if (fn->seqs[i].jit_mem) munmap(fn->seqs[i].jit_mem, fn->seqs[i].jit_size);
+    }
     free(fn->seqs);
     free(fn);
 }
@@ -1944,6 +2345,68 @@ static void exec_jit2_cycle_fast(const ps_rerolled_loop *L, double s2[32], int64
         s2[s * 2 + 1] = saved[1][s];
     }
 }
+
+static void exec_seq_jit2_fast(const pgb_ps_func *fn, const ps_seq_loop *S, double s2[32], int64_t total_iters) {
+    if (total_iters <= 0) return;
+    int64_t info[5] = { 0, 0, 0, 0, 0 };
+    if (!S->can_cycle_detect || S->n_counters != 1 || total_iters < 4) {
+        S->jit2_fn(s2, S->consts, total_iters, info, &k_arm64_trig_2x[0].d[0]);
+        return;
+    }
+    int depth = S->stack_depth;
+    int c0 = S->counter_slots[0];
+    int64_t rem = S->jit2_fn(s2, S->consts, total_iters, info, &k_arm64_trig_2x[0].d[0]);
+    if (rem <= 0) return;
+
+    int64_t period = info[0] > 0 ? info[0] : 1;
+    bool hit0 = (info[1] != 0);
+    bool hit1 = (info[2] != 0);
+    double dc[2];
+    memcpy(&dc[0], &info[3], 8);
+    memcpy(&dc[1], &info[4], 8);
+    double saved[2][16];
+    bool done[2] = { false, false };
+
+    for (int l = 0; l < 2; l++) {
+        bool hl = (l == 0) ? hit0 : hit1;
+        if (hl && fabs(dc[l]) <= 1e9 && floor(dc[l]) == dc[l]) {
+            int64_t full = rem / period;
+            int64_t tail = rem - full * period;
+            for (int s = 0; s < depth; s++) saved[l][s] = s2[s * 2 + l];
+            saved[l][c0] += (double)full * dc[l];
+            if (tail > 0) exec_seq_loop_scalar(fn, S, saved[l], tail);
+            done[l] = true;
+        }
+    }
+
+    for (int l = 0; l < 2; l++) {
+        if (!done[l]) {
+            double solo[32];
+            for (int s = 0; s < depth; s++) { solo[s * 2] = s2[s * 2 + l]; solo[s * 2 + 1] = s2[s * 2 + l]; }
+            int64_t inf2[5] = { 0, 0, 0, 0, 0 };
+            int64_t rem2 = S->jit2_fn(solo, S->consts, rem, inf2, &k_arm64_trig_2x[0].d[0]);
+            for (int s = 0; s < depth; s++) saved[l][s] = solo[s * 2];
+            if (rem2 > 0) {
+                int64_t p2 = inf2[0] > 0 ? inf2[0] : 1;
+                double d2;
+                memcpy(&d2, &inf2[3], 8);
+                if (fabs(d2) <= 1e9 && floor(d2) == d2) {
+                    int64_t full = rem2 / p2;
+                    int64_t tail = rem2 - full * p2;
+                    saved[l][c0] += (double)full * d2;
+                    if (tail > 0) exec_seq_loop_scalar(fn, S, saved[l], tail);
+                } else {
+                    exec_seq_loop_scalar(fn, S, saved[l], rem2);
+                }
+            }
+        }
+    }
+
+    for (int s = 0; s < depth; s++) {
+        s2[s * 2 + 0] = saved[0][s];
+        s2[s * 2 + 1] = saved[1][s];
+    }
+}
 #endif
 
 #if PGB_AVX2
@@ -2099,6 +2562,17 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
 
 #if PGB_ARM64
         if (L && L->jit2_fn && fn->n_in == 2 && L->stack_depth == 2 + lpc) {
+            const ps_seq_loop *S_next = NULL;
+            int64_t seq_it = 0;
+            int next_pc = lpc + 1;
+            if (lpc + 1 < fn->code_len && fn->code[lpc + 1].op == PS_REPEAT_SEQ) {
+                const ps_seq_loop *cand = &fn->seqs[fn->code[lpc + 1].loop_idx];
+                if (cand->jit2_fn && cand->stack_depth == L->stack_depth) {
+                    S_next = cand;
+                    seq_it = fn->code[lpc + 1].j1;
+                    next_pc = lpc + 2;
+                }
+            }
             for (; x + 1 < g->w; x += 2) {
                 double u0 = bx + m.a * x,       v0 = by + m.b * x;
                 double u1 = bx + m.a * (x + 1), v1 = by + m.b * (x + 1);
@@ -2114,10 +2588,11 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
                         s2[(2 + k) * 2 + 1] = fn->code[k].val;
                     }
                     exec_jit2_cycle_fast(L, s2, lit);
+                    if (S_next) exec_seq_jit2_fast(fn, S_next, s2, seq_it);
                     double stk0[128], stk1[128], rgb0[4] = {0}, rgb1[4] = {0};
                     for (int s = 0; s < L->stack_depth; s++) { stk0[s] = s2[s * 2]; stk1[s] = s2[s * 2 + 1]; }
-                    eval_from_pc(fn, lpc + 1, stk0, L->stack_depth, rgb0);
-                    eval_from_pc(fn, lpc + 1, stk1, L->stack_depth, rgb1);
+                    eval_from_pc(fn, next_pc, stk0, L->stack_depth, rgb0);
+                    eval_from_pc(fn, next_pc, stk1, L->stack_depth, rgb1);
                     write_rgb_px(row + x * 4, fn->n_out, rgb0);
                     write_rgb_px(row + (x + 1) * 4, fn->n_out, rgb1);
                 } else {

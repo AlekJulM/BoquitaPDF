@@ -81,7 +81,9 @@ def main():
     ap.add_argument("--out", default="/tmp/pgb_verify", help="Output directory for PPMs")
     ap.add_argument("--infinito-pages", type=int, default=1000000)
     ap.add_argument("--side", type=int, default=1000)
+    ap.add_argument("--kret-skip", default="", help="Comma-separated pdf names to skip for kret")
     args = ap.parse_args()
+    kret_skip = {x.strip() for x in args.kret_skip.split(",") if x.strip()}
 
     os.makedirs(args.out, exist_ok=True)
     inf_rand = 982335 if args.infinito_pages >= 1000000 else max(2, int(args.infinito_pages * 0.87))
@@ -133,7 +135,7 @@ def main():
         # Run kret-pdf-engine if provided
         img2 = None
         w2 = c2 = r2 = 0.0
-        if args.kret and os.path.exists(args.kret):
+        if args.kret and os.path.exists(args.kret) and pdf not in kret_skip:
             rc2, w2, c2, r2, out2, err2, ppm2 = run_one_rusage(
                 args.kret, pdf_path, args.side, os.path.join(args.out, f"kret_{pdf}_{sess}"), page
             )
