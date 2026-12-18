@@ -816,7 +816,7 @@ static bool find_dynamic_block(const uint8_t *raw, size_t raw_len,
         uint32_t hlit = (w >> 3) & 31u;
         uint32_t hdist = (w >> 8) & 31u;
         if (hlit > 29u || hdist > 29u) continue;
-        if (verify_block_candidate(raw, raw_len, b, 6144)) {
+        if (verify_block_candidate(raw, raw_len, b, 2048)) {
             *found_bit = b;
             return true;
         }
@@ -1245,11 +1245,12 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
     size_t raw_len = src_len - (size_t)hdr;
     /* Strip trailing 4-byte zlib adler32 conservatively? Keep full raw_len so raw deflate works too */
 
-    /* Bounded-RAM wave pipeline: each wave has `wave_chunks = nt` chunks of ~1.5 MB compressed.
-     * Peak RAM: nt * ~4 MB = ~32-40 MB even on 2.5 GB gigapixel! */
-    const size_t chunk_bytes = (raw_len > 64 * 1024 * 1024) ? (2 * 1024 * 1024) : (raw_len / (size_t)nt);
+    /* Bounded-RAM wave pipeline: always cap chunk size at 2 MiB compressed (~5 MiB uncompressed)
+     * so peak RAM stays ~35-50 MiB even on 2.5 GB gigapixel! */
+    size_t cbytes = raw_len / (size_t)nt;
+    if (cbytes > 2 * 1024 * 1024) cbytes = 2 * 1024 * 1024;
     const size_t min_chunk = 512 * 1024;
-    size_t cbytes = chunk_bytes < min_chunk ? min_chunk : chunk_bytes;
+    if (cbytes < min_chunk) cbytes = min_chunk;
 
     uint8_t window[32768];
     memset(window, 0, sizeof(window));

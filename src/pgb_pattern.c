@@ -32,8 +32,11 @@ typedef struct pat_node {
     int obj_num;
     double bbox[4];
     double xstep, ystep;
+    double inv_xstep, inv_ystep;
+    double cutoff_px;   /* 0.60 * min(xstep, ystep) */
     pgb_mat matrix;     /* pattern space -> parent space */
     pgb_mat inv_matrix; /* parent space -> pattern space */
+    double inv_scale;   /* precomputed pgb_mat_scale(inv_matrix)! */
     pat_cmd *cmds;
     int n_cmds, cmds_cap;
     float avg_rgb[3];   /* bottom-up area-weighted average RGB */
@@ -111,8 +114,12 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
     memcpy(dag->pats[my_idx].bbox, bbox, sizeof(bbox));
     dag->pats[my_idx].xstep = xstep;
     dag->pats[my_idx].ystep = ystep;
+    dag->pats[my_idx].inv_xstep = xstep > 0.0 ? 1.0 / xstep : 0.0;
+    dag->pats[my_idx].inv_ystep = ystep > 0.0 ? 1.0 / ystep : 0.0;
+    dag->pats[my_idx].cutoff_px = 0.60 * fmin(xstep, ystep);
     dag->pats[my_idx].matrix = mat;
     pgb_mat_invert(mat, &dag->pats[my_idx].inv_matrix);
+    dag->pats[my_idx].inv_scale = pgb_mat_scale(dag->pats[my_idx].inv_matrix);
 
     /* Resolve /Resources -> /Pattern sub-dictionary */
     pgb_obj *res = pgb_dict_get(pobj, "Resources");
@@ -370,10 +377,9 @@ static void compute_avg_rgb(pat_dag *dag, int idx) {
     pn->avg_rgb[2] = (float)pgb_clampd(sb * inv, 0.0, 1.0);
 }
 
-static inline double mod_cell(double x, double origin, double step) {
-    double r = fmod(x - origin, step);
-    if (r < 0.0) r += step;
-    return r + origin;
+static inline double mod_cell_fast(double x, double origin, double step, double inv_step) {
+    double d = x - origin;
+    return d - floor(d * inv_step) * step + origin;
 }
 
 typedef struct pat_render_ctx {
@@ -390,27 +396,26 @@ typedef struct pat_render_ctx {
 
 static inline void sample_pattern_pt(const pat_dag *dag, int pat_idx,
                                      double x, double y, double px_size, float out_rgb[3]) {
+    const pat_node *pats = dag->pats;
     int depth = 0;
     while (pat_idx >= 0 && depth < 128) {
-        const pat_node *pn = &dag->pats[pat_idx];
-        /* Cutoff: when 1 pixel covers > 60% of a cell, return exact precomputed area-weighted average! */
-        if (px_size > 0.60 * fmin(pn->xstep, pn->ystep)) {
+        const pat_node *pn = &pats[pat_idx];
+        if (px_size > pn->cutoff_px) {
             out_rgb[0] = pn->avg_rgb[0];
             out_rgb[1] = pn->avg_rgb[1];
             out_rgb[2] = pn->avg_rgb[2];
             return;
         }
-        double u = mod_cell(x, pn->bbox[0], pn->xstep);
-        double v = mod_cell(y, pn->bbox[1], pn->ystep);
+        double u = mod_cell_fast(x, pn->bbox[0], pn->xstep, pn->inv_xstep);
+        double v = mod_cell_fast(y, pn->bbox[1], pn->ystep, pn->inv_ystep);
         int hit = eval_cell_cmds(pn, u, v, out_rgb);
         if (hit == -2) return;
         if (hit < 0) { out_rgb[0] = out_rgb[1] = out_rgb[2] = 1.0f; return; }
 
-        /* Transform cell-local (u, v) into sub-pattern coordinates via inv(sub->matrix)! */
-        const pat_node *sub = &dag->pats[hit];
-        double nx, ny;
-        pgb_mat_apply(sub->inv_matrix, u, v, &nx, &ny);
-        px_size *= pgb_mat_scale(sub->inv_matrix);
+        const pat_node *sub = &pats[hit];
+        double nx = sub->inv_matrix.a * u + sub->inv_matrix.c * v + sub->inv_matrix.e;
+        double ny = sub->inv_matrix.b * u + sub->inv_matrix.d * v + sub->inv_matrix.f;
+        px_size *= sub->inv_scale;
         x = nx; y = ny;
         pat_idx = hit;
         depth++;
@@ -430,8 +435,8 @@ static void pat_render_band_task(int tile_idx, int wid, void *v) {
     pgb_mat m = c->dev_to_start;
     double px_sz = c->start_px_size;
     const uint8_t *dclip = c->dst->clip;
+    bool fast_opaque = (c->bm == PGB_BM_NORMAL && c->alpha >= 0.999f && !dclip && !c->smask && !c->fill_mask);
 
-    /* 4x4 stratified supersampling (16 samples/px, matches referencia.py!) */
     static const double k_off[4] = { 0.125, 0.375, 0.625, 0.875 };
 
     for (int y = y0; y < y1; y++) {
@@ -440,45 +445,48 @@ static void pat_render_band_task(int tile_idx, int wid, void *v) {
         const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
         const uint8_t *frow = c->fill_mask ? (c->fill_mask + (size_t)y * (size_t)W) : NULL;
 
+        double base_y0 = m.c * ((double)y + 0.125) + m.e;
+        double base_y3 = m.c * ((double)y + 0.875) + m.e;
+        double base_v0 = m.d * ((double)y + 0.125) + m.f;
+        double base_v3 = m.d * ((double)y + 0.875) + m.f;
+
         for (int x = 0; x < W; x++) {
             float cov = c->alpha;
-            if (frow) {
-                if (frow[x] == 0) continue;
-                cov *= frow[x] * (1.0f / 255.0f);
+            if (!fast_opaque) {
+                if (frow) { if (frow[x] == 0) continue; cov *= frow[x] * (1.0f / 255.0f); }
+                if (crow) cov *= crow[x] * (1.0f / 255.0f);
+                if (srow) cov *= srow[x] * (1.0f / 255.0f);
+                if (cov <= 1e-5f) continue;
             }
-            if (crow) cov *= crow[x] * (1.0f / 255.0f);
-            if (srow) cov *= srow[x] * (1.0f / 255.0f);
-            if (cov <= 1e-5f) continue;
 
-            /* Fast 2x2 probe; if all 4 corners agree within 1/255, skip remaining 12 samples! (4x speedup!) */
+            double x0 = (double)x + 0.125, x3 = (double)x + 0.875;
             float r0[3], r1[3], r2[3], r3[3];
-            double sx, sy;
-            pgb_mat_apply(m, (double)x + 0.125, (double)y + 0.125, &sx, &sy);
-            sample_pattern_pt(c->dag, c->start_pat, sx, sy, px_sz, r0);
-            pgb_mat_apply(m, (double)x + 0.875, (double)y + 0.125, &sx, &sy);
-            sample_pattern_pt(c->dag, c->start_pat, sx, sy, px_sz, r1);
-            pgb_mat_apply(m, (double)x + 0.125, (double)y + 0.875, &sx, &sy);
-            sample_pattern_pt(c->dag, c->start_pat, sx, sy, px_sz, r2);
-            pgb_mat_apply(m, (double)x + 0.875, (double)y + 0.875, &sx, &sy);
-            sample_pattern_pt(c->dag, c->start_pat, sx, sy, px_sz, r3);
+            sample_pattern_pt(c->dag, c->start_pat, m.a * x0 + base_y0, m.b * x0 + base_v0, px_sz, r0);
+            sample_pattern_pt(c->dag, c->start_pat, m.a * x3 + base_y0, m.b * x3 + base_v0, px_sz, r1);
+            sample_pattern_pt(c->dag, c->start_pat, m.a * x0 + base_y3, m.b * x0 + base_v3, px_sz, r2);
+            sample_pattern_pt(c->dag, c->start_pat, m.a * x3 + base_y3, m.b * x3 + base_v3, px_sz, r3);
 
             float fr, fg, fb;
             float diff = fabsf(r0[0] - r1[0]) + fabsf(r0[1] - r1[1]) + fabsf(r0[2] - r1[2]) +
                          fabsf(r0[0] - r2[0]) + fabsf(r0[1] - r2[1]) + fabsf(r0[2] - r2[2]) +
                          fabsf(r0[0] - r3[0]) + fabsf(r0[1] - r3[1]) + fabsf(r0[2] - r3[2]);
-            if (diff < 0.004f) {
+            if (PGB_LIKELY(diff < 0.004f)) {
                 fr = 0.25f * (r0[0] + r1[0] + r2[0] + r3[0]);
                 fg = 0.25f * (r0[1] + r1[1] + r2[1] + r3[1]);
                 fb = 0.25f * (r0[2] + r1[2] + r2[2] + r3[2]);
             } else {
-                float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+                /* Reuse the 4 corners already computed! Only 12 new samples needed! */
+                float sr = r0[0] + r1[0] + r2[0] + r3[0];
+                float sg = r0[1] + r1[1] + r2[1] + r3[1];
+                float sb = r0[2] + r1[2] + r2[2] + r3[2];
                 for (int sy_i = 0; sy_i < 4; sy_i++) {
                     double py = (double)y + k_off[sy_i];
+                    double cy = m.c * py + m.e, cv = m.d * py + m.f;
                     for (int sx_i = 0; sx_i < 4; sx_i++) {
+                        if ((sy_i == 0 || sy_i == 3) && (sx_i == 0 || sx_i == 3)) continue;
                         double px = (double)x + k_off[sx_i];
-                        pgb_mat_apply(m, px, py, &sx, &sy);
                         float rgb[3];
-                        sample_pattern_pt(c->dag, c->start_pat, sx, sy, px_sz, rgb);
+                        sample_pattern_pt(c->dag, c->start_pat, m.a * px + cy, m.b * px + cv, px_sz, rgb);
                         sr += rgb[0]; sg += rgb[1]; sb += rgb[2];
                     }
                 }
@@ -487,11 +495,18 @@ static void pat_render_band_task(int tile_idx, int wid, void *v) {
                 fb = sb * (1.0f / 16.0f);
             }
 
-            uint8_t sa = (uint8_t)(cov * 255.0f + 0.5f);
-            uint8_t pr = (uint8_t)(pgb_clampf(fr * cov, 0.0f, 1.0f) * 255.0f + 0.5f);
-            uint8_t pg = (uint8_t)(pgb_clampf(fg * cov, 0.0f, 1.0f) * 255.0f + 0.5f);
-            uint8_t pb = (uint8_t)(pgb_clampf(fb * cov, 0.0f, 1.0f) * 255.0f + 0.5f);
-            pgb_composite_pixel_premul(drow + x * 4, pr, pg, pb, sa, c->bm);
+            if (fast_opaque) {
+                drow[x * 4 + 0] = (uint8_t)(fr * 255.0f + 0.5f);
+                drow[x * 4 + 1] = (uint8_t)(fg * 255.0f + 0.5f);
+                drow[x * 4 + 2] = (uint8_t)(fb * 255.0f + 0.5f);
+                drow[x * 4 + 3] = 255;
+            } else {
+                uint8_t sa = (uint8_t)(cov * 255.0f + 0.5f);
+                uint8_t pr = (uint8_t)(pgb_clampf(fr * cov, 0.0f, 1.0f) * 255.0f + 0.5f);
+                uint8_t pg = (uint8_t)(pgb_clampf(fg * cov, 0.0f, 1.0f) * 255.0f + 0.5f);
+                uint8_t pb = (uint8_t)(pgb_clampf(fb * cov, 0.0f, 1.0f) * 255.0f + 0.5f);
+                pgb_composite_pixel_premul(drow + x * 4, pr, pg, pb, sa, c->bm);
+            }
         }
     }
 }

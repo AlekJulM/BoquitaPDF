@@ -246,11 +246,14 @@ static uint64_t dbl_bits(double v) {
 }
 
 static int ssa_intern(ssa_builder *b, ssa_op op, int16_t a, int16_t c, double val) {
-    /* Canonicalize commutative ops & algebraic identities! */
+    /* Canonicalize commutative ops by STRUCTURAL HASH (not creation-order node index!)
+     * so equivalent Pluma operator reorderings produce the EXACT SAME canonical signature! */
     if (op == SSA_ADD || op == SSA_MUL || op == SSA_EQ || op == SSA_NE) {
-        if (a > c) { int16_t t = a; a = c; c = t; }
+        if (a >= 0 && c >= 0 && b->nodes[a].hash > b->nodes[c].hash) {
+            int16_t t = a; a = c; c = t;
+        }
     }
-    /* Constant folding */
+    /* Constant folding & algebraic normalization */
     if (op == SSA_NEG && a >= 0 && b->nodes[a].op == SSA_CONST) {
         op = SSA_CONST; val = -b->nodes[a].val; a = c = -1;
     } else if (op == SSA_ADD && a >= 0 && c >= 0) {
@@ -275,14 +278,25 @@ static int ssa_intern(ssa_builder *b, ssa_op op, int16_t a, int16_t c, double va
         }
     }
 
-    uint64_t h = mix64((uint64_t)op * 0x9e3779b97f4a7c15ULL ^
-                       ((uint64_t)(uint16_t)a << 16) ^ (uint64_t)(uint16_t)c ^
-                       (op == SSA_CONST ? dbl_bits(val) : 0ULL));
+    uint64_t ha = (op == SSA_INPUT) ? mix64((uint64_t)(uint16_t)a + 0x12345678ULL)
+                : (a >= 0 ? b->nodes[a].hash : 0ULL);
+    uint64_t hb = (c >= 0 ? b->nodes[c].hash : 0ULL);
+    uint64_t h;
+    if (op == SSA_CONST) {
+        h = mix64(0xCAFEBABE00000001ULL ^ dbl_bits(val));
+    } else if (op == SSA_ADD || op == SSA_MUL || op == SSA_EQ || op == SSA_NE) {
+        if (ha > hb) { uint64_t t = ha; ha = hb; hb = t; }
+        h = mix64((uint64_t)op * 0x9e3779b97f4a7c15ULL ^ ha ^ mix64(hb + 0x517cc1b727220a95ULL));
+    } else {
+        h = mix64((uint64_t)op * 0x9e3779b97f4a7c15ULL ^ ha ^ mix64(hb + 0x94d049bb133111ebULL));
+    }
 
     for (int i = 0; i < b->n_nodes; i++) {
         ssa_node *n = &b->nodes[i];
-        if (n->hash == h && n->op == op && n->a == a && n->b == c) {
-            if (op != SSA_CONST || dbl_bits(n->val) == dbl_bits(val)) return i;
+        if (n->hash == h && n->op == op) {
+            if (op == SSA_CONST) { if (dbl_bits(n->val) == dbl_bits(val)) return i; }
+            else if (op == SSA_INPUT) { if (n->a == a) return i; }
+            else if (n->a == a && n->b == c) return i;
         }
     }
     if (b->n_nodes >= 250) return -1;

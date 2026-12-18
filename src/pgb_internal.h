@@ -237,8 +237,17 @@ typedef struct pgb_tex_cache_entry {
     uint8_t *rgba; /* premultiplied RGBA8 */
 } pgb_tex_cache_entry;
 
+/* Cached rendered SMask (8-bit W*H) */
+typedef struct pgb_smask_cache_entry {
+    int obj_num;
+    int w, h;
+    bool is_lum;
+    uint8_t *mask;
+} pgb_smask_cache_entry;
+
 #define PGB_OBJSTM_CACHE_SIZE 32
 #define PGB_TEX_CACHE_MAX 256
+#define PGB_SMASK_CACHE_MAX 32
 
 struct pgb_doc {
     uint8_t *map;
@@ -275,6 +284,10 @@ struct pgb_doc {
     /* Texture cache for Form XObjects and Shadings */
     pgb_tex_cache_entry tex_cache[PGB_TEX_CACHE_MAX];
     int tex_cache_len;
+
+    /* SMask cache (avoids re-rendering identical radial/form soft masks across levels!) */
+    pgb_smask_cache_entry smask_cache[PGB_SMASK_CACHE_MAX];
+    int smask_cache_len;
 
     /* Resolved page lookup cache for last queried page */
     int last_page_idx;
@@ -360,7 +373,7 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
 
 /* ========================== Path & Rasterizer ========================== */
 typedef struct pgb_pt {
-    float x, y;
+    double x, y;
 } pgb_pt;
 
 typedef struct pgb_edge {

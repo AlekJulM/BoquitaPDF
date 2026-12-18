@@ -147,7 +147,7 @@ def main():
                 ref_str = f"{m:7.2f}"
                 if m > 15.0:
                     failures += 1
-                    print(f"HIGH MAE vs ref on {label}: {m:.2f}")
+                    print(f"HIGH MAE vs ref on {label}: {m:.2f}  pgb_mean={img1.mean((0,1)).round(1)} ref_mean={ref_img.mean((0,1)).round(1)}")
 
         kret_mae_str = "    -   "
         if img1 is not None and img2 is not None:

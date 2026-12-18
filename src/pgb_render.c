@@ -575,14 +575,26 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                 pgb_obj *gform = pgb_resolve(rc->doc, gref, &gr_owned);
                 if (gform && gform->type == PGB_OBJ_STREAM) {
                     int W = rc->surf->w, H = rc->surf->h;
-                    /* Render SMask Form XObject onto black backdrop (ISO 32000 default /BC = [0 0 0]) */
-                    pgb_surface msurf = pgb_surface_create(W, H, is_lum ? 0x000000FFu : 0x00000000u);
-                    pgb_render_form_xobject(rc->doc, gnum, gform, st->ctm, &msurf,
-                                            1.0, PGB_BM_NORMAL, NULL, rc->nthreads, rc->depth + 1);
+                    size_t npx = (size_t)W * (size_t)H;
+                    /* Check doc->smask_cache first! (Eliminates 10/11 redundant radial SMask renders on fractal!) */
+                    uint8_t *cached_m = NULL;
+                    if (gnum > 0) {
+                        for (int ci = 0; ci < rc->doc->smask_cache_len; ci++) {
+                            pgb_smask_cache_entry *se = &rc->doc->smask_cache[ci];
+                            if (se->obj_num == gnum && se->w == W && se->h == H && se->is_lum == is_lum) {
+                                cached_m = se->mask;
+                                break;
+                            }
+                        }
+                    }
                     free(st->smask);
-                    st->smask = (uint8_t *)malloc((size_t)W * (size_t)H);
-                    if (st->smask) {
-                        size_t npx = (size_t)W * (size_t)H;
+                    st->smask = (uint8_t *)malloc(npx);
+                    if (cached_m && st->smask) {
+                        memcpy(st->smask, cached_m, npx);
+                    } else if (st->smask) {
+                        pgb_surface msurf = pgb_surface_create(W, H, is_lum ? 0x000000FFu : 0x00000000u);
+                        pgb_render_form_xobject(rc->doc, gnum, gform, st->ctm, &msurf,
+                                                1.0, PGB_BM_NORMAL, NULL, rc->nthreads, rc->depth + 1);
                         for (size_t i = 0; i < npx; i++) {
                             if (is_lum) {
                                 uint32_t r = msurf.rgba[i * 4 + 0];
@@ -593,8 +605,17 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                                 st->smask[i] = msurf.rgba[i * 4 + 3];
                             }
                         }
+                        pgb_surface_free(&msurf);
+                        if (gnum > 0 && rc->doc->smask_cache_len < PGB_SMASK_CACHE_MAX) {
+                            uint8_t *cp = (uint8_t *)malloc(npx);
+                            if (cp) {
+                                memcpy(cp, st->smask, npx);
+                                rc->doc->smask_cache[rc->doc->smask_cache_len++] = (pgb_smask_cache_entry){
+                                    gnum, W, H, is_lum, cp
+                                };
+                            }
+                        }
                     }
-                    pgb_surface_free(&msurf);
                 }
                 if (gr_owned) pgb_obj_free(gform);
             }

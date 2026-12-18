@@ -358,7 +358,7 @@ static inline void path_push_pt(pgb_path *p, double x, double y) {
         p->pts = (pgb_pt *)realloc(p->pts, nc * sizeof(pgb_pt));
         p->pts_cap = nc;
     }
-    p->pts[p->pts_len++] = (pgb_pt){ (float)x, (float)y };
+    p->pts[p->pts_len++] = (pgb_pt){ x, y };
 }
 
 void pgb_path_moveto(pgb_path *p, double x, double y) {
@@ -717,11 +717,12 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                              pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
     if (path->subs_len == 0) return;
 
-    /* Fast-path A: single small polygon (e.g. abismo's 1M level-10 buildings, bbox <= 2.5 px!) */
-    if (!out_mask && path->subs_len == 1 && path->subs[0].count >= 3 && path->subs[0].count <= 16) {
+    /* Fast-path A: single small polygon (e.g. abismo's 1M buildings, bbox <= 48x48 px!)
+     * ZERO malloc, ZERO free, stack-local tight scanline over ONLY covered [ix0..ix1] x [iy0..iy1]! */
+    if (!out_mask && path->subs_len == 1 && path->subs[0].count >= 3 && path->subs[0].count <= 32) {
         size_t n = path->subs[0].count;
         const pgb_pt *pts = path->pts + path->subs[0].start;
-        float tx[16], ty[16];
+        float tx[32], ty[32];
         float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
         for (size_t i = 0; i < n; i++) {
             double dx, dy;
@@ -731,8 +732,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             if (ty[i] < miny) miny = ty[i]; if (ty[i] > maxy) maxy = ty[i];
         }
         if (maxx <= 0.0f || minx >= (float)W || maxy <= 0.0f || miny >= (float)H) return;
+
+        /* Sub-pixel polygon (fits inside ~1x1 px): exact Shoelace area in ~5 ns! */
         if ((maxx - minx) <= 1.0f && (maxy - miny) <= 1.0f) {
-            /* Exact Shoelace area -> sub-pixel coverage distributed into 1..4 covered pixels! */
             float area2 = 0.0f;
             for (size_t i = 0; i < n; i++) {
                 size_t j = (i + 1 == n) ? 0 : i + 1;
@@ -749,6 +751,88 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                 if (smask) eff *= smask[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
                 blend_unpremul_cov(surf->rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u,
                                    r, g, b, eff, bm);
+            }
+            return;
+        }
+
+        /* Stack-local exact analytical scanline for small polygons up to 48 px wide! */
+        int bx0 = (int)floorf(minx); if (bx0 < 0) bx0 = 0;
+        int bx1 = (int)ceilf(maxx);  if (bx1 > W) bx1 = W;
+        int by0 = (int)floorf(miny); if (by0 < 0) by0 = 0;
+        int by1 = (int)ceilf(maxy);  if (by1 > H) by1 = H;
+        int bw = bx1 - bx0;
+        if (bw > 0 && bw <= 48 && by0 < by1) {
+            float cov_loc[52], area_loc[52];
+            for (int y = by0; y < by1; y++) {
+                memset(cov_loc, 0, (size_t)(bw + 2) * sizeof(float));
+                memset(area_loc, 0, (size_t)(bw + 2) * sizeof(float));
+                float fy0 = (float)y, fy1 = (float)(y + 1);
+                for (size_t i = 0; i < n; i++) {
+                    size_t j = (i + 1 == n) ? 0 : i + 1;
+                    float py = ty[i], ny = ty[j];
+                    if (fabsf(ny - py) <= 1e-7f) continue;
+                    float ex0, ey0, ex1, ey1;
+                    float sdir;
+                    if (py < ny) { ex0 = tx[i]; ey0 = py; ex1 = tx[j]; ey1 = ny; sdir = 1.0f; }
+                    else         { ex0 = tx[j]; ey0 = ny; ex1 = tx[i]; ey1 = py; sdir = -1.0f; }
+                    if (ey1 <= fy0 || ey0 >= fy1) continue;
+                    float sy0 = ey0 > fy0 ? ey0 : fy0;
+                    float sy1 = ey1 < fy1 ? ey1 : fy1;
+                    float dy = sy1 - sy0;
+                    float dxdy = (ex1 - ex0) / (ey1 - ey0);
+                    float sx0 = ex0 + (sy0 - ey0) * dxdy;
+                    float sx1 = ex0 + (sy1 - ey0) * dxdy;
+                    float xl = sx0 < sx1 ? sx0 : sx1;
+                    float xr = sx0 < sx1 ? sx1 : sx0;
+                    if (xr <= (float)bx0) { cov_loc[0] += dy * sdir; continue; }
+                    if (xl >= (float)bx1) continue;
+                    int ix0 = (int)floorf(xl), ix1 = (int)floorf(xr);
+                    if (ix0 == ix1) {
+                        int lx = ix0 - bx0;
+                        if (lx >= 0 && lx < bw) {
+                            float mid = 0.5f * (xl + xr) - (float)ix0;
+                            area_loc[lx] += dy * sdir * (1.0f - mid);
+                            cov_loc[lx + 1] += dy * sdir;
+                        } else if (lx < 0) {
+                            cov_loc[0] += dy * sdir;
+                        }
+                    } else {
+                        float inv_dx = 1.0f / (xr - xl);
+                        float cur_x = xl;
+                        int start_i = ix0;
+                        if (start_i < bx0) {
+                            cov_loc[0] += (dy * (((float)bx0 - xl) * inv_dx)) * sdir;
+                            cur_x = (float)bx0; start_i = bx0;
+                        }
+                        int end_i = ix1 < bx1 ? ix1 : bx1 - 1;
+                        for (int ix = start_i; ix <= end_i; ix++) {
+                            float nx2 = (float)(ix + 1);
+                            if (nx2 > xr) nx2 = xr;
+                            float seg_dy = dy * (nx2 - cur_x) * inv_dx;
+                            float mid = 0.5f * (cur_x + nx2) - (float)ix;
+                            int lx = ix - bx0;
+                            area_loc[lx] += seg_dy * sdir * (1.0f - mid);
+                            cov_loc[lx + 1] += seg_dy * sdir;
+                            cur_x = nx2;
+                        }
+                    }
+                }
+                float wacc = 0.0f;
+                uint8_t *drow = surf->rgba + (size_t)y * (size_t)W * 4u;
+                const uint8_t *crow = surf->clip ? (surf->clip + (size_t)y * (size_t)W) : NULL;
+                const uint8_t *srow = smask ? (smask + (size_t)y * (size_t)W) : NULL;
+                for (int lx = 0; lx < bw; lx++) {
+                    wacc += cov_loc[lx];
+                    float v = wacc + area_loc[lx];
+                    float ac = even_odd ? (fmodf(fabsf(v), 2.0f) <= 1.0f ? fmodf(fabsf(v), 2.0f) : 2.0f - fmodf(fabsf(v), 2.0f))
+                                        : (fabsf(v) > 1.0f ? 1.0f : fabsf(v));
+                    if (ac <= 1e-5f) continue;
+                    int x = bx0 + lx;
+                    float eff = ac * alpha;
+                    if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                    if (srow) eff *= srow[x] * (1.0f / 255.0f);
+                    blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
+                }
             }
             return;
         }
@@ -1069,20 +1153,31 @@ static void draw_segment_analytic(pgb_surface *surf,
         return;
     }
 
-    /* Exact analytical rotated-box coverage for thick segments (crushes guiones in < 2 ms!) */
+    /* Exact analytical rotated-box coverage for thick segments (crushes guiones!) */
     double ux = dx / len, uy = dy / len;
     double nx = -uy, ny = ux;
     double cap_ext = (line_cap == 2) ? half_w : 0.0; /* butt=0, round=1, square=2 */
+    bool fast_norm = (bm == PGB_BM_NORMAL && !surf->clip && !smask && line_cap != 1);
+    uint32_t cr_u8 = (uint32_t)(r * 255.0f + 0.5f);
+    uint32_t cg_u8 = (uint32_t)(g * 255.0f + 0.5f);
+    uint32_t cb_u8 = (uint32_t)(b * 255.0f + 0.5f);
+    uint32_t base_a = (uint32_t)(alpha * 255.0f + 0.5f);
+    uint32_t base_inv = 255u - base_a;
+    uint32_t base_sr = (cr_u8 * base_a + 127u) / 255u;
+    uint32_t base_sg = (cg_u8 * base_a + 127u) / 255u;
+    uint32_t base_sb = (cb_u8 * base_a + 127u) / 255u;
+
+    /* Tight y-range for nearly horizontal lines or clipped segments! */
+    double inv_nx = fabs(nx) > 0.05 ? (1.0 / nx) : 0.0;
 
     for (int y = iy0; y < iy1; y++) {
         double py = (double)y + 0.5 - y0;
-        /* Narrow x-range along this scanline using normal distance bound |nx*px + ny*py| <= half_w + 0.75 */
         int rx0 = ix0, rx1 = ix1;
-        if (fabs(nx) > 0.05) {
+        if (inv_nx != 0.0) {
             double c_val = -ny * py;
             double bound = half_w + 0.85;
-            double xa = (c_val - bound) / nx + x0;
-            double xb = (c_val + bound) / nx + x0;
+            double xa = (c_val - bound) * inv_nx + x0;
+            double xb = (c_val + bound) * inv_nx + x0;
             if (xa > xb) { double t = xa; xa = xb; xb = t; }
             int nxa = (int)floor(xa); if (nxa > rx0) rx0 = nxa;
             int nxb = (int)ceil(xb);  if (nxb < rx1) rx1 = nxb;
@@ -1090,6 +1185,41 @@ static void draw_segment_analytic(pgb_surface *surf,
         if (rx0 >= rx1) continue;
 
         uint8_t *drow = surf->rgba + (size_t)y * (size_t)W * 4u;
+
+        if (fast_norm) {
+            double px0 = (double)rx0 + 0.5 - x0;
+            double along = px0 * ux + py * uy;
+            double perp_s = px0 * nx + py * ny;
+            double hw_in = half_w - 0.5;
+            double hw_out = half_w + 0.5;
+            for (int x = rx0; x < rx1; x++, along += ux, perp_s += nx) {
+                double ap = fabs(perp_s);
+                if (ap >= hw_out) continue;
+                if (along <= -cap_ext - 0.5 || along >= len + cap_ext + 0.5) continue;
+                uint8_t *dp = drow + x * 4;
+                if (ap <= hw_in && along >= -cap_ext + 0.5 && along <= len + cap_ext - 0.5) {
+                    /* Interior pixel: 100% coverage -> zero float math, pure integer blend! */
+                    dp[0] = (uint8_t)(base_sr + ((dp[0] * base_inv + 127u) / 255u));
+                    dp[1] = (uint8_t)(base_sg + ((dp[1] * base_inv + 127u) / 255u));
+                    dp[2] = (uint8_t)(base_sb + ((dp[2] * base_inv + 127u) / 255u));
+                    dp[3] = (uint8_t)(base_a  + ((dp[3] * base_inv + 127u) / 255u));
+                } else {
+                    double cp = hw_out - ap; if (cp > 1.0) cp = 1.0;
+                    double cs = along + cap_ext + 0.5; if (cs > 1.0) cs = 1.0;
+                    double ce = len + cap_ext - along + 0.5; if (ce > 1.0) ce = 1.0;
+                    double cov = cp * (cs < ce ? cs : ce);
+                    uint32_t sa = (uint32_t)(cov * alpha * 255.0 + 0.5);
+                    if (sa == 0) continue;
+                    uint32_t inv = 255u - sa;
+                    dp[0] = (uint8_t)(((cr_u8 * sa + 127u) / 255u) + ((dp[0] * inv + 127u) / 255u));
+                    dp[1] = (uint8_t)(((cg_u8 * sa + 127u) / 255u) + ((dp[1] * inv + 127u) / 255u));
+                    dp[2] = (uint8_t)(((cb_u8 * sa + 127u) / 255u) + ((dp[2] * inv + 127u) / 255u));
+                    dp[3] = (uint8_t)(sa + ((dp[3] * inv + 127u) / 255u));
+                }
+            }
+            continue;
+        }
+
         const uint8_t *crow = surf->clip ? (surf->clip + (size_t)y * (size_t)W) : NULL;
         const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)W) : NULL;
 
@@ -1100,12 +1230,10 @@ static void draw_segment_analytic(pgb_surface *surf,
 
             float cov;
             if (line_cap == 1) {
-                /* Round cap */
                 double cl = along < 0.0 ? 0.0 : (along > len ? len : along);
                 double d = hypot(px - cl * ux, py - cl * uy);
                 cov = (float)pgb_clampd(half_w + 0.5 - d, 0.0, 1.0);
             } else {
-                /* Butt or square cap */
                 double c_perp  = pgb_clampd(half_w + 0.5 - perp, 0.0, 1.0);
                 double c_start = pgb_clampd(along + cap_ext + 0.5, 0.0, 1.0);
                 double c_end   = pgb_clampd(len + cap_ext - along + 0.5, 0.0, 1.0);

@@ -1201,10 +1201,16 @@ static void scan_objstm_task(int idx, int wid, void *v) {
     }
     if ((size_t)first >= dlen) { free(dec); return; }
 
-    /* Parse offset table and scan each object */
-    int *onums = (int *)malloc((size_t)n_objs * sizeof(int));
-    int *ooffs = (int *)malloc((size_t)n_objs * sizeof(int));
-    if (!onums || !ooffs) { free(onums); free(ooffs); free(dec); return; }
+    /* Parse offset table using stack arrays for typical ObjStms (<= 4096 objs -> zero malloc!) */
+    int stack_nums[4096], stack_offs[4096];
+    int *onums = (n_objs <= 4096) ? stack_nums : (int *)malloc((size_t)n_objs * sizeof(int));
+    int *ooffs = (n_objs <= 4096) ? stack_offs : (int *)malloc((size_t)n_objs * sizeof(int));
+    if (!onums || !ooffs) {
+        if (onums != stack_nums) free(onums);
+        if (ooffs != stack_offs) free(ooffs);
+        free(dec);
+        return;
+    }
 
     const uint8_t *hp = dec;
     const uint8_t *hend = dec + first;
@@ -1225,8 +1231,8 @@ static void scan_objstm_task(int idx, int wid, void *v) {
         }
     }
 
-    free(onums);
-    free(ooffs);
+    if (onums != stack_nums) free(onums);
+    if (ooffs != stack_offs) free(ooffs);
     free(dec);
 }
 
@@ -1590,6 +1596,9 @@ void pgb_close(pgb_doc *doc) {
     }
     for (int i = 0; i < doc->tex_cache_len; i++) {
         free(doc->tex_cache[i].rgba);
+    }
+    for (int i = 0; i < doc->smask_cache_len; i++) {
+        free(doc->smask_cache[i].mask);
     }
     pgb_obj_free(doc->last_res_inline);
     free(doc->fast_nodes);
