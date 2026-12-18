@@ -243,6 +243,10 @@ typedef struct mesh_stream_state {
     uint8_t *prev_row;
     bool has_prev_row;
 
+    /* Reusable vertex buffer across batches (zero malloc/free per batch!) */
+    mesh_vtx *verts_buf;
+    size_t verts_cap;
+
     uint32_t *out_rgba; /* W * H premultiplied RGBA8 (0xFFBBGGRR or 0) */
 } mesh_stream_state;
 
@@ -250,14 +254,17 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
     if (n_new_rows <= 0) return;
     int total_rows = n_new_rows + (st->has_prev_row ? 1 : 0);
     if (total_rows < 2) {
-        /* Just save the single first row */
         memcpy(st->prev_row, rows_ptr, st->row_bytes);
         st->has_prev_row = true;
         return;
     }
 
-    /* Assemble contiguous vertex array for `total_rows` rows */
-    mesh_vtx *verts = (mesh_vtx *)malloc((size_t)total_rows * (size_t)st->vpr * sizeof(mesh_vtx));
+    size_t need_verts = (size_t)total_rows * (size_t)st->vpr;
+    if (need_verts > st->verts_cap) {
+        st->verts_buf = (mesh_vtx *)realloc(st->verts_buf, need_verts * sizeof(mesh_vtx));
+        st->verts_cap = need_verts;
+    }
+    mesh_vtx *verts = st->verts_buf;
     if (!verts) return;
 
     double cmax = (double)((1ULL << st->bpc_coord) - 1ULL);
@@ -325,7 +332,6 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
         }
         free(strips[s].px);
     }
-    free(verts);
 }
 
 static int mesh_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
@@ -444,6 +450,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         }
         free(st.row_buf);
         free(st.prev_row);
+        free(st.verts_buf);
 
         /* Store in doc->tex_cache if space available! */
         if (sh_obj_num > 0 && doc->tex_cache_len < PGB_TEX_CACHE_MAX) {

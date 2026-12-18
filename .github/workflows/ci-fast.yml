@@ -45,6 +45,8 @@ jobs:
           /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py
 
       - name: Verify accuracy & head-to-head benchmark vs kret-pdf-engine
+        env:
+          PGB_DEBUG_OVILLO: "1"
         run: |
           /tmp/venv/bin/python3 tests/verify.py \
             --pgb ./build/pdfgobrrr \

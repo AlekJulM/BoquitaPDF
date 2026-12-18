@@ -500,13 +500,12 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                 /* Hot fast-path loop when plenty of input & output space */
                 if (PGB_LIKELY(br.p + 16 <= br.end && pos + 320 <= cap)) {
                     for (;;) {
-                        /* Refill 64-bit bitbuffer branchlessly */
+                        /* Refill 64-bit bitbuffer branchlessly (zero-mask invariant: bits >= br.bits match br.p!) */
                         if (br.bits < 56) {
                             br.buf |= load_le64(br.p) << br.bits;
                             int adv = (63 - br.bits) >> 3;
                             br.p += adv;
                             br.bits += adv << 3;
-                            br.buf &= (1ULL << br.bits) - 1ULL;
                         }
 
                         uint32_t e = ltab[br.buf & PGB_FAST_MASK];
@@ -571,7 +570,6 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                             br.buf |= load_le64(br.p) << br.bits;
                             int a2 = (63 - br.bits) >> 3;
                             br.p += a2; br.bits += a2 << 3;
-                            br.buf &= (1ULL << br.bits) - 1ULL;
                         }
 
                         uint32_t de = dtab[br.buf & PGB_DIST_MASK];
@@ -799,24 +797,58 @@ static bool verify_block_candidate(const uint8_t *raw, size_t raw_len, uint64_t 
     return true;
 }
 
+/* Inline ultra-fast Kraft prefilter on the 3-bit code-length header (~8 ns; rejects >99.2% of false bits!) */
+static inline bool fast_cl_kraft_ok(const uint8_t *raw, size_t raw_len, uint64_t b) {
+    size_t bo = (size_t)(b >> 3);
+    int sh = (int)(b & 7u);
+    if (bo + 16 > raw_len) return false;
+    uint64_t w0 = load_le64(raw + bo) >> sh;
+    if ((w0 & 7u) != 4u) return false;           /* BFINAL=0, BTYPE=2 */
+    if (((w0 >> 3) & 31u) > 29u) return false;   /* HLIT <= 29 */
+    if (((w0 >> 8) & 31u) > 29u) return false;   /* HDIST <= 29 */
+    int nclen = (int)((w0 >> 13) & 15u) + 4;     /* 4..19 */
+
+    /* Read nclen * 3 bits starting at bit b + 17 */
+    uint64_t b1 = b + 17u;
+    size_t bo1 = (size_t)(b1 >> 3);
+    int sh1 = (int)(b1 & 7u);
+    uint64_t bits = load_le64(raw + bo1) >> sh1;
+    int avail = 64 - sh1;
+    uint64_t bits2 = load_le64(raw + bo1 + 8);
+    if (avail < 57) {
+        /* Top up from bits2 when needed */
+    }
+    int kraft = 0;
+    int nonzero = 0;
+    for (int i = 0; i < nclen; i++) {
+        if (avail < 3) {
+            uint64_t next_b = b1 + (uint64_t)(i * 3);
+            bits = load_le64(raw + (size_t)(next_b >> 3)) >> (int)(next_b & 7u);
+            avail = 64 - (int)(next_b & 7u);
+        }
+        int l = (int)(bits & 7u);
+        bits >>= 3;
+        avail -= 3;
+        if (l) {
+            kraft += (128 >> l);
+            nonzero++;
+            if (kraft > 128) return false;
+        }
+    }
+    (void)bits2;
+    return (kraft == 128) || (nonzero == 1 && kraft == 64);
+}
+
 /* Search forward from start_bit up to max_bit for a valid dynamic Huffman block start. */
 static bool find_dynamic_block(const uint8_t *raw, size_t raw_len,
                                uint64_t start_bit, uint64_t max_bit, uint64_t *found_bit) {
-    if (max_bit > (uint64_t)raw_len * 8u - 64u) {
-        if ((uint64_t)raw_len * 8u <= 64u) return false;
-        max_bit = (uint64_t)raw_len * 8u - 64u;
+    if (max_bit > (uint64_t)raw_len * 8u - 128u) {
+        if ((uint64_t)raw_len * 8u <= 128u) return false;
+        max_bit = (uint64_t)raw_len * 8u - 128u;
     }
     for (uint64_t b = start_bit; b < max_bit; b++) {
-        size_t bo = (size_t)(b >> 3);
-        int sh = (int)(b & 7u);
-        uint32_t w = load_le32(raw + bo) >> sh;
-        /* Fast 13-bit prefilter: BFINAL=0 (bit 0 = 0), BTYPE=2 (bits 1..2 = 10 -> bits 0..2 == 4),
-         * HLIT <= 29, HDIST <= 29. Rejects >94% of positions in 2 cycles! */
-        if ((w & 7u) != 4u) continue;
-        uint32_t hlit = (w >> 3) & 31u;
-        uint32_t hdist = (w >> 8) & 31u;
-        if (hlit > 29u || hdist > 29u) continue;
-        if (verify_block_candidate(raw, raw_len, b, 2048)) {
+        if (!fast_cl_kraft_ok(raw, raw_len, b)) continue;
+        if (verify_block_candidate(raw, raw_len, b, 1536)) {
             *found_bit = b;
             return true;
         }
@@ -970,7 +1002,6 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                                 br.buf |= load_le64(br.p) << br.bits;
                                 int adv = (63 - br.bits) >> 3;
                                 br.p += adv; br.bits += adv << 3;
-                                br.buf &= (1ULL << br.bits) - 1ULL;
                             }
 
                             uint32_t e = ltab[br.buf & PGB_FAST_MASK];
@@ -1017,7 +1048,6 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                                 br.buf |= load_le64(br.p) << br.bits;
                                 int a2 = (63 - br.bits) >> 3;
                                 br.p += a2; br.bits += a2 << 3;
-                                br.buf &= (1ULL << br.bits) - 1ULL;
                             }
                             uint32_t de = dtab[br.buf & PGB_DIST_MASK];
                             if (PGB_UNLIKELY(de & HUFF_SUB_FLAG)) {

@@ -423,20 +423,76 @@ static inline void sample_pattern_pt(const pat_dag *dag, int pat_idx,
     out_rgb[0] = out_rgb[1] = out_rgb[2] = 1.0f;
 }
 
-static void pat_render_band_task(int tile_idx, int wid, void *v) {
+/* Pass 1: fast 1-sample-per-pixel center evaluation (only 1M samples vs 4M!) */
+typedef struct pat_coarse_ctx {
+    const pat_dag *dag;
+    int start_pat;
+    pgb_mat dev_to_start;
+    double start_px_size;
+    int W, H;
+    uint8_t *center_rgb; /* W * H * 3 */
+} pat_coarse_ctx;
+
+static void pat_coarse_band_task(int tile_idx, int wid, void *v) {
     (void)wid;
-    pat_render_ctx *c = (pat_render_ctx *)v;
+    pat_coarse_ctx *c = (pat_coarse_ctx *)v;
+    int rows = 16;
+    int y0 = tile_idx * rows;
+    int y1 = y0 + rows;
+    if (y1 > c->H) y1 = c->H;
+    int W = c->W;
+    pgb_mat m = c->dev_to_start;
+    double px_sz = c->start_px_size;
+
+    for (int y = y0; y < y1; y++) {
+        uint8_t *out = c->center_rgb + (size_t)y * (size_t)W * 3u;
+        double py = (double)y + 0.5;
+        double bx = m.c * py + m.e + m.a * 0.5;
+        double by = m.d * py + m.f + m.b * 0.5;
+        for (int x = 0; x < W; x++, bx += m.a, by += m.b) {
+            float rgb[3];
+            sample_pattern_pt(c->dag, c->start_pat, bx, by, px_sz, rgb);
+            out[x * 3 + 0] = (uint8_t)(rgb[0] * 255.0f + 0.5f);
+            out[x * 3 + 1] = (uint8_t)(rgb[1] * 255.0f + 0.5f);
+            out[x * 3 + 2] = (uint8_t)(rgb[2] * 255.0f + 0.5f);
+        }
+    }
+}
+
+typedef struct pat_refine_ctx {
+    const pat_dag *dag;
+    int start_pat;
+    pgb_mat dev_to_start;
+    double start_px_size;
+    pgb_surface *dst;
+    const uint8_t *center_rgb;
+    float alpha;
+    pgb_blend_mode bm;
+    const uint8_t *smask;
+    const uint8_t *fill_mask;
+} pat_refine_ctx;
+
+static inline bool px_diff_gt1(const uint8_t *a, const uint8_t *b) {
+    int dr = (int)a[0] - (int)b[0]; if (dr < 0) dr = -dr;
+    int dg = (int)a[1] - (int)b[1]; if (dg < 0) dg = -dg;
+    int db = (int)a[2] - (int)b[2]; if (db < 0) db = -db;
+    return (dr + dg + db) > 2;
+}
+
+static void pat_refine_band_task(int tile_idx, int wid, void *v) {
+    (void)wid;
+    pat_refine_ctx *c = (pat_refine_ctx *)v;
     int rows = 16;
     int y0 = tile_idx * rows;
     int y1 = y0 + rows;
     if (y1 > c->dst->h) y1 = c->dst->h;
-    int W = c->dst->w;
+    int W = c->dst->w, H = c->dst->h;
 
     pgb_mat m = c->dev_to_start;
     double px_sz = c->start_px_size;
     const uint8_t *dclip = c->dst->clip;
+    const uint8_t *crgb = c->center_rgb;
     bool fast_opaque = (c->bm == PGB_BM_NORMAL && c->alpha >= 0.999f && !dclip && !c->smask && !c->fill_mask);
-
     static const double k_off[4] = { 0.125, 0.375, 0.625, 0.875 };
 
     for (int y = y0; y < y1; y++) {
@@ -445,10 +501,9 @@ static void pat_render_band_task(int tile_idx, int wid, void *v) {
         const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
         const uint8_t *frow = c->fill_mask ? (c->fill_mask + (size_t)y * (size_t)W) : NULL;
 
-        double base_y0 = m.c * ((double)y + 0.125) + m.e;
-        double base_y3 = m.c * ((double)y + 0.875) + m.e;
-        double base_v0 = m.d * ((double)y + 0.125) + m.f;
-        double base_v3 = m.d * ((double)y + 0.875) + m.f;
+        const uint8_t *cur_r = crgb + (size_t)y * (size_t)W * 3u;
+        const uint8_t *up_r  = crgb + (size_t)(y > 0 ? y - 1 : 0) * (size_t)W * 3u;
+        const uint8_t *dn_r  = crgb + (size_t)(y + 1 < H ? y + 1 : H - 1) * (size_t)W * 3u;
 
         for (int x = 0; x < W; x++) {
             float cov = c->alpha;
@@ -459,53 +514,40 @@ static void pat_render_band_task(int tile_idx, int wid, void *v) {
                 if (cov <= 1e-5f) continue;
             }
 
-            double x0 = (double)x + 0.125, x3 = (double)x + 0.875;
-            float r0[3], r1[3], r2[3], r3[3];
-            sample_pattern_pt(c->dag, c->start_pat, m.a * x0 + base_y0, m.b * x0 + base_v0, px_sz, r0);
-            sample_pattern_pt(c->dag, c->start_pat, m.a * x3 + base_y0, m.b * x3 + base_v0, px_sz, r1);
-            sample_pattern_pt(c->dag, c->start_pat, m.a * x0 + base_y3, m.b * x0 + base_v3, px_sz, r2);
-            sample_pattern_pt(c->dag, c->start_pat, m.a * x3 + base_y3, m.b * x3 + base_v3, px_sz, r3);
+            const uint8_t *me = cur_r + x * 3;
+            bool is_edge = (x > 0 && px_diff_gt1(me, cur_r + (x - 1) * 3)) ||
+                           (x + 1 < W && px_diff_gt1(me, cur_r + (x + 1) * 3)) ||
+                           px_diff_gt1(me, up_r + x * 3) ||
+                           px_diff_gt1(me, dn_r + x * 3);
 
-            float fr, fg, fb;
-            float diff = fabsf(r0[0] - r1[0]) + fabsf(r0[1] - r1[1]) + fabsf(r0[2] - r1[2]) +
-                         fabsf(r0[0] - r2[0]) + fabsf(r0[1] - r2[1]) + fabsf(r0[2] - r2[2]) +
-                         fabsf(r0[0] - r3[0]) + fabsf(r0[1] - r3[1]) + fabsf(r0[2] - r3[2]);
-            if (PGB_LIKELY(diff < 0.004f)) {
-                fr = 0.25f * (r0[0] + r1[0] + r2[0] + r3[0]);
-                fg = 0.25f * (r0[1] + r1[1] + r2[1] + r3[1]);
-                fb = 0.25f * (r0[2] + r1[2] + r2[2] + r3[2]);
+            uint8_t pr, pg, pb;
+            if (PGB_LIKELY(!is_edge)) {
+                pr = me[0]; pg = me[1]; pb = me[2];
             } else {
-                /* Reuse the 4 corners already computed! Only 12 new samples needed! */
-                float sr = r0[0] + r1[0] + r2[0] + r3[0];
-                float sg = r0[1] + r1[1] + r2[1] + r3[1];
-                float sb = r0[2] + r1[2] + r2[2] + r3[2];
+                float sr = 0.0f, sg = 0.0f, sb = 0.0f;
                 for (int sy_i = 0; sy_i < 4; sy_i++) {
                     double py = (double)y + k_off[sy_i];
                     double cy = m.c * py + m.e, cv = m.d * py + m.f;
                     for (int sx_i = 0; sx_i < 4; sx_i++) {
-                        if ((sy_i == 0 || sy_i == 3) && (sx_i == 0 || sx_i == 3)) continue;
                         double px = (double)x + k_off[sx_i];
                         float rgb[3];
                         sample_pattern_pt(c->dag, c->start_pat, m.a * px + cy, m.b * px + cv, px_sz, rgb);
                         sr += rgb[0]; sg += rgb[1]; sb += rgb[2];
                     }
                 }
-                fr = sr * (1.0f / 16.0f);
-                fg = sg * (1.0f / 16.0f);
-                fb = sb * (1.0f / 16.0f);
+                pr = (uint8_t)(sr * (255.0f / 16.0f) + 0.5f);
+                pg = (uint8_t)(sg * (255.0f / 16.0f) + 0.5f);
+                pb = (uint8_t)(sb * (255.0f / 16.0f) + 0.5f);
             }
 
             if (fast_opaque) {
-                drow[x * 4 + 0] = (uint8_t)(fr * 255.0f + 0.5f);
-                drow[x * 4 + 1] = (uint8_t)(fg * 255.0f + 0.5f);
-                drow[x * 4 + 2] = (uint8_t)(fb * 255.0f + 0.5f);
-                drow[x * 4 + 3] = 255;
+                drow[x * 4 + 0] = pr; drow[x * 4 + 1] = pg; drow[x * 4 + 2] = pb; drow[x * 4 + 3] = 255;
             } else {
                 uint8_t sa = (uint8_t)(cov * 255.0f + 0.5f);
-                uint8_t pr = (uint8_t)(pgb_clampf(fr * cov, 0.0f, 1.0f) * 255.0f + 0.5f);
-                uint8_t pg = (uint8_t)(pgb_clampf(fg * cov, 0.0f, 1.0f) * 255.0f + 0.5f);
-                uint8_t pb = (uint8_t)(pgb_clampf(fb * cov, 0.0f, 1.0f) * 255.0f + 0.5f);
-                pgb_composite_pixel_premul(drow + x * 4, pr, pg, pb, sa, c->bm);
+                pgb_composite_pixel_premul(drow + x * 4,
+                                           (uint8_t)((pr * sa + 127u) / 255u),
+                                           (uint8_t)((pg * sa + 127u) / 255u),
+                                           (uint8_t)((pb * sa + 127u) / 255u), sa, c->bm);
             }
         }
     }
@@ -631,11 +673,15 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
         }
     }
 
-    pat_render_ctx rctx = {
-        &dag, cur_pat, cur_d2p, cur_px, dst, (float)alpha, bm, smask, fill_mask
-    };
     int ntasks = (dst->h + 15) / 16;
-    pgb_parallel_for(ntasks, nthreads, pat_render_band_task, &rctx);
+    uint8_t *center_rgb = (uint8_t *)malloc((size_t)dst->w * (size_t)dst->h * 3u);
+    if (center_rgb) {
+        pat_coarse_ctx cctx = { &dag, cur_pat, cur_d2p, cur_px, dst->w, dst->h, center_rgb };
+        pgb_parallel_for(ntasks, nthreads, pat_coarse_band_task, &cctx);
+        pat_refine_ctx rctx = { &dag, cur_pat, cur_d2p, cur_px, dst, center_rgb, (float)alpha, bm, smask, fill_mask };
+        pgb_parallel_for(ntasks, nthreads, pat_refine_band_task, &rctx);
+        free(center_rgb);
+    }
 
     free(fill_mask);
     for (int i = 0; i < dag.n_pats; i++) free(dag.pats[i].cmds);

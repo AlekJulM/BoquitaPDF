@@ -894,6 +894,12 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                 if (nbands < 1) nbands = 1;
                 thin_band_ctx tctx = { tpolys, np, surf, r, g, b, alpha, bm, smask, nbands };
                 pgb_parallel_for(nbands, nthreads, thin_band_task, &tctx);
+                if (getenv("PGB_DEBUG_OVILLO")) {
+                    double sw = 0, sl = 0;
+                    for (size_t k = 0; k < np; k++) { sw += tpolys[k].width; sl += hypot(tpolys[k].x1 - tpolys[k].x0, tpolys[k].y1 - tpolys[k].y0); }
+                    fprintf(stderr, "OVILLO subs=%zu np=%zu avg_w=%.6f avg_l=%.2f est_area=%.1f\n",
+                            path->subs_len, np, np ? sw/np : 0, np ? sl/np : 0, 0.5 * sw * (np ? sl/np : 0));
+                }
                 free(tpolys);
                 return;
             }

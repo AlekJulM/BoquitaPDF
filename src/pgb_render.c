@@ -205,6 +205,79 @@ static void giant_accum_src_row(giant_img_ctx *g, const uint8_t *row) {
     g->cur_src_y++;
 }
 
+/* Parallel chunk row-downsampler for giant images (gigapixel!):
+ * When a chunk holds >= 8 complete source rows, parallelize NEON horizontal box-sum across rows
+ * into per-dst-row bins, then merge monotonically into L1 accumulator! */
+typedef struct giant_par_ctx {
+    const giant_img_ctx *g;
+    const uint8_t *base;
+    int start_src_y;
+    int n_rows;
+    int dy_min, dy_max;
+    uint32_t *bin_r; /* (dy_max - dy_min + 1) * dst_w */
+    uint32_t *bin_g;
+    uint32_t *bin_b;
+    uint32_t *bin_c;
+} giant_par_ctx;
+
+static void giant_par_dy_task(int dy_rel, int wid, void *v) {
+    (void)wid;
+    giant_par_ctx *c = (giant_par_ctx *)v;
+    const giant_img_ctx *g = c->g;
+    int dy = c->dy_min + dy_rel;
+    int dw = g->dst_w;
+    const int *bx0 = g->bin_x0;
+    const int *bx1 = g->bin_x1;
+    uint32_t *ar = c->bin_r + (size_t)dy_rel * (size_t)dw;
+    uint32_t *ag = c->bin_g + (size_t)dy_rel * (size_t)dw;
+    uint32_t *ab = c->bin_b + (size_t)dy_rel * (size_t)dw;
+    uint32_t *ac = c->bin_c + (size_t)dy_rel * (size_t)dw;
+
+    /* Find source rows in [start_src_y, start_src_y + n_rows) mapping to this output row `dy` */
+    int sy_lo = (int)(((uint64_t)dy * (uint64_t)g->src_h + (uint64_t)g->dst_h - 1u) / (uint64_t)g->dst_h);
+    int sy_hi = (int)(((uint64_t)(dy + 1) * (uint64_t)g->src_h + (uint64_t)g->dst_h - 1u) / (uint64_t)g->dst_h);
+    if (sy_lo < c->start_src_y) sy_lo = c->start_src_y;
+    if (sy_hi > c->start_src_y + c->n_rows) sy_hi = c->start_src_y + c->n_rows;
+
+    for (int sy = sy_lo; sy < sy_hi; sy++) {
+        const uint8_t *row = c->base + (size_t)(sy - c->start_src_y) * g->src_row_bytes;
+        if (g->ncomp == 3) {
+            for (int dx = 0; dx < dw; dx++) {
+                int x0 = bx0[dx], x1 = bx1[dx];
+                const uint8_t *p = row + (size_t)x0 * 3u;
+                int n = x1 - x0;
+                uint32_t sr = 0, sg = 0, sb = 0;
+#if PGB_ARM64
+                uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
+                int i = 0;
+                for (; i + 16 <= n; i += 16, p += 48) {
+                    uint8x16x3_t rgb = vld3q_u8(p);
+                    vr = vpadalq_u8(vr, rgb.val[0]);
+                    vg = vpadalq_u8(vg, rgb.val[1]);
+                    vb = vpadalq_u8(vb, rgb.val[2]);
+                }
+                sr = vaddlvq_u16(vr);
+                sg = vaddlvq_u16(vg);
+                sb = vaddlvq_u16(vb);
+                for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
+#else
+                for (int i = 0; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
+#endif
+                ar[dx] += sr; ag[dx] += sg; ab[dx] += sb; ac[dx] += (uint32_t)n;
+            }
+        } else {
+            for (int dx = 0; dx < dw; dx++) {
+                int x0 = bx0[dx], x1 = bx1[dx];
+                const uint8_t *p = row + x0;
+                int n = x1 - x0;
+                uint32_t sg = 0;
+                for (int i = 0; i < n; i++) sg += p[i];
+                ar[dx] += sg; ag[dx] += sg; ab[dx] += sg; ac[dx] += (uint32_t)n;
+            }
+        }
+    }
+}
+
 static int giant_img_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
     (void)byte_offset;
     giant_img_ctx *g = (giant_img_ctx *)v;
@@ -224,6 +297,47 @@ static int giant_img_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_off
         pos = need;
     }
 
+    int avail_rows = (int)((len - pos) / rb);
+    if (g->cur_src_y + avail_rows > g->src_h) avail_rows = g->src_h - g->cur_src_y;
+
+    if (avail_rows >= 8) {
+        int dy_min = (int)(((uint64_t)g->cur_src_y * (uint64_t)g->dst_h) / (uint64_t)g->src_h);
+        int dy_max = (int)(((uint64_t)(g->cur_src_y + avail_rows - 1) * (uint64_t)g->dst_h) / (uint64_t)g->src_h);
+        int n_dy = dy_max - dy_min + 1;
+        if (n_dy >= 2) {
+            size_t bsz = (size_t)n_dy * (size_t)g->dst_w;
+            uint32_t *br = (uint32_t *)calloc(bsz, sizeof(uint32_t));
+            uint32_t *bg = (uint32_t *)calloc(bsz, sizeof(uint32_t));
+            uint32_t *bb = (uint32_t *)calloc(bsz, sizeof(uint32_t));
+            uint32_t *bc = (uint32_t *)calloc(bsz, sizeof(uint32_t));
+            if (br && bg && bb && bc) {
+                giant_par_ctx pctx = { g, data + pos, g->cur_src_y, avail_rows, dy_min, dy_max, br, bg, bb, bc };
+                pgb_parallel_for(n_dy, pgb_num_cpus(), giant_par_dy_task, &pctx);
+                for (int r = 0; r < n_dy; r++) {
+                    int dy = dy_min + r;
+                    if (dy != g->cur_dst_y) {
+                        if (g->cur_dst_y >= 0) giant_flush_dst_row(g);
+                        g->cur_dst_y = dy;
+                    }
+                    const uint32_t *sr = br + (size_t)r * (size_t)g->dst_w;
+                    const uint32_t *sg = bg + (size_t)r * (size_t)g->dst_w;
+                    const uint32_t *sb = bb + (size_t)r * (size_t)g->dst_w;
+                    const uint32_t *sc = bc + (size_t)r * (size_t)g->dst_w;
+                    for (int x = 0; x < g->dst_w; x++) {
+                        g->acc_r[x] += sr[x]; g->acc_g[x] += sg[x];
+                        g->acc_b[x] += sb[x]; g->acc_cnt[x] += sc[x];
+                    }
+                }
+                free(br); free(bg); free(bb); free(bc);
+                pos += (size_t)avail_rows * rb;
+                g->cur_src_y += avail_rows;
+                avail_rows = 0;
+            } else {
+                free(br); free(bg); free(bb); free(bc);
+            }
+        }
+    }
+
     while (pos + rb <= len && g->cur_src_y < g->src_h) {
         giant_accum_src_row(g, data + pos);
         pos += rb;
@@ -233,7 +347,7 @@ static int giant_img_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_off
         g->carry_len = len - pos;
         memcpy(g->row_carry, data + pos, g->carry_len);
     }
-    return (g->cur_src_y >= g->src_h) ? 1 : 0; /* early stop if all rows consumed! */
+    return (g->cur_src_y >= g->src_h) ? 1 : 0;
 }
 
 static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
@@ -378,6 +492,81 @@ static bool load_func_t2(pgb_doc *doc, pgb_obj *fobj, pdf_func_t2 *out) {
     return true;
 }
 
+typedef struct radial_sh_ctx {
+    pgb_surface *surf;
+    pgb_mat inv_ctm;
+    double x0, y0, r0, x1, y1, r1, dx, dy, dr, A;
+    bool ext0, ext1, concentric;
+    pdf_func_t2 f2;
+    float ca;
+    pgb_blend_mode bm;
+    bool fast_opaque;
+} radial_sh_ctx;
+
+static void radial_sh_band_task(int tile_idx, int wid, void *v) {
+    (void)wid;
+    radial_sh_ctx *c = (radial_sh_ctx *)v;
+    int rows = 16;
+    int ty0 = tile_idx * rows;
+    int ty1 = ty0 + rows;
+    if (ty1 > c->surf->h) ty1 = c->surf->h;
+    int W = c->surf->w;
+    bool n_is_15 = (fabs(c->f2.N - 1.5) < 1e-9);
+    bool n_is_1  = (fabs(c->f2.N - 1.0) < 1e-9);
+    pgb_mat m = c->inv_ctm;
+    double inv_dr = c->concentric ? (1.0 / c->dr) : 0.0;
+
+    for (int y = ty0; y < ty1; y++) {
+        uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
+        double py = (double)y + 0.5;
+        double bx = m.c * py + m.e + m.a * 0.5;
+        double by = m.d * py + m.f + m.b * 0.5;
+        for (int x = 0; x < W; x++, bx += m.a, by += m.b) {
+            double ox = bx - c->x0, oy = by - c->y0;
+            double t = -1.0;
+            bool valid = false;
+            if (c->concentric) {
+                double d = sqrt(ox * ox + oy * oy);
+                t = (d - c->r0) * inv_dr;
+                valid = true;
+            } else {
+                double B = 2.0 * (ox * c->dx + oy * c->dy + c->r0 * c->dr);
+                double C = ox * ox + oy * oy - c->r0 * c->r0;
+                double disc = B * B - 4.0 * c->A * C;
+                if (disc >= 0.0) {
+                    double sd = sqrt(disc);
+                    double t_hi = fabs(c->A) > 1e-12 ? ((B + sd) / (2.0 * c->A)) : (C / (B + 1e-12));
+                    double t_lo = fabs(c->A) > 1e-12 ? ((B - sd) / (2.0 * c->A)) : t_hi;
+                    if (t_hi < t_lo) { double tmp = t_hi; t_hi = t_lo; t_lo = tmp; }
+                    if (c->r0 + t_hi * c->dr >= 0.0 && ((t_hi >= 0.0 && t_hi <= 1.0) || (t_hi > 1.0 && c->ext1) || (t_hi < 0.0 && c->ext0))) {
+                        t = t_hi; valid = true;
+                    } else if (c->r0 + t_lo * c->dr >= 0.0 && ((t_lo >= 0.0 && t_lo <= 1.0) || (t_lo > 1.0 && c->ext1) || (t_lo < 0.0 && c->ext0))) {
+                        t = t_lo; valid = true;
+                    }
+                }
+            }
+            if (!valid) continue;
+            if (t < 0.0) { if (!c->ext0) continue; t = 0.0; }
+            if (t > 1.0) { if (!c->ext1) continue; t = 1.0; }
+            double s = n_is_1 ? t : (n_is_15 ? (t * sqrt(t)) : pow(t, c->f2.N));
+            float r = (float)(c->f2.c0[0] + s * (c->f2.c1[0] - c->f2.c0[0]));
+            float gr = c->f2.n_out >= 3 ? (float)(c->f2.c0[1] + s * (c->f2.c1[1] - c->f2.c0[1])) : r;
+            float b = c->f2.n_out >= 3 ? (float)(c->f2.c0[2] + s * (c->f2.c1[2] - c->f2.c0[2])) : r;
+            if (c->fast_opaque) {
+                drow[x * 4 + 0] = pgb_f2u8(r);
+                drow[x * 4 + 1] = pgb_f2u8(gr);
+                drow[x * 4 + 2] = pgb_f2u8(b);
+                drow[x * 4 + 3] = 255;
+            } else {
+                uint8_t sa = pgb_f2u8(c->ca);
+                pgb_composite_pixel_premul(drow + x * 4,
+                                           pgb_f2u8(r * c->ca), pgb_f2u8(gr * c->ca),
+                                           pgb_f2u8(b * c->ca), sa, c->bm);
+            }
+        }
+    }
+}
+
 static int render_shading(render_ctx *rc, const char *sh_name) {
     if (!rc->resources) return -1;
     pgb_obj *sh_dict = pgb_dict_get(rc->resources, "Shading");
@@ -482,52 +671,19 @@ static int render_shading(render_ctx *rc, const char *sh_name) {
         pdf_func_t2 f2;
         pgb_mat inv_ctm;
         if (load_func_t2(rc->doc, pgb_dict_get(sh, "Function"), &f2) && pgb_mat_invert(g->ctm, &inv_ctm)) {
-            double x0 = coords[0], y0 = coords[1], r0 = coords[2];
-            double x1 = coords[3], y1 = coords[4], r1 = coords[5];
-            double dx = x1 - x0, dy = y1 - y0, dr = r1 - r0;
-            double A = dx * dx + dy * dy - dr * dr;
-            int W = rc->surf->w, H = rc->surf->h;
-            for (int y = 0; y < H; y++) {
-                uint8_t *drow = rc->surf->rgba + (size_t)y * (size_t)W * 4u;
-                for (int x = 0; x < W; x++) {
-                    double ux, uy;
-                    pgb_mat_apply(inv_ctm, (double)x + 0.5, (double)y + 0.5, &ux, &uy);
-                    double ox = ux - x0, oy = uy - y0;
-                    double t = -1.0;
-                    bool valid = false;
-                    if (fabs(dx) < 1e-9 && fabs(dy) < 1e-9 && fabs(dr) > 1e-9) {
-                        /* Concentric circles fast path! */
-                        double d = hypot(ox, oy);
-                        t = (d - r0) / dr;
-                        valid = true;
-                    } else {
-                        double B = 2.0 * (ox * dx + oy * dy + r0 * dr);
-                        double C = ox * ox + oy * oy - r0 * r0;
-                        double disc = B * B - 4.0 * A * C;
-                        if (disc >= 0.0) {
-                            double sd = sqrt(disc);
-                            double t_hi = fabs(A) > 1e-12 ? ((B + sd) / (2.0 * A)) : (C / (B + 1e-12));
-                            double t_lo = fabs(A) > 1e-12 ? ((B - sd) / (2.0 * A)) : t_hi;
-                            if (t_hi < t_lo) { double tmp = t_hi; t_hi = t_lo; t_lo = tmp; }
-                            if (r0 + t_hi * dr >= 0.0 && ((t_hi >= 0.0 && t_hi <= 1.0) || (t_hi > 1.0 && ext1) || (t_hi < 0.0 && ext0))) {
-                                t = t_hi; valid = true;
-                            } else if (r0 + t_lo * dr >= 0.0 && ((t_lo >= 0.0 && t_lo <= 1.0) || (t_lo > 1.0 && ext1) || (t_lo < 0.0 && ext0))) {
-                                t = t_lo; valid = true;
-                            }
-                        }
-                    }
-                    if (!valid) continue;
-                    if (t < 0.0) { if (!ext0) continue; t = 0.0; }
-                    if (t > 1.0) { if (!ext1) continue; t = 1.0; }
-                    double s = pow(t, f2.N);
-                    float r = (float)(f2.c0[0] + s * (f2.c1[0] - f2.c0[0]));
-                    float gr = f2.n_out >= 3 ? (float)(f2.c0[1] + s * (f2.c1[1] - f2.c0[1])) : r;
-                    float b = f2.n_out >= 3 ? (float)(f2.c0[2] + s * (f2.c1[2] - f2.c0[2])) : r;
-                    uint8_t sa = pgb_f2u8(g->ca);
-                    pgb_composite_pixel_premul(drow + x * 4,
-                                               pgb_f2u8(r * g->ca), pgb_f2u8(gr * g->ca),
-                                               pgb_f2u8(b * g->ca), sa, g->bm);
-                }
+            double dx = coords[3] - coords[0], dy = coords[4] - coords[1], dr = coords[5] - coords[2];
+            radial_sh_ctx rctx = {
+                rc->surf, inv_ctm,
+                coords[0], coords[1], coords[2], coords[3], coords[4], coords[5],
+                dx, dy, dr, dx * dx + dy * dy - dr * dr,
+                ext0, ext1, (fabs(dx) < 1e-9 && fabs(dy) < 1e-9 && fabs(dr) > 1e-9),
+                f2, g->ca, g->bm, (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip)
+            };
+            int ntasks = (rc->surf->h + 15) / 16;
+            if (ntasks <= 1 || (size_t)rc->surf->w * (size_t)rc->surf->h < 16384) {
+                for (int i = 0; i < ntasks; i++) radial_sh_band_task(i, 0, &rctx);
+            } else {
+                pgb_parallel_for(ntasks, rc->nthreads, radial_sh_band_task, &rctx);
             }
         }
     }
@@ -630,8 +786,8 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
  * Projected-Size Form XObject Cache (turns 48.8M fractal rosettes into 12 draws!)
  * ============================================================================ */
 static int quantize_res_bucket(double px, int max_dim) {
-    /* Quantize projected size * 1.25 to clean buckets so near-identical scales (0.48 vs 0.50) share cache! */
-    int target = (int)ceil(px * 1.25);
+    /* Quantize projected size * 1.05 to clean power-of-2 buckets so level 10 = 512, level 9 = 256, etc.! */
+    int target = (int)ceil(px * 1.05);
     if (target < 48) target = 48;
     if (target > max_dim) target = max_dim;
     if (target <= 64) return 64;

@@ -1327,8 +1327,8 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
     int target_page_num = -1;
 
     while (cur_num > 0) {
-        /* If tree is deep (> 48 levels), switch to parallel-indexed O(1)-hop RAM walk! */
-        if (depth == 48 && !doc->fast_index_built) {
+        /* If tree is deep (> 8 levels), switch immediately to parallel-indexed O(1)-hop RAM walk! */
+        if (depth == 8 && !doc->fast_index_built) {
             build_fast_page_index(doc);
         }
 
