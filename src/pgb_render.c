@@ -110,10 +110,27 @@ static void gs_cleanup(gs_state *g) {
 }
 
 /* ============================================================================
- * Streaming Parallel-Inflate SIMD Box-Filter Giant Image Downsampler (gigapixel!)
- *   - Uses only a 16 KiB L1-cache row accumulator (zero 6 GB allocation!)
- *   - NEON 16-pixel-per-op RGB horizontal sum on Apple Silicon!
+ * Fused Parallel-Inflate L1-Hot SIMD Box-Filter Giant Image Downsampler (gigapixel!)
+ *   - Consumes 32 KiB L1-resident strips directly out of Phase 3b resolve_chunk_task
+ *     (zero resolved[] DRAM buffer, zero row_carry copy, zero Phase 3c bottleneck!)
+ *   - Per-worker 16 KiB L1 row accumulator + bounded active-row ring (~1 MB total RAM!)
+ *   - Exact byte-offset addressing handles arbitrary mid-pixel strip splits bit-identically!
  * ============================================================================ */
+#define PGB_GIANT_MAX_WORKERS 24
+
+typedef struct giant_worker_acc {
+    int cur_dy;
+    uint64_t bytes;
+    uint32_t *r, *g, *b, *c;
+} giant_worker_acc;
+
+typedef struct giant_dy_slot {
+    int dy;
+    uint64_t got_bytes;
+    uint64_t exp_bytes;
+    uint32_t *r, *g, *b, *c;
+} giant_dy_slot;
+
 typedef struct giant_img_ctx {
     int src_w, src_h;
     int dst_w, dst_h;
@@ -129,24 +146,16 @@ typedef struct giant_img_ctx {
     int *bin_x0;
     int *bin_x1;
 
-    /* L1-cache single output-row accumulator (16 KiB for 1000 px!) */
-    uint32_t *acc_r;
-    uint32_t *acc_g;
-    uint32_t *acc_b;
-    uint32_t *acc_cnt;
-    int cur_dst_y;
-
-    /* Partial source row carry buffer */
-    uint8_t *row_carry;
-    size_t carry_len;
-    int cur_src_y;
-    /* Persistent parallel chunk bins (zero calloc/free churn across waves!) */
-    uint32_t *par_r, *par_g, *par_b, *par_c;
-    size_t par_cap;
+    /* Per-worker L1 accumulators + bounded active-row ring */
+    giant_worker_acc workers[PGB_GIANT_MAX_WORKERS];
+    pthread_mutex_t mu;
+    giant_dy_slot *slots;
+    int slots_cap;
 } giant_img_ctx;
 
-static void giant_flush_dst_row(giant_img_ctx *g) {
-    int dy = g->cur_dst_y;
+static void giant_write_dst_row(const giant_img_ctx *g, int dy,
+                                const uint32_t *ar, const uint32_t *ag,
+                                const uint32_t *ab, const uint32_t *ac) {
     if (dy < 0 || dy >= g->dst_h) return;
     int out_y = g->flip_y ? (g->dst_h - 1 - dy) : dy;
     uint8_t *drow = g->dst->rgba + (size_t)out_y * (size_t)g->dst->w * 4u;
@@ -156,12 +165,12 @@ static void giant_flush_dst_row(giant_img_ctx *g) {
     bool fast_opaque = (g->bm == PGB_BM_NORMAL && g->alpha >= 0.999 && !crow && !srow);
 
     for (int x = 0; x < dw; x++) {
-        uint32_t cnt = g->acc_cnt[x];
+        uint32_t cnt = ac[x];
         if (cnt == 0) continue;
         uint32_t half = cnt >> 1;
-        uint8_t r = (uint8_t)((g->acc_r[x] + half) / cnt);
-        uint8_t gr = (uint8_t)((g->acc_g[x] + half) / cnt);
-        uint8_t b = (uint8_t)((g->acc_b[x] + half) / cnt);
+        uint8_t r = (uint8_t)((ar[x] + half) / cnt);
+        uint8_t gr = (uint8_t)((ag[x] + half) / cnt);
+        uint8_t b = (uint8_t)((ab[x] + half) / cnt);
         if (fast_opaque) {
             drow[x * 4 + 0] = r;
             drow[x * 4 + 1] = gr;
@@ -178,220 +187,210 @@ static void giant_flush_dst_row(giant_img_ctx *g) {
                                        (uint8_t)((b * sa + 127u) / 255u), sa, g->bm);
         }
     }
-    memset(g->acc_r, 0, (size_t)dw * sizeof(uint32_t));
-    memset(g->acc_g, 0, (size_t)dw * sizeof(uint32_t));
-    memset(g->acc_b, 0, (size_t)dw * sizeof(uint32_t));
-    memset(g->acc_cnt, 0, (size_t)dw * sizeof(uint32_t));
 }
 
-static void giant_accum_src_row(giant_img_ctx *g, const uint8_t *row) {
-    if (g->cur_src_y >= g->src_h) return;
-    int dy = (int)(((uint64_t)g->cur_src_y * (uint64_t)g->dst_h) / (uint64_t)g->src_h);
-    if (dy != g->cur_dst_y) {
-        if (g->cur_dst_y >= 0) giant_flush_dst_row(g);
-        g->cur_dst_y = dy;
-    }
-
-    int dw = g->dst_w;
-    const int *bx0 = g->bin_x0;
-    const int *bx1 = g->bin_x1;
-    uint32_t *ar = g->acc_r, *ag = g->acc_g, *ab = g->acc_b, *ac = g->acc_cnt;
-
-    if (g->ncomp == 3) {
-        for (int dx = 0; dx < dw; dx++) {
-            int x0 = bx0[dx], x1 = bx1[dx];
-            const uint8_t *p = row + (size_t)x0 * 3u;
-            int n = x1 - x0;
-            uint32_t sr = 0, sg = 0, sb = 0;
-#if PGB_ARM64
-            int i = 0;
-            if (n >= 16) {
-                uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
-                for (; i + 16 <= n; i += 16, p += 48) {
-                    uint8x16x3_t rgb = vld3q_u8(p);
-                    vr = vpadalq_u8(vr, rgb.val[0]);
-                    vg = vpadalq_u8(vg, rgb.val[1]);
-                    vb = vpadalq_u8(vb, rgb.val[2]);
-                }
-                sr = vaddlvq_u16(vr);
-                sg = vaddlvq_u16(vg);
-                sb = vaddlvq_u16(vb);
-            }
-            for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
-#else
-            for (int i = 0; i < n; i++, p += 3) {
-                sr += p[0]; sg += p[1]; sb += p[2];
-            }
-#endif
-            ar[dx] += sr;
-            ag[dx] += sg;
-            ab[dx] += sb;
-            ac[dx] += (uint32_t)n;
-        }
-    } else {
-        for (int dx = 0; dx < dw; dx++) {
-            int x0 = bx0[dx], x1 = bx1[dx];
-            const uint8_t *p = row + x0;
-            int n = x1 - x0;
-            uint32_t sg = 0;
-            for (int i = 0; i < n; i++) sg += p[i];
-            ar[dx] += sg; ag[dx] += sg; ab[dx] += sg;
-            ac[dx] += (uint32_t)n;
-        }
-    }
-    g->cur_src_y++;
-}
-
-/* Parallel chunk row-downsampler for giant images (gigapixel!):
- * When a chunk holds >= 8 complete source rows, parallelize NEON horizontal box-sum across rows
- * into per-dst-row bins, then merge monotonically into L1 accumulator! */
-typedef struct giant_par_ctx {
-    const giant_img_ctx *g;
-    const uint8_t *base;
-    int start_src_y;
-    int n_rows;
-    int dy_min, dy_max;
-    uint32_t *bin_r; /* (dy_max - dy_min + 1) * dst_w */
-    uint32_t *bin_g;
-    uint32_t *bin_b;
-    uint32_t *bin_c;
-} giant_par_ctx;
-
-static void giant_par_dy_task(int dy_rel, int wid, void *v) {
-    (void)wid;
-    giant_par_ctx *c = (giant_par_ctx *)v;
-    const giant_img_ctx *g = c->g;
-    int dy = c->dy_min + dy_rel;
-    int dw = g->dst_w;
-    const int *bx0 = g->bin_x0;
-    const int *bx1 = g->bin_x1;
-    uint32_t *ar = c->bin_r + (size_t)dy_rel * (size_t)dw;
-    uint32_t *ag = c->bin_g + (size_t)dy_rel * (size_t)dw;
-    uint32_t *ab = c->bin_b + (size_t)dy_rel * (size_t)dw;
-    uint32_t *ac = c->bin_c + (size_t)dy_rel * (size_t)dw;
-
-    /* Find source rows in [start_src_y, start_src_y + n_rows) mapping to this output row `dy` */
+static inline uint64_t giant_expected_bytes_dy(const giant_img_ctx *g, int dy) {
     int sy_lo = (int)(((uint64_t)dy * (uint64_t)g->src_h + (uint64_t)g->dst_h - 1u) / (uint64_t)g->dst_h);
     int sy_hi = (int)(((uint64_t)(dy + 1) * (uint64_t)g->src_h + (uint64_t)g->dst_h - 1u) / (uint64_t)g->dst_h);
-    if (sy_lo < c->start_src_y) sy_lo = c->start_src_y;
-    if (sy_hi > c->start_src_y + c->n_rows) sy_hi = c->start_src_y + c->n_rows;
-
-    for (int sy = sy_lo; sy < sy_hi; sy++) {
-        const uint8_t *row = c->base + (size_t)(sy - c->start_src_y) * g->src_row_bytes;
-        if (g->ncomp == 3) {
-            for (int dx = 0; dx < dw; dx++) {
-                int x0 = bx0[dx], x1 = bx1[dx];
-                const uint8_t *p = row + (size_t)x0 * 3u;
-                int n = x1 - x0;
-                uint32_t sr = 0, sg = 0, sb = 0;
-#if PGB_ARM64
-                int i = 0;
-                if (n >= 16) {
-                    uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
-                    for (; i + 16 <= n; i += 16, p += 48) {
-                        uint8x16x3_t rgb = vld3q_u8(p);
-                        vr = vpadalq_u8(vr, rgb.val[0]);
-                        vg = vpadalq_u8(vg, rgb.val[1]);
-                        vb = vpadalq_u8(vb, rgb.val[2]);
-                    }
-                    sr = vaddlvq_u16(vr);
-                    sg = vaddlvq_u16(vg);
-                    sb = vaddlvq_u16(vb);
-                }
-                for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
-#else
-                for (int i = 0; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
-#endif
-                ar[dx] += sr; ag[dx] += sg; ab[dx] += sb; ac[dx] += (uint32_t)n;
-            }
-        } else {
-            for (int dx = 0; dx < dw; dx++) {
-                int x0 = bx0[dx], x1 = bx1[dx];
-                const uint8_t *p = row + x0;
-                int n = x1 - x0;
-                uint32_t sg = 0;
-                for (int i = 0; i < n; i++) sg += p[i];
-                ar[dx] += sg; ag[dx] += sg; ab[dx] += sg; ac[dx] += (uint32_t)n;
-            }
-        }
-    }
+    if (sy_hi > g->src_h) sy_hi = g->src_h;
+    if (sy_lo >= sy_hi) return 0;
+    return (uint64_t)(sy_hi - sy_lo) * (uint64_t)g->src_row_bytes;
 }
 
-static int giant_img_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
-    (void)byte_offset;
-    giant_img_ctx *g = (giant_img_ctx *)v;
-    size_t rb = g->src_row_bytes;
-    size_t pos = 0;
+static void giant_flush_worker_to_slot(giant_img_ctx *g, giant_worker_acc *w) {
+    if (w->cur_dy < 0 || w->bytes == 0 || !w->r) return;
+    int dy = w->cur_dy;
+    int dw = g->dst_w;
 
-    if (g->carry_len > 0) {
-        size_t need = rb - g->carry_len;
-        if (len < need) {
-            memcpy(g->row_carry + g->carry_len, data, len);
-            g->carry_len += len;
-            return 0;
-        }
-        memcpy(g->row_carry + g->carry_len, data, need);
-        giant_accum_src_row(g, g->row_carry);
-        g->carry_len = 0;
-        pos = need;
+    pthread_mutex_lock(&g->mu);
+    int found = -1, free_idx = -1;
+    for (int i = 0; i < g->slots_cap; i++) {
+        if (g->slots[i].dy == dy) { found = i; break; }
+        if (free_idx < 0 && g->slots[i].dy < 0) free_idx = i;
     }
-
-    int avail_rows = (int)((len - pos) / rb);
-    if (g->cur_src_y + avail_rows > g->src_h) avail_rows = g->src_h - g->cur_src_y;
-
-    if (avail_rows >= 8) {
-        int dy_min = (int)(((uint64_t)g->cur_src_y * (uint64_t)g->dst_h) / (uint64_t)g->src_h);
-        int dy_max = (int)(((uint64_t)(g->cur_src_y + avail_rows - 1) * (uint64_t)g->dst_h) / (uint64_t)g->src_h);
-        int n_dy = dy_max - dy_min + 1;
-        if (n_dy >= 2) {
-            size_t bsz = (size_t)n_dy * (size_t)g->dst_w;
-            if (bsz > g->par_cap) {
-                g->par_r = (uint32_t *)realloc(g->par_r, bsz * sizeof(uint32_t));
-                g->par_g = (uint32_t *)realloc(g->par_g, bsz * sizeof(uint32_t));
-                g->par_b = (uint32_t *)realloc(g->par_b, bsz * sizeof(uint32_t));
-                g->par_c = (uint32_t *)realloc(g->par_c, bsz * sizeof(uint32_t));
-                g->par_cap = (g->par_r && g->par_g && g->par_b && g->par_c) ? bsz : 0;
-            }
-            if (g->par_cap >= bsz) {
-                memset(g->par_r, 0, bsz * sizeof(uint32_t));
-                memset(g->par_g, 0, bsz * sizeof(uint32_t));
-                memset(g->par_b, 0, bsz * sizeof(uint32_t));
-                memset(g->par_c, 0, bsz * sizeof(uint32_t));
-                giant_par_ctx pctx = { g, data + pos, g->cur_src_y, avail_rows, dy_min, dy_max,
-                                       g->par_r, g->par_g, g->par_b, g->par_c };
-                pgb_parallel_for(n_dy, pgb_num_cpus(), giant_par_dy_task, &pctx);
-                for (int r = 0; r < n_dy; r++) {
-                    int dy = dy_min + r;
-                    if (dy != g->cur_dst_y) {
-                        if (g->cur_dst_y >= 0) giant_flush_dst_row(g);
-                        g->cur_dst_y = dy;
-                    }
-                    const uint32_t *sr = g->par_r + (size_t)r * (size_t)g->dst_w;
-                    const uint32_t *sg = g->par_g + (size_t)r * (size_t)g->dst_w;
-                    const uint32_t *sb = g->par_b + (size_t)r * (size_t)g->dst_w;
-                    const uint32_t *sc = g->par_c + (size_t)r * (size_t)g->dst_w;
-                    for (int x = 0; x < g->dst_w; x++) {
-                        g->acc_r[x] += sr[x]; g->acc_g[x] += sg[x];
-                        g->acc_b[x] += sb[x]; g->acc_cnt[x] += sc[x];
-                    }
+    if (found < 0) {
+        if (free_idx < 0) {
+            int ncap = g->slots_cap ? g->slots_cap * 2 : 32;
+            giant_dy_slot *ns = (giant_dy_slot *)realloc(g->slots, (size_t)ncap * sizeof(giant_dy_slot));
+            if (ns) {
+                for (int i = g->slots_cap; i < ncap; i++) {
+                    memset(&ns[i], 0, sizeof(ns[i]));
+                    ns[i].dy = -1;
                 }
-                pos += (size_t)avail_rows * rb;
-                g->cur_src_y += avail_rows;
-                avail_rows = 0;
+                free_idx = g->slots_cap;
+                g->slots = ns;
+                g->slots_cap = ncap;
+            }
+        }
+        if (free_idx >= 0) {
+            found = free_idx;
+            giant_dy_slot *sl = &g->slots[found];
+            if (!sl->r) {
+                sl->r = (uint32_t *)malloc((size_t)dw * sizeof(uint32_t));
+                sl->g = (uint32_t *)malloc((size_t)dw * sizeof(uint32_t));
+                sl->b = (uint32_t *)malloc((size_t)dw * sizeof(uint32_t));
+                sl->c = (uint32_t *)malloc((size_t)dw * sizeof(uint32_t));
+            }
+            if (sl->r && sl->g && sl->b && sl->c) {
+                memset(sl->r, 0, (size_t)dw * sizeof(uint32_t));
+                memset(sl->g, 0, (size_t)dw * sizeof(uint32_t));
+                memset(sl->b, 0, (size_t)dw * sizeof(uint32_t));
+                memset(sl->c, 0, (size_t)dw * sizeof(uint32_t));
+                sl->dy = dy;
+                sl->got_bytes = 0;
+                sl->exp_bytes = giant_expected_bytes_dy(g, dy);
+            } else {
+                found = -1;
             }
         }
     }
+    if (found >= 0) {
+        giant_dy_slot *sl = &g->slots[found];
+        for (int x = 0; x < dw; x++) {
+            sl->r[x] += w->r[x];
+            sl->g[x] += w->g[x];
+            sl->b[x] += w->b[x];
+            sl->c[x] += w->c[x];
+        }
+        sl->got_bytes += w->bytes;
+        if (sl->exp_bytes > 0 && sl->got_bytes >= sl->exp_bytes) {
+            giant_write_dst_row(g, sl->dy, sl->r, sl->g, sl->b, sl->c);
+            sl->dy = -1;
+            sl->got_bytes = 0;
+        }
+    }
+    pthread_mutex_unlock(&g->mu);
 
-    while (pos + rb <= len && g->cur_src_y < g->src_h) {
-        giant_accum_src_row(g, data + pos);
-        pos += rb;
+    memset(w->r, 0, (size_t)dw * sizeof(uint32_t));
+    memset(w->g, 0, (size_t)dw * sizeof(uint32_t));
+    memset(w->b, 0, (size_t)dw * sizeof(uint32_t));
+    memset(w->c, 0, (size_t)dw * sizeof(uint32_t));
+    w->bytes = 0;
+    w->cur_dy = -1;
+}
+
+static int giant_img_par_cb(const uint8_t *data, size_t len,
+                            uint64_t byte_offset, int wid, void *v) {
+    giant_img_ctx *g = (giant_img_ctx *)v;
+    if (wid < 0 || wid >= PGB_GIANT_MAX_WORKERS) wid = 0;
+    giant_worker_acc *w = &g->workers[wid];
+    int dw = g->dst_w, sw = g->src_w;
+    if (!w->r) {
+        w->r = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
+        w->g = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
+        w->b = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
+        w->c = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
+        if (!w->r || !w->g || !w->b || !w->c) return -1;
+        w->cur_dy = -1;
+        w->bytes = 0;
     }
 
-    if (pos < len && g->cur_src_y < g->src_h) {
-        g->carry_len = len - pos;
-        memcpy(g->row_carry, data + pos, g->carry_len);
+    size_t rb = g->src_row_bytes;
+    const int *bx0 = g->bin_x0;
+    const int *bx1 = g->bin_x1;
+    uint64_t pos = byte_offset;
+    const uint8_t *src = data;
+    size_t left = len;
+
+    while (left > 0) {
+        uint64_t sy_u64 = pos / rb;
+        if (sy_u64 >= (uint64_t)g->src_h) break;
+        int sy = (int)sy_u64;
+        int dy = (int)(((uint64_t)sy * (uint64_t)g->dst_h) / (uint64_t)g->src_h);
+        if (dy != w->cur_dy) {
+            if (w->cur_dy >= 0) giant_flush_worker_to_slot(g, w);
+            w->cur_dy = dy;
+        }
+
+        size_t row_off = (size_t)(pos - sy_u64 * rb);
+        size_t take = rb - row_off;
+        if (take > left) take = left;
+        size_t end = row_off + take;
+        const uint8_t *p = src;
+
+        if (g->ncomp == 3) {
+            size_t off = row_off;
+            while (off < end && (off % 3u) != 0) {
+                int sx = (int)(off / 3u);
+                int dx = (int)(((uint64_t)sx * (uint64_t)dw) / (uint64_t)sw);
+                while (dx > 0 && sx < bx0[dx]) dx--;
+                while (dx + 1 < dw && sx >= bx1[dx]) dx++;
+                if ((off % 3u) == 1u) w->g[dx] += *p;
+                else                  w->b[dx] += *p;
+                p++; off++;
+            }
+            int sx = (int)(off / 3u);
+            int sx_end = (int)(end / 3u);
+            if (sx < sx_end) {
+                int dx = (int)(((uint64_t)sx * (uint64_t)dw) / (uint64_t)sw);
+                while (dx > 0 && sx < bx0[dx]) dx--;
+                while (dx + 1 < dw && sx >= bx1[dx]) dx++;
+                while (sx < sx_end) {
+                    int x1 = bx1[dx];
+                    if (x1 > sx_end) x1 = sx_end;
+                    int n = x1 - sx;
+                    uint32_t sr = 0, sg = 0, sb = 0;
+#if PGB_ARM64
+                    int i = 0;
+                    if (n >= 16) {
+                        uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
+                        for (; i + 16 <= n; i += 16, p += 48) {
+                            uint8x16x3_t rgb = vld3q_u8(p);
+                            vr = vpadalq_u8(vr, rgb.val[0]);
+                            vg = vpadalq_u8(vg, rgb.val[1]);
+                            vb = vpadalq_u8(vb, rgb.val[2]);
+                        }
+                        sr = vaddlvq_u16(vr);
+                        sg = vaddlvq_u16(vg);
+                        sb = vaddlvq_u16(vb);
+                    }
+                    for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
+#else
+                    for (int i = 0; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
+#endif
+                    w->r[dx] += sr;
+                    w->g[dx] += sg;
+                    w->b[dx] += sb;
+                    w->c[dx] += (uint32_t)n;
+                    sx = x1;
+                    if (sx == bx1[dx] && dx + 1 < dw) dx++;
+                }
+                off = (size_t)sx_end * 3u;
+            }
+            while (off < end) {
+                int sx2 = (int)(off / 3u);
+                int dx = (int)(((uint64_t)sx2 * (uint64_t)dw) / (uint64_t)sw);
+                while (dx > 0 && sx2 < bx0[dx]) dx--;
+                while (dx + 1 < dw && sx2 >= bx1[dx]) dx++;
+                size_t comp = off % 3u;
+                if (comp == 0u) { w->r[dx] += *p; w->c[dx] += 1u; }
+                else if (comp == 1u) { w->g[dx] += *p; }
+                else { w->b[dx] += *p; }
+                p++; off++;
+            }
+        } else {
+            int sx = (int)row_off, sx_end = (int)end;
+            int dx = (int)(((uint64_t)sx * (uint64_t)dw) / (uint64_t)sw);
+            while (dx > 0 && sx < bx0[dx]) dx--;
+            while (dx + 1 < dw && sx >= bx1[dx]) dx++;
+            while (sx < sx_end) {
+                int x1 = bx1[dx];
+                if (x1 > sx_end) x1 = sx_end;
+                int n = x1 - sx;
+                uint32_t sg = 0;
+                for (int i = 0; i < n; i++) sg += *p++;
+                w->r[dx] += sg; w->g[dx] += sg; w->b[dx] += sg; w->c[dx] += (uint32_t)n;
+                sx = x1;
+                if (sx == bx1[dx] && dx + 1 < dw) dx++;
+            }
+        }
+
+        w->bytes += take;
+        pos += take;
+        src += take;
+        left -= take;
     }
-    return (g->cur_src_y >= g->src_h) ? 1 : 0;
+    return 0;
 }
 
 static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
@@ -427,23 +426,16 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         gi.dst_h = dh;
         gi.ncomp = ncomp;
         gi.src_row_bytes = (size_t)iw * (size_t)ncomp;
-        /* In PDF, image data is top-to-bottom mapped to unit square y=1..0.
-         * Normally y=1 maps to dev y=0 (top), y=0 maps to dev y=H (bottom), so y0 > y1 means NO flip! */
         gi.flip_y = (y1 > y0);
         gi.dst = rc->surf;
         gi.alpha = g->ca;
         gi.bm = g->bm;
         gi.smask = g->smask;
-        gi.cur_dst_y = -1;
+        for (int i = 0; i < PGB_GIANT_MAX_WORKERS; i++) gi.workers[i].cur_dy = -1;
+        pthread_mutex_init(&gi.mu, NULL);
 
         gi.bin_x0 = (int *)malloc((size_t)dw * sizeof(int));
         gi.bin_x1 = (int *)malloc((size_t)dw * sizeof(int));
-        gi.acc_r = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
-        gi.acc_g = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
-        gi.acc_b = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
-        gi.acc_cnt = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
-        gi.row_carry = (uint8_t *)malloc(gi.src_row_bytes + 64);
-
         for (int dx = 0; dx < dw; dx++) {
             int s0 = (int)(((uint64_t)dx * (uint64_t)iw) / (uint64_t)dw);
             int s1 = (int)(((uint64_t)(dx + 1) * (uint64_t)iw) / (uint64_t)dw);
@@ -456,27 +448,39 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         int pred = 1;
         if (pgb_stream_is_flate(img_obj, &pred, NULL, NULL, NULL) && pred <= 1) {
             if (rc->doc->fd >= 0) {
-                pgb_inflate_zlib_parallel_stream_fd(rc->doc->fd, img_obj->u.stm.data_off,
-                                                    img_obj->u.stm.data_len, rc->nthreads,
-                                                    giant_img_chunk_cb, &gi);
+                pgb_inflate_zlib_parallel_stream_fd_par(rc->doc->fd, img_obj->u.stm.data_off,
+                                                        img_obj->u.stm.data_len, rc->nthreads,
+                                                        giant_img_par_cb, &gi);
             } else {
                 const uint8_t *raw = rc->doc->map + img_obj->u.stm.data_off;
-                pgb_inflate_zlib_parallel_stream(raw, img_obj->u.stm.data_len, rc->nthreads,
-                                                 giant_img_chunk_cb, &gi);
+                pgb_inflate_zlib_parallel_stream_par(raw, img_obj->u.stm.data_len, rc->nthreads,
+                                                     giant_img_par_cb, &gi);
             }
         } else {
             uint8_t *dec = NULL; size_t dlen = 0;
             if (pgb_decode_stream(rc->doc, img_obj, rc->nthreads, &dec, &dlen) == 0) {
-                giant_img_chunk_cb(dec, dlen, 0, &gi);
+                giant_img_par_cb(dec, dlen, 0, 0, &gi);
                 free(dec);
             }
         }
-        giant_flush_dst_row(&gi);
 
+        for (int wi = 0; wi < PGB_GIANT_MAX_WORKERS; wi++) {
+            giant_flush_worker_to_slot(&gi, &gi.workers[wi]);
+            free(gi.workers[wi].r); free(gi.workers[wi].g);
+            free(gi.workers[wi].b); free(gi.workers[wi].c);
+        }
+        for (int si = 0; si < gi.slots_cap; si++) {
+            if (gi.slots[si].dy >= 0) {
+                giant_write_dst_row(&gi, gi.slots[si].dy,
+                                    gi.slots[si].r, gi.slots[si].g,
+                                    gi.slots[si].b, gi.slots[si].c);
+            }
+            free(gi.slots[si].r); free(gi.slots[si].g);
+            free(gi.slots[si].b); free(gi.slots[si].c);
+        }
+        free(gi.slots);
+        pthread_mutex_destroy(&gi.mu);
         free(gi.bin_x0); free(gi.bin_x1);
-        free(gi.acc_r); free(gi.acc_g); free(gi.acc_b); free(gi.acc_cnt);
-        free(gi.par_r); free(gi.par_g); free(gi.par_b); free(gi.par_c);
-        free(gi.row_carry);
         return 0;
     }
 
@@ -1155,7 +1159,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                             for (int k = 0; k < dn; k++) { total_p += g->dash[k]; if ((k & 1) == 0) on_p += g->dash[k]; }
                         }
                         if (total_p > 0.0) {
-                            if (total_p * scale < 0.25) eff_a *= (float)(on_p / total_p);
+                            if (total_p * scale < 0.002) eff_a *= (float)(on_p / total_p);
                             else can_batch = false;
                         }
                     }

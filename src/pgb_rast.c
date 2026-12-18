@@ -1558,6 +1558,206 @@ void pgb_raster_stroke_thin_path(pgb_surface *surf, const pgb_path *path, pgb_ma
     }
 }
 
+/* Exact 2-moment analytical coverage for straight butt-capped dashed strokes (ISO 32000 §8.4.3.6).
+ * Integrates (a*s + b) * d(s + phi) over convex clipped pixel cross-sections in O(1) per interval
+ * regardless of dash period count, using origin-shifted floor division for zero float cancellation! */
+typedef struct pgb_dash_moments {
+    double T;
+    double I0, I1;
+    double on_u[16], on_v[16];
+    int n_on;
+} pgb_dash_moments;
+
+static void dash_moments_init(pgb_dash_moments *dm, const double *d_arr, int d_cnt) {
+    dm->T = 0.0;
+    dm->I0 = 0.0;
+    dm->I1 = 0.0;
+    dm->n_on = 0;
+    double pos = 0.0;
+    for (int i = 0; i < d_cnt; i++) {
+        double len = d_arr[i] > 0.0 ? d_arr[i] : 0.0;
+        if ((i & 1) == 0 && len > 0.0 && dm->n_on < 16) {
+            double u = pos, v = pos + len;
+            dm->on_u[dm->n_on] = u;
+            dm->on_v[dm->n_on] = v;
+            dm->n_on++;
+            dm->I0 += len;
+            dm->I1 += 0.5 * (v * v - u * u);
+        }
+        pos += len;
+    }
+    dm->T = pos;
+}
+
+static inline void dash_eval_moments(const pgb_dash_moments *dm, double s,
+                                     double *out_d0, double *out_d1) {
+    double T = dm->T;
+    double q = floor(s / T);
+    double r = s - q * T;
+    if (r < 0.0) { r += T; q -= 1.0; }
+    double d0r = 0.0, d1r = 0.0;
+    for (int k = 0; k < dm->n_on; k++) {
+        double u = dm->on_u[k], v = dm->on_v[k];
+        if (r <= u) break;
+        double e = r < v ? r : v;
+        d0r += (e - u);
+        d1r += 0.5 * (e * e - u * u);
+    }
+    *out_d0 = q * dm->I0 + d0r;
+    *out_d1 = q * dm->I1 + 0.5 * T * q * (q - 1.0) * dm->I0 + q * T * d0r + d1r;
+}
+
+static int clip_poly_halfplane(const double *in_x, const double *in_y, int n,
+                               double *out_x, double *out_y,
+                               int axis, double limit, int keep_ge) {
+    if (n <= 0) return 0;
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1 == n) ? 0 : (i + 1);
+        double x0 = in_x[i], y0 = in_y[i];
+        double x1 = in_x[j], y1 = in_y[j];
+        double v0 = axis == 0 ? (keep_ge ? x0 - limit : limit - x0) : (keep_ge ? y0 - limit : limit - y0);
+        double v1 = axis == 0 ? (keep_ge ? x1 - limit : limit - x1) : (keep_ge ? y1 - limit : limit - y1);
+        if (v0 >= 0.0) {
+            if (m < 12) { out_x[m] = x0; out_y[m] = y0; m++; }
+            if (v1 < 0.0) {
+                double t = v0 / (v0 - v1);
+                if (m < 12) { out_x[m] = x0 + (x1 - x0) * t; out_y[m] = y0 + (y1 - y0) * t; m++; }
+            }
+        } else if (v1 >= 0.0) {
+            double t = v0 / (v0 - v1);
+            if (m < 12) { out_x[m] = x0 + (x1 - x0) * t; out_y[m] = y0 + (y1 - y0) * t; m++; }
+        }
+    }
+    return m;
+}
+
+static void draw_dashed_segment_moments(pgb_surface *surf,
+                                        double ux0, double uy0, double ux1, double uy1,
+                                        double lw, pgb_mat ctm, pgb_mat inv_ctm, double det_abs,
+                                        const pgb_dash_moments *dm, double phase,
+                                        float r, float g, float b, float alpha,
+                                        pgb_blend_mode bm, const uint8_t *smask) {
+    double udx = ux1 - ux0, udy = uy1 - uy0;
+    double L = hypot(udx, udy);
+    if (L < 1e-12 || dm->T <= 0.0) return;
+    double ex = udx / L, ey = udy / L;
+    double nx = -ey, ny = ex;
+    double hw = 0.5 * lw;
+
+    /* Device-space bounding box of the 4 stroke rectangle corners */
+    double minx = 1e30, maxx = -1e30, miny = 1e30, maxy = -1e30;
+    for (int k = 0; k < 4; k++) {
+        double s = (k & 1) ? L : 0.0;
+        double rv = (k & 2) ? hw : -hw;
+        double dx, dy;
+        pgb_mat_apply(ctm, ux0 + s * ex + rv * nx, uy0 + s * ey + rv * ny, &dx, &dy);
+        if (dx < minx) minx = dx;
+        if (dx > maxx) maxx = dx;
+        if (dy < miny) miny = dy;
+        if (dy > maxy) maxy = dy;
+    }
+    int ix0 = (int)floor(minx); if (ix0 < 0) ix0 = 0;
+    int ix1 = (int)ceil(maxx);  if (ix1 > surf->w) ix1 = surf->w;
+    int iy0 = (int)floor(miny); if (iy0 < 0) iy0 = 0;
+    int iy1 = (int)ceil(maxy);  if (iy1 > surf->h) iy1 = surf->h;
+    if (ix0 >= ix1 || iy0 >= iy1) return;
+
+    /* Map device unit pixel (x, y) linearly to stroke (s, r) coordinates */
+    double ds_dx = inv_ctm.a * ex + inv_ctm.b * ey;
+    double ds_dy = inv_ctm.c * ex + inv_ctm.d * ey;
+    double dr_dx = inv_ctm.a * nx + inv_ctm.b * ny;
+    double dr_dy = inv_ctm.c * nx + inv_ctm.d * ny;
+    double s_org = (inv_ctm.e - ux0) * ex + (inv_ctm.f - uy0) * ey;
+    double r_org = (inv_ctm.e - ux0) * nx + (inv_ctm.f - uy0) * ny;
+    double duty = dm->I0 / dm->T;
+
+    for (int y = iy0; y < iy1; y++) {
+        uint8_t *drow = surf->rgba + (size_t)y * (size_t)surf->w * 4u;
+        const uint8_t *crow = surf->clip ? (surf->clip + (size_t)y * (size_t)surf->w) : NULL;
+        const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)surf->w) : NULL;
+
+        for (int x = ix0; x < ix1; x++) {
+            double px[12], py[12], tx[12], ty[12];
+            double s00 = s_org + x * ds_dx + y * ds_dy;
+            double r00 = r_org + x * dr_dx + y * dr_dy;
+            px[0] = s00;                 py[0] = r00;
+            px[1] = s00 + ds_dx;         py[1] = r00 + dr_dx;
+            px[2] = s00 + ds_dx + ds_dy; py[2] = r00 + dr_dx + dr_dy;
+            px[3] = s00 + ds_dy;         py[3] = r00 + dr_dy;
+
+            int n = clip_poly_halfplane(px, py, 4, tx, ty, 0, 0.0, 1);
+            n = clip_poly_halfplane(tx, ty, n, px, py, 0, L, 0);
+            n = clip_poly_halfplane(px, py, n, tx, ty, 1, -hw, 1);
+            n = clip_poly_halfplane(tx, ty, n, px, py, 1, hw, 0);
+            if (n < 3) continue;
+
+            /* Collect and sort unique s-breakpoints of clipped convex polygon */
+            double sb[12];
+            int ns = 0;
+            for (int i = 0; i < n; i++) sb[ns++] = px[i];
+            for (int i = 1; i < ns; i++) {
+                double key = sb[i];
+                int j = i - 1;
+                while (j >= 0 && sb[j] > key) { sb[j + 1] = sb[j]; j--; }
+                sb[j + 1] = key;
+            }
+
+            double area_on = 0.0;
+            for (int m = 0; m + 1 < ns; m++) {
+                double u = sb[m], v = sb[m + 1];
+                double du = v - u;
+                if (du <= 1e-12) continue;
+                /* Evaluate exact cross-sectional height h(s) at u and v */
+                double h_u = 0.0, h_v = 0.0;
+                double lo_u = 1e30, hi_u = -1e30, lo_v = 1e30, hi_v = -1e30;
+                double smid = 0.5 * (u + v);
+                double lo_m = 1e30, hi_m = -1e30;
+                for (int i = 0; i < n; i++) {
+                    int j = (i + 1 == n) ? 0 : (i + 1);
+                    double x0 = px[i], y0 = py[i], x1 = px[j], y1 = py[j];
+                    if (fabs(x1 - x0) <= 1e-12) continue;
+                    double xmin = x0 < x1 ? x0 : x1, xmax = x0 > x1 ? x0 : x1;
+                    if (smid >= xmin && smid <= xmax) {
+                        double inv_dx = 1.0 / (x1 - x0);
+                        double ym = y0 + (y1 - y0) * ((smid - x0) * inv_dx);
+                        double yu = y0 + (y1 - y0) * ((u - x0) * inv_dx);
+                        double yv = y0 + (y1 - y0) * ((v - x0) * inv_dx);
+                        if (ym < lo_m) { lo_m = ym; lo_u = yu; lo_v = yv; }
+                        if (ym > hi_m) { hi_m = ym; hi_u = yu; hi_v = yv; }
+                    }
+                }
+                if (hi_m <= lo_m) continue;
+                h_u = hi_u - lo_u; if (h_u < 0.0) h_u = 0.0;
+                h_v = hi_v - lo_v; if (h_v < 0.0) h_v = 0.0;
+
+                if (du > 1e6 * dm->T) {
+                    /* >10^6 periods in one pixel: duty-cycle limit is exact to <1e-6! */
+                    area_on += 0.5 * (h_u + h_v) * du * duty;
+                } else {
+                    double a_slope = (h_v - h_u) / du;
+                    double b_int = h_u - a_slope * u;
+                    double q0 = floor((u + phase) / dm->T);
+                    double shift = q0 * dm->T - phase;
+                    double up = u - shift, vp = v - shift;
+                    double d0u, d1u, d0v, d1v;
+                    dash_eval_moments(dm, up, &d0u, &d1u);
+                    dash_eval_moments(dm, vp, &d0v, &d1v);
+                    area_on += a_slope * (d1v - d1u) + (b_int + a_slope * shift) * (d0v - d0u);
+                }
+            }
+
+            double cov = det_abs * area_on;
+            if (cov <= 1e-5) continue;
+            if (cov > 1.0) cov = 1.0;
+            float eff = (float)cov * alpha;
+            if (crow) eff *= crow[x] * (1.0f / 255.0f);
+            if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
+            blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
+        }
+    }
+}
+
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                        double line_width, int line_cap, int line_join,
                        const double *dash, int dash_len, double dash_phase,
@@ -1570,14 +1770,14 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     double wpx = line_width * scale;
     if (wpx <= 0.0) wpx = 0.05;
 
-    /* 100% GENERAL SUB-PIXEL DASH DUTY-CYCLE INTEGRATION!
-     * Per ISO 32000, odd-length dash arrays repeat to double length.
-     * When dash period in device pixels < 0.25 px, the exact antialiased limit
-     * is a continuous stroke with opacity scaled by on_length / total_period! */
     float eff_alpha = alpha;
     bool use_dashes = false;
+    bool use_dash_moments = false;
     double d_arr[32];
     int d_cnt = 0;
+    pgb_dash_moments dm;
+    pgb_mat inv_ctm = pgb_mat_ident();
+    double det_abs = fabs(ctm.a * ctm.d - ctm.b * ctm.c);
 
     if (dash && dash_len > 0) {
         int raw_n = dash_len > 16 ? 16 : dash_len;
@@ -1594,7 +1794,11 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
             if ((i & 1) == 0) on_p += d_arr[i];
         }
         if (total_p > 0.0) {
-            if (total_p * scale < 0.25) {
+            if (line_cap == 0 && total_p * scale <= 4.0 && pgb_mat_invert(ctm, &inv_ctm) && det_abs > 1e-18) {
+                dash_moments_init(&dm, d_arr, d_cnt);
+                use_dash_moments = (dm.T > 0.0);
+                use_dashes = false;
+            } else if (total_p * scale < 0.002) {
                 eff_alpha *= (float)(on_p / total_p);
                 use_dashes = false;
             } else {
@@ -1610,7 +1814,18 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         const pgb_pt *pts = path->pts + sp->start;
         size_t nseg = sp->closed ? sp->count : (sp->count - 1);
 
-        if (!use_dashes) {
+        if (use_dash_moments) {
+            double cur_phase = dash_phase;
+            for (size_t i = 0; i < nseg; i++) {
+                size_t j = (i + 1 == sp->count) ? 0 : (i + 1);
+                double ux0 = pts[i].x, uy0 = pts[i].y;
+                double ux1 = pts[j].x, uy1 = pts[j].y;
+                draw_dashed_segment_moments(surf, ux0, uy0, ux1, uy1, line_width,
+                                            ctm, inv_ctm, det_abs, &dm, cur_phase,
+                                            r, g, b, eff_alpha, bm, smask);
+                cur_phase += hypot(ux1 - ux0, uy1 - uy0);
+            }
+        } else if (!use_dashes) {
             for (size_t i = 0; i < nseg; i++) {
                 size_t j = (i + 1 == sp->count) ? 0 : (i + 1);
                 double x0, y0, x1, y1;

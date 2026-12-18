@@ -16,12 +16,15 @@ typedef struct mesh_vtx {
 
 typedef struct mesh_strip_out {
     int y0, y1;
-    uint32_t *px; /* 0 = uncovered, otherwise 0xFFBBGGRR premultiplied opaque */
-    size_t cap;   /* reusable capacity across batches (zero calloc/free churn!) */
+    uint32_t *px;       /* 0 = uncovered, otherwise 0xFFBBGGRR premultiplied opaque */
+    size_t cap;         /* reusable pixel capacity across batches */
+    uint64_t *tile_vis; /* 8x8 tile 64-bit visibility bitmask for reverse-order culling */
+    size_t tile_cap;
 } mesh_strip_out;
 
-static inline void raster_tri_band(const mesh_vtx *a, const mesh_vtx *b, const mesh_vtx *c,
-                                   int W, int by0, int by1, uint32_t *band) {
+static inline void raster_tri_band_rev(const mesh_vtx *a, const mesh_vtx *b, const mesh_vtx *c,
+                                       int W, int by0, int by1, uint32_t *band,
+                                       uint64_t *tile_vis, int tw) {
     float ax = a->x, ay = a->y;
     float bx = b->x, by = b->y;
     float cx = c->x, cy = c->y;
@@ -33,6 +36,60 @@ static inline void raster_tri_band(const mesh_vtx *a, const mesh_vtx *b, const m
 
     if (maxx < 0.0f || minx >= (float)W || maxy < (float)by0 || miny >= (float)by1) return;
 
+    int ix0 = (int)floorf(minx); if (ix0 < 0) ix0 = 0;
+    int ix1 = (int)floorf(maxx); if (ix1 >= W) ix1 = W - 1;
+    int iy0 = (int)floorf(miny); if (iy0 < by0) iy0 = by0;
+    int iy1 = (int)floorf(maxy); if (iy1 >= by1) iy1 = by1 - 1;
+    if (ix0 > ix1 || iy0 > iy1) return;
+
+    /* Fast path: single-pixel bounding box (>80% of dense mesh triangles!).
+     * Under reverse painter's order, an already-covered pixel skips area, division, edge tests & shading! */
+    if (PGB_LIKELY(ix0 == ix1 && iy0 == iy1)) {
+        int ly = iy0 - by0;
+        uint32_t *dst_px = band + (size_t)ly * (size_t)W + (size_t)ix0;
+        if (PGB_LIKELY(*dst_px != 0u)) return;
+
+        float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if (fabsf(area) < 1e-7f) return;
+        if (area < 0.0f) {
+            const mesh_vtx *tmp = b; b = c; c = tmp;
+            float tx = bx, ty = by; bx = cx; by = cy; cx = tx; cy = ty;
+            area = -area;
+        }
+        float px = (float)ix0 + 0.5f;
+        float py = (float)iy0 + 0.5f;
+        float w0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+        if (w0 < 0.0f) return;
+        float w1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+        if (w1 < 0.0f) return;
+        float w2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+        if (w2 < 0.0f) return;
+        float inv_area = 1.0f / area;
+        w0 *= inv_area; w1 *= inv_area; w2 *= inv_area;
+        uint32_t rr = (uint32_t)(w0 * a->r + w1 * b->r + w2 * c->r + 0.5f);
+        uint32_t gg = (uint32_t)(w0 * a->g + w1 * b->g + w2 * c->g + 0.5f);
+        uint32_t bb = (uint32_t)(w0 * a->b + w1 * b->b + w2 * c->b + 0.5f);
+        if (rr > 255u) rr = 255u;
+        if (gg > 255u) gg = 255u;
+        if (bb > 255u) bb = 255u;
+        *dst_px = rr | (gg << 8) | (bb << 16) | 0xFF000000u;
+        tile_vis[(size_t)(ly >> 3) * (size_t)tw + (size_t)(ix0 >> 3)] |=
+            1ULL << (((ly & 7) << 3) | (ix0 & 7));
+        return;
+    }
+
+    /* 8x8 hierarchical tile early-out before area/division/edge setup! */
+    int tx0 = ix0 >> 3, tx1 = ix1 >> 3;
+    int ty0 = (iy0 - by0) >> 3, ty1 = (iy1 - by0) >> 3;
+    bool all_full = true;
+    for (int ty = ty0; ty <= ty1 && all_full; ty++) {
+        const uint64_t *trow = tile_vis + (size_t)ty * (size_t)tw;
+        for (int tx = tx0; tx <= tx1; tx++) {
+            if (trow[tx] != ~0ULL) { all_full = false; break; }
+        }
+    }
+    if (all_full) return;
+
     /* Signed 2x area (cross product) */
     float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
     if (fabsf(area) < 1e-7f) return;
@@ -43,38 +100,9 @@ static inline void raster_tri_band(const mesh_vtx *a, const mesh_vtx *b, const m
         float tx = bx, ty = by; bx = cx; by = cy; cx = tx; cy = ty;
         area = -area;
     }
-
-    int ix0 = (int)floorf(minx); if (ix0 < 0) ix0 = 0;
-    int ix1 = (int)floorf(maxx); if (ix1 >= W) ix1 = W - 1;
-    int iy0 = (int)floorf(miny); if (iy0 < by0) iy0 = by0;
-    int iy1 = (int)floorf(maxy); if (iy1 >= by1) iy1 = by1 - 1;
-    if (ix0 > ix1 || iy0 > iy1) return;
-
     float inv_area = 1.0f / area;
 
-    /* Fast path: single-pixel bounding box (hits >80% of 3000x3000 mesh triangles!) */
-    if (PGB_LIKELY(ix0 == ix1 && iy0 == iy1)) {
-        float px = (float)ix0 + 0.5f;
-        float py = (float)iy0 + 0.5f;
-        float w0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
-        if (w0 < 0.0f) return;
-        float w1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
-        if (w1 < 0.0f) return;
-        float w2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
-        if (w2 < 0.0f) return;
-        w0 *= inv_area; w1 *= inv_area; w2 *= inv_area;
-        uint32_t rr = (uint32_t)(w0 * a->r + w1 * b->r + w2 * c->r + 0.5f);
-        uint32_t gg = (uint32_t)(w0 * a->g + w1 * b->g + w2 * c->g + 0.5f);
-        uint32_t bb = (uint32_t)(w0 * a->b + w1 * b->b + w2 * c->b + 0.5f);
-        if (rr > 255u) rr = 255u;
-        if (gg > 255u) gg = 255u;
-        if (bb > 255u) bb = 255u;
-        band[(size_t)(iy0 - by0) * (size_t)W + (size_t)ix0] =
-            rr | (gg << 8) | (bb << 16) | 0xFF000000u;
-        return;
-    }
-
-    /* Multi-pixel incremental edge equations */
+    /* Multi-pixel incremental edge equations with per-pixel reverse-order occlusion skip */
     float dx0 = -(cy - by), dy0 = (cx - bx);
     float dx1 = -(ay - cy), dy1 = (ax - cx);
     float dx2 = -(by - ay), dy2 = (bx - ax);
@@ -86,10 +114,13 @@ static inline void raster_tri_band(const mesh_vtx *a, const mesh_vtx *b, const m
     float w2_row = (bx - ax) * (sy - ay) - (by - ay) * (sx - ax);
 
     for (int y = iy0; y <= iy1; y++) {
+        int ly = y - by0;
         float w0 = w0_row, w1 = w1_row, w2 = w2_row;
-        uint32_t *row = band + (size_t)(y - by0) * (size_t)W;
+        uint32_t *row = band + (size_t)ly * (size_t)W;
+        uint64_t *trow = tile_vis + (size_t)(ly >> 3) * (size_t)tw;
+        int bit_y = (ly & 7) << 3;
         for (int x = ix0; x <= ix1; x++) {
-            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+            if (row[x] == 0u && w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
                 float u0 = w0 * inv_area, u1 = w1 * inv_area, u2 = w2 * inv_area;
                 uint32_t rr = (uint32_t)(u0 * a->r + u1 * b->r + u2 * c->r + 0.5f);
                 uint32_t gg = (uint32_t)(u0 * a->g + u1 * b->g + u2 * c->g + 0.5f);
@@ -98,6 +129,7 @@ static inline void raster_tri_band(const mesh_vtx *a, const mesh_vtx *b, const m
                 if (gg > 255u) gg = 255u;
                 if (bb > 255u) bb = 255u;
                 row[x] = rr | (gg << 8) | (bb << 16) | 0xFF000000u;
+                trow[x >> 3] |= 1ULL << (bit_y | (x & 7));
             }
             w0 += dx0; w1 += dx1; w2 += dx2;
         }
@@ -157,16 +189,28 @@ static void mesh_decode_strip_task(int sidx, int wid, void *v) {
         c->strips[sidx].px = nb;
         c->strips[sidx].cap = need;
     }
+    int tw = (W + 7) >> 3;
+    int th = ((by1 - by0) + 7) >> 3;
+    size_t need_tiles = (size_t)tw * (size_t)th;
+    if (need_tiles > c->strips[sidx].tile_cap) {
+        uint64_t *nt = (uint64_t *)realloc(c->strips[sidx].tile_vis, need_tiles * sizeof(uint64_t));
+        if (!nt) { c->strips[sidx].y0 = 0; c->strips[sidx].y1 = 0; return; }
+        c->strips[sidx].tile_vis = nt;
+        c->strips[sidx].tile_cap = need_tiles;
+    }
     uint32_t *band = c->strips[sidx].px;
+    uint64_t *tile_vis = c->strips[sidx].tile_vis;
     memset(band, 0, need * sizeof(uint32_t));
+    memset(tile_vis, 0, need_tiles * sizeof(uint64_t));
 
-    for (int r = r0; r < r1; r++) {
+    /* Reverse painter's order inside each strip: last triangle wins first, skipping occluded shading! */
+    for (int r = r1 - 1; r >= r0; r--) {
         const mesh_vtx *row0 = c->verts + (size_t)r * (size_t)vpr;
         const mesh_vtx *row1 = c->verts + (size_t)(r + 1) * (size_t)vpr;
-        for (int i = 0; i < vpr - 1; i++) {
-            /* Exact ISO 32000 Type 5 lattice triangulation: (v00, v01, v10) and (v01, v11, v10) */
-            raster_tri_band(&row0[i], &row0[i + 1], &row1[i], W, by0, by1, band);
-            raster_tri_band(&row0[i + 1], &row1[i + 1], &row1[i], W, by0, by1, band);
+        for (int i = vpr - 2; i >= 0; i--) {
+            /* Exact reverse ISO 32000 Type 5 lattice triangulation: (v01, v11, v10) then (v00, v01, v10) */
+            raster_tri_band_rev(&row0[i + 1], &row1[i + 1], &row1[i], W, by0, by1, band, tile_vis, tw);
+            raster_tri_band_rev(&row0[i], &row0[i + 1], &row1[i], W, by0, by1, band, tile_vis, tw);
         }
     }
 
@@ -506,7 +550,10 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         free(st.row_buf);
         free(st.prev_row);
         free(st.verts_buf);
-        for (int s = 0; s < 32; s++) free(st.strips[s].px);
+        for (int s = 0; s < 32; s++) {
+            free(st.strips[s].px);
+            free(st.strips[s].tile_vis);
+        }
 
         /* Store in doc->tex_cache if space available! */
         if (sh_obj_num > 0 && doc->tex_cache_len < PGB_TEX_CACHE_MAX) {

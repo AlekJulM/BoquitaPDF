@@ -1680,23 +1680,57 @@ static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
 typedef struct pgb_resolve_ctx {
     pgb_chunk_res *results;
     uint8_t (*wins)[32768];
+    uint64_t chunk_offs[24];
     int n_chunks;
-    /* Overlap Chunk 0 callback on Core 0 while Cores 1..n-1 resolve tainted prefixes! */
+    /* Serial callback overlap for Chunk 0 (when par_cb == NULL) */
     pgb_inflate_chunk_cb cb;
+    /* Parallel thread-safe L1-strip consumer (zero resolved[] allocation!) */
+    pgb_inflate_par_cb par_cb;
     void *cb_ctx;
-    uint64_t chunk0_off;
-    int chunk0_cb_rc;
+    int chunk_rc[24];
     bool overlap_c0;
 } pgb_resolve_ctx;
 
-/* Per-chunk thread-local stack LUT resolver + overlapped Chunk 0 emission on idle Core 0! */
+/* Per-chunk thread-local stack LUT resolver:
+ *  - When par_cb != NULL: fuses resolve_u16 directly into 32 KiB L1 strips and invokes par_cb()
+ *    in parallel across ALL cores (zero resolved[] DRAM write/read, zero Phase 3c bottleneck!).
+ *  - When par_cb == NULL: resolves into r->resolved[] (and optionally overlaps Chunk 0 cb()). */
 static void resolve_chunk_task(int idx, int wid, void *v) {
     (void)wid;
     pgb_resolve_ctx *rc = (pgb_resolve_ctx *)v;
     pgb_chunk_res *r = &rc->results[idx];
+    rc->chunk_rc[idx] = 0;
+
+    if (rc->par_cb) {
+        uint64_t base_off = rc->chunk_offs[idx];
+        if (r->pre_len > 0) {
+            uint8_t l1_strip[32768];
+            if (r->pre_len < 4096) {
+                resolve_u16_slice(r->pre, r->pre_len, rc->wins[idx], l1_strip);
+                int crc = rc->par_cb(l1_strip, r->pre_len, base_off, idx, rc->cb_ctx);
+                if (crc != 0) { rc->chunk_rc[idx] = crc; return; }
+            } else {
+                uint8_t lut[65536];
+                build_resolve_lut(rc->wins[idx], lut);
+                for (size_t off = 0; off < r->pre_len; off += sizeof(l1_strip)) {
+                    size_t n = r->pre_len - off;
+                    if (n > sizeof(l1_strip)) n = sizeof(l1_strip);
+                    resolve_u16_with_lut(r->pre + off, n, lut, l1_strip);
+                    int crc = rc->par_cb(l1_strip, n, base_off + off, idx, rc->cb_ctx);
+                    if (crc != 0) { rc->chunk_rc[idx] = crc; return; }
+                }
+            }
+        }
+        if (r->clean_len > 0) {
+            rc->chunk_rc[idx] = rc->par_cb(r->clean + 32768, r->clean_len,
+                                           base_off + r->pre_len, idx, rc->cb_ctx);
+        }
+        return;
+    }
+
     if (idx == 0 && rc->overlap_c0) {
         if (r->clean_len > 0) {
-            rc->chunk0_cb_rc = rc->cb(r->clean + 32768, r->clean_len, rc->chunk0_off, rc->cb_ctx);
+            rc->chunk_rc[0] = rc->cb(r->clean + 32768, r->clean_len, rc->chunk_offs[0], rc->cb_ctx);
         }
         return;
     }
@@ -1823,7 +1857,8 @@ static void io_prefetch_destroy(pgb_io_prefetch *pf) {
 static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                                         size_t raw_file_off, size_t raw_len,
                                         int nthreads,
-                                        pgb_inflate_chunk_cb cb, void *ctx) {
+                                        pgb_inflate_chunk_cb cb,
+                                        pgb_inflate_par_cb par_cb, void *ctx) {
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
@@ -1942,7 +1977,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
             decode_speculative_chunk(local_raw, local_len, local_start_bit, UINT64_MAX, true, window, r);
             if (!r->ok) { final_rc = -1; goto cleanup; }
             if (r->clean_len > 0) {
-                int rc = cb(r->clean + 32768, r->clean_len, out_offset, ctx);
+                int rc = par_cb ? par_cb(r->clean + 32768, r->clean_len, out_offset, 0, ctx)
+                                : cb(r->clean + 32768, r->clean_len, out_offset, ctx);
                 out_offset += r->clean_len;
                 if (rc != 0) { final_rc = rc; goto cleanup; }
             }
@@ -2082,18 +2118,51 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 }
             }
 
-            /* Phase 3b (PARALLEL!): Core 0 emits Chunk 0 cb() during resolve ONLY when pre is large (>= 2 MiB)!
-             * Keeps parallel callbacks like malla (tiny pre) running on all cores! */
+            /* Phase 3b (PARALLEL!):
+             *  - If par_cb != NULL: fuse resolve_u16 -> 32 KiB L1 strip -> par_cb() across ALL cores!
+             *  - Otherwise: resolve tainted prefixes in parallel (and overlap Chunk 0 cb if pre >= 2 MiB). */
+            if (par_cb) {
+                pgb_resolve_ctx rctx;
+                memset(&rctx, 0, sizeof(rctx));
+                rctx.results = results;
+                rctx.wins = wave_wins;
+                rctx.n_chunks = active_chunks;
+                rctx.par_cb = par_cb;
+                rctx.cb_ctx = ctx;
+                uint64_t off_acc = out_offset;
+                for (int i = 0; i < active_chunks; i++) {
+                    rctx.chunk_offs[i] = off_acc;
+                    off_acc += results[i].pre_len + results[i].clean_len;
+                }
+                pgb_parallel_for(active_chunks, nt, resolve_chunk_task, &rctx);
+                for (int i = 0; i < active_chunks; i++) {
+                    pgb_chunk_res *r = &results[i];
+                    out_offset += r->pre_len + r->clean_len;
+                    cur_bit = (uint64_t)wave_byte_base * 8u + r->actual_end_bit;
+                    if (rctx.chunk_rc[i] != 0) { final_rc = rctx.chunk_rc[i]; goto cleanup; }
+                    if (r->hit_bfinal) { finished = true; break; }
+                }
+                continue;
+            }
+
             bool c0_emitted = false;
             int c0_rc = 0;
             if (any_pre) {
                 bool can_overlap_c0 = (wave_pre_total >= 2 * 1024 * 1024 &&
                                        results[0].pre_len == 0 && results[0].clean_len > 0 && active_chunks > 1);
-                pgb_resolve_ctx rctx = { results, wave_wins, active_chunks, cb, ctx, out_offset, 0, can_overlap_c0 };
+                pgb_resolve_ctx rctx;
+                memset(&rctx, 0, sizeof(rctx));
+                rctx.results = results;
+                rctx.wins = wave_wins;
+                rctx.n_chunks = active_chunks;
+                rctx.cb = cb;
+                rctx.cb_ctx = ctx;
+                rctx.chunk_offs[0] = out_offset;
+                rctx.overlap_c0 = can_overlap_c0;
                 pgb_parallel_for(active_chunks, nt, resolve_chunk_task, &rctx);
                 if (can_overlap_c0) {
                     c0_emitted = true;
-                    c0_rc = rctx.chunk0_cb_rc;
+                    c0_rc = rctx.chunk_rc[0];
                 }
             }
 
@@ -2149,7 +2218,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                     resolved_tmp = ntmp;
                 }
                 resolve_u16_slice(r->pre, r->pre_len, window, resolved_tmp);
-                int rc = cb(resolved_tmp, r->pre_len, out_offset, ctx);
+                int rc = par_cb ? par_cb(resolved_tmp, r->pre_len, out_offset, 0, ctx)
+                                : cb(resolved_tmp, r->pre_len, out_offset, ctx);
                 out_offset += r->pre_len;
                 if (r->pre_len >= 32768) {
                     memcpy(window, resolved_tmp + r->pre_len - 32768, 32768);
@@ -2163,7 +2233,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
             if (r->clean_len > 0) {
                 const uint8_t *cbuf = r->clean + 32768;
                 size_t clen = r->clean_len;
-                int rc = cb(cbuf, clen, out_offset, ctx);
+                int rc = par_cb ? par_cb(cbuf, clen, out_offset, 0, ctx)
+                                : cb(cbuf, clen, out_offset, ctx);
                 out_offset += clen;
                 if (clen >= 32768) {
                     memcpy(window, cbuf + clen - 32768, 32768);
@@ -2208,7 +2279,7 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
     }
     ptrdiff_t hdr = skip_zlib_header(src, src_len);
     if (hdr < 0) return -1;
-    return inflate_parallel_stream_core(src + hdr, -1, 0, src_len - (size_t)hdr, nt, cb, ctx);
+    return inflate_parallel_stream_core(src + hdr, -1, 0, src_len - (size_t)hdr, nt, cb, NULL, ctx);
 }
 
 int pgb_inflate_zlib_parallel_stream_fd(int fd, size_t file_off, size_t src_len,
@@ -2234,7 +2305,51 @@ int pgb_inflate_zlib_parallel_stream_fd(int fd, size_t file_off, size_t src_len,
     if (!pread_full(fd, hdr_buf, 16, (off_t)file_off)) return -1;
     ptrdiff_t hdr = skip_zlib_header(hdr_buf, 16);
     if (hdr < 0 || (size_t)hdr >= src_len) return -1;
-    return inflate_parallel_stream_core(NULL, fd, file_off + (size_t)hdr, src_len - (size_t)hdr, nt, cb, ctx);
+    return inflate_parallel_stream_core(NULL, fd, file_off + (size_t)hdr, src_len - (size_t)hdr, nt, cb, NULL, ctx);
+}
+
+int pgb_inflate_zlib_parallel_stream_par(const uint8_t *src, size_t src_len,
+                                         int nthreads,
+                                         pgb_inflate_par_cb par_cb, void *ctx) {
+    pthread_once(&g_fixed_once, init_fixed_tables);
+    int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
+    if (nt <= 1 || src_len < 1536 * 1024) {
+        uint8_t *data = NULL;
+        size_t len = 0;
+        if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
+        int rc = par_cb(data, len, 0, 0, ctx);
+        free(data);
+        return rc;
+    }
+    ptrdiff_t hdr = skip_zlib_header(src, src_len);
+    if (hdr < 0) return -1;
+    return inflate_parallel_stream_core(src + hdr, -1, 0, src_len - (size_t)hdr, nt, NULL, par_cb, ctx);
+}
+
+int pgb_inflate_zlib_parallel_stream_fd_par(int fd, size_t file_off, size_t src_len,
+                                            int nthreads,
+                                            pgb_inflate_par_cb par_cb, void *ctx) {
+    pthread_once(&g_fixed_once, init_fixed_tables);
+    int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
+    if (fd < 0 || src_len < 16) return -1;
+    if (nt <= 1 || src_len < 1536 * 1024) {
+        uint8_t *raw = (uint8_t *)malloc(src_len);
+        if (!raw) return -1;
+        if (!pread_full(fd, raw, src_len, (off_t)file_off)) { free(raw); return -1; }
+        uint8_t *data = NULL;
+        size_t len = 0;
+        int rc = pgb_inflate_zlib(raw, src_len, &data, &len, 0);
+        free(raw);
+        if (rc != 0) return -1;
+        rc = par_cb(data, len, 0, 0, ctx);
+        free(data);
+        return rc;
+    }
+    uint8_t hdr_buf[16];
+    if (!pread_full(fd, hdr_buf, 16, (off_t)file_off)) return -1;
+    ptrdiff_t hdr = skip_zlib_header(hdr_buf, 16);
+    if (hdr < 0 || (size_t)hdr >= src_len) return -1;
+    return inflate_parallel_stream_core(NULL, fd, file_off + (size_t)hdr, src_len - (size_t)hdr, nt, NULL, par_cb, ctx);
 }
 
 /* ============================================================================

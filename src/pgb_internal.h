@@ -147,6 +147,11 @@ ptrdiff_t pgb_inflate_zlib_into(const uint8_t *src, size_t src_len,
 typedef int (*pgb_inflate_chunk_cb)(const uint8_t *data, size_t len,
                                     uint64_t byte_offset, void *ctx);
 
+/* Thread-safe parallel chunk callback for disjoint [byte_offset, byte_offset + len) slices.
+ * Invoked concurrently across workers directly from L1-resident resolved strips! */
+typedef int (*pgb_inflate_par_cb)(const uint8_t *data, size_t len,
+                                  uint64_t byte_offset, int worker_id, void *ctx);
+
 int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
                                      int nthreads,
                                      pgb_inflate_chunk_cb cb, void *ctx);
@@ -155,6 +160,16 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
 int pgb_inflate_zlib_parallel_stream_fd(int fd, size_t file_off, size_t src_len,
                                         int nthreads,
                                         pgb_inflate_chunk_cb cb, void *ctx);
+
+/* Parallel-consumer variants: fuse Phase 3b tainted-prefix resolution directly into L1 strips
+ * with zero intermediate resolved[] allocation and zero Phase 3c serial bottleneck! */
+int pgb_inflate_zlib_parallel_stream_par(const uint8_t *src, size_t src_len,
+                                         int nthreads,
+                                         pgb_inflate_par_cb par_cb, void *ctx);
+
+int pgb_inflate_zlib_parallel_stream_fd_par(int fd, size_t file_off, size_t src_len,
+                                            int nthreads,
+                                            pgb_inflate_par_cb par_cb, void *ctx);
 
 /* 2-thread producer/consumer pipelined zlib stream (2 MB ring buffer, overlaps inflate with serial parser!). */
 int pgb_inflate_zlib_pipelined_fd(int fd, size_t file_off, size_t src_len,
