@@ -13,14 +13,34 @@ int pgb_num_cpus(void) {
     return (int)n;
 }
 
+#if PGB_APPLE
+typedef struct pgb_gcd_ctx {
+    pgb_parallel_fn fn;
+    void *ctx;
+    int count;
+    int nthreads;
+} pgb_gcd_ctx;
+
+static void pgb_gcd_trampoline(void *v, size_t idx) {
+    pgb_gcd_ctx *g = (pgb_gcd_ctx *)v;
+    g->fn((int)idx, (int)(idx % (size_t)g->nthreads), g->ctx);
+}
+
+void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx) {
+    if (count <= 0) return;
+    int nt = max_threads > 0 ? max_threads : pgb_num_cpus();
+    if (nt <= 1 || count == 1) {
+        for (int i = 0; i < count; i++) fn(i, 0, ctx);
+        return;
+    }
+    if (nt > count) nt = count;
+    pgb_gcd_ctx g = { fn, ctx, count, nt };
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_apply_f((size_t)count, q, &g, pgb_gcd_trampoline);
+}
+#else
 /* ============================================================================
- * Ultra-low-latency persistent pthread worker pool (macOS Apple Silicon + Linux)
- *   - Eliminates GCD count=3 serialization / E-core drift on macOS AND
- *     per-call pthread_create/pthread_join overhead on Linux!
- *   - Brief adaptive spin (~40 us) keeps workers hot across back-to-back waves
- *     (DEFLATE Phase 1 -> Phase 2 -> Phase 3 -> downsample) with < 1 us latency!
- *   - Nested pgb_parallel_for calls (e.g. giant_par_dy_task inside deflate cb)
- *     safely detect recursion via thread-local flag and execute cleanly!
+ * Ultra-low-latency persistent pthread worker pool (Linux/POSIX)
  * ============================================================================ */
 
 #define PGB_POOL_MAX_WORKERS 63
@@ -192,3 +212,4 @@ void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx)
     }
     tls_in_pool = 0;
 }
+#endif

@@ -53,8 +53,9 @@ typedef struct ssa_node {
  * iters:    max iterations
  * out_info: [0]=period, [1]=lane0_cycled, [2]=lane1_cycled; returns remaining iters (>0 iff cycled) */
 typedef int64_t (*ps_loop_jit2_fn)(double *slots_2x, const double *consts, int64_t iters, int64_t *out_info);
-/* 4-wide AVX2 SIMD JIT signature on x86_64: slots_4x[slot * 4 + lane] */
-typedef void (*ps_loop_jit4_fn)(double *slots_4x, const double *consts, int64_t iters);
+/* 4-wide AVX2 SIMD JIT signature on x86_64 (with inline Brent cycle detection!):
+ * slots_4x[slot * 4 + lane], out_info: [0]=period, [1]=4-bit lane cycle mask; returns rem iters */
+typedef int64_t (*ps_loop_jit4_fn)(double *slots_4x, const double *consts, int64_t iters, int64_t *out_info);
 
 typedef struct ps_rerolled_loop {
     int stack_depth;
@@ -714,19 +715,27 @@ static bool jit_compile_loop_x86_avx2(ps_rerolled_loop *L) {
 
     int mask_reg = 15; /* ymm15 */
     int zero_reg = 14; /* ymm14 (for SSA_NEG) */
-    int max_pool = 14; /* ymm0..ymm13 */
+    bool do_brent = (L->can_cycle_detect && L->n_state >= 1 && L->n_state <= 2);
+    int tmp_reg = 13;  /* ymm13 (for Brent cmp) */
+    int snap_reg[2] = { 11, 12 };
     int slot_reg[16], node_reg[64], node_pidx[64];
+
+retry_alloc:;
+    int max_pool = do_brent ? (13 - L->n_state) : 14;
+    if (do_brent) {
+        for (int k = 0; k < L->n_state; k++) snap_reg[k] = 13 - L->n_state + k;
+    }
     uint32_t busy = 0;
     int next_r = 0;
 
     for (int s = 0; s < L->stack_depth; s++) {
-        if (next_r >= max_pool) return false;
+        if (next_r >= max_pool) { if (do_brent) { do_brent = false; goto retry_alloc; } return false; }
         slot_reg[s] = next_r; busy |= (1u << next_r); next_r++;
     }
     for (int i = 0; i < L->n_nodes; i++) {
         node_pidx[i] = -1;
         if (L->nodes[i].op == SSA_CONST) {
-            if (next_r >= max_pool) return false;
+            if (next_r >= max_pool) { if (do_brent) { do_brent = false; goto retry_alloc; } return false; }
             node_reg[i] = next_r; busy |= (1u << next_r); next_r++;
         } else if (L->nodes[i].op == SSA_INPUT) {
             node_reg[i] = slot_reg[L->nodes[i].a];
@@ -742,7 +751,7 @@ static bool jit_compile_loop_x86_avx2(ps_rerolled_loop *L) {
         } else {
             int chosen = -1;
             for (int r = temp_start; r < max_pool; r++) if (!(busy & (1u << r))) { chosen = r; break; }
-            if (chosen < 0) return false;
+            if (chosen < 0) { if (do_brent) { do_brent = false; goto retry_alloc; } return false; }
             busy |= (1u << chosen);
             node_pidx[i] = chosen;
             node_reg[i] = chosen;
@@ -758,7 +767,7 @@ static bool jit_compile_loop_x86_avx2(ps_rerolled_loop *L) {
     uint8_t code[2048];
     x64_emit em = { code, 0, (int)sizeof(code) };
 
-    /* ABI (System V AMD64): rdi=slots_4x, rsi=consts, rdx=iters */
+    /* ABI (System V AMD64): rdi=slots_4x, rsi=consts, rdx=iters, rcx=out_info[2]; returns rax=rem */
     for (int s = 0; s < L->stack_depth; s++) {
         int d = slot_reg[s];
         x64_vex3(&em, d >> 3, 0, 0, 1, 0, 0, 1, 1);
@@ -779,7 +788,16 @@ static bool jit_compile_loop_x86_avx2(ps_rerolled_loop *L) {
     }
     x64_vrr(&em, 0x57, zero_reg, zero_reg, zero_reg); /* vxorpd ymm14, ymm14, ymm14 */
 
-    /* test rdx, rdx; jle exit */
+    if (do_brent) {
+        /* r8 = 0 (step), r9 = 16 (limit), snap_reg[k] = initial state */
+        x64_b(&em, 0x45); x64_b(&em, 0x31); x64_b(&em, 0xC0); /* xor r8d, r8d */
+        x64_b(&em, 0x41); x64_b(&em, 0xB9); x64_u32(&em, 16); /* mov r9d, 16 */
+        for (int k = 0; k < L->n_state; k++) {
+            x64_vrr(&em, 0x28, snap_reg[k], 0, slot_reg[L->state_slots[k]]); /* vmovapd snap, slot */
+        }
+    }
+
+    /* test rdx, rdx; jle normal_exit */
     x64_b(&em, 0x48); x64_b(&em, 0x85); x64_b(&em, 0xD2);
     x64_b(&em, 0x0F); x64_b(&em, 0x8E);
     int patch_exit0 = em.len; x64_u32(&em, 0);
@@ -800,13 +818,11 @@ static bool jit_compile_loop_x86_avx2(ps_rerolled_loop *L) {
             uint8_t imm = (n->op == SSA_LT) ? 1 : (n->op == SSA_LE) ? 2 : (n->op == SSA_EQ) ? 0 : 4;
             x64_vrr(&em, 0xC2, mask_reg, rn, rm);
             x64_b(&em, imm);
-            /* vmovmskpd eax, ymm15 */
             x64_vex3(&em, 0, 0, mask_reg >> 3, 1, 0, 0, 1, 1);
-            x64_b(&em, 0x50);
+            x64_b(&em, 0x50); /* vmovmskpd eax, ymm15 */
             x64_b(&em, (uint8_t)(0xC0 | (mask_reg & 7)));
-            /* test eax, eax; jz exit */
-            x64_b(&em, 0x85); x64_b(&em, 0xC0);
-            x64_b(&em, 0x0F); x64_b(&em, 0x84);
+            x64_b(&em, 0x85); x64_b(&em, 0xC0); /* test eax, eax */
+            x64_b(&em, 0x0F); x64_b(&em, 0x84); /* jz normal_exit */
             patch_exit_mask = em.len; x64_u32(&em, 0);
         } else {
             return false;
@@ -825,6 +841,48 @@ static bool jit_compile_loop_x86_avx2(ps_rerolled_loop *L) {
         x64_b(&em, (uint8_t)(mask_reg << 4));
     }
 
+    int patch_cycle_exit = -1;
+    if (do_brent) {
+        /* tmp = (s0 == snap0) & (s1 == snap1) & mask */
+        x64_vrr(&em, 0xC2, tmp_reg, slot_reg[L->state_slots[0]], snap_reg[0]);
+        x64_b(&em, 0); /* EQ_OQ */
+        x64_vrr(&em, 0x54, tmp_reg, tmp_reg, mask_reg); /* vandpd */
+        if (L->n_state == 2) {
+            /* Use zero_reg temporarily? No, use vmovmskpd on each and AND in GPR eax/r10d! Zero extra ymm regs! */
+            x64_vex3(&em, 0, 0, tmp_reg >> 3, 1, 0, 0, 1, 1);
+            x64_b(&em, 0x50); /* vmovmskpd eax, ymm_tmp */
+            x64_b(&em, (uint8_t)(0xC0 | (tmp_reg & 7)));
+            x64_b(&em, 0x41); x64_b(&em, 0x89); x64_b(&em, 0xC2); /* mov r10d, eax */
+            x64_vrr(&em, 0xC2, tmp_reg, slot_reg[L->state_slots[1]], snap_reg[1]);
+            x64_b(&em, 0); /* EQ_OQ */
+            x64_vex3(&em, 0, 0, tmp_reg >> 3, 1, 0, 0, 1, 1);
+            x64_b(&em, 0x50); /* vmovmskpd eax, ymm_tmp */
+            x64_b(&em, (uint8_t)(0xC0 | (tmp_reg & 7)));
+            x64_b(&em, 0x44); x64_b(&em, 0x21); x64_b(&em, 0xD0); /* and eax, r10d */
+        } else {
+            x64_vex3(&em, 0, 0, tmp_reg >> 3, 1, 0, 0, 1, 1);
+            x64_b(&em, 0x50); /* vmovmskpd eax, ymm_tmp */
+            x64_b(&em, (uint8_t)(0xC0 | (tmp_reg & 7)));
+        }
+        x64_b(&em, 0x85); x64_b(&em, 0xC0); /* test eax, eax */
+        x64_b(&em, 0x0F); x64_b(&em, 0x85); /* jnz cycle_exit */
+        patch_cycle_exit = em.len; x64_u32(&em, 0);
+
+        /* Power-of-2 snapshot update: inc r8; cmp r8, r9; jne skip_snap; xor r8d, r8d; add r9, r9; copy snaps */
+        x64_b(&em, 0x49); x64_b(&em, 0xFF); x64_b(&em, 0xC0); /* inc r8 */
+        x64_b(&em, 0x4D); x64_b(&em, 0x39); x64_b(&em, 0xC8); /* cmp r8, r9 */
+        x64_b(&em, 0x0F); x64_b(&em, 0x85); /* jne skip_snap */
+        int patch_skip_snap = em.len; x64_u32(&em, 0);
+        x64_b(&em, 0x45); x64_b(&em, 0x31); x64_b(&em, 0xC0); /* xor r8d, r8d */
+        x64_b(&em, 0x4D); x64_b(&em, 0x01); x64_b(&em, 0xC9); /* add r9, r9 */
+        for (int k = 0; k < L->n_state; k++) {
+            x64_vrr(&em, 0x28, snap_reg[k], 0, slot_reg[L->state_slots[k]]);
+        }
+        int snap_end = em.len;
+        int32_t rs = (int32_t)(snap_end - (patch_skip_snap + 4));
+        memcpy(code + patch_skip_snap, &rs, 4);
+    }
+
     /* dec rdx; jnz loop_top */
     x64_b(&em, 0x48); x64_b(&em, 0xFF); x64_b(&em, 0xCA);
     x64_b(&em, 0x0F); x64_b(&em, 0x85);
@@ -833,12 +891,32 @@ static bool jit_compile_loop_x86_avx2(ps_rerolled_loop *L) {
         x64_u32(&em, (uint32_t)rel);
     }
 
-    int exit_lbl = em.len;
+    /* normal_exit: xor eax, eax; jmp store_and_ret */
+    int normal_exit = em.len;
     {
-        int32_t r0 = (int32_t)(exit_lbl - (patch_exit0 + 4));
+        int32_t r0 = (int32_t)(normal_exit - (patch_exit0 + 4));
         memcpy(code + patch_exit0, &r0, 4);
-        int32_t r1 = (int32_t)(exit_lbl - (patch_exit_mask + 4));
+        int32_t r1 = (int32_t)(normal_exit - (patch_exit_mask + 4));
         memcpy(code + patch_exit_mask, &r1, 4);
+    }
+    x64_b(&em, 0x31); x64_b(&em, 0xC0); /* xor eax, eax */
+    x64_b(&em, 0xE9); /* jmp store_and_ret */
+    int patch_to_store = em.len; x64_u32(&em, 0);
+
+    if (do_brent && patch_cycle_exit >= 0) {
+        int cyc_lbl = em.len;
+        int32_t rc_rel = (int32_t)(cyc_lbl - (patch_cycle_exit + 4));
+        memcpy(code + patch_cycle_exit, &rc_rel, 4);
+        x64_b(&em, 0x49); x64_b(&em, 0xFF); x64_b(&em, 0xC0); /* inc r8 (exact period) */
+        x64_b(&em, 0x4C); x64_b(&em, 0x89); x64_b(&em, 0x01); /* mov [rcx], r8 */
+        x64_b(&em, 0x48); x64_b(&em, 0x89); x64_b(&em, 0x41); x64_b(&em, 0x08); /* mov [rcx+8], rax (4-bit lane mask) */
+        x64_b(&em, 0x48); x64_b(&em, 0x8D); x64_b(&em, 0x42); x64_b(&em, 0xFF); /* lea rax, [rdx - 1] (rem iters) */
+    }
+
+    int store_lbl = em.len;
+    {
+        int32_t rs2 = (int32_t)(store_lbl - (patch_to_store + 4));
+        memcpy(code + patch_to_store, &rs2, 4);
     }
 
     for (int s = 0; s < L->stack_depth; s++) {
@@ -909,8 +987,9 @@ static void exec_rerolled_loop_scalar(const ps_rerolled_loop *L, double *slots, 
 
 #if PGB_AVX2
 static void exec_rerolled_loop_avx2(const ps_rerolled_loop *L, double slots4[16][4], int64_t iters) {
-    if (L->jit4_fn) {
-        L->jit4_fn(&slots4[0][0], L->consts, iters);
+    if (L->jit4_fn && !L->can_cycle_detect) {
+        int64_t info[2] = {0};
+        L->jit4_fn(&slots4[0][0], L->consts, iters, info);
         return;
     }
     __m256d sl[16];
@@ -1520,6 +1599,52 @@ static void exec_jit2_cycle_fast(const ps_rerolled_loop *L, double s2[32], int64
 
 #if PGB_AVX2
 static void exec_avx2_cycle_fast(const ps_rerolled_loop *L, double s4[16][4], int64_t total_iters) {
+    if (L->jit4_fn && L->can_cycle_detect && L->n_counters > 0 && total_iters >= 32) {
+        int depth = L->stack_depth;
+        bool done[4] = { false, false, false, false };
+        double saved[4][16];
+        int64_t rem = total_iters;
+
+        while (rem > 0) {
+            int64_t info[2] = { 0, 0 };
+            int64_t r = L->jit4_fn(&s4[0][0], L->consts, rem, info);
+            if (r <= 0) break;
+            int64_t period = info[0] > 0 ? info[0] : 1;
+            int64_t lmask = info[1];
+            int n_done = 0;
+            int live_lane = -1;
+            for (int l = 0; l < 4; l++) {
+                if (done[l]) { n_done++; continue; }
+                if (lmask & (1LL << l)) {
+                    int64_t full = (r / period) * period;
+                    int64_t tail = r - full;
+                    for (int s = 0; s < depth; s++) saved[l][s] = s4[s][l];
+                    for (int c = 0; c < L->n_counters; c++) {
+                        saved[l][L->counter_slots[c]] += (double)full * L->counter_steps[c];
+                    }
+                    if (tail > 0) exec_rerolled_loop_scalar(L, saved[l], tail);
+                    done[l] = true;
+                    n_done++;
+                } else {
+                    live_lane = l;
+                }
+            }
+            if (n_done == 4 || live_lane < 0) break;
+            /* Duplicate a surviving lane into any done lanes so done lanes can't re-trigger cycle_exit */
+            for (int l = 0; l < 4; l++) {
+                if (done[l]) {
+                    for (int s = 0; s < depth; s++) s4[s][l] = s4[s][live_lane];
+                }
+            }
+            rem = r;
+        }
+        for (int l = 0; l < 4; l++) {
+            if (done[l]) {
+                for (int s = 0; s < depth; s++) s4[s][l] = saved[l][s];
+            }
+        }
+        return;
+    }
     if (!L->can_cycle_detect || L->n_counters == 0 || total_iters < 256) {
         exec_rerolled_loop_avx2(L, s4, total_iters);
         return;

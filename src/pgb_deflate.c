@@ -1214,7 +1214,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         uint16_t *op = pre + pre_len;
                         uint16_t * const oend_fast = pre + pre_cap - 320;
                         uint16_t * const pre_end = pre + pre_cap;
-                        uint16_t *check_ptr = op + 131072;
+                        uint16_t *check_ptr = op + 32768;
                         bool eob_hit = false, err_hit = false;
 
                         while (ip <= iend_fast && op <= oend_fast) {
@@ -1289,7 +1289,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                                     in_pre = false;
                                     break;
                                 }
-                                check_ptr = op + 131072;
+                                check_ptr = op + 32768;
                             }
                         }
                         br.buf = bitbuf; br.bits = bitsleft; br.p = ip;
@@ -1365,7 +1365,12 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                     }
                 }
             }
-        spec_block_done:;
+        spec_block_done:
+            /* Check on EVERY block boundary (~32 KiB) if last 32 KiB cleared taint -> switch to pure uint8_t clean mode! */
+            if (in_pre && pre_len >= 32768 && pre_tail_is_clean(pre + pre_len - 32768)) {
+                for (size_t i = 0; i < 32768; i++) clean[i] = (uint8_t)pre[pre_len - 32768 + i];
+                in_pre = false;
+            }
         } else {
             goto spec_fail;
         }
@@ -1502,13 +1507,12 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
     const uint8_t *raw = src + hdr;
     size_t raw_len = src_len - (size_t)hdr;
 
-    /* Bounded-RAM sub-wave pipeline: 2*nt chunks of 1 MiB compressed per wave ->
-     * dynamic work-stealing keeps ALL cores 100% saturated even when chunk 0 finishes early! */
-    int max_wave = nt * 2;
-    if (max_wave > 24) max_wave = 24;
+    /* Bounded-RAM wave pipeline: 2 MiB compressed chunks with persistent reusable worker buffers */
+    int max_wave = nt;
+    if (max_wave > 16) max_wave = 16;
     size_t cbytes = raw_len / (size_t)max_wave;
-    if (cbytes > 1024 * 1024) cbytes = 1024 * 1024;
-    const size_t min_chunk = 384 * 1024;
+    if (cbytes > 2 * 1024 * 1024) cbytes = 2 * 1024 * 1024;
+    const size_t min_chunk = 512 * 1024;
     if (cbytes < min_chunk) cbytes = min_chunk;
 
     uint8_t window[32768];
