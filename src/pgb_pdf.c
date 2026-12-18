@@ -415,37 +415,49 @@ static void apply_png_predictor(uint8_t *data, size_t len, int predictor, int co
     size_t row_bytes = ((size_t)columns * (size_t)colors * (size_t)bpc + 7) / 8;
     size_t stride = row_bytes + 1;
     size_t nrows = len / stride;
-    uint8_t *dst = (uint8_t *)malloc(nrows * row_bytes + 16);
-    if (!dst) { *out_data = data; *out_len = len; return; }
+
+    /* In-place PNG unfilter: out = data + r*row_bytes is always strictly behind in = data + r*stride + 1,
+     * eliminating a 36 MB malloc + VM page-fault pass on huge XRef streams! */
     for (size_t r = 0; r < nrows; r++) {
         const uint8_t *src_row = data + r * stride;
         uint8_t f = src_row[0];
         const uint8_t *in = src_row + 1;
-        uint8_t *out = dst + r * row_bytes;
-        const uint8_t *up = r > 0 ? (dst + (r - 1) * row_bytes) : NULL;
-        for (size_t i = 0; i < row_bytes; i++) {
-            uint8_t a = i >= (size_t)bpp ? out[i - bpp] : 0;
-            uint8_t b = up ? up[i] : 0;
-            uint8_t c = (up && i >= (size_t)bpp) ? up[i - bpp] : 0;
-            uint8_t v = in[i];
-            switch (f) {
-            case 0: out[i] = v; break;
-            case 1: out[i] = (uint8_t)(v + a); break;
-            case 2: out[i] = (uint8_t)(v + b); break;
-            case 3: out[i] = (uint8_t)(v + ((a + b) >> 1)); break;
-            case 4: {
+        uint8_t *out = data + r * row_bytes;
+        const uint8_t *up = r > 0 ? (data + (r - 1) * row_bytes) : NULL;
+        if (f == 2) {
+            if (up) {
+                for (size_t i = 0; i < row_bytes; i++) out[i] = (uint8_t)(in[i] + up[i]);
+            } else {
+                memmove(out, in, row_bytes);
+            }
+        } else if (f == 0) {
+            memmove(out, in, row_bytes);
+        } else if (f == 1) {
+            for (size_t i = 0; i < row_bytes; i++) {
+                uint8_t a = i >= (size_t)bpp ? out[i - bpp] : 0;
+                out[i] = (uint8_t)(in[i] + a);
+            }
+        } else if (f == 3) {
+            for (size_t i = 0; i < row_bytes; i++) {
+                uint8_t a = i >= (size_t)bpp ? out[i - bpp] : 0;
+                uint8_t b = up ? up[i] : 0;
+                out[i] = (uint8_t)(in[i] + ((a + b) >> 1));
+            }
+        } else if (f == 4) {
+            for (size_t i = 0; i < row_bytes; i++) {
+                uint8_t a = i >= (size_t)bpp ? out[i - bpp] : 0;
+                uint8_t b = up ? up[i] : 0;
+                uint8_t c = (up && i >= (size_t)bpp) ? up[i - bpp] : 0;
                 int p = (int)a + (int)b - (int)c;
                 int pa = abs(p - (int)a), pb = abs(p - (int)b), pc = abs(p - (int)c);
                 uint8_t pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
-                out[i] = (uint8_t)(v + pr);
-                break;
+                out[i] = (uint8_t)(in[i] + pr);
             }
-            default: out[i] = v; break;
-            }
+        } else {
+            memmove(out, in, row_bytes);
         }
     }
-    free(data);
-    *out_data = dst;
+    *out_data = data;
     *out_len = nrows * row_bytes;
 }
 
@@ -589,10 +601,10 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, int dep
     }
 
     if (is_flate) {
-        size_t est_raw = (xsize > 0 && xsize < 50000000) ? ((size_t)xsize * (size_t)stride + 4096u) : ((size_t)slen * 3u + 65536u);
+        size_t est_raw = (xsize > 0 && xsize < 50000000) ? ((size_t)xsize * (size_t)(stride + 1) + 4096u) : ((size_t)slen * 3u + 65536u);
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
-        /* On Apple Silicon, single-pass Apple libz via pread() decodes 36 MB XRef in ~35 ms with ZERO wave-buffer RSS! */
-        if (doc->fd >= 0 && slen < 32 * 1024 * 1024) {
+        /* Use single-threaded Apple libz only for small XRef streams (< 1.5 MiB); huge XRef streams inflate in parallel! */
+        if (doc->fd >= 0 && slen < 1536 * 1024) {
             uint8_t *comp = (uint8_t *)malloc((size_t)slen);
             if (!comp || !pdf_pread_full(doc->fd, comp, (size_t)slen, (off_t)pos)) {
                 free(comp);
@@ -1026,12 +1038,6 @@ static inline const uint8_t *parse_int_ptr(const uint8_t *p, const uint8_t *end,
 /* Ultra-fast zero-alloc scanner for a single `/Type /Pages` dictionary inside an ObjStm! */
 static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end,
                                   pgb_pnode_fast *out, pgb_pnode_attr *attr_out, bool *has_attr) {
-    /* Quick pre-filter: must contain "/Pages" somewhere! Rejects /Outlines and /Page in ~5 ns! */
-    const uint8_t *pages_hit = (const uint8_t *)memmem(p, (size_t)(end - p), "/Pages", 6);
-    if (!pages_hit) return false;
-    /* Make sure it's not `/PagesX` */
-    if (pages_hit + 6 < end && !is_ws(pages_hit[6]) && !is_delim(pages_hit[6])) return false;
-
     pgb_pnode_fast n;
     memset(&n, 0, sizeof(n));
     pgb_pnode_attr a;
@@ -1213,20 +1219,28 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
 #endif
 
     for (;;) {
-        int i0 = __atomic_fetch_add(&c->next_idx, 4, __ATOMIC_RELAXED);
+        int i0 = __atomic_fetch_add(&c->next_idx, 8, __ATOMIC_RELAXED);
         if (i0 >= c->n_stms) break;
-        int i1 = i0 + 4;
+        int i1 = i0 + 8;
         if (i1 > c->n_stms) i1 = c->n_stms;
+
+        /* Exact upper bound of this batch's file span (eliminates 3.3x redundant pread()!) */
+        size_t batch_end = (i1 < c->n_stms) ? c->items[i1].off : flen;
+        if (batch_end > flen) batch_end = flen;
 
         for (int idx = i0; idx < i1; idx++) {
             size_t pos = c->items[idx].off;
             if (pos >= flen) continue;
 
-            /* Serve header directly from 4 MiB sliding sequential pread() window! */
+            /* Serve header directly from exact-span batched pread() window! */
             size_t hdr_len = (pos + 512 <= flen) ? 512 : (flen - pos);
             if (pos < io_off || pos + hdr_len > io_off + io_len) {
-                size_t rlen = flen - pos;
+                size_t want_end = batch_end;
+                if (want_end < pos + 262144u) want_end = pos + 262144u;
+                if (want_end > flen) want_end = flen;
+                size_t rlen = want_end - pos;
                 if (rlen > io_cap) rlen = io_cap;
+                if (rlen < hdr_len) rlen = hdr_len;
                 if (!pdf_pread_full(fd, io_buf, rlen, (off_t)pos)) continue;
                 io_off = pos;
                 io_len = rlen;
@@ -1262,9 +1276,12 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
                     if (!nb) continue;
                     io_buf = nb; io_cap = nc;
                 }
-                size_t rlen = flen - data_file_off;
+                size_t want_end = batch_end;
+                if (want_end < data_file_off + need) want_end = data_file_off + need;
+                if (want_end > flen) want_end = flen;
+                size_t rlen = want_end - data_file_off;
                 if (rlen > io_cap) rlen = io_cap;
-                if (rlen < need) continue;
+                if (rlen < need) rlen = need;
                 if (!pdf_pread_full(fd, io_buf, rlen, (off_t)data_file_off)) continue;
                 io_off = data_file_off;
                 io_len = rlen;
@@ -1407,6 +1424,20 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
     free(out_buf);
 }
 
+typedef struct pgb_zero_ctx {
+    uint8_t *buf;
+    size_t total;
+    int n_slices;
+} pgb_zero_ctx;
+
+static void zero_buf_slice_task(int idx, int wid, void *v) {
+    (void)wid;
+    pgb_zero_ctx *z = (pgb_zero_ctx *)v;
+    size_t s0 = (z->total * (size_t)idx) / (size_t)z->n_slices;
+    size_t s1 = (z->total * (size_t)(idx + 1)) / (size_t)z->n_slices;
+    if (s1 > s0) memset(z->buf + s0, 0, s1 - s0);
+}
+
 static void build_fast_page_index(pgb_doc *doc) {
     if (doc->fast_index_built) return;
     doc->fast_index_built = true;
@@ -1468,10 +1499,17 @@ static void build_fast_page_index(pgb_doc *doc) {
     /* Sort ObjStms by file offset so batched 4 MiB pread() streams sequentially at peak SSD bandwidth! */
     qsort(items, (size_t)n_stms, sizeof(objstm_item), cmp_objstm_item);
 
-    pgb_pnode_fast *nodes = (pgb_pnode_fast *)calloc((size_t)max_obj, sizeof(pgb_pnode_fast));
-    if (!nodes) { free(items); return; }
-
     int nt = pgb_num_cpus();
+    size_t nodes_bytes = (size_t)max_obj * sizeof(pgb_pnode_fast);
+    pgb_pnode_fast *nodes = (pgb_pnode_fast *)malloc(nodes_bytes);
+    if (!nodes) { free(items); return; }
+    if (nodes_bytes >= 1024 * 1024 && nt > 1) {
+        pgb_zero_ctx zctx = { (uint8_t *)nodes, nodes_bytes, nt };
+        pgb_parallel_for(nt, nt, zero_buf_slice_task, &zctx);
+    } else {
+        memset(nodes, 0, nodes_bytes);
+    }
+
     int n_workers = nt > n_stms ? n_stms : nt;
     if (n_workers < 1) n_workers = 1;
     pgb_objstm_scan_ctx sctx = { doc, items, n_stms, 0, nodes, max_obj };

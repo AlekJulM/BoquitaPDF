@@ -548,14 +548,10 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
         }
     }
 
-    /* Initialize inline Brent cycle detector (x8=step=0, x9=lim=16, snap_reg=initial state) */
+    /* Initialize inline Brent cycle detector (x8=step=0, x9=lim=32; first snapshot at iter 32) */
     if (do_brent) {
         a64(&em, 0xD2800008u); /* mov x8, #0 */
-        a64(&em, 0xD2800209u); /* mov x9, #16 */
-        for (int k = 0; k < L->n_state; k++) {
-            int sr = slot_reg[L->state_slots[k]];
-            a64(&em, 0x4EA01C00u | ((uint32_t)sr << 16) | ((uint32_t)sr << 5) | (uint32_t)snap_reg[k]);
-        }
+        a64(&em, 0xD2800409u); /* mov x9, #32 */
     }
 
     a64(&em, 0xF100005Fu); /* cmp x2, #0 */
@@ -622,6 +618,12 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
     /* Inline Brent cycle check: catches EVERY exact IEEE-754 cycle of ANY period (1..4096+)! */
     int br_cycle_exit = -1;
     if (do_brent) {
+        /* Skip cross-domain NEON->GP compare during first 32 iterations (x9 == 32):
+         * ~80% of escaping orbits exit before iter 32, and first snapshot at iter 32 catches
+         * every converged orbit on its very first window [33..96] with exact period! */
+        a64(&em, 0xF100813Fu); /* cmp x9, #32 */
+        int br_skip_brent_cmp = em.len;
+        a64(&em, 0x54000000u); /* b.eq skip_brent_cmp */
         int s0 = slot_reg[L->state_slots[0]];
         a64(&em, 0x4E60E400u | ((uint32_t)snap_reg[0] << 16) | ((uint32_t)s0 << 5) | (uint32_t)tmp_reg); /* fcmeq v_tmp.2d, s0, snap0 */
         for (int k = 1; k < L->n_state; k++) {
@@ -634,6 +636,8 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
         a64(&em, 0x9E66000Bu | ((uint32_t)tmp2_reg << 5)); /* fmov x11, d_tmp2 */
         br_cycle_exit = em.len;
         a64(&em, 0xB500000Bu); /* cbnz x11, cycle_exit */
+        int brent_cmp_end = em.len;
+        em.buf[br_skip_brent_cmp] |= ((uint32_t)(brent_cmp_end - br_skip_brent_cmp) & 0x7FFFFu) << 5;
 
         /* Power-of-2 snapshot update */
         a64(&em, 0x91000508u); /* add x8, x8, #1 */

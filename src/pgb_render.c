@@ -116,7 +116,7 @@ static void gs_cleanup(gs_state *g) {
  *   - Per-worker 16 KiB L1 row accumulator + bounded active-row ring (~1 MB total RAM!)
  *   - Exact byte-offset addressing handles arbitrary mid-pixel strip splits bit-identically!
  * ============================================================================ */
-#define PGB_GIANT_MAX_WORKERS 24
+#define PGB_GIANT_MAX_WORKERS 32
 
 typedef struct giant_worker_acc {
     int cur_dy;
@@ -292,17 +292,24 @@ static int giant_img_par_cb(const uint8_t *data, size_t len,
     const uint8_t *src = data;
     size_t left = len;
 
+    uint64_t sy_u64 = pos / rb;
+    size_t row_off = (size_t)(pos - sy_u64 * rb);
+    int cur_sy_hi = -1;
+    int cached_dy = -1;
+
     while (left > 0) {
-        uint64_t sy_u64 = pos / rb;
         if (sy_u64 >= (uint64_t)g->src_h) break;
         int sy = (int)sy_u64;
-        int dy = (int)(((uint64_t)sy * (uint64_t)g->dst_h) / (uint64_t)g->src_h);
+        if (sy >= cur_sy_hi) {
+            cached_dy = (int)(((uint64_t)sy * (uint64_t)g->dst_h) / (uint64_t)g->src_h);
+            cur_sy_hi = (int)(((uint64_t)(cached_dy + 1) * (uint64_t)g->src_h + (uint64_t)g->dst_h - 1u) / (uint64_t)g->dst_h);
+        }
+        int dy = cached_dy;
         if (dy != w->cur_dy) {
             if (w->cur_dy >= 0) giant_flush_worker_to_slot(g, w);
             w->cur_dy = dy;
         }
 
-        size_t row_off = (size_t)(pos - sy_u64 * rb);
         size_t take = rb - row_off;
         if (take > left) take = left;
         size_t end = row_off + take;
@@ -332,7 +339,7 @@ static int giant_img_par_cb(const uint8_t *data, size_t len,
                     uint32_t sr = 0, sg = 0, sb = 0;
 #if PGB_ARM64
                     int i = 0;
-                    if (n >= 16) {
+                    if (n >= 8 && n <= 2048) {
                         uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
                         for (; i + 16 <= n; i += 16, p += 48) {
                             uint8x16x3_t rgb = vld3q_u8(p);
@@ -340,9 +347,41 @@ static int giant_img_par_cb(const uint8_t *data, size_t len,
                             vg = vpadalq_u8(vg, rgb.val[1]);
                             vb = vpadalq_u8(vb, rgb.val[2]);
                         }
+                        if (i + 8 <= n) {
+                            uint8x8x3_t rgb8 = vld3_u8(p);
+                            vr = vaddw_u8(vr, rgb8.val[0]);
+                            vg = vaddw_u8(vg, rgb8.val[1]);
+                            vb = vaddw_u8(vb, rgb8.val[2]);
+                            i += 8;
+                            p += 24;
+                        }
                         sr = vaddlvq_u16(vr);
                         sg = vaddlvq_u16(vg);
                         sb = vaddlvq_u16(vb);
+                    } else if (n > 2048) {
+                        while (i + 16 <= n) {
+                            int blk = n - i;
+                            if (blk > 2048) blk = 2048;
+                            uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
+                            int j = 0;
+                            for (; j + 16 <= blk; j += 16, p += 48) {
+                                uint8x16x3_t rgb = vld3q_u8(p);
+                                vr = vpadalq_u8(vr, rgb.val[0]);
+                                vg = vpadalq_u8(vg, rgb.val[1]);
+                                vb = vpadalq_u8(vb, rgb.val[2]);
+                            }
+                            sr += vaddlvq_u16(vr);
+                            sg += vaddlvq_u16(vg);
+                            sb += vaddlvq_u16(vb);
+                            i += j;
+                        }
+                    }
+                    if (i + 4 <= n) {
+                        sr += (uint32_t)p[0] + p[3] + p[6] + p[9];
+                        sg += (uint32_t)p[1] + p[4] + p[7] + p[10];
+                        sb += (uint32_t)p[2] + p[5] + p[8] + p[11];
+                        i += 4;
+                        p += 12;
                     }
                     for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
 #else
@@ -386,9 +425,13 @@ static int giant_img_par_cb(const uint8_t *data, size_t len,
         }
 
         w->bytes += take;
-        pos += take;
         src += take;
         left -= take;
+        row_off += take;
+        if (row_off == rb) {
+            row_off = 0;
+            sy_u64++;
+        }
     }
     return 0;
 }
