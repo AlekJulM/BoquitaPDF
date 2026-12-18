@@ -1,4 +1,7 @@
 #include "pgb_internal.h"
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+#include <zlib.h>
+#endif
 
 /* ============================================================================
  * Alien-grade RFC 1951 DEFLATE / zlib decompressor:
@@ -681,6 +684,46 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
 
 int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
                      uint8_t **out_data, size_t *out_len, size_t size_hint) {
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    /* On Apple Silicon macOS, use OS-built-in hand-assembled ARM64 libz for single-stream inflate */
+    if (src_len >= 2) {
+        size_t cap = size_hint > 0 ? size_hint : (src_len * 3 + 4096);
+        if (cap < 4096) cap = 4096;
+        if (cap > 64 * 1024 * 1024 && size_hint == 0) cap = 64 * 1024 * 1024;
+        uint8_t *buf = (uint8_t *)malloc(cap);
+        if (buf) {
+            z_stream zs;
+            memset(&zs, 0, sizeof(zs));
+            zs.next_in = (Bytef *)src;
+            zs.avail_in = (uInt)(src_len > 0x7FFFFFFFu ? 0x7FFFFFFFu : src_len);
+            if (inflateInit2(&zs, 15) == Z_OK) {
+                size_t total = 0;
+                int zrc = Z_OK;
+                while (zrc == Z_OK) {
+                    if (total + 16384 > cap) {
+                        size_t nc = cap * 2;
+                        uint8_t *nb = (uint8_t *)realloc(buf, nc);
+                        if (!nb) { zrc = Z_MEM_ERROR; break; }
+                        buf = nb; cap = nc;
+                    }
+                    zs.next_out = buf + total;
+                    size_t avail = cap - total;
+                    zs.avail_out = (uInt)(avail > 0x7FFFFFFFu ? 0x7FFFFFFFu : avail);
+                    zrc = inflate(&zs, Z_NO_FLUSH);
+                    total = (size_t)zs.total_out;
+                    if (zrc == Z_BUF_ERROR && zs.avail_in == 0) break;
+                }
+                inflateEnd(&zs);
+                if (zrc == Z_STREAM_END) {
+                    *out_data = buf;
+                    *out_len = total;
+                    return 0;
+                }
+            }
+            free(buf);
+        }
+    }
+#endif
     ptrdiff_t off = skip_zlib_header(src, src_len);
     if (off < 0) return -1;
     size_t cap = size_hint > 0 ? size_hint : (src_len * 3 + 4096);
@@ -1003,6 +1046,84 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
         if (stop_bit != UINT64_MAX && cur_bit > stop_bit) {
             goto spec_fail;
         }
+
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+        /* On Apple Silicon macOS, once we're in clean mode (known 32 KiB window!) with plenty of stream left,
+         * hand off directly to Apple's hand-assembled ARM64 libz using inflatePrime + inflateSetDictionary + Z_BLOCK! */
+        if (!in_pre && (stop_bit == UINT64_MAX || stop_bit - cur_bit >= 65536u)) {
+            z_stream zs;
+            memset(&zs, 0, sizeof(zs));
+            if (inflateInit2(&zs, -15) == Z_OK) {
+                size_t b_off = (size_t)(cur_bit >> 3);
+                int b_rem = (int)(cur_bit & 7u);
+                if (b_rem != 0) {
+                    int nbits = 8 - b_rem;
+                    int val = (int)(raw[b_off] >> b_rem);
+                    inflatePrime(&zs, nbits, val);
+                    b_off++;
+                }
+                inflateSetDictionary(&zs, clean + clean_pos - 32768, 32768);
+                size_t in_end = (stop_bit == UINT64_MAX) ? raw_len : ((size_t)((stop_bit + 7u) >> 3) + 16u);
+                if (in_end > raw_len) in_end = raw_len;
+                zs.next_in = (Bytef *)(raw + b_off);
+                size_t in_rem = (in_end > b_off) ? (in_end - b_off) : 0;
+                zs.avail_in = (uInt)(in_rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : in_rem);
+
+                int zrc = Z_OK;
+                bool z_done = false;
+                bool z_bfinal = false;
+                uint64_t z_bit = cur_bit;
+
+                while (zrc == Z_OK) {
+                    if (clean_pos + 262144 > clean_cap) {
+                        size_t nc = clean_cap * 2;
+                        while (nc < clean_pos + 524288) nc *= 2;
+                        uint8_t *nb = (uint8_t *)realloc(clean, nc);
+                        if (!nb) { zrc = Z_MEM_ERROR; break; }
+                        clean = nb; clean_cap = nc;
+                    }
+                    zs.next_out = clean + clean_pos;
+                    size_t oavail = clean_cap - clean_pos;
+                    zs.avail_out = (uInt)(oavail > 0x7FFFFFFFu ? 0x7FFFFFFFu : oavail);
+                    zrc = inflate(&zs, (stop_bit == UINT64_MAX) ? Z_NO_FLUSH : Z_BLOCK);
+                    clean_pos = (size_t)(zs.next_out - clean);
+
+                    if (zrc == Z_STREAM_END) {
+                        z_bit = (uint64_t)(zs.next_in - raw) * 8u - (uint64_t)(zs.data_type & 63u);
+                        z_done = true;
+                        z_bfinal = true;
+                        break;
+                    }
+                    if (zrc != Z_OK) break;
+                    if (stop_bit != UINT64_MAX && (zs.data_type & 128)) {
+                        z_bit = (uint64_t)(zs.next_in - raw) * 8u - (uint64_t)(zs.data_type & 63u);
+                        if (z_bit == stop_bit) {
+                            z_done = true;
+                            break;
+                        }
+                        if (z_bit > stop_bit) {
+                            inflateEnd(&zs);
+                            goto spec_fail;
+                        }
+                        if (stop_bit - z_bit < 32768u) {
+                            bitr_init(&br, raw, raw_len, z_bit);
+                            break;
+                        }
+                    }
+                }
+                inflateEnd(&zs);
+                if (z_done) {
+                    out->ok = true;
+                    out->hit_bfinal = z_bfinal;
+                    out->actual_end_bit = z_bit;
+                    break;
+                }
+                if (zrc == Z_OK) continue;
+                /* If zlib hit error on a speculative chunk, fail cleanly so fallback handles it */
+                goto spec_fail;
+            }
+        }
+#endif
 
         bitr_refill(&br);
         if (br.bits < 3) goto spec_fail;

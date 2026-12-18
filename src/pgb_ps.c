@@ -1788,8 +1788,9 @@ static void eval_pts_batch(const pgb_ps_func *fn, const double *us, const double
     }
 }
 
-/* General recursive uniform-cap tile evaluator (64x64 -> 32x32 -> 16x16 -> 8x8 -> full pixels):
- * Uses `done_map` (0=uncomputed, 1=escaped, 2=capped) so NO pixel is EVER evaluated twice! */
+/* General recursive uniform-cap tile evaluator (64x64 -> 32x32 -> 16x16 -> 8x8 -> 4x4 -> full pixels):
+ * Uses `done_map` (0=uncomputed, 1=escaped, 2=capped) so NO pixel is EVER evaluated twice,
+ * and short-circuits Stage 1 the instant any cached probe is already known escaped! */
 static void eval_block_recursive(const ps_grid_ctx *g, int x0, int y0, int bw, int bh) {
     const pgb_ps_func *fn = g->fn;
     pgb_mat m = g->dev_to_dom;
@@ -1797,11 +1798,11 @@ static void eval_block_recursive(const ps_grid_ctx *g, int x0, int y0, int bw, i
     int W = g->w;
     uint8_t *dmap = g->done_map;
 
-    /* Base case: evaluate ONLY uncomputed pixels in small block (bw <= 8 && bh <= 8, max 64 px) */
-    if (bw <= 8 && bh <= 8) {
-        double us[64], vs[64];
-        int xs[64], ys[64];
-        uint8_t rgba[64 * 4], caps[64];
+    /* Base case: evaluate ONLY uncomputed pixels in tiny block (bw <= 4 && bh <= 4, max 16 px) */
+    if (bw <= 4 && bh <= 4) {
+        double us[16], vs[16];
+        int xs[16], ys[16];
+        uint8_t rgba[16 * 4], caps[16];
         int n = 0;
         for (int y = y0; y < y0 + bh; y++) {
             double py = (double)y + 0.5;
@@ -1830,55 +1831,68 @@ static void eval_block_recursive(const ps_grid_ctx *g, int x0, int y0, int bw, i
         return;
     }
 
-    /* Stage 1: Fast 9-probe check (4 corners + 4 edge midpoints + center) when block >= 12 on both axes */
-    if (bw >= 12 && bh >= 12) {
-        int px_c[3] = { x0, x0 + bw / 2, x0 + bw - 1 };
-        int py_c[3] = { y0, y0 + bh / 2, y0 + bh - 1 };
-        double pu[9], pv[9];
-        int pxs[9], pys[9];
-        uint8_t prgba[9 * 4], pcaps[9];
+    /* Stage 1: Fast probe check (4 corners for 8x8, 9 probes for >= 12x12) with instant short-circuit! */
+    if (bw >= 6 && bh >= 6) {
+        int n_px = (bw >= 12) ? 3 : 2;
+        int n_py = (bh >= 12) ? 3 : 2;
+        int px_c[3], py_c[3];
+        if (n_px == 3) { px_c[0] = x0; px_c[1] = x0 + bw / 2; px_c[2] = x0 + bw - 1; }
+        else           { px_c[0] = x0; px_c[1] = x0 + bw - 1; }
+        if (n_py == 3) { py_c[0] = y0; py_c[1] = y0 + bh / 2; py_c[2] = y0 + bh - 1; }
+        else           { py_c[0] = y0; py_c[1] = y0 + bh - 1; }
+
+        /* Short-circuit: if ANY already-cached probe is escaped (== 1), immediately subdivide! */
         bool probes_in = true;
-        int pn = 0;
-        for (int j = 0; j < 3; j++) {
-            for (int i = 0; i < 3; i++) {
-                int x = px_c[i], y = py_c[j];
-                size_t idx = (size_t)y * (size_t)W + (size_t)x;
-                if (dmap[idx]) {
-                    if (dmap[idx] != 2) probes_in = false;
-                    continue;
-                }
-                double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
-                double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
-                if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
-                    pu[pn] = u; pv[pn] = v; pxs[pn] = x; pys[pn] = y; pn++;
-                } else {
-                    memset(g->out_rgba + idx * 4u, 0, 4);
-                    dmap[idx] = 1;
-                    probes_in = false;
-                }
+        for (int j = 0; j < n_py && probes_in; j++) {
+            for (int i = 0; i < n_px; i++) {
+                size_t idx = (size_t)py_c[j] * (size_t)W + (size_t)px_c[i];
+                if (dmap[idx] == 1) { probes_in = false; break; }
             }
         }
-        if (pn > 0) {
-            eval_pts_batch(fn, pu, pv, pn, prgba, pcaps);
-            for (int i = 0; i < pn; i++) {
-                size_t idx = (size_t)pys[i] * (size_t)W + (size_t)pxs[i];
-                memcpy(g->out_rgba + idx * 4u, prgba + (size_t)i * 4u, 4);
-                dmap[idx] = pcaps[i] ? 2 : 1;
+
+        if (probes_in) {
+            double pu[9], pv[9];
+            int pxs[9], pys[9];
+            uint8_t prgba[9 * 4], pcaps[9];
+            int pn = 0;
+            for (int j = 0; j < n_py; j++) {
+                for (int i = 0; i < n_px; i++) {
+                    int x = px_c[i], y = py_c[j];
+                    size_t idx = (size_t)y * (size_t)W + (size_t)x;
+                    if (dmap[idx]) continue;
+                    double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
+                    double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
+                    if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
+                        pu[pn] = u; pv[pn] = v; pxs[pn] = x; pys[pn] = y; pn++;
+                    } else {
+                        memset(g->out_rgba + idx * 4u, 0, 4);
+                        dmap[idx] = 1;
+                        probes_in = false;
+                    }
+                }
+            }
+            if (pn > 0) {
+                eval_pts_batch(fn, pu, pv, pn, prgba, pcaps);
+                for (int i = 0; i < pn; i++) {
+                    size_t idx = (size_t)pys[i] * (size_t)W + (size_t)pxs[i];
+                    memcpy(g->out_rgba + idx * 4u, prgba + (size_t)i * 4u, 4);
+                    dmap[idx] = pcaps[i] ? 2 : 1;
+                }
             }
         }
         if (probes_in) {
             uint32_t px0;
             memcpy(&px0, g->out_rgba + ((size_t)py_c[0] * (size_t)W + (size_t)px_c[0]) * 4u, 4);
             bool all_p_cap = true;
-            for (int j = 0; j < 3 && all_p_cap; j++) {
-                for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < n_py && all_p_cap; j++) {
+                for (int i = 0; i < n_px; i++) {
                     size_t idx = (size_t)py_c[j] * (size_t)W + (size_t)px_c[i];
                     uint32_t pxi; memcpy(&pxi, g->out_rgba + idx * 4u, 4);
                     if (dmap[idx] != 2 || pxi != px0) { all_p_cap = false; break; }
                 }
             }
             if (all_p_cap) {
-                /* Stage 2: Evaluate ONLY uncomputed perimeter pixels and verify entire perimeter! */
+                /* Stage 2: Verify full perimeter (skipping already-computed pixels!) before O(1) interior fill! */
                 double us[260], vs[260];
                 int xs[260], ys[260];
                 uint8_t rgba[260 * 4], caps[260];
@@ -1948,14 +1962,14 @@ static void eval_block_recursive(const ps_grid_ctx *g, int x0, int y0, int bw, i
         }
     }
 
-    /* Subdivide along axes > 8 */
-    if (bw > 8 && bh > 8) {
+    /* Subdivide along axes > 4 */
+    if (bw > 4 && bh > 4) {
         int hw = bw / 2, hh = bh / 2;
         eval_block_recursive(g, x0,      y0,      hw,      hh);
         eval_block_recursive(g, x0 + hw, y0,      bw - hw, hh);
         eval_block_recursive(g, x0,      y0 + hh, hw,      bh - hh);
         eval_block_recursive(g, x0 + hw, y0 + hh, bw - hw, bh - hh);
-    } else if (bw > 8) {
+    } else if (bw > 4) {
         int hw = bw / 2;
         eval_block_recursive(g, x0,      y0, hw,      bh);
         eval_block_recursive(g, x0 + hw, y0, bw - hw, bh);
