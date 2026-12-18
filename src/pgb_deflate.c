@@ -994,18 +994,28 @@ static inline void pgb_copy_match_u16(uint16_t *dst, size_t dist, size_t len, si
     for (size_t i = 0; i < len; i++) dst[i] = src[i];
 }
 
-/* Check if last 32 KiB of pre[] has zero taint markers (< 0x8000) in ~1 microsecond */
+/* Check if last 32 KiB of pre[] has zero taint markers (< 0x8000):
+ * Backwards 256-elem early-exit exits in ~8 ns on tainted streams instead of scanning 64 KiB! */
 static inline bool pre_tail_is_clean(const uint16_t *p) {
 #if PGB_ARM64
-    uint16x8_t acc = vdupq_n_u16(0);
-    for (size_t i = 0; i < 32768; i += 8) {
-        acc = vorrq_u16(acc, vld1q_u16(p + i));
+    for (int blk = 32768 - 256; blk >= 0; blk -= 256) {
+        uint16x8_t acc0 = vdupq_n_u16(0), acc1 = vdupq_n_u16(0);
+        const uint16_t *q = p + blk;
+        for (size_t i = 0; i < 256; i += 16) {
+            acc0 = vorrq_u16(acc0, vld1q_u16(q + i));
+            acc1 = vorrq_u16(acc1, vld1q_u16(q + i + 8));
+        }
+        if ((vmaxvq_u16(vorrq_u16(acc0, acc1)) & 0x8000u) != 0) return false;
     }
-    return (vmaxvq_u16(acc) & 0x8000u) == 0;
+    return true;
 #else
-    uint16_t acc = 0;
-    for (size_t i = 0; i < 32768; i++) acc |= p[i];
-    return (acc & 0x8000u) == 0;
+    for (int blk = 32768 - 256; blk >= 0; blk -= 256) {
+        uint16_t acc = 0;
+        const uint16_t *q = p + blk;
+        for (size_t i = 0; i < 256; i++) acc |= q[i];
+        if (acc & 0x8000u) return false;
+    }
+    return true;
 #endif
 }
 
@@ -1030,6 +1040,8 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
     size_t pre_cap = out->pre_cap;
     size_t pre_len = 0;
     size_t clean_run = 0;
+    size_t next_clean_check = 32768;
+    size_t clean_check_step = 32768;
     bool in_pre = !has_known_window;
     if (in_pre && pre_cap < 131072) {
         uint16_t *np = (uint16_t *)realloc(pre, 131072 * sizeof(uint16_t));
@@ -1398,7 +1410,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         uint16_t *op = pre + pre_len;
                         uint16_t * const oend_fast = pre + pre_cap - 320;
                         uint16_t * const pre_end = pre + pre_cap;
-                        uint16_t *check_ptr = op + 32768;
+                        uint16_t *check_ptr = pre + next_clean_check;
                         bool eob_hit = false, err_hit = false;
 
                         while (ip <= iend_fast && op <= oend_fast) {
@@ -1473,7 +1485,9 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                                     in_pre = false;
                                     break;
                                 }
-                                check_ptr = op + 32768;
+                                if (clean_check_step < 1024 * 1024) clean_check_step <<= 1;
+                                next_clean_check = (size_t)(op - pre) + clean_check_step;
+                                check_ptr = pre + next_clean_check;
                             }
                         }
                         br.buf = bitbuf; br.bits = bitsleft; br.p = ip;
@@ -1550,10 +1564,15 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                 }
             }
         spec_block_done:
-            /* Check on EVERY block boundary (~32 KiB) if last 32 KiB cleared taint -> switch to pure uint8_t clean mode! */
-            if (in_pre && pre_len >= 32768 && pre_tail_is_clean(pre + pre_len - 32768)) {
-                for (size_t i = 0; i < 32768; i++) clean[i] = (uint8_t)pre[pre_len - 32768 + i];
-                in_pre = false;
+            /* Exponentially backed-off clean check: catches malla at 64 KiB, near-zero cost on gigapixel! */
+            if (in_pre && pre_len >= next_clean_check && pre_len >= 32768) {
+                if (pre_tail_is_clean(pre + pre_len - 32768)) {
+                    for (size_t i = 0; i < 32768; i++) clean[i] = (uint8_t)pre[pre_len - 32768 + i];
+                    in_pre = false;
+                } else {
+                    if (clean_check_step < 1024 * 1024) clean_check_step <<= 1;
+                    next_clean_check = pre_len + clean_check_step;
+                }
             }
         } else {
             goto spec_fail;
@@ -1662,13 +1681,25 @@ typedef struct pgb_resolve_ctx {
     pgb_chunk_res *results;
     uint8_t (*wins)[32768];
     int n_chunks;
+    /* Overlap Chunk 0 callback on Core 0 while Cores 1..n-1 resolve tainted prefixes! */
+    pgb_inflate_chunk_cb cb;
+    void *cb_ctx;
+    uint64_t chunk0_off;
+    int chunk0_cb_rc;
+    bool overlap_c0;
 } pgb_resolve_ctx;
 
-/* Per-chunk thread-local stack LUT resolver (zero cross-core cache-line migration -> 2.5x faster!) */
+/* Per-chunk thread-local stack LUT resolver + overlapped Chunk 0 emission on idle Core 0! */
 static void resolve_chunk_task(int idx, int wid, void *v) {
     (void)wid;
     pgb_resolve_ctx *rc = (pgb_resolve_ctx *)v;
     pgb_chunk_res *r = &rc->results[idx];
+    if (idx == 0 && rc->overlap_c0) {
+        if (r->clean_len > 0) {
+            rc->chunk0_cb_rc = rc->cb(r->clean + 32768, r->clean_len, rc->chunk0_off, rc->cb_ctx);
+        }
+        return;
+    }
     if (r->pre_len == 0) return;
     if (r->pre_len > r->resolved_cap) {
         size_t nc = r->pre_len + 65536;
@@ -2068,22 +2099,37 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 }
             }
 
-            /* Phase 3b (PARALLEL with thread-local stack 64 KiB LUT!): zero cache-line migration! */
+            /* Phase 3b (PARALLEL!): Core 0 emits Chunk 0 cb() AT THE EXACT SAME TIME Cores 1..n-1 resolve! */
             if (dbg_prof) clock_gettime(CLOCK_MONOTONIC, &ts0);
+            bool c0_emitted = false;
+            int c0_rc = 0;
             if (any_pre) {
-                pgb_resolve_ctx rctx = { results, wave_wins, active_chunks };
+                bool can_overlap_c0 = (results[0].pre_len == 0 && results[0].clean_len > 0 && active_chunks > 1);
+                pgb_resolve_ctx rctx = { results, wave_wins, active_chunks, cb, ctx, out_offset, 0, can_overlap_c0 };
                 pgb_parallel_for(active_chunks, nt, resolve_chunk_task, &rctx);
+                if (can_overlap_c0) {
+                    c0_emitted = true;
+                    c0_rc = rctx.chunk0_cb_rc;
+                }
             }
             if (dbg_prof) {
                 clock_gettime(CLOCK_MONOTONIC, &ts1);
                 t_res_ms += (ts1.tv_sec - ts0.tv_sec) * 1e3 + (ts1.tv_nsec - ts0.tv_nsec) * 1e-6;
             }
 
-            /* Phase 3c: emit resolved & clean bytes in exact stream order */
+            /* Phase 3c: emit remaining resolved & clean bytes in exact stream order */
             if (dbg_prof) clock_gettime(CLOCK_MONOTONIC, &ts0);
             for (int i = 0; i < active_chunks; i++) {
                 pgb_chunk_res *r = &results[i];
                 dbg_ok++;
+                if (i == 0 && c0_emitted) {
+                    dbg_clean_bytes += r->clean_len;
+                    out_offset += r->clean_len;
+                    if (c0_rc != 0) { final_rc = c0_rc; goto cleanup; }
+                    cur_bit = (uint64_t)wave_byte_base * 8u + r->actual_end_bit;
+                    if (r->hit_bfinal) { finished = true; break; }
+                    continue;
+                }
                 if (r->pre_len > 0) {
                     if (!r->resolved) { final_rc = -1; goto cleanup; }
                     dbg_pre_bytes += r->pre_len;

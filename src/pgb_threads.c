@@ -14,6 +14,8 @@ int pgb_num_cpus(void) {
 }
 
 #if PGB_APPLE
+static _Thread_local int tls_in_gcd = 0;
+
 typedef struct pgb_gcd_ctx {
     pgb_parallel_fn fn;
     void *ctx;
@@ -23,13 +25,15 @@ typedef struct pgb_gcd_ctx {
 
 static void pgb_gcd_trampoline(void *v, size_t idx) {
     pgb_gcd_ctx *g = (pgb_gcd_ctx *)v;
+    tls_in_gcd++;
     g->fn((int)idx, (int)(idx % (size_t)g->nthreads), g->ctx);
+    tls_in_gcd--;
 }
 
 void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx) {
     if (count <= 0) return;
     int nt = max_threads > 0 ? max_threads : pgb_num_cpus();
-    if (nt <= 1 || count == 1) {
+    if (nt <= 1 || count == 1 || tls_in_gcd > 0) {
         for (int i = 0; i < count; i++) fn(i, 0, ctx);
         return;
     }
