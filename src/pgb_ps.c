@@ -27,7 +27,8 @@ typedef enum ps_op {
     PS_AND, PS_OR, PS_XOR, PS_NOT, PS_BITSHIFT,
     PS_DUP, PS_EXCH, PS_POP, PS_COPY, PS_INDEX, PS_ROLL,
     PS_IF, PS_IFELSE,
-    PS_REPEAT_LOOP
+    PS_REPEAT_LOOP,
+    PS_REPEAT_SEQ
 } ps_op;
 
 typedef enum ssa_op {
@@ -73,6 +74,11 @@ typedef struct ps_rerolled_loop {
     int n_counters;
     bool can_cycle_detect;
 
+    /* General static range short-circuit for cond_node = (c < a * b) / (c <= a * b) with |b| <= 1 */
+    int sc_check_node;
+    double sc_threshold;
+    bool sc_strict;
+
     void *jit_mem;
     size_t jit_size;
     ps_loop_jit2_fn jit2_fn;
@@ -80,6 +86,17 @@ typedef struct ps_rerolled_loop {
 
     uint64_t sig_hash;
 } ps_rerolled_loop;
+
+typedef struct ps_seq_loop {
+    int k;
+    int loop_ids[4];
+    int stack_depth;
+    int state_slots[16];
+    int n_state;
+    int counter_slots[16];
+    int n_counters;
+    bool can_cycle_detect;
+} ps_seq_loop;
 
 typedef struct ps_inst {
     ps_op op;
@@ -96,6 +113,8 @@ struct pgb_ps_func {
     int code_len;
     ps_rerolled_loop *loops;
     int n_loops;
+    ps_seq_loop *seqs;
+    int n_seqs;
     /* Fast batch flag: straight prefix pushes -> 1 rerolled loop -> tail */
     int main_loop_pc;
 };
@@ -942,10 +961,124 @@ retry_alloc:;
 }
 #endif /* PGB_AVX2 && __linux__ */
 
+/* Exact degree-based sin/cos (< 1 ULP on |deg| < 1e12 via exact integer 90-deg quadrant reduction) */
+static inline double fast_sin_deg(double deg) {
+    if (!(fabs(deg) < 1e12)) return sin(deg * (M_PI / 180.0));
+    double qd = rint(deg * (1.0 / 90.0));
+    uint64_t qu = (uint64_t)(int64_t)qd;
+    double r = (deg - qd * 90.0) * (M_PI / 180.0);
+    double r2 = r * r;
+    double res;
+    if ((qu & 1u) == 0u) {
+        res = r * (1.0 + r2 * (-1.66666666666666657415e-01
+                      + r2 * ( 8.33333333333333321769e-03
+                      + r2 * (-1.98412698412698412525e-04
+                      + r2 * ( 2.75573192239858925106e-06
+                      + r2 * (-2.50521083854417202242e-08
+                      + r2 * ( 1.60590438368216133406e-10
+                      + r2 * (-7.64716373181981641227e-13))))))));
+    } else {
+        res = 1.0 + r2 * (-5.00000000000000000000e-01
+                  + r2 * ( 4.16666666666666643537e-02
+                  + r2 * (-1.38888888888888894189e-03
+                  + r2 * ( 2.48015873015873015657e-05
+                  + r2 * (-2.75573192239858925106e-07
+                  + r2 * ( 2.08767569878681001869e-09
+                  + r2 * (-1.14707455977297245290e-11
+                  + r2 * ( 4.77947733238738525464e-14))))))));
+    }
+    return (qu & 2u) ? -res : res;
+}
+
+static inline double fast_cos_deg(double deg) {
+    if (!(fabs(deg) < 1e12)) return cos(deg * (M_PI / 180.0));
+    double qd = rint(deg * (1.0 / 90.0));
+    uint64_t qu = (uint64_t)((int64_t)qd + 1);
+    double r = (deg - qd * 90.0) * (M_PI / 180.0);
+    double r2 = r * r;
+    double res;
+    if ((qu & 1u) == 0u) {
+        res = r * (1.0 + r2 * (-1.66666666666666657415e-01
+                      + r2 * ( 8.33333333333333321769e-03
+                      + r2 * (-1.98412698412698412525e-04
+                      + r2 * ( 2.75573192239858925106e-06
+                      + r2 * (-2.50521083854417202242e-08
+                      + r2 * ( 1.60590438368216133406e-10
+                      + r2 * (-7.64716373181981641227e-13))))))));
+    } else {
+        res = 1.0 + r2 * (-5.00000000000000000000e-01
+                  + r2 * ( 4.16666666666666643537e-02
+                  + r2 * (-1.38888888888888894189e-03
+                  + r2 * ( 2.48015873015873015657e-05
+                  + r2 * (-2.75573192239858925106e-07
+                  + r2 * ( 2.08767569878681001869e-09
+                  + r2 * (-1.14707455977297245290e-11
+                  + r2 * ( 4.77947733238738525464e-14))))))));
+    }
+    return (qu & 2u) ? -res : res;
+}
+
+static inline bool exec_ssa_step_once(const ps_rerolled_loop *L, double *slots) {
+    double reg[64];
+    const ssa_node *nodes = L->nodes;
+    int nn = L->n_nodes;
+    int cond_n = L->cond_node;
+    int sc_node = L->sc_check_node;
+
+    for (int i = 0; i < nn; i++) {
+        const ssa_node *n = &nodes[i];
+        switch (n->op) {
+        case SSA_INPUT: reg[i] = slots[n->a]; break;
+        case SSA_CONST: reg[i] = n->val; break;
+        case SSA_ADD:   reg[i] = reg[n->a] + reg[n->b]; break;
+        case SSA_SUB:   reg[i] = reg[n->a] - reg[n->b]; break;
+        case SSA_MUL:   reg[i] = reg[n->a] * reg[n->b]; break;
+        case SSA_DIV:   reg[i] = reg[n->a] / reg[n->b]; break;
+        case SSA_NEG:   reg[i] = -reg[n->a]; break;
+        case SSA_ABS:   reg[i] = fabs(reg[n->a]); break;
+        case SSA_SQRT:  reg[i] = sqrt(reg[n->a]); break;
+        case SSA_SIN:   reg[i] = fast_sin_deg(reg[n->a]); break;
+        case SSA_COS:   reg[i] = fast_cos_deg(reg[n->a]); break;
+        case SSA_ATAN:
+            { double a = atan2(reg[n->a], reg[n->b]) * (180.0 / M_PI); if (a < 0.0) a += 360.0; reg[i] = a; }
+            break;
+        case SSA_EXP:   reg[i] = pow(reg[n->a], reg[n->b]); break;
+        case SSA_LN:    reg[i] = log(reg[n->a]); break;
+        case SSA_LOG:   reg[i] = log10(reg[n->a]); break;
+        case SSA_FLOOR: reg[i] = floor(reg[n->a]); break;
+        case SSA_CEIL:  reg[i] = ceil(reg[n->a]); break;
+        case SSA_ROUND: reg[i] = floor(reg[n->a] + 0.5); break;
+        case SSA_TRUNC: reg[i] = trunc(reg[n->a]); break;
+        case SSA_LT:    reg[i] = (reg[n->a] <  reg[n->b]) ? 1.0 : 0.0; break;
+        case SSA_LE:    reg[i] = (reg[n->a] <= reg[n->b]) ? 1.0 : 0.0; break;
+        case SSA_EQ:    reg[i] = (reg[n->a] == reg[n->b]) ? 1.0 : 0.0; break;
+        case SSA_NE:    reg[i] = (reg[n->a] != reg[n->b]) ? 1.0 : 0.0; break;
+        }
+        if (i == sc_node) {
+            double av = fabs(reg[i]);
+            if (L->sc_strict ? (av <= L->sc_threshold) : (av < L->sc_threshold)) return false;
+        }
+        if (i == cond_n && reg[i] == 0.0) return false;
+    }
+    int depth = L->stack_depth;
+    for (int s = 0; s < depth; s++) slots[s] = reg[L->out_nodes[s]];
+    return true;
+}
+
+static inline bool lane_state_eq(const double *a, const double *b, int n) {
+    for (int k = 0; k < n; k++) {
+        uint64_t ua, ub;
+        memcpy(&ua, &a[k], 8);
+        memcpy(&ub, &b[k], 8);
+        if (ua != ub) return false;
+    }
+    return true;
+}
+
 /* 4-wide AVX2 / 2-wide NEON / scalar compiled SSA loop executor */
 static void exec_rerolled_loop_scalar(const ps_rerolled_loop *L, double *slots, int64_t iters) {
 #if PGB_ARM64
-    if (L->jit2_fn && !L->can_cycle_detect) {
+    if (L->jit2_fn && !L->can_cycle_detect && iters >= 4) {
         double s2[32];
         int64_t info[3] = {0};
         for (int s = 0; s < L->stack_depth; s++) { s2[s * 2] = slots[s]; s2[s * 2 + 1] = slots[s]; }
@@ -954,34 +1087,107 @@ static void exec_rerolled_loop_scalar(const ps_rerolled_loop *L, double *slots, 
         return;
     }
 #endif
-    double reg[64];
-    const ssa_node *nodes = L->nodes;
-    int nn = L->n_nodes;
-    int depth = L->stack_depth;
-    int cond_n = L->cond_node;
-
+    bool do_brent = (iters >= 16 && L->can_cycle_detect && L->n_counters > 0);
+    double snap_st[4] = {0};
+    double snap_cnt[16] = {0};
+    int64_t step = 0, lim = 1;
+    if (do_brent) {
+        for (int k = 0; k < L->n_state; k++) snap_st[k] = slots[L->state_slots[k]];
+        for (int c = 0; c < L->n_counters; c++) snap_cnt[c] = slots[L->counter_slots[c]];
+    }
     for (int64_t iter = 0; iter < iters; iter++) {
-        for (int i = 0; i < nn; i++) {
-            const ssa_node *n = &nodes[i];
-            switch (n->op) {
-            case SSA_INPUT: reg[i] = slots[n->a]; break;
-            case SSA_CONST: reg[i] = n->val; break;
-            case SSA_ADD:   reg[i] = reg[n->a] + reg[n->b]; break;
-            case SSA_SUB:   reg[i] = reg[n->a] - reg[n->b]; break;
-            case SSA_MUL:   reg[i] = reg[n->a] * reg[n->b]; break;
-            case SSA_DIV:   reg[i] = reg[n->a] / reg[n->b]; break;
-            case SSA_NEG:   reg[i] = -reg[n->a]; break;
-            case SSA_ABS:   reg[i] = fabs(reg[n->a]); break;
-            case SSA_SQRT:  reg[i] = sqrt(reg[n->a]); break;
-            case SSA_LT:    reg[i] = (reg[n->a] <  reg[n->b]) ? 1.0 : 0.0; break;
-            case SSA_LE:    reg[i] = (reg[n->a] <= reg[n->b]) ? 1.0 : 0.0; break;
-            case SSA_EQ:    reg[i] = (reg[n->a] == reg[n->b]) ? 1.0 : 0.0; break;
-            case SSA_NE:    reg[i] = (reg[n->a] != reg[n->b]) ? 1.0 : 0.0; break;
-            default:        reg[i] = 0.0; break;
+        if (!exec_ssa_step_once(L, slots)) return;
+        if (do_brent) {
+            step++;
+            double cur_st[4];
+            for (int k = 0; k < L->n_state; k++) cur_st[k] = slots[L->state_slots[k]];
+            if (lane_state_eq(cur_st, snap_st, L->n_state)) {
+                bool ok = true;
+                double dc[16];
+                for (int c = 0; c < L->n_counters; c++) {
+                    dc[c] = slots[L->counter_slots[c]] - snap_cnt[c];
+                    if (!(fabs(dc[c]) <= 1e9 && floor(dc[c]) == dc[c])) { ok = false; break; }
+                }
+                if (ok) {
+                    int64_t rem = iters - 1 - iter;
+                    int64_t full = rem / step;
+                    int64_t tail = rem - full * step;
+                    for (int c = 0; c < L->n_counters; c++) slots[L->counter_slots[c]] += (double)full * dc[c];
+                    iter = iters - 1 - tail;
+                    do_brent = false;
+                    continue;
+                }
             }
-            if (i == cond_n && reg[i] == 0.0) return;
+            if (step == lim) {
+                lim <<= 1;
+                step = 0;
+                for (int k = 0; k < L->n_state; k++) snap_st[k] = cur_st[k];
+                for (int c = 0; c < L->n_counters; c++) snap_cnt[c] = slots[L->counter_slots[c]];
+            }
         }
-        for (int s = 0; s < depth; s++) slots[s] = reg[L->out_nodes[s]];
+    }
+}
+
+/* General exact multi-step sequence loop executor with frozen-state early exit + Brent cycle jump */
+static void exec_seq_loop_scalar(const pgb_ps_func *fn, const ps_seq_loop *S, double *slots, int64_t count) {
+    if (count <= 0) return;
+    const ps_rerolled_loop *sub[4];
+    int K = S->k;
+    for (int j = 0; j < K; j++) sub[j] = &fn->loops[S->loop_ids[j]];
+
+    int depth = S->stack_depth;
+    int ns = S->n_state;
+    int nc = S->n_counters;
+    bool do_brent = (S->can_cycle_detect && nc > 0 && count >= 2);
+    double snap_st[4] = {0};
+    double snap_cnt[16] = {0};
+    int64_t step = 0, lim = 1;
+    if (do_brent) {
+        for (int m = 0; m < ns; m++) snap_st[m] = slots[S->state_slots[m]];
+        for (int c = 0; c < nc; c++) snap_cnt[c] = slots[S->counter_slots[c]];
+    }
+
+    double before[16] = {0};
+    for (int64_t it = 0; it < count; it++) {
+        if (!do_brent) {
+            for (int s = 0; s < depth; s++) before[s] = slots[s];
+        }
+        bool any_fired = false;
+        for (int j = 0; j < K; j++) {
+            if (exec_ssa_step_once(sub[j], slots)) any_fired = true;
+        }
+        if (!any_fired) break;
+
+        if (do_brent) {
+            step++;
+            double cur_st[4];
+            for (int m = 0; m < ns; m++) cur_st[m] = slots[S->state_slots[m]];
+            if (lane_state_eq(cur_st, snap_st, ns)) {
+                bool ok = true;
+                double dc[16];
+                for (int c = 0; c < nc; c++) {
+                    dc[c] = slots[S->counter_slots[c]] - snap_cnt[c];
+                    if (!(fabs(dc[c]) <= 1e9 && floor(dc[c]) == dc[c])) { ok = false; break; }
+                }
+                if (ok) {
+                    int64_t rem = count - 1 - it;
+                    int64_t full = rem / step;
+                    int64_t tail = rem - full * step;
+                    for (int c = 0; c < nc; c++) slots[S->counter_slots[c]] += (double)full * dc[c];
+                    it = count - 1 - tail;
+                    do_brent = false;
+                    continue;
+                }
+            }
+            if (step == lim) {
+                lim <<= 1;
+                step = 0;
+                for (int m = 0; m < ns; m++) snap_st[m] = cur_st[m];
+                for (int c = 0; c < nc; c++) snap_cnt[c] = slots[S->counter_slots[c]];
+            }
+        } else if (lane_state_eq(before, slots, depth)) {
+            break;
+        }
     }
 }
 
@@ -1115,6 +1321,30 @@ static bool try_compile_cond_step(const ps_tok *toks, int c0, int c1, int b0, in
     }
     out->can_cycle_detect = (out->n_state >= 1 && out->n_state <= 4);
 
+    /* Static range short-circuit: if cond_node is (c < a*b) or (c <= a*b) with c > 0 and |b| <= 1,
+     * evaluating the earlier factor `first` and finding |first| <= c (or < c) proves cond is false! */
+    out->sc_check_node = -1;
+    {
+        const ssa_node *cn = &out->nodes[out->cond_node];
+        if ((cn->op == SSA_LT || cn->op == SSA_LE) &&
+            cn->a >= 0 && cn->b >= 0 &&
+            out->nodes[cn->a].op == SSA_CONST && out->nodes[cn->a].val > 0.0 &&
+            out->nodes[cn->b].op == SSA_MUL) {
+            int ma = out->nodes[cn->b].a;
+            int mb = out->nodes[cn->b].b;
+            if (ma >= 0 && mb >= 0 && ma != mb) {
+                int first = (ma < mb) ? ma : mb;
+                int second = (ma < mb) ? mb : ma;
+                ssa_op sop = out->nodes[second].op;
+                if (sop == SSA_SIN || sop == SSA_COS) {
+                    out->sc_check_node = first;
+                    out->sc_threshold = out->nodes[cn->a].val;
+                    out->sc_strict = (cn->op == SSA_LT);
+                }
+            }
+        }
+    }
+
     int n_c = 0;
     for (int i = 0; i < out->n_nodes; i++) if (out->nodes[i].op == SSA_CONST) n_c++;
     out->n_consts = n_c;
@@ -1145,7 +1375,9 @@ typedef struct ps_builder {
     int len, cap;
     ps_rerolled_loop *loops;
     int n_loops, loops_cap;
-    ps_raw_cache_entry cache[64];
+    ps_seq_loop *seqs;
+    int n_seqs, seqs_cap;
+    ps_raw_cache_entry cache[128];
     int cache_len;
 } ps_builder;
 
@@ -1277,7 +1509,7 @@ static bool compile_top_level(ps_builder *pb, const ps_tok *toks, int a, int b, 
                                 pb->loops[hit] = cand;
                             }
                         } else hit = -1;
-                        if (pb->cache_len < 64 && hit >= 0) {
+                        if (pb->cache_len < 128 && hit >= 0) {
                             pb->cache[pb->cache_len++] = (ps_raw_cache_entry){ rhash, rlen, hit };
                         }
                     }
@@ -1326,6 +1558,158 @@ static bool compile_top_level(ps_builder *pb, const ps_tok *toks, int a, int b, 
     return true;
 }
 
+/* Post-pass general multi-block loop reroller:
+ * Collapses repeated contiguous sequences of k (2..4) unit-count PS_REPEAT_LOOP instructions
+ * with matching stack depth into a single PS_REPEAT_SEQ instruction, remapping all jump targets. */
+static void reroll_seq_loops(ps_builder *pb) {
+    if (pb->len < 8 || pb->n_loops < 2) return;
+    int len = pb->len;
+    uint8_t *is_target = (uint8_t *)calloc((size_t)len + 1u, 1);
+    int *old_to_new = (int *)malloc(((size_t)len + 1u) * sizeof(int));
+    ps_inst *ncode = (ps_inst *)malloc((size_t)len * sizeof(ps_inst));
+    if (!is_target || !old_to_new || !ncode) {
+        free(is_target); free(old_to_new); free(ncode);
+        return;
+    }
+    for (int i = 0; i < len; i++) {
+        ps_op op = pb->code[i].op;
+        if (op == PS_IF || op == PS_IFELSE || op == PS_NOP) {
+            if (pb->code[i].j1 > 0 && pb->code[i].j1 <= len) is_target[pb->code[i].j1] = 1;
+            if (pb->code[i].j2 > 0 && pb->code[i].j2 <= len) is_target[pb->code[i].j2] = 1;
+        }
+    }
+
+    int nlen = 0;
+    int i = 0;
+    bool changed = false;
+    while (i < len) {
+        int matched_k = 0, matched_reps = 0;
+        if (pb->code[i].op == PS_REPEAT_LOOP && pb->code[i].j1 == 1) {
+            int depth0 = pb->loops[pb->code[i].loop_idx].stack_depth;
+            for (int k = 2; k <= 4; k++) {
+                if (i + 4 * k > len) break;
+                bool pat_ok = true;
+                int pat[4];
+                for (int u = 0; u < k; u++) {
+                    const ps_inst *in = &pb->code[i + u];
+                    if (in->op != PS_REPEAT_LOOP || in->j1 != 1 ||
+                        pb->loops[in->loop_idx].stack_depth != depth0 ||
+                        (u > 0 && is_target[i + u])) {
+                        pat_ok = false; break;
+                    }
+                    pat[u] = in->loop_idx;
+                }
+                if (!pat_ok) continue;
+                int reps = 1;
+                while (i + (reps + 1) * k <= len) {
+                    bool ok = true;
+                    for (int u = 0; u < k; u++) {
+                        int idx = i + reps * k + u;
+                        const ps_inst *in = &pb->code[idx];
+                        if (in->op != PS_REPEAT_LOOP || in->j1 != 1 ||
+                            in->loop_idx != pat[u] || is_target[idx]) {
+                            ok = false; break;
+                        }
+                    }
+                    if (!ok) break;
+                    reps++;
+                }
+                if (reps >= 4) { matched_k = k; matched_reps = reps; break; }
+            }
+        }
+        if (matched_k > 0) {
+            int pat[4];
+            for (int u = 0; u < matched_k; u++) pat[u] = pb->code[i + u].loop_idx;
+            int seq_idx = -1;
+            for (int s = 0; s < pb->n_seqs; s++) {
+                if (pb->seqs[s].k == matched_k && memcmp(pb->seqs[s].loop_ids, pat, (size_t)matched_k * sizeof(int)) == 0) {
+                    seq_idx = s; break;
+                }
+            }
+            if (seq_idx < 0) {
+                ps_seq_loop S;
+                memset(&S, 0, sizeof(S));
+                S.k = matched_k;
+                for (int u = 0; u < matched_k; u++) S.loop_ids[u] = pat[u];
+                int depth = pb->loops[pat[0]].stack_depth;
+                S.stack_depth = depth;
+
+                bool is_inv[16], is_cnt[16];
+                for (int s = 0; s < depth; s++) { is_inv[s] = true; is_cnt[s] = true; }
+                for (int u = 0; u < matched_k; u++) {
+                    const ps_rerolled_loop *L = &pb->loops[pat[u]];
+                    for (int s = 0; s < depth; s++) {
+                        const ssa_node *on = &L->nodes[L->out_nodes[s]];
+                        bool l_inv = (on->op == SSA_INPUT && on->a == s);
+                        bool l_cnt = false;
+                        if (!l_inv) {
+                            is_inv[s] = false;
+                            if (on->op == SSA_ADD) {
+                                const ssa_node *na = &L->nodes[on->a], *nb = &L->nodes[on->b];
+                                if ((na->op == SSA_INPUT && na->a == s && nb->op == SSA_CONST) ||
+                                    (nb->op == SSA_INPUT && nb->a == s && na->op == SSA_CONST)) {
+                                    l_cnt = true;
+                                }
+                            }
+                        }
+                        if (!l_inv && !l_cnt) is_cnt[s] = false;
+                    }
+                }
+                for (int s = 0; s < depth; s++) if (is_inv[s]) is_cnt[s] = false;
+
+                uint32_t non_cnt_deps = 0;
+                for (int u = 0; u < matched_k; u++) {
+                    const ps_rerolled_loop *L = &pb->loops[pat[u]];
+                    ssa_mark_deps(L->nodes, L->cond_node, &non_cnt_deps);
+                    for (int s = 0; s < depth; s++) {
+                        if (!is_inv[s] && !is_cnt[s]) ssa_mark_deps(L->nodes, L->out_nodes[s], &non_cnt_deps);
+                    }
+                }
+                for (int s = 0; s < depth; s++) if (is_cnt[s] && (non_cnt_deps & (1u << s))) is_cnt[s] = false;
+                for (int s = 0; s < depth; s++) {
+                    if (is_cnt[s]) S.counter_slots[S.n_counters++] = s;
+                    else if (!is_inv[s]) S.state_slots[S.n_state++] = s;
+                }
+                S.can_cycle_detect = (S.n_state >= 1 && S.n_state <= 4);
+
+                if (pb->n_seqs >= pb->seqs_cap) {
+                    pb->seqs_cap = pb->seqs_cap ? pb->seqs_cap * 2 : 4;
+                    pb->seqs = (ps_seq_loop *)realloc(pb->seqs, (size_t)pb->seqs_cap * sizeof(ps_seq_loop));
+                }
+                seq_idx = pb->n_seqs++;
+                pb->seqs[seq_idx] = S;
+            }
+            int span = matched_reps * matched_k;
+            for (int t = 0; t < span; t++) old_to_new[i + t] = nlen;
+            ncode[nlen++] = (ps_inst){ PS_REPEAT_SEQ, 0.0, matched_reps, 0, seq_idx };
+            i += span;
+            changed = true;
+        } else {
+            old_to_new[i] = nlen;
+            ncode[nlen++] = pb->code[i];
+            i++;
+        }
+    }
+    old_to_new[len] = nlen;
+    if (changed) {
+        for (int p = 0; p < nlen; p++) {
+            ps_op op = ncode[p].op;
+            if (op == PS_IF || op == PS_IFELSE || op == PS_NOP) {
+                if (ncode[p].j1 > 0 && ncode[p].j1 <= len) ncode[p].j1 = old_to_new[ncode[p].j1];
+                if (ncode[p].j2 > 0 && ncode[p].j2 <= len) ncode[p].j2 = old_to_new[ncode[p].j2];
+            }
+        }
+        free(pb->code);
+        pb->code = ncode;
+        pb->len = nlen;
+        pb->cap = len;
+    } else {
+        free(ncode);
+    }
+    free(is_target);
+    free(old_to_new);
+}
+
 pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
                             int n_in, int n_out,
                             const double *domain, const double *range) {
@@ -1340,10 +1724,11 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     if (!compile_top_level(&pb, toks, a, b, n_in)) {
         free(toks); free(pb.code);
         for (int i = 0; i < pb.n_loops; i++) { free(pb.loops[i].nodes); free(pb.loops[i].consts); }
-        free(pb.loops);
+        free(pb.loops); free(pb.seqs);
         return NULL;
     }
     free(toks);
+    reroll_seq_loops(&pb);
 
 #if PGB_ARM64
     for (int i = 0; i < pb.n_loops; i++) {
@@ -1362,6 +1747,7 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     for (int i = 0; i < n_out * 2 && i < 16; i++) fn->range[i] = range[i];
     fn->code = pb.code; fn->code_len = pb.len;
     fn->loops = pb.loops; fn->n_loops = pb.n_loops;
+    fn->seqs = pb.seqs; fn->n_seqs = pb.n_seqs;
 
     /* Detect fast SIMD batch pattern: pure PUSH prefix followed by a single big PS_REPEAT_LOOP! */
     fn->main_loop_pc = -1;
@@ -1384,6 +1770,7 @@ void pgb_ps_free(pgb_ps_func *fn) {
         if (fn->loops[i].jit_mem) munmap(fn->loops[i].jit_mem, fn->loops[i].jit_size);
     }
     free(fn->loops);
+    free(fn->seqs);
     free(fn);
 }
 
@@ -1408,8 +1795,8 @@ static void eval_from_pc(const pgb_ps_func *fn, int start_pc, double *stk, int s
         case PS_ROUND: stk[sp - 1] = floor(stk[sp - 1] + 0.5); break;
         case PS_TRUNC: stk[sp - 1] = trunc(stk[sp - 1]); break;
         case PS_SQRT:  stk[sp - 1] = sqrt(stk[sp - 1]); break;
-        case PS_SIN:   stk[sp - 1] = sin(stk[sp - 1] * (M_PI / 180.0)); break;
-        case PS_COS:   stk[sp - 1] = cos(stk[sp - 1] * (M_PI / 180.0)); break;
+        case PS_SIN:   stk[sp - 1] = fast_sin_deg(stk[sp - 1]); break;
+        case PS_COS:   stk[sp - 1] = fast_cos_deg(stk[sp - 1]); break;
         case PS_ATAN:
             { double a = atan2(stk[sp-2], stk[sp-1]) * (180.0 / M_PI); if (a < 0.0) a += 360.0; stk[sp-2] = a; sp--; } break;
         case PS_EXP:   stk[sp - 2] = pow(stk[sp - 2], stk[sp - 1]); sp--; break;
@@ -1452,6 +1839,9 @@ static void eval_from_pc(const pgb_ps_func *fn, int start_pc, double *stk, int s
         case PS_REPEAT_LOOP:
             exec_rerolled_loop_scalar(&fn->loops[ins->loop_idx], stk + (sp - fn->loops[ins->loop_idx].stack_depth), ins->j1);
             break;
+        case PS_REPEAT_SEQ:
+            exec_seq_loop_scalar(fn, &fn->seqs[ins->loop_idx], stk + (sp - fn->seqs[ins->loop_idx].stack_depth), ins->j1);
+            break;
         }
     }
     int base = sp - fn->n_out;
@@ -1476,7 +1866,6 @@ typedef struct ps_grid_ctx {
     const pgb_ps_func *fn;
     int w, h;
     uint8_t *out_rgba;
-    uint8_t *done_map; /* 0 = uncomputed, 1 = escaped, 2 = hit cap (eliminates 100% duplicate evals!) */
     double d0, d1, d2, d3;
     pgb_mat dev_to_dom;
 } ps_grid_ctx;
@@ -1488,46 +1877,6 @@ static inline void write_rgb_px(uint8_t *p, int n_out, const double *rgb) {
         uint8_t g = pgb_f2u8(rgb[0]); p[0] = p[1] = p[2] = g;
     }
     p[3] = 255;
-}
-
-/* Helper: evaluate a single point (u, v) and also report if main loop hit max iteration cap! */
-static inline void eval_pt_cap(const pgb_ps_func *fn, double u, double v,
-                               uint8_t out_px[4], bool *hit_cap) {
-    *hit_cap = false;
-    int lpc = fn->main_loop_pc;
-    double stk[128], rgb[4] = {0};
-    stk[0] = pgb_clampd(u, fn->domain[0], fn->domain[1]);
-    stk[1] = pgb_clampd(v, fn->domain[2], fn->domain[3]);
-    int sp = 2;
-    if (lpc >= 0 && fn->n_in == 2) {
-        for (int k = 0; k < lpc; k++) stk[sp++] = fn->code[k].val;
-        const ps_rerolled_loop *L = &fn->loops[fn->code[lpc].loop_idx];
-        int64_t lit = fn->code[lpc].j1;
-        double cnt_before = (L->n_counters > 0) ? stk[L->counter_slots[0]] : 0.0;
-        exec_rerolled_loop_scalar(L, stk, lit);
-        if (L->n_counters > 0) {
-            double expected = cnt_before + (double)lit * L->counter_steps[0];
-            if (fabs(stk[L->counter_slots[0]] - expected) < 0.5) *hit_cap = true;
-        }
-        eval_from_pc(fn, lpc + 1, stk, sp, rgb);
-    } else {
-        eval_from_pc(fn, 0, stk, sp, rgb);
-    }
-    write_rgb_px(out_px, fn->n_out, rgb);
-}
-
-/* Exact LCM-step periodicity fast-forward for ANY deterministic PostScript loop!
- * If all non-counter state variables match their exact IEEE-754 bit pattern after `step` alive
- * iterations, the orbit is provably periodic with period dividing `step` -> fast-forward counters
- * and run only `rem % step` tail iterations (100.000% bit-exact, 20-50x faster on fractals!). */
-static inline bool lane_state_eq(const double *a, const double *b, int n) {
-    for (int k = 0; k < n; k++) {
-        uint64_t ua, ub;
-        memcpy(&ua, &a[k], 8);
-        memcpy(&ub, &b[k], 8);
-        if (ua != ub) return false;
-    }
-    return true;
 }
 
 #if PGB_ARM64
@@ -1725,277 +2074,10 @@ static void exec_avx2_cycle_fast(const ps_rerolled_loop *L, double s4[16][4], in
 }
 #endif
 
-/* Batch-evaluate N points (using 2-wide NEON JIT on ARM64 or 4-wide AVX2 on x86_64!),
- * returning RGBA and whether each pixel hit the loop iteration cap. */
-static void eval_pts_batch(const pgb_ps_func *fn, const double *us, const double *vs,
-                           int n, uint8_t *out_rgba, uint8_t *out_cap) {
-    int lpc = fn->main_loop_pc;
-    const ps_rerolled_loop *L = (lpc >= 0) ? &fn->loops[fn->code[lpc].loop_idx] : NULL;
-    int64_t lit = (lpc >= 0) ? fn->code[lpc].j1 : 0;
-    int i = 0;
-
-#if PGB_ARM64
-    if (L && L->jit2_fn && fn->n_in == 2 && L->stack_depth == 2 + lpc) {
-        double cnt_init = (L->n_counters > 0 && L->counter_slots[0] >= 2) ? fn->code[L->counter_slots[0] - 2].val : 0.0;
-        double cnt_exp  = (L->n_counters > 0) ? (cnt_init + (double)lit * L->counter_steps[0]) : -1e30;
-        for (; i < n; i += 2) {
-            int cnt_lanes = (i + 1 < n) ? 2 : 1;
-            int i1 = (cnt_lanes == 2) ? (i + 1) : i;
-            double s2[32];
-            s2[0] = pgb_clampd(us[i],  fn->domain[0], fn->domain[1]);
-            s2[1] = pgb_clampd(us[i1], fn->domain[0], fn->domain[1]);
-            s2[2] = pgb_clampd(vs[i],  fn->domain[2], fn->domain[3]);
-            s2[3] = pgb_clampd(vs[i1], fn->domain[2], fn->domain[3]);
-            for (int k = 0; k < lpc; k++) { s2[(2 + k) * 2] = fn->code[k].val; s2[(2 + k) * 2 + 1] = fn->code[k].val; }
-            exec_jit2_cycle_fast(L, s2, lit);
-            for (int lane = 0; lane < cnt_lanes; lane++) {
-                double stk[128], rgb[4] = {0};
-                for (int s = 0; s < L->stack_depth; s++) stk[s] = s2[s * 2 + lane];
-                out_cap[i + lane] = (L->n_counters > 0 && fabs(stk[L->counter_slots[0]] - cnt_exp) < 0.5) ? 1 : 0;
-                eval_from_pc(fn, lpc + 1, stk, L->stack_depth, rgb);
-                write_rgb_px(out_rgba + (size_t)(i + lane) * 4u, fn->n_out, rgb);
-            }
-        }
-    }
-#elif PGB_AVX2
-    if (L && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->n_nodes <= 24) {
-        double cnt_init = (L->n_counters > 0 && L->counter_slots[0] >= 2) ? fn->code[L->counter_slots[0] - 2].val : 0.0;
-        double cnt_exp  = (L->n_counters > 0) ? (cnt_init + (double)lit * L->counter_steps[0]) : -1e30;
-        for (; i < n; i += 4) {
-            int cnt_lanes = (i + 4 <= n) ? 4 : (n - i);
-            double s4[16][4];
-            for (int k = 0; k < 4; k++) {
-                int idx = (k < cnt_lanes) ? (i + k) : (n - 1);
-                s4[0][k] = pgb_clampd(us[idx], fn->domain[0], fn->domain[1]);
-                s4[1][k] = pgb_clampd(vs[idx], fn->domain[2], fn->domain[3]);
-                for (int p = 0; p < lpc; p++) s4[2 + p][k] = fn->code[p].val;
-            }
-            exec_avx2_cycle_fast(L, s4, lit);
-            for (int k = 0; k < cnt_lanes; k++) {
-                double stk[128], rgb[4] = {0};
-                for (int s = 0; s < L->stack_depth; s++) stk[s] = s4[s][k];
-                out_cap[i + k] = (L->n_counters > 0 && fabs(stk[L->counter_slots[0]] - cnt_exp) < 0.5) ? 1 : 0;
-                eval_from_pc(fn, lpc + 1, stk, L->stack_depth, rgb);
-                write_rgb_px(out_rgba + (size_t)(i + k) * 4u, fn->n_out, rgb);
-            }
-        }
-    }
-#endif
-    for (; i < n; i++) {
-        bool cap = false;
-        eval_pt_cap(fn, us[i], vs[i], out_rgba + (size_t)i * 4u, &cap);
-        out_cap[i] = cap ? 1 : 0;
-    }
-}
-
-/* General recursive uniform-cap tile evaluator (64x64 -> 32x32 -> 16x16 -> 8x8 -> 4x4 -> full pixels):
- * Uses `done_map` (0=uncomputed, 1=escaped, 2=capped) so NO pixel is EVER evaluated twice,
- * and short-circuits Stage 1 the instant any cached probe is already known escaped! */
-static void eval_block_recursive(const ps_grid_ctx *g, int x0, int y0, int bw, int bh) {
-    const pgb_ps_func *fn = g->fn;
-    pgb_mat m = g->dev_to_dom;
-    double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
-    int W = g->w;
-    uint8_t *dmap = g->done_map;
-
-    /* Base case: evaluate ONLY uncomputed pixels in tiny block (bw <= 4 && bh <= 4, max 16 px) */
-    if (bw <= 4 && bh <= 4) {
-        double us[16], vs[16];
-        int xs[16], ys[16];
-        uint8_t rgba[16 * 4], caps[16];
-        int n = 0;
-        for (int y = y0; y < y0 + bh; y++) {
-            double py = (double)y + 0.5;
-            double bx = m.c * py + m.e + m.a * 0.5;
-            double by = m.d * py + m.f + m.b * 0.5;
-            uint8_t *drow = dmap + (size_t)y * (size_t)W;
-            for (int x = x0; x < x0 + bw; x++) {
-                if (drow[x]) continue;
-                double u = bx + m.a * x, v = by + m.b * x;
-                if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
-                    us[n] = u; vs[n] = v; xs[n] = x; ys[n] = y; n++;
-                } else {
-                    memset(g->out_rgba + ((size_t)y * (size_t)W + (size_t)x) * 4u, 0, 4);
-                    drow[x] = 1;
-                }
-            }
-        }
-        if (n > 0) {
-            eval_pts_batch(fn, us, vs, n, rgba, caps);
-            for (int i = 0; i < n; i++) {
-                size_t idx = (size_t)ys[i] * (size_t)W + (size_t)xs[i];
-                memcpy(g->out_rgba + idx * 4u, rgba + (size_t)i * 4u, 4);
-                dmap[idx] = caps[i] ? 2 : 1;
-            }
-        }
-        return;
-    }
-
-    /* Stage 1: Fast probe check (4 corners for 8x8, 9 probes for >= 12x12) with instant short-circuit! */
-    if (bw >= 6 && bh >= 6) {
-        int n_px = (bw >= 12) ? 3 : 2;
-        int n_py = (bh >= 12) ? 3 : 2;
-        int px_c[3], py_c[3];
-        if (n_px == 3) { px_c[0] = x0; px_c[1] = x0 + bw / 2; px_c[2] = x0 + bw - 1; }
-        else           { px_c[0] = x0; px_c[1] = x0 + bw - 1; }
-        if (n_py == 3) { py_c[0] = y0; py_c[1] = y0 + bh / 2; py_c[2] = y0 + bh - 1; }
-        else           { py_c[0] = y0; py_c[1] = y0 + bh - 1; }
-
-        /* Short-circuit: if ANY already-cached probe is escaped (== 1), immediately subdivide! */
-        bool probes_in = true;
-        for (int j = 0; j < n_py && probes_in; j++) {
-            for (int i = 0; i < n_px; i++) {
-                size_t idx = (size_t)py_c[j] * (size_t)W + (size_t)px_c[i];
-                if (dmap[idx] == 1) { probes_in = false; break; }
-            }
-        }
-
-        if (probes_in) {
-            double pu[9], pv[9];
-            int pxs[9], pys[9];
-            uint8_t prgba[9 * 4], pcaps[9];
-            int pn = 0;
-            for (int j = 0; j < n_py; j++) {
-                for (int i = 0; i < n_px; i++) {
-                    int x = px_c[i], y = py_c[j];
-                    size_t idx = (size_t)y * (size_t)W + (size_t)x;
-                    if (dmap[idx]) continue;
-                    double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
-                    double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
-                    if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
-                        pu[pn] = u; pv[pn] = v; pxs[pn] = x; pys[pn] = y; pn++;
-                    } else {
-                        memset(g->out_rgba + idx * 4u, 0, 4);
-                        dmap[idx] = 1;
-                        probes_in = false;
-                    }
-                }
-            }
-            if (pn > 0) {
-                eval_pts_batch(fn, pu, pv, pn, prgba, pcaps);
-                for (int i = 0; i < pn; i++) {
-                    size_t idx = (size_t)pys[i] * (size_t)W + (size_t)pxs[i];
-                    memcpy(g->out_rgba + idx * 4u, prgba + (size_t)i * 4u, 4);
-                    dmap[idx] = pcaps[i] ? 2 : 1;
-                }
-            }
-        }
-        if (probes_in) {
-            uint32_t px0;
-            memcpy(&px0, g->out_rgba + ((size_t)py_c[0] * (size_t)W + (size_t)px_c[0]) * 4u, 4);
-            bool all_p_cap = true;
-            for (int j = 0; j < n_py && all_p_cap; j++) {
-                for (int i = 0; i < n_px; i++) {
-                    size_t idx = (size_t)py_c[j] * (size_t)W + (size_t)px_c[i];
-                    uint32_t pxi; memcpy(&pxi, g->out_rgba + idx * 4u, 4);
-                    if (dmap[idx] != 2 || pxi != px0) { all_p_cap = false; break; }
-                }
-            }
-            if (all_p_cap) {
-                /* Stage 2: Verify full perimeter (skipping already-computed pixels!) before O(1) interior fill! */
-                double us[260], vs[260];
-                int xs[260], ys[260];
-                uint8_t rgba[260 * 4], caps[260];
-                int n = 0;
-                bool all_in = true;
-                for (int x = x0; x < x0 + bw; x++) {
-                    int rlist[2] = { y0, y0 + bh - 1 };
-                    for (int k = 0; k < 2; k++) {
-                        int y = rlist[k];
-                        size_t idx = (size_t)y * (size_t)W + (size_t)x;
-                        if (dmap[idx]) {
-                            uint32_t pxi; memcpy(&pxi, g->out_rgba + idx * 4u, 4);
-                            if (dmap[idx] != 2 || pxi != px0) all_in = false;
-                            continue;
-                        }
-                        double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
-                        double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
-                        if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
-                            us[n] = u; vs[n] = v; xs[n] = x; ys[n] = y; n++;
-                        } else {
-                            memset(g->out_rgba + idx * 4u, 0, 4);
-                            dmap[idx] = 1;
-                            all_in = false;
-                        }
-                    }
-                }
-                for (int y = y0 + 1; y < y0 + bh - 1; y++) {
-                    int clist[2] = { x0, x0 + bw - 1 };
-                    for (int k = 0; k < 2; k++) {
-                        int x = clist[k];
-                        size_t idx = (size_t)y * (size_t)W + (size_t)x;
-                        if (dmap[idx]) {
-                            uint32_t pxi; memcpy(&pxi, g->out_rgba + idx * 4u, 4);
-                            if (dmap[idx] != 2 || pxi != px0) all_in = false;
-                            continue;
-                        }
-                        double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
-                        double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
-                        if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
-                            us[n] = u; vs[n] = v; xs[n] = x; ys[n] = y; n++;
-                        } else {
-                            memset(g->out_rgba + idx * 4u, 0, 4);
-                            dmap[idx] = 1;
-                            all_in = false;
-                        }
-                    }
-                }
-                if (n > 0) {
-                    eval_pts_batch(fn, us, vs, n, rgba, caps);
-                    for (int i = 0; i < n; i++) {
-                        size_t idx = (size_t)ys[i] * (size_t)W + (size_t)xs[i];
-                        memcpy(g->out_rgba + idx * 4u, rgba + (size_t)i * 4u, 4);
-                        dmap[idx] = caps[i] ? 2 : 1;
-                        uint32_t pxi; memcpy(&pxi, rgba + (size_t)i * 4u, 4);
-                        if (!caps[i] || pxi != px0) all_in = false;
-                    }
-                }
-                if (all_in) {
-                    for (int y = y0; y < y0 + bh; y++) {
-                        uint32_t *row = (uint32_t *)(g->out_rgba + ((size_t)y * (size_t)W + (size_t)x0) * 4u);
-                        uint8_t *drow = dmap + (size_t)y * (size_t)W + (size_t)x0;
-                        for (int x = 0; x < bw; x++) { row[x] = px0; drow[x] = 2; }
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    /* Subdivide along axes > 4 */
-    if (bw > 4 && bh > 4) {
-        int hw = bw / 2, hh = bh / 2;
-        eval_block_recursive(g, x0,      y0,      hw,      hh);
-        eval_block_recursive(g, x0 + hw, y0,      bw - hw, hh);
-        eval_block_recursive(g, x0,      y0 + hh, hw,      bh - hh);
-        eval_block_recursive(g, x0 + hw, y0 + hh, bw - hw, bh - hh);
-    } else if (bw > 4) {
-        int hw = bw / 2;
-        eval_block_recursive(g, x0,      y0, hw,      bh);
-        eval_block_recursive(g, x0 + hw, y0, bw - hw, bh);
-    } else {
-        int hh = bh / 2;
-        eval_block_recursive(g, x0, y0,      bw, hh);
-        eval_block_recursive(g, x0, y0 + hh, bw, bh - hh);
-    }
-}
-
-static void ps_grid_tile_task(int tile_idx, int wid, void *v) {
-    (void)wid;
-    ps_grid_ctx *g = (ps_grid_ctx *)v;
-    int tx_cnt = (g->w + 63) / 64;
-    int ty = tile_idx / tx_cnt;
-    int tx = tile_idx % tx_cnt;
-    int x0 = tx * 64, y0 = ty * 64;
-    int bw = g->w - x0; if (bw > 64) bw = 64;
-    int bh = g->h - y0; if (bh > 64) bh = 64;
-    eval_block_recursive(g, x0, y0, bw, bh);
-}
-
 static void ps_grid_row_task(int tile_idx, int wid, void *v) {
     (void)wid;
     ps_grid_ctx *g = (ps_grid_ctx *)v;
-    int rows_per_task = 8;
+    int rows_per_task = 4;
     int y0 = tile_idx * rows_per_task;
     int y1 = y0 + rows_per_task;
     if (y1 > g->h) y1 = g->h;
@@ -2069,7 +2151,7 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
                         s4[1][k] = pgb_clampd(vs[k], fn->domain[2], fn->domain[3]);
                         for (int p = 0; p < lpc; p++) s4[2 + p][k] = fn->code[p].val;
                     }
-                    exec_rerolled_loop_avx2(L, s4, lit);
+                    exec_avx2_cycle_fast(L, s4, lit);
                     for (int k = 0; k < 4; k++) {
                         double stk[128], rgb[4] = {0};
                         for (int s = 0; s < L->stack_depth; s++) stk[s] = s4[s][k];
@@ -2113,20 +2195,12 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
                              pgb_mat dev_to_dom, double page_scale_x, double page_scale_y) {
     (void)x0; (void)dx; (void)y0; (void)dy; (void)page_scale_x; (void)page_scale_y;
     ps_grid_ctx ctx;
-    ctx.fn = fn; ctx.w = w; ctx.h = h; ctx.out_rgba = out_rgba; ctx.done_map = NULL;
+    ctx.fn = fn; ctx.w = w; ctx.h = h; ctx.out_rgba = out_rgba;
     ctx.d0 = clip_domain ? clip_domain[0] : fn->domain[0];
     ctx.d1 = clip_domain ? clip_domain[1] : fn->domain[1];
     ctx.d2 = clip_domain ? clip_domain[2] : fn->domain[2];
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
-    if (fn->main_loop_pc >= 0 && fn->n_in == 2 && fn->loops[fn->code[fn->main_loop_pc].loop_idx].n_counters > 0) {
-        ctx.done_map = (uint8_t *)calloc((size_t)w * (size_t)h, 1);
-        int tx = (w + 63) / 64;
-        int ty = (h + 63) / 64;
-        pgb_parallel_for(tx * ty, nthreads, ps_grid_tile_task, &ctx);
-        free(ctx.done_map);
-    } else {
-        int ntasks = (h + 7) / 8;
-        pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
-    }
+    int ntasks = (h + 3) / 4;
+    pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
 }

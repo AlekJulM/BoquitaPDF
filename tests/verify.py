@@ -98,6 +98,7 @@ def main():
         ("babel", "portada", 1),
         ("babel", "zoom", 2),
         ("oraculo", "portada", 1),
+        ("firmamento", "portada", 1),
         ("guiones", "portada", 1),
         ("ovillo", "portada", 1),
     ]
