@@ -383,39 +383,22 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
 }
 
 /* ============================================================================
- * Path Building
+ * Path Building (hot ops inlined in pgb_internal.h; cold growth & cubic here)
  * ============================================================================ */
 void pgb_path_init(pgb_path *p) { memset(p, 0, sizeof(*p)); }
-void pgb_path_reset(pgb_path *p) { p->pts_len = 0; p->subs_len = 0; p->has_cur = false; }
 void pgb_path_free(pgb_path *p) { free(p->pts); free(p->subs); memset(p, 0, sizeof(*p)); }
 
-static inline void path_push_pt(pgb_path *p, double x, double y) {
-    if (PGB_UNLIKELY(p->pts_len >= p->pts_cap)) {
-        size_t nc = p->pts_cap ? (p->pts_cap + (p->pts_cap >> 1) + 64) : 256;
-        p->pts = (pgb_pt *)realloc(p->pts, nc * sizeof(pgb_pt));
-        p->pts_cap = nc;
-    }
-    p->pts[p->pts_len++] = (pgb_pt){ (float)x, (float)y };
+void pgb_path_grow_pts(pgb_path *p, size_t need) {
+    size_t nc = p->pts_cap ? (p->pts_cap + (p->pts_cap >> 1) + 64) : 256;
+    while (nc < need) nc = nc + (nc >> 1) + 64;
+    pgb_pt *np = (pgb_pt *)realloc(p->pts, nc * sizeof(pgb_pt));
+    if (np) { p->pts = np; p->pts_cap = nc; }
 }
 
-void pgb_path_moveto(pgb_path *p, double x, double y) {
-    if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) {
-        size_t nc = p->subs_cap ? (p->subs_cap + (p->subs_cap >> 1) + 32) : 32;
-        p->subs = (pgb_subpath *)realloc(p->subs, nc * sizeof(pgb_subpath));
-        p->subs_cap = nc;
-    }
-    p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 1u, false };
-    path_push_pt(p, x, y);
-    p->cur_x = p->start_x = x;
-    p->cur_y = p->start_y = y;
-    p->has_cur = true;
-}
-
-void pgb_path_lineto(pgb_path *p, double x, double y) {
-    if (!p->has_cur) { pgb_path_moveto(p, x, y); return; }
-    path_push_pt(p, x, y);
-    p->subs[p->subs_len - 1].count++;
-    p->cur_x = x; p->cur_y = y;
+void pgb_path_grow_subs(pgb_path *p) {
+    size_t nc = p->subs_cap ? (p->subs_cap + (p->subs_cap >> 1) + 32) : 32;
+    pgb_subpath *ns = (pgb_subpath *)realloc(p->subs, nc * sizeof(pgb_subpath));
+    if (ns) { p->subs = ns; p->subs_cap = nc; }
 }
 
 static void flatten_cubic(pgb_path *p,
@@ -447,21 +430,6 @@ void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, d
     double tol = span * 0.002;
     if (tol < 1e-4) tol = 1e-4;
     flatten_cubic(p, p->cur_x, p->cur_y, x1, y1, x2, y2, x3, y3, tol * tol, 0);
-}
-
-void pgb_path_close(pgb_path *p) {
-    if (p->subs_len == 0) return;
-    p->subs[p->subs_len - 1].closed = true;
-    p->cur_x = p->start_x;
-    p->cur_y = p->start_y;
-}
-
-void pgb_path_rect(pgb_path *p, double x, double y, double w, double h) {
-    pgb_path_moveto(p, x, y);
-    pgb_path_lineto(p, x + w, y);
-    pgb_path_lineto(p, x + w, y + h);
-    pgb_path_lineto(p, x, y + h);
-    pgb_path_close(p);
 }
 
 /* ============================================================================
@@ -1422,6 +1390,175 @@ void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size
         stroke_batch_band_task(0, 0, &ctx);
     } else {
         pgb_parallel_for(nbands, nthreads, stroke_batch_band_task, &ctx);
+    }
+}
+
+/* Direct parallel thin-path stroke rasterizer (ZERO stroke_batch copy, 1-pass float CTM,
+ * single-instruction sqrtf — crushes 1M+ rectangle grids like abismo Level 10!) */
+typedef struct thin_path_stroke_ctx {
+    pgb_surface *surf;
+    const pgb_path *path;
+    float ma, mb, mc, md, me, mf;
+    float wpx;
+    uint8_t cr, cg, cb, ca;
+    int n_bands;
+} thin_path_stroke_ctx;
+
+static void stroke_thin_path_band_task(int bidx, int wid, void *v) {
+    (void)wid;
+    thin_path_stroke_ctx *c = (thin_path_stroke_ctx *)v;
+    int W = c->surf->w, H = c->surf->h;
+    int by0 = (bidx * H) / c->n_bands;
+    int by1 = ((bidx + 1) * H) / c->n_bands;
+    if (by0 >= by1) return;
+
+    float fby0 = (float)by0, fby1 = (float)by1;
+    float ma = c->ma, mb = c->mb, mc = c->mc, md = c->md, me = c->me, mf = c->mf;
+    float wpx = c->wpx;
+    float fa = (float)c->ca;
+    uint32_t cr = c->cr, cg = c->cg, cb = c->cb;
+    uint8_t *rgba = c->surf->rgba;
+    const pgb_subpath *subs = c->path->subs;
+    const pgb_pt *all_pts = c->path->pts;
+    size_t nsubs = c->path->subs_len;
+
+    for (size_t si = 0; si < nsubs; si++) {
+        uint32_t cnt = subs[si].count;
+        if (cnt < 2) continue;
+        const pgb_pt *pts = all_pts + subs[si].start;
+        bool closed = subs[si].closed;
+
+        /* Fast-path for typical 2..8-vertex subpaths: transform once on stack and cull whole subpath! */
+        if (PGB_LIKELY(cnt <= 8)) {
+            float tx[8], ty[8];
+            float miny = 1e30f, maxy = -1e30f;
+            for (uint32_t k = 0; k < cnt; k++) {
+                float px = pts[k].x, py = pts[k].y;
+                float x = ma * px + mc * py + me;
+                float y = mb * px + md * py + mf;
+                tx[k] = x; ty[k] = y;
+                if (y < miny) miny = y;
+                if (y > maxy) maxy = y;
+            }
+            if (maxy < fby0 || miny >= fby1) continue;
+
+            uint32_t nseg = closed ? cnt : (cnt - 1);
+            for (uint32_t k = 0; k < nseg; k++) {
+                uint32_t j = (k + 1 == cnt) ? 0 : (k + 1);
+                float x0 = tx[k], y0 = ty[k], x1 = tx[j], y1 = ty[j];
+                float dx = x1 - x0, dy = y1 - y0;
+                float len2 = dx * dx + dy * dy;
+                if (len2 < 1e-12f) continue;
+
+                float tmin = 0.0f, tmax = 1.0f;
+                if (fabsf(dy) > 1e-6f) {
+                    float inv = 1.0f / dy;
+                    float ta = (fby0 - y0) * inv, tb = (fby1 - y0) * inv;
+                    if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
+                    if (ta > tmin) tmin = ta;
+                    if (tb < tmax) tmax = tb;
+                    if (tmin >= tmax) continue;
+                } else if (y0 < fby0 || y0 >= fby1) {
+                    continue;
+                }
+                float cx0 = x0 + dx * tmin, cy0 = y0 + dy * tmin;
+                float cx1 = x0 + dx * tmax, cy1 = y0 + dy * tmax;
+                float cdx = cx1 - cx0, cdy = cy1 - cy0;
+                float adx = fabsf(cdx), ady = fabsf(cdy);
+                float clen = sqrtf(cdx * cdx + cdy * cdy);
+                float steps = ceilf(adx > ady ? adx : ady);
+                if (steps < 1.0f) steps = 1.0f;
+                float seg_cov = (clen / steps) * wpx;
+                if (seg_cov > 1.0f) seg_cov = 1.0f;
+                uint32_t sa = (uint32_t)(seg_cov * fa + 0.5f);
+                if (sa == 0) continue;
+                uint32_t inv_a = 255u - sa;
+                uint32_t sr = (cr * sa + 127u) / 255u;
+                uint32_t sg = (cg * sa + 127u) / 255u;
+                uint32_t sb = (cb * sa + 127u) / 255u;
+                float inv_steps = 1.0f / steps;
+                float sx = cdx * inv_steps, sy = cdy * inv_steps;
+                float cx = cx0 + 0.5f * sx, cy = cy0 + 0.5f * sy;
+                int nsteps = (int)steps;
+                for (int i = 0; i < nsteps; i++, cx += sx, cy += sy) {
+                    int ix = (int)cx, iy = (int)cy;
+                    if (cx < 0.0f) ix--;
+                    if (cy < 0.0f) iy--;
+                    if ((unsigned)ix < (unsigned)W && iy >= by0 && iy < by1) {
+                        uint8_t *dp = rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
+                        dp[0] = (uint8_t)(sr + ((dp[0] * inv_a + 127u) / 255u));
+                        dp[1] = (uint8_t)(sg + ((dp[1] * inv_a + 127u) / 255u));
+                        dp[2] = (uint8_t)(sb + ((dp[2] * inv_a + 127u) / 255u));
+                        dp[3] = (uint8_t)(sa + ((dp[3] * inv_a + 127u) / 255u));
+                    }
+                }
+            }
+        } else {
+            uint32_t nseg = closed ? cnt : (cnt - 1);
+            for (uint32_t k = 0; k < nseg; k++) {
+                uint32_t j = (k + 1 == cnt) ? 0 : (k + 1);
+                float x0 = ma * pts[k].x + mc * pts[k].y + me;
+                float y0 = mb * pts[k].x + md * pts[k].y + mf;
+                float x1 = ma * pts[j].x + mc * pts[j].y + me;
+                float y1 = mb * pts[j].x + md * pts[j].y + mf;
+                if ((y0 < fby0 && y1 < fby0) || (y0 >= fby1 && y1 >= fby1)) continue;
+                float dx = x1 - x0, dy = y1 - y0;
+                float tmin = 0.0f, tmax = 1.0f;
+                if (fabsf(dy) > 1e-6f) {
+                    float inv = 1.0f / dy;
+                    float ta = (fby0 - y0) * inv, tb = (fby1 - y0) * inv;
+                    if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
+                    if (ta > tmin) tmin = ta;
+                    if (tb < tmax) tmax = tb;
+                    if (tmin >= tmax) continue;
+                }
+                float cx0 = x0 + dx * tmin, cy0 = y0 + dy * tmin;
+                float cx1 = x0 + dx * tmax, cy1 = y0 + dy * tmax;
+                float cdx = cx1 - cx0, cdy = cy1 - cy0;
+                float clen = sqrtf(cdx * cdx + cdy * cdy);
+                if (clen < 1e-6f) continue;
+                float steps = ceilf(fabsf(cdx) > fabsf(cdy) ? fabsf(cdx) : fabsf(cdy));
+                if (steps < 1.0f) steps = 1.0f;
+                float seg_cov = (clen / steps) * wpx;
+                if (seg_cov > 1.0f) seg_cov = 1.0f;
+                uint32_t sa = (uint32_t)(seg_cov * fa + 0.5f);
+                if (sa == 0) continue;
+                uint32_t inv_a = 255u - sa;
+                uint32_t sr = (cr * sa + 127u) / 255u;
+                uint32_t sg = (cg * sa + 127u) / 255u;
+                uint32_t sb = (cb * sa + 127u) / 255u;
+                float sx = cdx / steps, sy = cdy / steps;
+                float cx = cx0 + 0.5f * sx, cy = cy0 + 0.5f * sy;
+                int nsteps = (int)steps;
+                for (int i = 0; i < nsteps; i++, cx += sx, cy += sy) {
+                    int ix = (int)floorf(cx), iy = (int)floorf(cy);
+                    if ((unsigned)ix < (unsigned)W && iy >= by0 && iy < by1) {
+                        uint8_t *dp = rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
+                        dp[0] = (uint8_t)(sr + ((dp[0] * inv_a + 127u) / 255u));
+                        dp[1] = (uint8_t)(sg + ((dp[1] * inv_a + 127u) / 255u));
+                        dp[2] = (uint8_t)(sb + ((dp[2] * inv_a + 127u) / 255u));
+                        dp[3] = (uint8_t)(sa + ((dp[3] * inv_a + 127u) / 255u));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void pgb_raster_stroke_thin_path(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
+                                 float wpx, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca, int nthreads) {
+    if (!path || path->subs_len == 0 || ca == 0) return;
+    int nbands = nthreads > 1 ? nthreads * 2 : 1;
+    if (nbands > 32) nbands = 32;
+    thin_path_stroke_ctx ctx = {
+        surf, path,
+        (float)ctm.a, (float)ctm.b, (float)ctm.c, (float)ctm.d, (float)ctm.e, (float)ctm.f,
+        wpx, cr, cg, cb, ca, nbands
+    };
+    if (nbands <= 1) {
+        stroke_thin_path_band_task(0, 0, &ctx);
+    } else {
+        pgb_parallel_for(nbands, nthreads, stroke_thin_path_band_task, &ctx);
     }
 }
 

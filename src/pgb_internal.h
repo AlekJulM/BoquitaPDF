@@ -410,13 +410,55 @@ typedef struct pgb_path {
 } pgb_path;
 
 void pgb_path_init(pgb_path *p);
-void pgb_path_reset(pgb_path *p);
 void pgb_path_free(pgb_path *p);
-void pgb_path_moveto(pgb_path *p, double x, double y);
-void pgb_path_lineto(pgb_path *p, double x, double y);
+void pgb_path_grow_pts(pgb_path *p, size_t need);
+void pgb_path_grow_subs(pgb_path *p);
 void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3);
-void pgb_path_close(pgb_path *p);
-void pgb_path_rect(pgb_path *p, double x, double y, double w, double h);
+
+static inline void pgb_path_reset(pgb_path *p) {
+    p->pts_len = 0; p->subs_len = 0; p->has_cur = false;
+}
+
+static inline void pgb_path_moveto(pgb_path *p, double x, double y) {
+    if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) pgb_path_grow_subs(p);
+    if (PGB_UNLIKELY(p->pts_len >= p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 1);
+    p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 1u, false };
+    p->pts[p->pts_len++] = (pgb_pt){ (float)x, (float)y };
+    p->cur_x = p->start_x = x;
+    p->cur_y = p->start_y = y;
+    p->has_cur = true;
+}
+
+static inline void pgb_path_lineto(pgb_path *p, double x, double y) {
+    if (PGB_UNLIKELY(!p->has_cur)) { pgb_path_moveto(p, x, y); return; }
+    if (PGB_UNLIKELY(p->pts_len >= p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 1);
+    p->pts[p->pts_len++] = (pgb_pt){ (float)x, (float)y };
+    p->subs[p->subs_len - 1].count++;
+    p->cur_x = x; p->cur_y = y;
+}
+
+static inline void pgb_path_close(pgb_path *p) {
+    if (PGB_UNLIKELY(p->subs_len == 0)) return;
+    p->subs[p->subs_len - 1].closed = true;
+    p->cur_x = p->start_x;
+    p->cur_y = p->start_y;
+}
+
+static inline void pgb_path_rect(pgb_path *p, double x, double y, double w, double h) {
+    if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) pgb_path_grow_subs(p);
+    if (PGB_UNLIKELY(p->pts_len + 4 > p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 4);
+    p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 4u, true };
+    pgb_pt *dst = p->pts + p->pts_len;
+    float fx = (float)x, fy = (float)y, fx2 = (float)(x + w), fy2 = (float)(y + h);
+    dst[0] = (pgb_pt){ fx, fy };
+    dst[1] = (pgb_pt){ fx2, fy };
+    dst[2] = (pgb_pt){ fx2, fy2 };
+    dst[3] = (pgb_pt){ fx, fy2 };
+    p->pts_len += 4;
+    p->cur_x = p->start_x = x;
+    p->cur_y = p->start_y = y;
+    p->has_cur = true;
+}
 
 /* Rasterize filled path into surface (or into 8-bit clip mask if out_mask != NULL). */
 void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
@@ -435,6 +477,8 @@ typedef struct pgb_stroke_seg {
 } pgb_stroke_seg;
 
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads);
+void pgb_raster_stroke_thin_path(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
+                                 float wpx, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca, int nthreads);
 
 /* Rasterize stroked path (handles sub-pixel strokes & sub-pixel dash duty-cycle!). */
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,

@@ -1162,6 +1162,14 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     if (can_batch) {
                         uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(eff_a);
                         if (ca > 0) {
+                            /* Direct zero-copy parallel band rasterizer for huge thin multi-subpath strokes! */
+                            if (wpx < 1.0 && rc->path.subs_len >= 4096) {
+                                flush_stroke_batch(rc);
+                                pgb_raster_stroke_thin_path(rc->surf, &rc->path, g->ctm, (float)wpx,
+                                                            cr, cg, cb, ca, rc->nthreads);
+                                pgb_path_reset(&rc->path);
+                                break;
+                            }
                             uint8_t cap_code = (wpx <= 1.5 && g->line_cap == 1) ? 0 : (uint8_t)g->line_cap;
                             float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
                             float me = (float)g->ctm.e, mf = (float)g->ctm.f;

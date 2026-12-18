@@ -1,5 +1,8 @@
 #include "pgb_internal.h"
 #include <unistd.h>
+#if PGB_APPLE
+#include <pthread/qos.h>
+#endif
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
 #include <zlib.h>
 #endif
@@ -1705,6 +1708,10 @@ typedef struct pgb_io_prefetch {
 } pgb_io_prefetch;
 
 static void *io_prefetch_worker(void *arg) {
+#if PGB_APPLE
+    /* Run I/O prefetch at Utility QoS so it NEVER preempts USER_INTERACTIVE CPU decode threads on 3-core VMs! */
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
     pgb_io_prefetch *pf = (pgb_io_prefetch *)arg;
     for (;;) {
         pthread_mutex_lock(&pf->mu);
@@ -1787,21 +1794,22 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
 
-    /* On Apple Silicon with libz, Chunk 0 has a known window (~2x faster than speculative C chunks),
-     * so weight Chunk 0 = 20/10 and Chunks 1..n-1 = 10/10 (50% / 25% / 25% on 3 cores) for peak throughput! */
+    /* On Apple Silicon with libz, Chunk 0 has a known window (~1.7x faster than speculative C chunks),
+     * and SLC-friendly waves (3.4+2+2 = 7.4 MiB -> ~18 MiB working set) stay hot in M1's 16 MiB SLC
+     * while keeping gigapixel RSS < 95 MB! */
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
-    const size_t c0_num = 20, c0_den = 10;
+    const size_t c0_num = 17, c0_den = 10;
 #else
     const size_t c0_num = 10, c0_den = 10;
 #endif
     size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
     size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
-    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 4 * 1024 * 1024;      /* 8+4+4 = 16 MiB wave (158 waves!) */
-    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2 * 1024 * 1024;  /* 4+2+2 = 8 MiB wave */
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 2 * 1024 * 1024;      /* 3.4+2+2 = 7.4 MiB SLC-hot wave! */
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 1536 * 1024;      /* 2.6+1.5+1.5 = 5.6 MiB wave */
     else max_cbytes = 1024 * 1024;
-    if ((max_cbytes * total_num) / c0_den > 20 * 1024 * 1024) {
-        max_cbytes = (20 * 1024 * 1024 * c0_den) / total_num;
+    if ((max_cbytes * total_num) / c0_den > 16 * 1024 * 1024) {
+        max_cbytes = (16 * 1024 * 1024 * c0_den) / total_num;
     }
     if (cbytes > max_cbytes) cbytes = max_cbytes;
     const size_t min_chunk = 512 * 1024;
