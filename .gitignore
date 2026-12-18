@@ -1,0 +1,7 @@
+build/
+out/
+*.ppm
+*.pdf
+*.o
+*.a
+.DS_Store

@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Head-to-head verifier & benchmark for PDF Go Brrr vs referencia.py and kret-pdf-engine."""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import numpy as np
+
+
+def read_ppm(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    fields, pos = [], 0
+    while len(fields) < 4:
+        m = re.compile(rb"\s*(#[^\n]*\n\s*)*(\S+)").match(data, pos)
+        fields.append(m.group(2))
+        pos = m.end()
+    w, h = int(fields[1]), int(fields[2])
+    return np.frombuffer(data, np.uint8, w * h * 3, pos + 1).reshape(h, w, 3)
+
+
+def run_one(exe, pdf_path, side, prefix, page):
+    ppm = f"{prefix}_p{page}.ppm"
+    if os.path.exists(ppm):
+        os.remove(ppm)
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        [exe, pdf_path, str(side), prefix, str(page)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out, err = proc.communicate(timeout=300)
+    # Wait already collected via communicate; get wall time. For rusage we use wait4 below if needed.
+    wall = time.perf_counter() - t0
+    return proc.returncode, wall, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), ppm
+
+
+def run_one_rusage(exe, pdf_path, side, prefix, page):
+    ppm = f"{prefix}_p{page}.ppm"
+    if os.path.exists(ppm):
+        os.remove(ppm)
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        [exe, pdf_path, str(side), prefix, str(page)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out_bytes = []
+    err_bytes = []
+    import threading
+    t1 = threading.Thread(target=lambda: out_bytes.append(proc.stdout.read()))
+    t2 = threading.Thread(target=lambda: err_bytes.append(proc.stderr.read()))
+    t1.start(); t2.start()
+    _, status, usage = os.wait4(proc.pid, 0)
+    wall = time.perf_counter() - t0
+    t1.join(); t2.join()
+    rc = os.waitstatus_to_exitcode(status)
+    cpu = usage.ru_utime + usage.ru_stime
+    # macOS ru_maxrss is in bytes; Linux is in KiB
+    rss_mb = usage.ru_maxrss / (1024 * 1024) if sys.platform == "darwin" else usage.ru_maxrss / 1024.0
+    out_s = (out_bytes[0] if out_bytes else b"").decode("utf-8", "replace")
+    err_s = (err_bytes[0] if err_bytes else b"").decode("utf-8", "replace")
+    return rc, wall, cpu, rss_mb, out_s, err_s, ppm
+
+
+def mae_diff(a, b):
+    if a.shape != b.shape:
+        return 999.0
+    return float(np.mean(np.abs(a.astype(np.float32) - b.astype(np.float32))))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pgb", required=True, help="Path to pdfgobrrr binary")
+    ap.add_argument("--kret", default="", help="Optional path to kret-pdf-engine binary")
+    ap.add_argument("--pdfs", required=True, help="Directory with singularidad_*.pdf")
+    ap.add_argument("--refs", default="", help="Directory with referencia_*.ppm")
+    ap.add_argument("--out", default="/tmp/pgb_verify", help="Output directory for PPMs")
+    ap.add_argument("--infinito-pages", type=int, default=1000000)
+    ap.add_argument("--side", type=int, default=1000)
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    inf_rand = 982335 if args.infinito_pages >= 1000000 else max(2, int(args.infinito_pages * 0.87))
+    inf_deep = args.infinito_pages - 1
+
+    sessions = [
+        ("fractal", "portada", 1),
+        ("gigapixel", "portada", 1),
+        ("abismo", "portada", 1),
+        ("malla", "portada", 1),
+        ("infinito", "portada", 1),
+        ("infinito", "aleatoria", inf_rand),
+        ("infinito", "honda", inf_deep),
+        ("babel", "portada", 1),
+        ("babel", "zoom", 2),
+        ("oraculo", "portada", 1),
+        ("guiones", "portada", 1),
+        ("ovillo", "portada", 1),
+    ]
+
+    hdr = f"{'TEST':<20} | {'PGB ms':>8} {'CPU':>7} {'RSS':>6} | {'KRET ms':>8} {'CPU':>7} {'RSS':>6} | {'SPEEDUP':>7} | {'MAE ref':>7} {'MAE kret':>8}"
+    print(hdr)
+    print("-" * len(hdr))
+
+    tot_pgb = 0.0
+    tot_kret = 0.0
+    failures = 0
+
+    for pdf, sess, page in sessions:
+        pdf_path = os.path.join(args.pdfs, f"singularidad_{pdf}.pdf")
+        if not os.path.exists(pdf_path):
+            continue
+        label = f"{pdf}/{sess}"
+
+        # Run PDF Go Brrr
+        rc1, w1, c1, r1, out1, err1, ppm1 = run_one_rusage(
+            args.pgb, pdf_path, args.side, os.path.join(args.out, f"pgb_{pdf}_{sess}"), page
+        )
+        ok1 = (rc1 == 0 and os.path.exists(ppm1))
+        img1 = read_ppm(ppm1) if ok1 else None
+        unif1 = bool((img1 == img1[0, 0]).all()) if img1 is not None else True
+        if not ok1 or unif1:
+            failures += 1
+            print(f"FAIL PGB {label}: rc={rc1} unif={unif1} out={out1.strip()} err={err1.strip()}")
+
+        # Run kret-pdf-engine if provided
+        img2 = None
+        w2 = c2 = r2 = 0.0
+        if args.kret and os.path.exists(args.kret):
+            rc2, w2, c2, r2, out2, err2, ppm2 = run_one_rusage(
+                args.kret, pdf_path, args.side, os.path.join(args.out, f"kret_{pdf}_{sess}"), page
+            )
+            if rc2 == 0 and os.path.exists(ppm2):
+                img2 = read_ppm(ppm2)
+
+        # Reference MAE
+        ref_str = "   -   "
+        if args.refs:
+            ref_path = os.path.join(args.refs, f"referencia_{pdf}_p{page}.ppm")
+            if os.path.exists(ref_path) and img1 is not None:
+                ref_img = read_ppm(ref_path)
+                m = mae_diff(img1, ref_img)
+                ref_str = f"{m:7.2f}"
+                if m > 15.0:
+                    failures += 1
+                    print(f"HIGH MAE vs ref on {label}: {m:.2f}")
+
+        kret_mae_str = "    -   "
+        if img1 is not None and img2 is not None:
+            mk = mae_diff(img1, img2)
+            kret_mae_str = f"{mk:8.2f}"
+
+        tot_pgb += w1
+        tot_kret += w2
+        sp = f"{(w2 / w1):6.2f}x" if (w1 > 0 and w2 > 0) else "   -   "
+        k_ms = f"{w2*1000:8.1f}" if w2 > 0 else "       -"
+        k_cpu = f"{c2*1000:7.0f}" if w2 > 0 else "      -"
+        k_rss = f"{r2:5.1f}M" if w2 > 0 else "     -"
+
+        print(f"{label:<20} | {w1*1000:8.1f} {c1*1000:7.0f} {r1:5.1f}M | {k_ms} {k_cpu} {k_rss} | {sp} | {ref_str} {kret_mae_str}", flush=True)
+
+    print("-" * len(hdr))
+    sp_tot = f"{(tot_kret / tot_pgb):6.2f}x" if (tot_pgb > 0 and tot_kret > 0) else "   -   "
+    print(f"{'TOTAL':<20} | {tot_pgb*1000:8.1f}                | {tot_kret*1000:8.1f}                | {sp_tot} |")
+    if failures > 0:
+        print(f"\nFAILED {failures} checks!")
+        sys.exit(1)
+    print("\nALL CHECKS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

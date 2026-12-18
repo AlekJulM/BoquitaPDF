@@ -1,0 +1,1470 @@
+#include "pgb_internal.h"
+
+/* ============================================================================
+ * Alien-grade RFC 1951 DEFLATE / zlib decompressor:
+ *   - 64-bit bit-buffer, 11-bit primary Huffman LUT, 16-byte SIMD wild-copy
+ *   - Rapidgzip-style parallel single-stream DEFLATE with bounded-RAM wave
+ *     pipeline and zero-marker fast loop once the 32 KiB window clears.
+ * ============================================================================ */
+
+#define PGB_FAST_BITS 11
+#define PGB_FAST_MASK ((1u << PGB_FAST_BITS) - 1u)
+#define PGB_DIST_BITS 9
+#define PGB_DIST_MASK ((1u << PGB_DIST_BITS) - 1u)
+
+/* Huffman table entry encoding (32-bit):
+ *   Bit 31:    1 = literal (bits 8..15 = byte, bits 0..7 = bitlen)
+ *   Bit 30:    1 = end of block (bits 0..7 = bitlen)
+ *   Bit 29:    1 = subtable link (bits 8..23 = subtable offset, bits 0..7 = subtable bit width)
+ *   Bit 28:    1 = invalid code
+ *   Otherwise: length/dist base (bits 24..27 = extra bits, bits 8..23 = base value, bits 0..7 = bitlen)
+ */
+#define HUFF_LIT_FLAG  (1u << 31)
+#define HUFF_EOB_FLAG  (1u << 30)
+#define HUFF_SUB_FLAG  (1u << 29)
+#define HUFF_BAD_FLAG  (1u << 28)
+
+static const uint16_t k_len_base[29] = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+};
+static const uint8_t k_len_extra[29] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+};
+static const uint16_t k_dist_base[30] = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+};
+static const uint8_t k_dist_extra[30] = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+};
+static const uint8_t k_cl_order[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+};
+
+static inline uint64_t load_le64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static inline uint32_t load_le32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static inline uint16_t bitrev16(uint16_t x, int bits) {
+    uint32_t v = x;
+    v = ((v & 0xAAAAu) >> 1) | ((v & 0x5555u) << 1);
+    v = ((v & 0xCCCCu) >> 2) | ((v & 0x3333u) << 2);
+    v = ((v & 0xF0F0u) >> 4) | ((v & 0x0F0Fu) << 4);
+    v = ((v & 0xFF00u) >> 8) | ((v & 0x00FFu) << 8);
+    return (uint16_t)(v >> (16 - bits));
+}
+
+typedef struct pgb_huff {
+    uint32_t table[2048 + 1024]; /* primary + subtables */
+    int primary_bits;
+} pgb_huff;
+
+static bool pgb_huff_build(pgb_huff *h, const uint8_t *lens, int nsyms,
+                           int primary_bits, bool is_litlen, bool allow_single) {
+    int count[16] = {0};
+    int max_len = 0;
+    for (int i = 0; i < nsyms; i++) {
+        if (lens[i] > 15) return false;
+        if (lens[i]) {
+            count[lens[i]]++;
+            if (lens[i] > max_len) max_len = lens[i];
+        }
+    }
+    h->primary_bits = primary_bits;
+    int primary_size = 1 << primary_bits;
+
+    if (max_len == 0) {
+        if (!allow_single) return false;
+        for (int i = 0; i < primary_size; i++) h->table[i] = HUFF_BAD_FLAG;
+        return true;
+    }
+
+    /* Kraft inequality check */
+    int left = 1;
+    for (int len = 1; len <= 15; len++) {
+        left <<= 1;
+        left -= count[len];
+        if (left < 0) return false;
+    }
+    if (left > 0 && !(allow_single && max_len == 1 && count[1] == 1)) {
+        return false;
+    }
+
+    /* Compute canonical first codes */
+    uint16_t next_code[16];
+    uint16_t code = 0;
+    for (int len = 1; len <= 15; len++) {
+        code = (uint16_t)((code + count[len - 1]) << 1);
+        next_code[len] = code;
+    }
+
+    for (int i = 0; i < primary_size; i++) h->table[i] = HUFF_BAD_FLAG;
+
+    /* Track max bit length per primary prefix for subtables */
+    uint8_t sub_max[2048];
+    if (max_len > primary_bits) {
+        memset(sub_max, 0, (size_t)primary_size);
+        uint16_t nc2[16];
+        memcpy(nc2, next_code, sizeof(nc2));
+        for (int sym = 0; sym < nsyms; sym++) {
+            int l = lens[sym];
+            if (l > primary_bits) {
+                uint16_t c = nc2[l]++;
+                uint16_t rc = bitrev16(c, l);
+                uint32_t pref = rc & (uint32_t)(primary_size - 1);
+                if (l - primary_bits > sub_max[pref]) sub_max[pref] = (uint8_t)(l - primary_bits);
+            }
+        }
+        int sub_off = primary_size;
+        for (int p = 0; p < primary_size; p++) {
+            if (sub_max[p]) {
+                int sb = sub_max[p];
+                int sz = 1 << sb;
+                if (sub_off + sz > (int)(sizeof(h->table) / sizeof(h->table[0]))) return false;
+                h->table[p] = HUFF_SUB_FLAG | ((uint32_t)sub_off << 8) | (uint32_t)sb;
+                for (int j = 0; j < sz; j++) h->table[sub_off + j] = HUFF_BAD_FLAG;
+                sub_off += sz;
+            }
+        }
+    }
+
+    for (int sym = 0; sym < nsyms; sym++) {
+        int l = lens[sym];
+        if (!l) continue;
+        uint16_t c = next_code[l]++;
+        uint16_t rc = bitrev16(c, l);
+
+        uint32_t entry;
+        if (is_litlen) {
+            if (sym < 256) {
+                entry = HUFF_LIT_FLAG | ((uint32_t)sym << 8) | (uint32_t)l;
+            } else if (sym == 256) {
+                entry = HUFF_EOB_FLAG | (uint32_t)l;
+            } else if (sym <= 285) {
+                int li = sym - 257;
+                entry = ((uint32_t)k_len_extra[li] << 24) | ((uint32_t)k_len_base[li] << 8) | (uint32_t)l;
+            } else {
+                entry = HUFF_BAD_FLAG;
+            }
+        } else {
+            if (sym < 30) {
+                entry = ((uint32_t)k_dist_extra[sym] << 24) | ((uint32_t)k_dist_base[sym] << 8) | (uint32_t)l;
+            } else {
+                entry = HUFF_BAD_FLAG;
+            }
+        }
+
+        if (l <= primary_bits) {
+            uint32_t step = 1u << l;
+            for (uint32_t idx = rc; idx < (uint32_t)primary_size; idx += step) {
+                h->table[idx] = entry;
+            }
+        } else {
+            uint32_t pref = rc & (uint32_t)(primary_size - 1);
+            uint32_t link = h->table[pref];
+            uint32_t sub_off = (link >> 8) & 0xFFFFu;
+            uint32_t sb = link & 0xFFu;
+            uint32_t sub_len = (uint32_t)(l - primary_bits);
+            uint32_t sub_entry = (entry & ~0xFFu) | sub_len;
+            uint32_t step = 1u << sub_len;
+            uint32_t sub_sz = 1u << sb;
+            for (uint32_t idx = rc >> primary_bits; idx < sub_sz; idx += step) {
+                h->table[sub_off + idx] = sub_entry;
+            }
+        }
+    }
+    return true;
+}
+
+/* Fixed Huffman tables initialized once */
+static pgb_huff g_fixed_lit, g_fixed_dist;
+static pthread_once_t g_fixed_once = PTHREAD_ONCE_INIT;
+
+static void init_fixed_tables(void) {
+    uint8_t ll[288], dl[32];
+    for (int i = 0; i <= 143; i++) ll[i] = 8;
+    for (int i = 144; i <= 255; i++) ll[i] = 9;
+    for (int i = 256; i <= 279; i++) ll[i] = 7;
+    for (int i = 280; i <= 287; i++) ll[i] = 8;
+    for (int i = 0; i < 32; i++) dl[i] = 5;
+    pgb_huff_build(&g_fixed_lit, ll, 288, PGB_FAST_BITS, true, false);
+    pgb_huff_build(&g_fixed_dist, dl, 32, PGB_DIST_BITS, false, false);
+}
+
+/* Bit reader */
+typedef struct pgb_bitr {
+    const uint8_t *base;
+    const uint8_t *p;
+    const uint8_t *end;
+    uint64_t buf;
+    int bits;
+} pgb_bitr;
+
+static inline void bitr_init(pgb_bitr *br, const uint8_t *data, size_t len, uint64_t bit_off) {
+    br->base = data;
+    size_t byte_off = (size_t)(bit_off >> 3);
+    int rem = (int)(bit_off & 7u);
+    br->p = data + (byte_off <= len ? byte_off : len);
+    br->end = data + len;
+    br->buf = 0;
+    br->bits = 0;
+    if (br->p < br->end) {
+        if (br->p + 8 <= br->end) {
+            br->buf = load_le64(br->p) >> rem;
+            br->p += 8;
+            br->bits = 64 - rem;
+        } else {
+            int shift = 0;
+            while (br->p < br->end) {
+                br->buf |= (uint64_t)(*br->p++) << shift;
+                shift += 8;
+            }
+            br->buf >>= rem;
+            br->bits = shift - rem;
+            if (br->bits < 0) br->bits = 0;
+        }
+    }
+}
+
+static inline uint64_t bitr_pos(const pgb_bitr *br) {
+    return (uint64_t)(br->p - br->base) * 8u - (uint64_t)br->bits;
+}
+
+static inline void bitr_refill(pgb_bitr *br) {
+    if (PGB_LIKELY(br->p + 8 <= br->end)) {
+        br->buf |= load_le64(br->p) << br->bits;
+        int adv = (63 - br->bits) >> 3;
+        br->p += adv;
+        br->bits += adv << 3;
+    } else {
+        while (br->bits <= 56 && br->p < br->end) {
+            br->buf |= (uint64_t)(*br->p++) << br->bits;
+            br->bits += 8;
+        }
+    }
+}
+
+static inline uint32_t bitr_read(pgb_bitr *br, int n) {
+    if (br->bits < n) bitr_refill(br);
+    uint32_t v = (uint32_t)(br->buf & ((1ULL << n) - 1ULL));
+    br->buf >>= n;
+    br->bits -= n;
+    return v;
+}
+
+static inline void bitr_align_byte(pgb_bitr *br) {
+    int drop = br->bits & 7;
+    br->buf >>= drop;
+    br->bits -= drop;
+}
+
+/* Parse dynamic Huffman block header */
+static bool read_dynamic_tables(pgb_bitr *br, pgb_huff *hlit, pgb_huff *hdist) {
+    bitr_refill(br);
+    if (br->bits < 14) return false;
+    int nlit  = (int)(br->buf & 31u) + 257; br->buf >>= 5;
+    int ndist = (int)(br->buf & 31u) + 1;   br->buf >>= 5;
+    int nclen = (int)(br->buf & 15u) + 4;   br->buf >>= 4;
+    br->bits -= 14;
+    if (nlit > 286 || ndist > 30) return false;
+
+    uint8_t cl_lens[19] = {0};
+    for (int i = 0; i < nclen; i++) {
+        if (br->bits < 3) bitr_refill(br);
+        if (br->bits < 3) return false;
+        cl_lens[k_cl_order[i]] = (uint8_t)(br->buf & 7u);
+        br->buf >>= 3;
+        br->bits -= 3;
+    }
+
+    /* Fast Kraft check on code-length tree (max 7 bits) */
+    int cl_cnt[8] = {0};
+    for (int i = 0; i < 19; i++) cl_cnt[cl_lens[i]]++;
+    int left = 1;
+    for (int l = 1; l <= 7; l++) {
+        left = (left << 1) - cl_cnt[l];
+        if (left < 0) return false;
+    }
+    if (left != 0 && !(cl_cnt[1] == 1 && left == 64)) {
+        /* Note: RFC 1951 allows incomplete code-length tree only for 1-symbol case */
+        int nonzero = 0;
+        for (int i = 0; i < 19; i++) if (cl_lens[i]) nonzero++;
+        if (nonzero != 1) return false;
+    }
+
+    /* Build tiny 7-bit lookup table for code-length alphabet */
+    uint16_t cl_next[8];
+    uint16_t code = 0;
+    for (int l = 1; l <= 7; l++) {
+        code = (uint16_t)((code + cl_cnt[l - 1]) << 1);
+        cl_next[l] = code;
+    }
+    uint16_t cl_lut[128];
+    for (int i = 0; i < 128; i++) cl_lut[i] = 0xFFFFu;
+    for (int sym = 0; sym < 19; sym++) {
+        int l = cl_lens[sym];
+        if (!l) continue;
+        uint16_t rc = bitrev16(cl_next[l]++, l);
+        uint16_t ent = (uint16_t)((sym << 4) | l);
+        for (int idx = rc; idx < 128; idx += (1 << l)) cl_lut[idx] = ent;
+    }
+
+    uint8_t lens[286 + 30];
+    int total = nlit + ndist;
+    int i = 0;
+    while (i < total) {
+        if (br->bits < 14) bitr_refill(br);
+        uint16_t ent = cl_lut[br->buf & 127u];
+        if (ent == 0xFFFFu) return false;
+        int l = ent & 15;
+        if (br->bits < l) return false;
+        int sym = ent >> 4;
+        br->buf >>= l;
+        br->bits -= l;
+        if (sym < 16) {
+            lens[i++] = (uint8_t)sym;
+        } else if (sym == 16) {
+            if (i == 0 || br->bits < 2) return false;
+            int rep = 3 + (int)(br->buf & 3u);
+            br->buf >>= 2; br->bits -= 2;
+            if (i + rep > total) return false;
+            uint8_t prev = lens[i - 1];
+            while (rep--) lens[i++] = prev;
+        } else if (sym == 17) {
+            if (br->bits < 3) return false;
+            int rep = 3 + (int)(br->buf & 7u);
+            br->buf >>= 3; br->bits -= 3;
+            if (i + rep > total) return false;
+            while (rep--) lens[i++] = 0;
+        } else {
+            if (br->bits < 7) return false;
+            int rep = 11 + (int)(br->buf & 127u);
+            br->buf >>= 7; br->bits -= 7;
+            if (i + rep > total) return false;
+            while (rep--) lens[i++] = 0;
+        }
+    }
+    if (lens[256] == 0) return false;
+    if (!pgb_huff_build(hlit, lens, nlit, PGB_FAST_BITS, true, false)) return false;
+    if (!pgb_huff_build(hdist, lens + nlit, ndist, PGB_DIST_BITS, false, true)) return false;
+    return true;
+}
+
+/* Fast LZ77 match copy with SIMD wild copy for non-overlapping runs */
+static inline void pgb_copy_match(uint8_t *dst, size_t dist, size_t len, size_t avail_after) {
+    const uint8_t *src = dst - dist;
+    if (dist == 1) {
+        memset(dst, src[0], len);
+        return;
+    }
+    if (PGB_LIKELY(dist >= 16 && avail_after >= len + 16)) {
+        size_t n = 0;
+        do {
+#if PGB_ARM64
+            vst1q_u8(dst + n, vld1q_u8(src + n));
+#elif PGB_AVX2
+            _mm_storeu_si128((__m128i *)(dst + n), _mm_loadu_si128((const __m128i *)(src + n)));
+#else
+            memcpy(dst + n, src + n, 16);
+#endif
+            n += 16;
+        } while (n < len);
+        return;
+    }
+    if (dist >= 8 && avail_after >= len + 8) {
+        size_t n = 0;
+        do {
+            memcpy(dst + n, src + n, 8);
+            n += 8;
+        } while (n < len);
+        return;
+    }
+    if (dist == 3 && len >= 12) {
+        uint8_t a = src[0], b = src[1], c = src[2];
+        size_t i = 0;
+        for (; i + 3 <= len; i += 3) {
+            dst[i] = a; dst[i + 1] = b; dst[i + 2] = c;
+        }
+        for (; i < len; i++) dst[i] = dst[i - 3];
+        return;
+    }
+    for (size_t i = 0; i < len; i++) dst[i] = src[i];
+}
+
+/* Parse optional zlib header; returns raw deflate start offset or -1 on error */
+static ptrdiff_t skip_zlib_header(const uint8_t *src, size_t len) {
+    if (len < 2) return 0;
+    uint8_t cmf = src[0], flg = src[1];
+    if ((cmf & 0x0Fu) == 8 && (cmf >> 4) <= 7 && (((uint32_t)cmf * 256u + flg) % 31u) == 0) {
+        size_t off = 2;
+        if (flg & 0x20u) {
+            if (len < 6) return -1;
+            off = 6;
+        }
+        return (ptrdiff_t)off;
+    }
+    /* Raw deflate fallback */
+    return 0;
+}
+
+/* ============================================================================
+ * Single-thread fast inflate (either dynamic-growing buffer or fixed buffer)
+ * ============================================================================ */
+static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
+                                  uint8_t **buf_ptr, size_t *cap_ptr, bool growable) {
+    pthread_once(&g_fixed_once, init_fixed_tables);
+    pgb_bitr br;
+    bitr_init(&br, src, src_len, 0);
+
+    uint8_t *out = *buf_ptr;
+    size_t cap = *cap_ptr;
+    size_t pos = 0;
+
+    pgb_huff dyn_lit, dyn_dist;
+
+    for (;;) {
+        bitr_refill(&br);
+        if (br.bits < 3) return -1;
+        uint32_t bfinal = (uint32_t)(br.buf & 1u);
+        uint32_t btype  = (uint32_t)((br.buf >> 1) & 3u);
+        br.buf >>= 3;
+        br.bits -= 3;
+
+        if (btype == 0) {
+            bitr_align_byte(&br);
+            /* Rewind buffered full bytes back to pointer */
+            br.p -= (br.bits >> 3);
+            br.bits = 0;
+            br.buf = 0;
+            if (br.p + 4 > br.end) return -1;
+            uint16_t len  = (uint16_t)(br.p[0] | (br.p[1] << 8));
+            uint16_t nlen = (uint16_t)(br.p[2] | (br.p[3] << 8));
+            br.p += 4;
+            if ((uint16_t)(len ^ 0xFFFFu) != nlen) return -1;
+            if (br.p + len > br.end) return -1;
+            if (pos + len > cap) {
+                if (!growable) return -1;
+                size_t ncap = cap ? cap * 2 : 65536;
+                while (ncap < pos + len + 64) ncap *= 2;
+                uint8_t *nb = (uint8_t *)realloc(out, ncap);
+                if (!nb) return -1;
+                out = nb; cap = ncap;
+            }
+            memcpy(out + pos, br.p, len);
+            br.p += len;
+            pos += len;
+        } else if (btype == 1 || btype == 2) {
+            const pgb_huff *hl, *hd;
+            if (btype == 1) {
+                hl = &g_fixed_lit;
+                hd = &g_fixed_dist;
+            } else {
+                if (!read_dynamic_tables(&br, &dyn_lit, &dyn_dist)) return -1;
+                hl = &dyn_lit;
+                hd = &dyn_dist;
+            }
+
+            const uint32_t *ltab = hl->table;
+            const uint32_t *dtab = hd->table;
+
+            for (;;) {
+                if (PGB_UNLIKELY(pos + 320 > cap)) {
+                    if (!growable) {
+                        /* Only fail if we actually overflow cap */
+                        if (pos >= cap) return -1;
+                    } else {
+                        size_t ncap = cap ? cap * 2 : 65536;
+                        while (ncap < pos + 65536) ncap *= 2;
+                        uint8_t *nb = (uint8_t *)realloc(out, ncap);
+                        if (!nb) return -1;
+                        out = nb; cap = ncap;
+                    }
+                }
+
+                /* Hot fast-path loop when plenty of input & output space */
+                if (PGB_LIKELY(br.p + 16 <= br.end && pos + 320 <= cap)) {
+                    for (;;) {
+                        /* Refill 64-bit bitbuffer branchlessly */
+                        br.buf |= load_le64(br.p) << br.bits;
+                        int adv = (63 - br.bits) >> 3;
+                        br.p += adv;
+                        br.bits += adv << 3;
+
+                        uint32_t e = ltab[br.buf & PGB_FAST_MASK];
+                        if (PGB_LIKELY((int32_t)e < 0)) {
+                            /* Literal #1 */
+                            out[pos++] = (uint8_t)(e >> 8);
+                            int l1 = e & 0xFF;
+                            br.buf >>= l1; br.bits -= l1;
+
+                            /* Literal #2 without refill! */
+                            e = ltab[br.buf & PGB_FAST_MASK];
+                            if (PGB_LIKELY((int32_t)e < 0)) {
+                                out[pos++] = (uint8_t)(e >> 8);
+                                int l2 = e & 0xFF;
+                                br.buf >>= l2; br.bits -= l2;
+
+                                /* Literal #3 without refill! */
+                                e = ltab[br.buf & PGB_FAST_MASK];
+                                if (PGB_LIKELY((int32_t)e < 0)) {
+                                    out[pos++] = (uint8_t)(e >> 8);
+                                    int l3 = e & 0xFF;
+                                    br.buf >>= l3; br.bits -= l3;
+                                    if (PGB_UNLIKELY(br.p + 16 > br.end || pos + 320 > cap)) break;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        if (PGB_UNLIKELY(e & HUFF_SUB_FLAG)) {
+                            br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
+                            uint32_t sub_off = (e >> 8) & 0xFFFFu;
+                            uint32_t sb = e & 0xFFu;
+                            e = ltab[sub_off + (br.buf & ((1u << sb) - 1u))];
+                        }
+                        if (PGB_UNLIKELY(e & HUFF_EOB_FLAG)) {
+                            int l = e & 0xFF;
+                            br.buf >>= l; br.bits -= l;
+                            goto block_done;
+                        }
+                        if (PGB_UNLIKELY(e & HUFF_BAD_FLAG)) return -1;
+
+                        if (PGB_UNLIKELY((int32_t)e < 0)) {
+                            out[pos++] = (uint8_t)(e >> 8);
+                            int l = e & 0xFF;
+                            br.buf >>= l; br.bits -= l;
+                            if (PGB_UNLIKELY(br.p + 16 > br.end || pos + 320 > cap)) break;
+                            continue;
+                        }
+
+                        /* Match length */
+                        int ll_bits = e & 0xFF;
+                        int le = (e >> 24) & 0xFu;
+                        size_t mlen = (e >> 8) & 0xFFFFu;
+                        br.buf >>= ll_bits; br.bits -= ll_bits;
+                        if (le) {
+                            mlen += (size_t)(br.buf & ((1ULL << le) - 1ULL));
+                            br.buf >>= le; br.bits -= le;
+                        }
+
+                        /* Ensure >= 28 bits for distance symbol + extra */
+                        if (br.bits < 28) {
+                            br.buf |= load_le64(br.p) << br.bits;
+                            int a2 = (63 - br.bits) >> 3;
+                            br.p += a2; br.bits += a2 << 3;
+                        }
+
+                        uint32_t de = dtab[br.buf & PGB_DIST_MASK];
+                        if (PGB_UNLIKELY(de & HUFF_SUB_FLAG)) {
+                            br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
+                            uint32_t sub_off = (de >> 8) & 0xFFFFu;
+                            uint32_t sb = de & 0xFFu;
+                            de = dtab[sub_off + (br.buf & ((1u << sb) - 1u))];
+                        }
+                        if (PGB_UNLIKELY(de & HUFF_BAD_FLAG)) return -1;
+
+                        int dl_bits = de & 0xFF;
+                        int dex = (de >> 24) & 0xFu;
+                        size_t dist = (de >> 8) & 0xFFFFu;
+                        br.buf >>= dl_bits; br.bits -= dl_bits;
+                        if (dex) {
+                            dist += (size_t)(br.buf & ((1ULL << dex) - 1ULL));
+                            br.buf >>= dex; br.bits -= dex;
+                        }
+                        if (PGB_UNLIKELY(dist == 0 || dist > pos)) return -1;
+
+                        pgb_copy_match(out + pos, dist, mlen, cap - pos);
+                        pos += mlen;
+                        if (PGB_UNLIKELY(br.p + 16 > br.end || pos + 320 > cap)) break;
+                    }
+                }
+
+                /* Careful tail path */
+                bitr_refill(&br);
+                uint32_t e = ltab[br.buf & PGB_FAST_MASK];
+                if (e & HUFF_SUB_FLAG) {
+                    if (br.bits < PGB_FAST_BITS) return -1;
+                    br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
+                    uint32_t sub_off = (e >> 8) & 0xFFFFu;
+                    uint32_t sb = e & 0xFFu;
+                    e = ltab[sub_off + (br.buf & ((1u << sb) - 1u))];
+                }
+                if (e & HUFF_BAD_FLAG) return -1;
+                int l = e & 0xFF;
+                if (br.bits < l) return -1;
+                br.buf >>= l; br.bits -= l;
+
+                if (e & HUFF_EOB_FLAG) goto block_done;
+                if ((int32_t)e < 0) {
+                    if (pos >= cap) return -1;
+                    out[pos++] = (uint8_t)(e >> 8);
+                    continue;
+                }
+                int le = (e >> 24) & 0xFu;
+                size_t mlen = (e >> 8) & 0xFFFFu;
+                if (le) {
+                    if (br.bits < le) bitr_refill(&br);
+                    if (br.bits < le) return -1;
+                    mlen += (size_t)(br.buf & ((1ULL << le) - 1ULL));
+                    br.buf >>= le; br.bits -= le;
+                }
+                bitr_refill(&br);
+                uint32_t de = dtab[br.buf & PGB_DIST_MASK];
+                if (de & HUFF_SUB_FLAG) {
+                    if (br.bits < PGB_DIST_BITS) return -1;
+                    br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
+                    uint32_t sub_off = (de >> 8) & 0xFFFFu;
+                    uint32_t sb = de & 0xFFu;
+                    de = dtab[sub_off + (br.buf & ((1u << sb) - 1u))];
+                }
+                if (de & HUFF_BAD_FLAG) return -1;
+                int dl = de & 0xFF;
+                if (br.bits < dl) return -1;
+                br.buf >>= dl; br.bits -= dl;
+                int dex = (de >> 24) & 0xFu;
+                size_t dist = (de >> 8) & 0xFFFFu;
+                if (dex) {
+                    if (br.bits < dex) bitr_refill(&br);
+                    if (br.bits < dex) return -1;
+                    dist += (size_t)(br.buf & ((1ULL << dex) - 1ULL));
+                    br.buf >>= dex; br.bits -= dex;
+                }
+                if (dist == 0 || dist > pos) return -1;
+                if (pos + mlen > cap) {
+                    if (!growable) return -1;
+                    size_t ncap = cap ? cap * 2 : 65536;
+                    while (ncap < pos + mlen + 64) ncap *= 2;
+                    uint8_t *nb = (uint8_t *)realloc(out, ncap);
+                    if (!nb) return -1;
+                    out = nb; cap = ncap;
+                }
+                for (size_t i = 0; i < mlen; i++) out[pos + i] = out[pos + i - dist];
+                pos += mlen;
+            }
+        block_done:;
+        } else {
+            return -1;
+        }
+        if (bfinal) break;
+    }
+
+    *buf_ptr = out;
+    *cap_ptr = cap;
+    return (ptrdiff_t)pos;
+}
+
+int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
+                     uint8_t **out_data, size_t *out_len, size_t size_hint) {
+    ptrdiff_t off = skip_zlib_header(src, src_len);
+    if (off < 0) return -1;
+    size_t cap = size_hint > 0 ? size_hint : (src_len * 3 + 4096);
+    if (cap < 4096) cap = 4096;
+    if (cap > 64 * 1024 * 1024 && size_hint == 0) cap = 64 * 1024 * 1024;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return -1;
+    ptrdiff_t n = inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, true);
+    if (n < 0) {
+        free(buf);
+        return -1;
+    }
+    *out_data = buf;
+    *out_len = (size_t)n;
+    return 0;
+}
+
+ptrdiff_t pgb_inflate_zlib_into(const uint8_t *src, size_t src_len,
+                                uint8_t *dst, size_t dst_cap) {
+    ptrdiff_t off = skip_zlib_header(src, src_len);
+    if (off < 0) return -1;
+    uint8_t *buf = dst;
+    size_t cap = dst_cap;
+    return inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, false);
+}
+
+/* ============================================================================
+ * Rapidgzip-style Speculative Parallel Single-Stream DEFLATE
+ * ============================================================================ */
+
+/* Fast speculative validation of a candidate dynamic Huffman block starting at bit_off.
+ * Decodes up to `verify_bytes` (e.g. 8192) across block boundaries without failing. */
+static bool verify_block_candidate(const uint8_t *raw, size_t raw_len, uint64_t bit_off, size_t verify_bytes) {
+    pgb_bitr br;
+    bitr_init(&br, raw, raw_len, bit_off);
+    pgb_huff dl, dd;
+    size_t decoded = 0;
+
+    while (decoded < verify_bytes) {
+        bitr_refill(&br);
+        if (br.bits < 3) return false;
+        uint32_t bfinal = (uint32_t)(br.buf & 1u);
+        uint32_t btype  = (uint32_t)((br.buf >> 1) & 3u);
+        br.buf >>= 3; br.bits -= 3;
+        if (btype == 3) return false;
+
+        if (btype == 0) {
+            bitr_align_byte(&br);
+            br.p -= (br.bits >> 3);
+            br.bits = 0; br.buf = 0;
+            if (br.p + 4 > br.end) return false;
+            uint16_t len  = (uint16_t)(br.p[0] | (br.p[1] << 8));
+            uint16_t nlen = (uint16_t)(br.p[2] | (br.p[3] << 8));
+            br.p += 4;
+            if ((uint16_t)(len ^ 0xFFFFu) != nlen) return false;
+            if (br.p + len > br.end) return false;
+            br.p += len;
+            decoded += len;
+            if (bfinal) return true;
+            continue;
+        }
+
+        const pgb_huff *hl, *hd;
+        if (btype == 1) {
+            hl = &g_fixed_lit;
+            hd = &g_fixed_dist;
+        } else {
+            if (!read_dynamic_tables(&br, &dl, &dd)) return false;
+            hl = &dl;
+            hd = &dd;
+        }
+
+        const uint32_t *ltab = hl->table;
+        const uint32_t *dtab = hd->table;
+        for (;;) {
+            if (br.bits < 32) bitr_refill(&br);
+            uint32_t e = ltab[br.buf & PGB_FAST_MASK];
+            if (e & HUFF_SUB_FLAG) {
+                if (br.bits < PGB_FAST_BITS) return false;
+                br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
+                e = ltab[((e >> 8) & 0xFFFFu) + (br.buf & ((1u << (e & 0xFFu)) - 1u))];
+            }
+            if (e & HUFF_BAD_FLAG) return false;
+            int l = e & 0xFF;
+            if (br.bits < l) return false;
+            br.buf >>= l; br.bits -= l;
+            if (e & HUFF_EOB_FLAG) break;
+            if ((int32_t)e < 0) {
+                decoded++;
+            } else {
+                int le = (e >> 24) & 0xFu;
+                size_t mlen = (e >> 8) & 0xFFFFu;
+                if (le) {
+                    if (br.bits < le) bitr_refill(&br);
+                    if (br.bits < le) return false;
+                    mlen += (size_t)(br.buf & ((1ULL << le) - 1ULL));
+                    br.buf >>= le; br.bits -= le;
+                }
+                if (br.bits < 28) bitr_refill(&br);
+                uint32_t de = dtab[br.buf & PGB_DIST_MASK];
+                if (de & HUFF_SUB_FLAG) {
+                    if (br.bits < PGB_DIST_BITS) return false;
+                    br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
+                    de = dtab[((de >> 8) & 0xFFFFu) + (br.buf & ((1u << (de & 0xFFu)) - 1u))];
+                }
+                if (de & HUFF_BAD_FLAG) return false;
+                int dl_b = de & 0xFF;
+                if (br.bits < dl_b) return false;
+                br.buf >>= dl_b; br.bits -= dl_b;
+                int dex = (de >> 24) & 0xFu;
+                if (dex) {
+                    if (br.bits < dex) bitr_refill(&br);
+                    if (br.bits < dex) return false;
+                    br.buf >>= dex; br.bits -= dex;
+                }
+                decoded += mlen;
+            }
+            if (decoded >= verify_bytes) return true;
+        }
+        if (bfinal) return true;
+    }
+    return true;
+}
+
+/* Search forward from start_bit up to max_bit for a valid dynamic Huffman block start. */
+static bool find_dynamic_block(const uint8_t *raw, size_t raw_len,
+                               uint64_t start_bit, uint64_t max_bit, uint64_t *found_bit) {
+    if (max_bit > (uint64_t)raw_len * 8u - 64u) {
+        if ((uint64_t)raw_len * 8u <= 64u) return false;
+        max_bit = (uint64_t)raw_len * 8u - 64u;
+    }
+    for (uint64_t b = start_bit; b < max_bit; b++) {
+        size_t bo = (size_t)(b >> 3);
+        int sh = (int)(b & 7u);
+        uint32_t w = load_le32(raw + bo) >> sh;
+        /* Fast 13-bit prefilter: BFINAL=0 (bit 0 = 0), BTYPE=2 (bits 1..2 = 10 -> bits 0..2 == 4),
+         * HLIT <= 29, HDIST <= 29. Rejects >94% of positions in 2 cycles! */
+        if ((w & 7u) != 4u) continue;
+        uint32_t hlit = (w >> 3) & 31u;
+        uint32_t hdist = (w >> 8) & 31u;
+        if (hlit > 29u || hdist > 29u) continue;
+        if (verify_block_candidate(raw, raw_len, b, 6144)) {
+            *found_bit = b;
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct pgb_chunk_res {
+    uint64_t start_bit;
+    uint64_t end_bit;
+    uint64_t actual_end_bit;
+    bool ok;
+    bool hit_bfinal;
+
+    /* Tainted prefix (contains unresolved markers 0x8000 | back_dist) */
+    uint16_t *pre;
+    size_t pre_len;
+    size_t pre_cap;
+
+    /* Clean suffix (100% resolved concrete bytes, decoded on zero-marker fast loop!) */
+    uint8_t *clean;
+    size_t clean_len;
+    size_t clean_cap;
+} pgb_chunk_res;
+
+static void chunk_res_free(pgb_chunk_res *c) {
+    free(c->pre);
+    free(c->clean);
+    memset(c, 0, sizeof(*c));
+}
+
+/* Decode one speculative chunk [start_bit, stop_bit) with zero-marker transition once 32 KiB clears! */
+static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
+                                     uint64_t start_bit, uint64_t stop_bit,
+                                     bool has_known_window, const uint8_t *known_win,
+                                     pgb_chunk_res *out) {
+    memset(out, 0, sizeof(*out));
+    out->start_bit = start_bit;
+    out->end_bit = stop_bit;
+
+    pgb_bitr br;
+    bitr_init(&br, raw, raw_len, start_bit);
+
+    /* If we have a known window (chunk 0 or sequential fallback), seed first 32 KiB into clean[] */
+    size_t pre_cap = has_known_window ? 0 : 131072;
+    uint16_t *pre = pre_cap ? (uint16_t *)malloc(pre_cap * sizeof(uint16_t)) : NULL;
+    size_t pre_len = 0;
+    size_t clean_run = 0;
+    bool in_pre = !has_known_window;
+
+    size_t est_clean = (size_t)(((stop_bit > start_bit ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 65536);
+    if (est_clean < 262144) est_clean = 262144;
+    if (est_clean > 16 * 1024 * 1024) est_clean = 16 * 1024 * 1024;
+    /* Reserve 32 KiB prefix in clean[] for sliding window when transitioning from pre[] or known_win */
+    size_t win_pad = 32768;
+    size_t clean_cap = win_pad + est_clean;
+    uint8_t *clean = (uint8_t *)malloc(clean_cap);
+    size_t clean_pos = win_pad; /* valid decoded bytes start at clean + win_pad */
+    if ((!pre && pre_cap) || !clean) {
+        free(pre); free(clean);
+        return;
+    }
+    if (has_known_window) {
+        if (known_win) memcpy(clean, known_win, 32768);
+        else memset(clean, 0, 32768);
+    }
+
+    pgb_huff dl, dd;
+
+    for (;;) {
+        uint64_t cur_bit = bitr_pos(&br);
+        if (stop_bit != UINT64_MAX && cur_bit == stop_bit) {
+            out->ok = true;
+            out->actual_end_bit = cur_bit;
+            break;
+        }
+        if (stop_bit != UINT64_MAX && cur_bit > stop_bit) {
+            /* Overshot stop_bit (rare misalignment) */
+            free(pre); free(clean);
+            return;
+        }
+
+        bitr_refill(&br);
+        if (br.bits < 3) { free(pre); free(clean); return; }
+        uint32_t bfinal = (uint32_t)(br.buf & 1u);
+        uint32_t btype  = (uint32_t)((br.buf >> 1) & 3u);
+        br.buf >>= 3; br.bits -= 3;
+
+        if (btype == 0) {
+            bitr_align_byte(&br);
+            br.p -= (br.bits >> 3);
+            br.bits = 0; br.buf = 0;
+            if (br.p + 4 > br.end) { free(pre); free(clean); return; }
+            uint16_t len  = (uint16_t)(br.p[0] | (br.p[1] << 8));
+            uint16_t nlen = (uint16_t)(br.p[2] | (br.p[3] << 8));
+            br.p += 4;
+            if ((uint16_t)(len ^ 0xFFFFu) != nlen || br.p + len > br.end) { free(pre); free(clean); return; }
+            if (in_pre) {
+                if (pre_len + len > pre_cap) {
+                    size_t nc = pre_cap * 2;
+                    while (nc < pre_len + len + 4096) nc *= 2;
+                    uint16_t *np = (uint16_t *)realloc(pre, nc * sizeof(uint16_t));
+                    if (!np) { free(pre); free(clean); return; }
+                    pre = np; pre_cap = nc;
+                }
+                for (size_t i = 0; i < len; i++) pre[pre_len++] = br.p[i];
+                clean_run += len;
+                if (clean_run >= 32768) {
+                    /* Transition to pure-byte clean mode! */
+                    for (size_t i = 0; i < 32768; i++) clean[i] = (uint8_t)pre[pre_len - 32768 + i];
+                    in_pre = false;
+                }
+            } else {
+                if (clean_pos + len + 64 > clean_cap) {
+                    size_t nc = clean_cap * 2;
+                    while (nc < clean_pos + len + 65536) nc *= 2;
+                    uint8_t *nc_buf = (uint8_t *)realloc(clean, nc);
+                    if (!nc_buf) { free(pre); free(clean); return; }
+                    clean = nc_buf; clean_cap = nc;
+                }
+                memcpy(clean + clean_pos, br.p, len);
+                clean_pos += len;
+            }
+            br.p += len;
+        } else if (btype == 1 || btype == 2) {
+            const pgb_huff *hl, *hd;
+            if (btype == 1) {
+                hl = &g_fixed_lit;
+                hd = &g_fixed_dist;
+            } else {
+                if (!read_dynamic_tables(&br, &dl, &dd)) { free(pre); free(clean); return; }
+                hl = &dl;
+                hd = &dd;
+            }
+            const uint32_t *ltab = hl->table;
+            const uint32_t *dtab = hd->table;
+
+            for (;;) {
+                if (!in_pre) {
+                    /* ============== ZERO-MARKER ULTRA-FAST LOOP ============== */
+                    if (PGB_UNLIKELY(clean_pos + 320 > clean_cap)) {
+                        size_t nc = clean_cap * 2;
+                        while (nc < clean_pos + 65536) nc *= 2;
+                        uint8_t *nb = (uint8_t *)realloc(clean, nc);
+                        if (!nb) { free(pre); free(clean); return; }
+                        clean = nb; clean_cap = nc;
+                    }
+                    if (PGB_LIKELY(br.p + 16 <= br.end && clean_pos + 320 <= clean_cap)) {
+                        for (;;) {
+                            br.buf |= load_le64(br.p) << br.bits;
+                            int adv = (63 - br.bits) >> 3;
+                            br.p += adv; br.bits += adv << 3;
+
+                            uint32_t e = ltab[br.buf & PGB_FAST_MASK];
+                            if (PGB_LIKELY((int32_t)e < 0)) {
+                                clean[clean_pos++] = (uint8_t)(e >> 8);
+                                int l1 = e & 0xFF; br.buf >>= l1; br.bits -= l1;
+                                e = ltab[br.buf & PGB_FAST_MASK];
+                                if (PGB_LIKELY((int32_t)e < 0)) {
+                                    clean[clean_pos++] = (uint8_t)(e >> 8);
+                                    int l2 = e & 0xFF; br.buf >>= l2; br.bits -= l2;
+                                    e = ltab[br.buf & PGB_FAST_MASK];
+                                    if (PGB_LIKELY((int32_t)e < 0)) {
+                                        clean[clean_pos++] = (uint8_t)(e >> 8);
+                                        int l3 = e & 0xFF; br.buf >>= l3; br.bits -= l3;
+                                        if (PGB_UNLIKELY(br.p + 16 > br.end || clean_pos + 320 > clean_cap)) break;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if (PGB_UNLIKELY(e & HUFF_SUB_FLAG)) {
+                                br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
+                                e = ltab[((e >> 8) & 0xFFFFu) + (br.buf & ((1u << (e & 0xFFu)) - 1u))];
+                            }
+                            if (PGB_UNLIKELY(e & HUFF_EOB_FLAG)) {
+                                int l = e & 0xFF; br.buf >>= l; br.bits -= l;
+                                goto spec_block_done;
+                            }
+                            if (PGB_UNLIKELY(e & HUFF_BAD_FLAG)) { free(pre); free(clean); return; }
+                            if (PGB_UNLIKELY((int32_t)e < 0)) {
+                                clean[clean_pos++] = (uint8_t)(e >> 8);
+                                int l = e & 0xFF; br.buf >>= l; br.bits -= l;
+                                if (PGB_UNLIKELY(br.p + 16 > br.end || clean_pos + 320 > clean_cap)) break;
+                                continue;
+                            }
+                            int ll_b = e & 0xFF;
+                            int le = (e >> 24) & 0xFu;
+                            size_t mlen = (e >> 8) & 0xFFFFu;
+                            br.buf >>= ll_b; br.bits -= ll_b;
+                            if (le) {
+                                mlen += (size_t)(br.buf & ((1ULL << le) - 1ULL));
+                                br.buf >>= le; br.bits -= le;
+                            }
+                            if (br.bits < 28) {
+                                br.buf |= load_le64(br.p) << br.bits;
+                                int a2 = (63 - br.bits) >> 3;
+                                br.p += a2; br.bits += a2 << 3;
+                            }
+                            uint32_t de = dtab[br.buf & PGB_DIST_MASK];
+                            if (PGB_UNLIKELY(de & HUFF_SUB_FLAG)) {
+                                br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
+                                de = dtab[((de >> 8) & 0xFFFFu) + (br.buf & ((1u << (de & 0xFFu)) - 1u))];
+                            }
+                            if (PGB_UNLIKELY(de & HUFF_BAD_FLAG)) { free(pre); free(clean); return; }
+                            int dl_b = de & 0xFF;
+                            int dex = (de >> 24) & 0xFu;
+                            size_t dist = (de >> 8) & 0xFFFFu;
+                            br.buf >>= dl_b; br.bits -= dl_b;
+                            if (dex) {
+                                dist += (size_t)(br.buf & ((1ULL << dex) - 1ULL));
+                                br.buf >>= dex; br.bits -= dex;
+                            }
+                            if (PGB_UNLIKELY(dist == 0 || dist > clean_pos)) { free(pre); free(clean); return; }
+                            pgb_copy_match(clean + clean_pos, dist, mlen, clean_cap - clean_pos);
+                            clean_pos += mlen;
+                            if (PGB_UNLIKELY(br.p + 16 > br.end || clean_pos + 320 > clean_cap)) break;
+                        }
+                    }
+                    /* Tail path in clean mode */
+                    bitr_refill(&br);
+                    uint32_t e = ltab[br.buf & PGB_FAST_MASK];
+                    if (e & HUFF_SUB_FLAG) {
+                        if (br.bits < PGB_FAST_BITS) { free(pre); free(clean); return; }
+                        br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
+                        e = ltab[((e >> 8) & 0xFFFFu) + (br.buf & ((1u << (e & 0xFFu)) - 1u))];
+                    }
+                    if (e & HUFF_BAD_FLAG) { free(pre); free(clean); return; }
+                    int l = e & 0xFF;
+                    if (br.bits < l) { free(pre); free(clean); return; }
+                    br.buf >>= l; br.bits -= l;
+                    if (e & HUFF_EOB_FLAG) goto spec_block_done;
+                    if ((int32_t)e < 0) {
+                        clean[clean_pos++] = (uint8_t)(e >> 8);
+                        continue;
+                    }
+                    int le = (e >> 24) & 0xFu;
+                    size_t mlen = (e >> 8) & 0xFFFFu;
+                    if (le) {
+                        if (br.bits < le) bitr_refill(&br);
+                        if (br.bits < le) { free(pre); free(clean); return; }
+                        mlen += (size_t)(br.buf & ((1ULL << le) - 1ULL));
+                        br.buf >>= le; br.bits -= le;
+                    }
+                    bitr_refill(&br);
+                    uint32_t de = dtab[br.buf & PGB_DIST_MASK];
+                    if (de & HUFF_SUB_FLAG) {
+                        if (br.bits < PGB_DIST_BITS) { free(pre); free(clean); return; }
+                        br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
+                        de = dtab[((de >> 8) & 0xFFFFu) + (br.buf & ((1u << (de & 0xFFu)) - 1u))];
+                    }
+                    if (de & HUFF_BAD_FLAG) { free(pre); free(clean); return; }
+                    int dl_b = de & 0xFF;
+                    if (br.bits < dl_b) { free(pre); free(clean); return; }
+                    br.buf >>= dl_b; br.bits -= dl_b;
+                    int dex = (de >> 24) & 0xFu;
+                    size_t dist = (de >> 8) & 0xFFFFu;
+                    if (dex) {
+                        if (br.bits < dex) bitr_refill(&br);
+                        if (br.bits < dex) { free(pre); free(clean); return; }
+                        dist += (size_t)(br.buf & ((1ULL << dex) - 1ULL));
+                        br.buf >>= dex; br.bits -= dex;
+                    }
+                    if (dist == 0 || dist > clean_pos) { free(pre); free(clean); return; }
+                    for (size_t i = 0; i < mlen; i++) clean[clean_pos + i] = clean[clean_pos + i - dist];
+                    clean_pos += mlen;
+                } else {
+                    /* ============== PREFIX MARKER MODE (first ~32-64 KiB) ============== */
+                    if (PGB_UNLIKELY(pre_len + 320 > pre_cap)) {
+                        size_t nc = pre_cap * 2;
+                        uint16_t *np = (uint16_t *)realloc(pre, nc * sizeof(uint16_t));
+                        if (!np) { free(pre); free(clean); return; }
+                        pre = np; pre_cap = nc;
+                    }
+                    bitr_refill(&br);
+                    uint32_t e = ltab[br.buf & PGB_FAST_MASK];
+                    if (e & HUFF_SUB_FLAG) {
+                        if (br.bits < PGB_FAST_BITS) { free(pre); free(clean); return; }
+                        br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
+                        e = ltab[((e >> 8) & 0xFFFFu) + (br.buf & ((1u << (e & 0xFFu)) - 1u))];
+                    }
+                    if (e & HUFF_BAD_FLAG) { free(pre); free(clean); return; }
+                    int l = e & 0xFF;
+                    if (br.bits < l) { free(pre); free(clean); return; }
+                    br.buf >>= l; br.bits -= l;
+                    if (e & HUFF_EOB_FLAG) goto spec_block_done;
+
+                    if ((int32_t)e < 0) {
+                        pre[pre_len++] = (uint16_t)((e >> 8) & 0xFFu);
+                        clean_run++;
+                    } else {
+                        int le = (e >> 24) & 0xFu;
+                        size_t mlen = (e >> 8) & 0xFFFFu;
+                        if (le) {
+                            if (br.bits < le) bitr_refill(&br);
+                            if (br.bits < le) { free(pre); free(clean); return; }
+                            mlen += (size_t)(br.buf & ((1ULL << le) - 1ULL));
+                            br.buf >>= le; br.bits -= le;
+                        }
+                        bitr_refill(&br);
+                        uint32_t de = dtab[br.buf & PGB_DIST_MASK];
+                        if (de & HUFF_SUB_FLAG) {
+                            if (br.bits < PGB_DIST_BITS) { free(pre); free(clean); return; }
+                            br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
+                            de = dtab[((de >> 8) & 0xFFFFu) + (br.buf & ((1u << (de & 0xFFu)) - 1u))];
+                        }
+                        if (de & HUFF_BAD_FLAG) { free(pre); free(clean); return; }
+                        int dl_b = de & 0xFF;
+                        if (br.bits < dl_b) { free(pre); free(clean); return; }
+                        br.buf >>= dl_b; br.bits -= dl_b;
+                        int dex = (de >> 24) & 0xFu;
+                        size_t dist = (de >> 8) & 0xFFFFu;
+                        if (dex) {
+                            if (br.bits < dex) bitr_refill(&br);
+                            if (br.bits < dex) { free(pre); free(clean); return; }
+                            dist += (size_t)(br.buf & ((1ULL << dex) - 1ULL));
+                            br.buf >>= dex; br.bits -= dex;
+                        }
+                        if (dist == 0 || dist > 32768) { free(pre); free(clean); return; }
+                        for (size_t i = 0; i < mlen; i++) {
+                            uint16_t v;
+                            if (dist > pre_len) {
+                                /* Reference into unknown prev_window: back_dist = dist - pre_len in [1..32768] */
+                                v = (uint16_t)(0x8000u | (uint32_t)((dist - pre_len) - 1u));
+                                clean_run = 0;
+                            } else {
+                                v = pre[pre_len - dist];
+                                if (v & 0x8000u) clean_run = 0;
+                                else clean_run++;
+                            }
+                            pre[pre_len++] = v;
+                        }
+                    }
+
+                    /* Check if 32 KiB sliding window is now 100% resolved! */
+                    if (clean_run >= 32768) {
+                        for (size_t i = 0; i < 32768; i++) {
+                            clean[i] = (uint8_t)pre[pre_len - 32768 + i];
+                        }
+                        in_pre = false;
+                    }
+                }
+            }
+        spec_block_done:;
+        } else {
+            free(pre); free(clean); return;
+        }
+
+        if (bfinal) {
+            out->ok = true;
+            out->hit_bfinal = true;
+            out->actual_end_bit = bitr_pos(&br);
+            break;
+        }
+    }
+
+    out->pre = pre;
+    out->pre_len = pre_len;
+    out->pre_cap = pre_cap;
+    out->clean = clean;
+    out->clean_len = clean_pos - win_pad;
+    out->clean_cap = clean_cap;
+}
+
+typedef struct pgb_wave_ctx {
+    const uint8_t *raw;
+    size_t raw_len;
+    uint64_t *boundaries;
+    int n_chunks;
+    const uint8_t *chunk0_win;
+    bool chunk0_has_win;
+    pgb_chunk_res *results;
+} pgb_wave_ctx;
+
+static void find_boundary_task(int idx, int wid, void *v) {
+    (void)wid;
+    pgb_wave_ctx *w = (pgb_wave_ctx *)v;
+    /* boundaries[0] is already known; find boundaries[1..n_chunks-1] */
+    uint64_t guess = w->boundaries[idx + 1];
+    uint64_t limit = guess + 512ULL * 1024ULL * 8ULL;
+    uint64_t found = 0;
+    if (find_dynamic_block(w->raw, w->raw_len, guess, limit, &found)) {
+        w->boundaries[idx + 1] = found;
+    } else {
+        w->boundaries[idx + 1] = UINT64_MAX;
+    }
+}
+
+static void decode_chunk_task(int idx, int wid, void *v) {
+    (void)wid;
+    pgb_wave_ctx *w = (pgb_wave_ctx *)v;
+    uint64_t sb = w->boundaries[idx];
+    uint64_t eb = w->boundaries[idx + 1];
+    if (sb == UINT64_MAX) {
+        w->results[idx].ok = false;
+        return;
+    }
+    bool known = (idx == 0 && w->chunk0_has_win);
+    decode_speculative_chunk(w->raw, w->raw_len, sb, eb,
+                             known, known ? w->chunk0_win : NULL,
+                             &w->results[idx]);
+}
+
+int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
+                                     int nthreads,
+                                     pgb_inflate_chunk_cb cb, void *ctx) {
+    pthread_once(&g_fixed_once, init_fixed_tables);
+    int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
+
+    /* For small streams (< 1.5 MB compressed) or 1 thread, single-thread is faster (zero setup) */
+    if (nt <= 1 || src_len < 1536 * 1024) {
+        uint8_t *data = NULL;
+        size_t len = 0;
+        if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
+        int rc = cb(data, len, 0, ctx);
+        free(data);
+        return rc;
+    }
+
+    ptrdiff_t hdr = skip_zlib_header(src, src_len);
+    if (hdr < 0) return -1;
+    const uint8_t *raw = src + hdr;
+    size_t raw_len = src_len - (size_t)hdr;
+    /* Strip trailing 4-byte zlib adler32 conservatively? Keep full raw_len so raw deflate works too */
+
+    /* Bounded-RAM wave pipeline: each wave has `wave_chunks = nt` chunks of ~1.5 MB compressed.
+     * Peak RAM: nt * ~4 MB = ~32-40 MB even on 2.5 GB gigapixel! */
+    const size_t chunk_bytes = (raw_len > 64 * 1024 * 1024) ? (2 * 1024 * 1024) : (raw_len / (size_t)nt);
+    const size_t min_chunk = 512 * 1024;
+    size_t cbytes = chunk_bytes < min_chunk ? min_chunk : chunk_bytes;
+
+    uint8_t window[32768];
+    memset(window, 0, sizeof(window));
+    uint64_t cur_bit = 0;
+    uint64_t out_offset = 0;
+    bool finished = false;
+    uint8_t *resolved_tmp = NULL;
+    size_t resolved_cap = 0;
+
+    int max_wave = nt;
+    if (max_wave > 16) max_wave = 16;
+    uint64_t boundaries[17];
+    pgb_chunk_res results[16];
+
+    while (!finished) {
+        size_t rem_bytes = raw_len - (size_t)(cur_bit >> 3);
+        int n_chunks = (int)(rem_bytes / cbytes);
+        if (n_chunks < 1) n_chunks = 1;
+        if (n_chunks > max_wave) n_chunks = max_wave;
+
+        if (n_chunks == 1 || rem_bytes < min_chunk * 2) {
+            /* Final chunk: decode to BFINAL directly with known window */
+            pgb_chunk_res r;
+            decode_speculative_chunk(raw, raw_len, cur_bit, UINT64_MAX, true, window, &r);
+            if (!r.ok) {
+                chunk_res_free(&r);
+                free(resolved_tmp);
+                return -1;
+            }
+            if (r.clean_len > 0) {
+                int rc = cb(r.clean + 32768, r.clean_len, out_offset, ctx);
+                out_offset += r.clean_len;
+                chunk_res_free(&r);
+                if (rc != 0) { free(resolved_tmp); return rc; }
+            } else {
+                chunk_res_free(&r);
+            }
+            finished = true;
+            break;
+        }
+
+        /* Place initial boundary guesses for this wave */
+        boundaries[0] = cur_bit;
+        for (int i = 1; i < n_chunks; i++) {
+            uint64_t g = cur_bit + (uint64_t)i * (uint64_t)cbytes * 8ULL;
+            if (g >= (uint64_t)raw_len * 8u - 65536u) {
+                n_chunks = i;
+                break;
+            }
+            boundaries[i] = g;
+        }
+        /* Also find boundary at the END of this wave (unless this wave reaches the end of stream) */
+        bool last_wave = (cur_bit + (uint64_t)n_chunks * (uint64_t)cbytes * 8ULL + 512ULL * 1024ULL * 8ULL >= (uint64_t)raw_len * 8u);
+        int n_find = last_wave ? (n_chunks - 1) : n_chunks;
+        if (!last_wave) {
+            boundaries[n_chunks] = cur_bit + (uint64_t)n_chunks * (uint64_t)cbytes * 8ULL;
+        } else {
+            boundaries[n_chunks] = UINT64_MAX;
+        }
+
+        pgb_wave_ctx wctx = { raw, raw_len, boundaries, n_chunks, window, true, results };
+
+        /* Phase 1: Find real DEFLATE block boundaries in parallel (~0.15 ms) */
+        if (n_find > 0) {
+            pgb_parallel_for(n_find, nt, find_boundary_task, &wctx);
+        }
+
+        /* Compact out any failed boundary searches (ensure strictly increasing boundaries) */
+        int valid_chunks = 0;
+        uint64_t prev_b = boundaries[0];
+        uint64_t clean_b[17];
+        clean_b[0] = prev_b;
+        for (int i = 1; i <= n_chunks; i++) {
+            uint64_t b = boundaries[i];
+            if (i == n_chunks && last_wave) {
+                clean_b[++valid_chunks] = UINT64_MAX;
+                break;
+            }
+            if (b != UINT64_MAX && b > prev_b) {
+                clean_b[++valid_chunks] = b;
+                prev_b = b;
+            }
+        }
+        if (valid_chunks == 0) {
+            /* Fallback: sequential single chunk to end */
+            clean_b[1] = UINT64_MAX;
+            valid_chunks = 1;
+            last_wave = true;
+        }
+        memcpy(boundaries, clean_b, sizeof(clean_b));
+        wctx.n_chunks = valid_chunks;
+
+        /* Phase 2: Speculatively decode all chunks of the wave in parallel! */
+        pgb_parallel_for(valid_chunks, nt, decode_chunk_task, &wctx);
+
+        /* Phase 3: Ordered retirement — resolve tiny tainted prefix, emit bytes, update 32 KiB window */
+        for (int i = 0; i < valid_chunks; i++) {
+            pgb_chunk_res *r = &results[i];
+            if (!r->ok || r->start_bit != cur_bit) {
+                /* Seamless exact fallback for this chunk using known window & exact cur_bit */
+                chunk_res_free(r);
+                decode_speculative_chunk(raw, raw_len, cur_bit, boundaries[i + 1], true, window, r);
+                if (!r->ok) {
+                    /* If stop boundary was a false positive, decode straight to next valid boundary or end */
+                    chunk_res_free(r);
+                    uint64_t fallback_stop = (i + 1 < valid_chunks && results[i + 1].ok)
+                                             ? results[i + 1].start_bit : UINT64_MAX;
+                    decode_speculative_chunk(raw, raw_len, cur_bit, fallback_stop, true, window, r);
+                    if (!r->ok) {
+                        for (int j = i; j < valid_chunks; j++) chunk_res_free(&results[j]);
+                        free(resolved_tmp);
+                        return -1;
+                    }
+                }
+            }
+
+            /* Resolve tainted prefix (if any) using exact trailing 32 KiB `window` */
+            if (r->pre_len > 0) {
+                if (r->pre_len > resolved_cap) {
+                    resolved_cap = r->pre_len + 65536;
+                    uint8_t *ntmp = (uint8_t *)realloc(resolved_tmp, resolved_cap);
+                    if (!ntmp) {
+                        for (int j = i; j < valid_chunks; j++) chunk_res_free(&results[j]);
+                        free(resolved_tmp);
+                        return -1;
+                    }
+                    resolved_tmp = ntmp;
+                }
+                const uint16_t *pre = r->pre;
+                size_t plen = r->pre_len;
+                for (size_t k = 0; k < plen; k++) {
+                    uint16_t v = pre[k];
+                    if (PGB_UNLIKELY(v & 0x8000u)) {
+                        size_t back = (size_t)(v & 0x7FFFu) + 1u; /* 1..32768 */
+                        resolved_tmp[k] = window[32768u - back];
+                    } else {
+                        resolved_tmp[k] = (uint8_t)v;
+                    }
+                }
+                int rc = cb(resolved_tmp, plen, out_offset, ctx);
+                out_offset += plen;
+                /* Update sliding window from resolved prefix */
+                if (plen >= 32768) {
+                    memcpy(window, resolved_tmp + plen - 32768, 32768);
+                } else {
+                    memmove(window, window + plen, 32768 - plen);
+                    memcpy(window + 32768 - plen, resolved_tmp, plen);
+                }
+                if (rc != 0) {
+                    for (int j = i; j < valid_chunks; j++) chunk_res_free(&results[j]);
+                    free(resolved_tmp);
+                    return rc;
+                }
+            }
+
+            /* Emit clean bytes directly (zero copy!) */
+            if (r->clean_len > 0) {
+                const uint8_t *cbuf = r->clean + 32768;
+                size_t clen = r->clean_len;
+                int rc = cb(cbuf, clen, out_offset, ctx);
+                out_offset += clen;
+                if (clen >= 32768) {
+                    memcpy(window, cbuf + clen - 32768, 32768);
+                } else {
+                    memmove(window, window + clen, 32768 - clen);
+                    memcpy(window + 32768 - clen, cbuf, clen);
+                }
+                if (rc != 0) {
+                    for (int j = i; j < valid_chunks; j++) chunk_res_free(&results[j]);
+                    free(resolved_tmp);
+                    return rc;
+                }
+            }
+
+            cur_bit = r->actual_end_bit;
+            bool hit_end = r->hit_bfinal;
+            chunk_res_free(r);
+            if (hit_end) {
+                for (int j = i + 1; j < valid_chunks; j++) chunk_res_free(&results[j]);
+                finished = true;
+                break;
+            }
+        }
+    }
+
+    free(resolved_tmp);
+    return 0;
+}
+
+typedef struct pgb_collect_ctx {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+} pgb_collect_ctx;
+
+static int collect_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
+    (void)byte_offset;
+    pgb_collect_ctx *c = (pgb_collect_ctx *)v;
+    if (c->len + len > c->cap) {
+        size_t nc = c->cap ? c->cap * 2 : (len * 2 + 65536);
+        while (nc < c->len + len) nc *= 2;
+        uint8_t *nb = (uint8_t *)realloc(c->buf, nc);
+        if (!nb) return -1;
+        c->buf = nb;
+        c->cap = nc;
+    }
+    memcpy(c->buf + c->len, data, len);
+    c->len += len;
+    return 0;
+}
+
+int pgb_inflate_zlib_parallel(const uint8_t *src, size_t src_len,
+                              int nthreads,
+                              uint8_t **out_data, size_t *out_len) {
+    int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
+    if (nt <= 1 || src_len < 1536 * 1024) {
+        return pgb_inflate_zlib(src, src_len, out_data, out_len, 0);
+    }
+    pgb_collect_ctx c = { NULL, 0, 0 };
+    c.cap = src_len * 3 + 65536;
+    if (c.cap > 256 * 1024 * 1024) c.cap = 256 * 1024 * 1024;
+    c.buf = (uint8_t *)malloc(c.cap);
+    if (!c.buf) return -1;
+    if (pgb_inflate_zlib_parallel_stream(src, src_len, nt, collect_cb, &c) != 0) {
+        free(c.buf);
+        return -1;
+    }
+    *out_data = c.buf;
+    *out_len = c.len;
+    return 0;
+}

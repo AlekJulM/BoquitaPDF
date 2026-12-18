@@ -1,0 +1,441 @@
+#ifndef PGB_INTERNAL_H
+#define PGB_INTERNAL_H
+
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "pdfgobrrr.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define PGB_ARM64 1
+#include <arm_neon.h>
+#else
+#define PGB_ARM64 0
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+#define PGB_X64 1
+#if defined(__AVX2__)
+#define PGB_AVX2 1
+#include <immintrin.h>
+#else
+#define PGB_AVX2 0
+#endif
+#else
+#define PGB_X64 0
+#define PGB_AVX2 0
+#endif
+
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#define PGB_APPLE 1
+#else
+#define PGB_APPLE 0
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define PGB_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define PGB_UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+static inline double pgb_clampd(double v, double lo, double hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+static inline float pgb_clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+static inline uint8_t pgb_f2u8(double v) {
+    if (v <= 0.0) return 0;
+    if (v >= 1.0) return 255;
+    return (uint8_t)(v * 255.0 + 0.5);
+}
+
+/* ========================== Thread Pool ========================== */
+int pgb_num_cpus(void);
+
+typedef void (*pgb_parallel_fn)(int task_idx, int worker_id, void *ctx);
+void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx);
+
+/* ========================== 2D Affine Matrix ========================== */
+/* [a b 0; c d 0; e f 1] -> x' = a*x + c*y + e, y' = b*x + d*y + f */
+typedef struct pgb_mat {
+    double a, b, c, d, e, f;
+} pgb_mat;
+
+static inline pgb_mat pgb_mat_ident(void) {
+    return (pgb_mat){1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
+}
+
+/* Pre-multiply: result(p) = m2(m1(p)), matching PDF `cm` (CTM' = M * CTM) */
+static inline pgb_mat pgb_mat_mul(pgb_mat m1, pgb_mat m2) {
+    pgb_mat r;
+    r.a = m1.a * m2.a + m1.b * m2.c;
+    r.b = m1.a * m2.b + m1.b * m2.d;
+    r.c = m1.c * m2.a + m1.d * m2.c;
+    r.d = m1.c * m2.b + m1.d * m2.d;
+    r.e = m1.e * m2.a + m1.f * m2.c + m2.e;
+    r.f = m1.e * m2.b + m1.f * m2.d + m2.f;
+    return r;
+}
+
+static inline void pgb_mat_apply(pgb_mat m, double x, double y, double *ox, double *oy) {
+    *ox = m.a * x + m.c * y + m.e;
+    *oy = m.b * x + m.d * y + m.f;
+}
+
+static inline bool pgb_mat_invert(pgb_mat m, pgb_mat *inv) {
+    double det = m.a * m.d - m.b * m.c;
+    if (det == 0.0 || !isfinite(det)) return false;
+    double id = 1.0 / det;
+    inv->a =  m.d * id;
+    inv->b = -m.b * id;
+    inv->c = -m.c * id;
+    inv->d =  m.a * id;
+    inv->e = -(inv->a * m.e + inv->c * m.f);
+    inv->f = -(inv->b * m.e + inv->d * m.f);
+    return isfinite(inv->e) && isfinite(inv->f);
+}
+
+static inline double pgb_mat_scale(pgb_mat m) {
+    double s1 = hypot(m.a, m.b);
+    double s2 = hypot(m.c, m.d);
+    return s1 > s2 ? s1 : s2;
+}
+
+/* ========================== Byte Buffer ========================== */
+typedef struct pgb_buf {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} pgb_buf;
+
+static inline void pgb_buf_free(pgb_buf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = b->cap = 0;
+}
+
+/* ========================== DEFLATE / ZLIB ========================== */
+/* Inflate single zlib or raw deflate stream to newly allocated buffer. */
+int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
+                     uint8_t **out_data, size_t *out_len, size_t size_hint);
+
+/* Inflate into caller-provided fixed buffer (returns decompressed bytes or -1). */
+ptrdiff_t pgb_inflate_zlib_into(const uint8_t *src, size_t src_len,
+                                uint8_t *dst, size_t dst_cap);
+
+/* Parallel single-stream DEFLATE with ordered streaming chunk callback.
+ * Called in strict byte-offset order with completely resolved bytes!
+ * Return 0 to continue, non-zero to abort. */
+typedef int (*pgb_inflate_chunk_cb)(const uint8_t *data, size_t len,
+                                    uint64_t byte_offset, void *ctx);
+
+int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
+                                     int nthreads,
+                                     pgb_inflate_chunk_cb cb, void *ctx);
+
+/* Parallel single-stream DEFLATE into a single contiguous buffer (for large XRef / content streams). */
+int pgb_inflate_zlib_parallel(const uint8_t *src, size_t src_len,
+                              int nthreads,
+                              uint8_t **out_data, size_t *out_len);
+
+/* ========================== PDF Object Model ========================== */
+typedef enum pgb_obj_type {
+    PGB_OBJ_NULL = 0,
+    PGB_OBJ_BOOL,
+    PGB_OBJ_INT,
+    PGB_OBJ_REAL,
+    PGB_OBJ_NAME,
+    PGB_OBJ_STRING,
+    PGB_OBJ_ARRAY,
+    PGB_OBJ_DICT,
+    PGB_OBJ_REF,
+    PGB_OBJ_STREAM
+} pgb_obj_type;
+
+typedef struct pgb_obj pgb_obj;
+
+typedef struct pgb_kv {
+    char *key;
+    pgb_obj *val;
+} pgb_kv;
+
+struct pgb_obj {
+    pgb_obj_type type;
+    union {
+        bool b;
+        int64_t i;
+        double r;
+        char *name;
+        struct { uint8_t *bytes; size_t len; } str;
+        struct { pgb_obj **items; size_t len; size_t cap; } arr;
+        struct { pgb_kv *items; size_t len; size_t cap; } dict;
+        struct { int num; int gen; } ref;
+        struct {
+            pgb_obj *dict;
+            size_t data_off; /* offset in file mmap */
+            size_t data_len; /* raw encoded length */
+        } stm;
+    } u;
+};
+
+/* Compact XRef storage */
+typedef struct pgb_xref_entry {
+    uint8_t type;   /* 0=free, 1=uncompressed offset, 2=in objstm */
+    uint64_t f1;    /* file offset or objstm num */
+    uint32_t f2;    /* gen or index in objstm */
+} pgb_xref_entry;
+
+/* Cached decompressed ObjStm */
+typedef struct pgb_objstm_cache_slot {
+    int stm_num;
+    int n_objs;
+    int first;
+    int *obj_nums;
+    int *obj_offs;
+    uint8_t *data;
+    size_t data_len;
+    uint64_t last_used;
+} pgb_objstm_cache_slot;
+
+/* Fast indexed /Pages node for deep trees */
+typedef struct pgb_pnode_fast {
+    int32_t page_kid;     /* direct /Page kid if leaf-like or first kid */
+    int32_t next_node;    /* next /Pages kid if binary/chain */
+    int32_t parent;
+    int32_t count;
+    double mb[4];
+    int16_t rotate;
+    uint8_t has_mb;
+    uint8_t has_rot;
+    int32_t res_ref;      /* indirect /Resources ref if any */
+    uint8_t valid;
+} pgb_pnode_fast;
+
+/* Cached rendered Form XObject or Shading */
+typedef struct pgb_tex_cache_entry {
+    int obj_num;
+    int w, h;
+    double scale_key;
+    uint8_t *rgba; /* premultiplied RGBA8 */
+} pgb_tex_cache_entry;
+
+#define PGB_OBJSTM_CACHE_SIZE 32
+#define PGB_TEX_CACHE_MAX 256
+
+struct pgb_doc {
+    uint8_t *map;
+    size_t file_size;
+    int fd;
+
+    /* Raw XRef stream (zero-copy O(1) lookup!) OR classic xref table */
+    bool has_raw_xref;
+    uint8_t *raw_xref;
+    size_t raw_xref_len;
+    int xref_w[3];
+    int xref_stride;
+    int xref_index_start;
+    int xref_size;
+
+    /* Classic XRef table fallback (and merged /Prev tables) */
+    pgb_xref_entry *xref;
+    int xref_cap;
+
+    int root_num;
+    int pages_root_num;
+    int page_count;
+
+    /* ObjStm LRU cache (mutex-protected) */
+    pthread_mutex_t cache_mu;
+    pgb_objstm_cache_slot objstm_cache[PGB_OBJSTM_CACHE_SIZE];
+    uint64_t cache_clock;
+
+    /* Fast deep page-tree index (built lazily in parallel if depth > 64) */
+    pgb_pnode_fast *fast_nodes;
+    int fast_nodes_cap;
+    bool fast_index_built;
+
+    /* Texture cache for Form XObjects and Shadings */
+    pgb_tex_cache_entry tex_cache[PGB_TEX_CACHE_MAX];
+    int tex_cache_len;
+
+    /* Resolved page lookup cache for last queried page */
+    int last_page_idx;
+    int last_page_num;
+    pgb_page_box last_page_box;
+    int last_res_ref;
+    pgb_obj *last_res_inline;
+};
+
+/* PDF parsing & resolution */
+void pgb_obj_free(pgb_obj *o);
+pgb_obj *pgb_dict_get(const pgb_obj *dict, const char *key);
+bool pgb_obj_as_num(const pgb_obj *o, double *out);
+bool pgb_obj_as_int(const pgb_obj *o, int64_t *out);
+
+pgb_xref_entry pgb_xref_lookup(pgb_doc *doc, int obj_num);
+pgb_obj *pgb_load_obj(pgb_doc *doc, int obj_num);
+pgb_obj *pgb_resolve(pgb_doc *doc, pgb_obj *o, bool *owned);
+pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos);
+
+/* Decode stream bytes (handles FlateDecode, ASCIIHex, ASCII85, RLE, PNG Predictors). */
+int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
+                      int nthreads, uint8_t **out_data, size_t *out_len);
+bool pgb_stream_is_flate(const pgb_obj *stm_obj, int *predictor, int *colors, int *bpc, int *columns);
+size_t pgb_stream_raw_len(pgb_doc *doc, const pgb_obj *stm_obj);
+
+/* Page lookup with inherited attributes */
+typedef struct pgb_page_resolved {
+    int page_obj_num;
+    pgb_obj *page_dict;      /* owned */
+    pgb_obj *resources;      /* owned (may be from ancestor) */
+    pgb_page_box box;
+} pgb_page_resolved;
+
+int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out);
+void pgb_page_resolved_free(pgb_page_resolved *pr);
+
+/* ========================== PostScript Type 4 Compiler & JIT ========================== */
+typedef struct pgb_ps_func pgb_ps_func;
+
+pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
+                            int n_in, int n_out,
+                            const double *domain, const double *range);
+void pgb_ps_free(pgb_ps_func *fn);
+void pgb_ps_eval_scalar(const pgb_ps_func *fn, const double *in, double *out);
+/* Batch-evaluate N points (xs[i], ys[i]) -> rgb_out[i*3 + 0..2] (or out_floats[i*n_out]). */
+void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
+                             double x0, double dx, double y0, double dy,
+                             int w, int h, int nthreads,
+                             uint8_t *out_rgba, /* premult RGBA8, alpha=255 inside domain */
+                             const double *clip_domain,
+                             pgb_mat inv_mat, double page_scale_x, double page_scale_y);
+
+/* ========================== Blend Modes & Surface ========================== */
+typedef enum pgb_blend_mode {
+    PGB_BM_NORMAL = 0,
+    PGB_BM_MULTIPLY,
+    PGB_BM_SCREEN,
+    PGB_BM_DIFFERENCE,
+    PGB_BM_LUMINOSITY,
+    PGB_BM_HUE,
+    PGB_BM_DARKEN,
+    PGB_BM_LIGHTEN,
+    PGB_BM_OVERLAY
+} pgb_blend_mode;
+
+pgb_blend_mode pgb_parse_blend_mode(const char *name);
+
+typedef struct pgb_surface {
+    int w, h;
+    uint8_t *rgba; /* premultiplied RGBA8 (4 bytes/px) */
+    uint8_t *clip; /* optional 1 byte/px clip mask (0..255), NULL = unclipped */
+} pgb_surface;
+
+pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba);
+void pgb_surface_free(pgb_surface *s);
+
+void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa,
+                                pgb_blend_mode bm);
+void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
+                           pgb_mat src_to_dst, double alpha,
+                           pgb_blend_mode bm, const uint8_t *smask, int nthreads);
+
+/* ========================== Path & Rasterizer ========================== */
+typedef struct pgb_pt {
+    float x, y;
+} pgb_pt;
+
+typedef struct pgb_edge {
+    float x0, y0, x1, y1;
+    int8_t dir;
+} pgb_edge;
+
+typedef struct pgb_subpath {
+    size_t start;
+    size_t count;
+    bool closed;
+} pgb_subpath;
+
+typedef struct pgb_path {
+    pgb_pt *pts;
+    size_t pts_len, pts_cap;
+    pgb_subpath *subs;
+    size_t subs_len, subs_cap;
+    double cur_x, cur_y;
+    double start_x, start_y;
+    bool has_cur;
+} pgb_path;
+
+void pgb_path_init(pgb_path *p);
+void pgb_path_reset(pgb_path *p);
+void pgb_path_free(pgb_path *p);
+void pgb_path_moveto(pgb_path *p, double x, double y);
+void pgb_path_lineto(pgb_path *p, double x, double y);
+void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3);
+void pgb_path_close(pgb_path *p);
+void pgb_path_rect(pgb_path *p, double x, double y, double w, double h);
+
+/* Rasterize filled path into surface (or into 8-bit clip mask if out_mask != NULL). */
+void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
+                     bool even_odd, float r, float g, float b, float alpha,
+                     pgb_blend_mode bm, const uint8_t *smask, int nthreads);
+void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
+                          int w, int h, uint8_t *mask, bool intersect);
+
+/* Rasterize stroked path (handles sub-pixel strokes & sub-pixel dash duty-cycle!). */
+void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
+                       double line_width, int line_cap, int line_join,
+                       const double *dash, int dash_len, double dash_phase,
+                       float r, float g, float b, float alpha,
+                       pgb_blend_mode bm, const uint8_t *smask, int nthreads);
+
+/* Fast direct drawing for text strings (built-in Helvetica stroke/area glyph renderer). */
+void pgb_raster_text(pgb_surface *surf, const uint8_t *str, size_t len,
+                     pgb_mat text_to_dev, double font_size,
+                     float r, float g, float b, float alpha,
+                     pgb_blend_mode bm, const uint8_t *smask);
+
+/* ========================== Mesh Shading (Type 5 / Type 4) ========================== */
+int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
+                            pgb_mat ctm, pgb_surface *dst,
+                            double alpha, pgb_blend_mode bm, const uint8_t *smask,
+                            int nthreads);
+
+/* ========================== Tiling Pattern DAG (Type 1) ========================== */
+int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_obj,
+                              pgb_mat page_to_dev, pgb_mat ctm,
+                              const pgb_path *clip_path, pgb_surface *dst,
+                              double alpha, pgb_blend_mode bm, const uint8_t *smask,
+                              int nthreads);
+
+/* ========================== Giant Image & Content Renderer ========================== */
+int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
+                             uint32_t bg_rgba, int nthreads, uint8_t *out_rgba);
+
+int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
+                            pgb_mat ctm, pgb_surface *dst,
+                            double alpha, pgb_blend_mode bm, const uint8_t *smask,
+                            int nthreads, int depth);
+
+/* Fast decimal number parser (10x faster than strtod, exact for PDF numbers). */
+const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out);
+
+#endif /* PGB_INTERNAL_H */

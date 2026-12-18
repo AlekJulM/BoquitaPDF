@@ -1,0 +1,53 @@
+name: Full 9-Monster Apple Silicon Arena Bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: 'Optional fixed seed (blank = random)'
+        required: false
+        default: ''
+
+jobs:
+  bench-macos-arm64:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine specs
+        run: |
+          sysctl -n machdep.cpu.brand_string || true
+          sysctl -n hw.ncpu hw.memsize
+          df -h
+
+      - name: Build PDF Go Brrr (Release, Apple Silicon arm64)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Clone pdf-arena & build kret-pdf-engine
+        run: |
+          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          cmake -S /tmp/pdf-arena/medir/adaptadores/kret-pdf-engine -B /tmp/kret-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/kret-bin
+          cmake --build /tmp/kret-build --parallel
+
+      - name: Generate ALL 9 FULL-SIZE seeded monsters (~3 GB) + references
+        run: |
+          python3 -m pip install -q numpy
+          SEED="${{ github.event.inputs.seed }}"
+          if [ -z "$SEED" ]; then SEED=$((RANDOM * 1000 + RANDOM)); fi
+          echo "=== Generating full 9 monsters with seed $SEED ==="
+          python3 /tmp/pdf-arena/generar.py todos --out /tmp/pdf-arena/out --semilla "$SEED"
+          python3 /tmp/pdf-arena/medir/referencia.py
+          ls -lh /tmp/pdf-arena/out
+
+      - name: Run full 12-session head-to-head benchmark (PDF Go Brrr vs kret-pdf-engine)
+        run: |
+          python3 tests/verify.py \
+            --pgb ./build/pdfgobrrr \
+            --kret /tmp/kret-bin/kret-pdf-engine \
+            --pdfs /tmp/pdf-arena/out \
+            --refs /tmp/pdf-arena/out/medidas \
+            --out /tmp/bench_ppms \
+            --infinito-pages 1000000
