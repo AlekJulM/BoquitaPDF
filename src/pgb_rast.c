@@ -767,13 +767,16 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         size_t n = path->subs[0].count;
         const pgb_pt *pts = path->pts + path->subs[0].start;
         float tx[32], ty[32];
+        float ma = (float)ctm.a, mb = (float)ctm.b, mc = (float)ctm.c, md = (float)ctm.d;
+        float me = (float)ctm.e, mf = (float)ctm.f;
         float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
         for (size_t i = 0; i < n; i++) {
-            double dx, dy;
-            pgb_mat_apply(ctm, pts[i].x, pts[i].y, &dx, &dy);
-            tx[i] = (float)dx; ty[i] = (float)dy;
-            if (tx[i] < minx) minx = tx[i]; if (tx[i] > maxx) maxx = tx[i];
-            if (ty[i] < miny) miny = ty[i]; if (ty[i] > maxy) maxy = ty[i];
+            float px = pts[i].x, py = pts[i].y;
+            float dx = ma * px + mc * py + me;
+            float dy = mb * px + md * py + mf;
+            tx[i] = dx; ty[i] = dy;
+            if (dx < minx) minx = dx; if (dx > maxx) maxx = dx;
+            if (dy < miny) miny = dy; if (dy > maxy) maxy = dy;
         }
         if (maxx <= 0.0f || minx >= (float)W || maxy <= 0.0f || miny >= (float)H) return;
 
@@ -788,13 +791,27 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             if (poly_area <= 1e-7f) return;
             float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy);
             int ix = (int)floorf(cx), iy = (int)floorf(cy);
-            if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
+            if ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) {
                 float cov = poly_area > 1.0f ? 1.0f : poly_area;
                 float eff = cov * alpha;
-                if (surf->clip) eff *= surf->clip[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
-                if (smask) eff *= smask[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
-                blend_unpremul_cov(surf->rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u,
-                                   r, g, b, eff, bm);
+                uint8_t *dp = surf->rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
+                if (PGB_LIKELY(bm == PGB_BM_NORMAL && !surf->clip && !smask)) {
+                    uint32_t sa = (uint32_t)(eff * 255.0f + 0.5f);
+                    if (sa > 0) {
+                        uint32_t inv = 255u - sa;
+                        uint32_t sr = (uint32_t)(r * (float)sa + 0.5f);
+                        uint32_t sg = (uint32_t)(g * (float)sa + 0.5f);
+                        uint32_t sb = (uint32_t)(b * (float)sa + 0.5f);
+                        dp[0] = (uint8_t)(sr + ((dp[0] * inv + 127u) / 255u));
+                        dp[1] = (uint8_t)(sg + ((dp[1] * inv + 127u) / 255u));
+                        dp[2] = (uint8_t)(sb + ((dp[2] * inv + 127u) / 255u));
+                        dp[3] = (uint8_t)(sa + ((dp[3] * inv + 127u) / 255u));
+                    }
+                } else {
+                    if (surf->clip) eff *= surf->clip[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
+                    if (smask) eff *= smask[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
+                    blend_unpremul_cov(dp, r, g, b, eff, bm);
+                }
             }
             return;
         }

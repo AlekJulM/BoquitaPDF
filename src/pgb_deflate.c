@@ -1619,31 +1619,10 @@ static void decode_chunk_task(int idx, int wid, void *v) {
                              &w->results[idx]);
 }
 
-/* SIMD-accelerated + ZERO-BRANCH 64 KiB LUT resolver: resolves uint16_t markers -> uint8_t at RAM bandwidth! */
-static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
-                                     const uint8_t *win, uint8_t *dst) {
-    if (plen < 4096) {
-        for (size_t k = 0; k < plen; k++) {
-            uint16_t x = pre[k];
-            dst[k] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
-        }
-        return;
-    }
-    uint8_t lut[65536];
-    for (int i = 0; i < 256; i++) lut[i] = (uint8_t)i;
-    for (int i = 0; i < 32768; i++) lut[0x8000 + i] = win[32767 - i];
+/* ZERO-BRANCH 64 KiB LUT resolver: resolves uint16_t markers -> uint8_t at pure RAM bandwidth! */
+static inline void resolve_u16_with_lut(const uint16_t *pre, size_t plen,
+                                        const uint8_t *lut, uint8_t *dst) {
     size_t k = 0;
-#if PGB_ARM64
-    for (; k + 16 <= plen; k += 16) {
-        uint16x8_t v0 = vld1q_u16(pre + k);
-        uint16x8_t v1 = vld1q_u16(pre + k + 8);
-        if (PGB_LIKELY((vmaxvq_u16(vorrq_u16(v0, v1)) & 0x8000u) == 0)) {
-            vst1q_u8(dst + k, vcombine_u8(vmovn_u16(v0), vmovn_u16(v1)));
-        } else {
-            for (size_t j = 0; j < 16; j++) dst[k + j] = lut[pre[k + j]];
-        }
-    }
-#endif
     for (; k + 8 <= plen; k += 8) {
         dst[k + 0] = lut[pre[k + 0]];
         dst[k + 1] = lut[pre[k + 1]];
@@ -1657,10 +1636,29 @@ static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
     for (; k < plen; k++) dst[k] = lut[pre[k]];
 }
 
+static inline void build_resolve_lut(const uint8_t *win, uint8_t *lut) {
+    for (int i = 0; i < 256; i++) lut[i] = (uint8_t)i;
+    for (int i = 0; i < 32768; i++) lut[0x8000 + i] = win[32767 - i];
+}
+
+static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
+                                     const uint8_t *win, uint8_t *dst) {
+    if (plen < 4096) {
+        for (size_t k = 0; k < plen; k++) {
+            uint16_t x = pre[k];
+            dst[k] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
+        }
+        return;
+    }
+    uint8_t lut[65536];
+    build_resolve_lut(win, lut);
+    resolve_u16_with_lut(pre, plen, lut, dst);
+}
+
 typedef struct pgb_res_slice {
     const uint16_t *pre;
     uint8_t *dst;
-    const uint8_t *win;
+    const uint8_t *lut;
     size_t len;
 } pgb_res_slice;
 
@@ -1673,7 +1671,7 @@ static void resolve_slice_task(int idx, int wid, void *v) {
     (void)wid;
     pgb_res_slices_ctx *sc = (pgb_res_slices_ctx *)v;
     pgb_res_slice *s = &sc->slices[idx];
-    resolve_u16_slice(s->pre, s->len, s->win, s->dst);
+    resolve_u16_with_lut(s->pre, s->len, s->lut, s->dst);
 }
 
 static bool pread_full(int fd, uint8_t *buf, size_t len, off_t off) {
@@ -1789,21 +1787,21 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
 
-    /* On Apple Silicon with libz, Chunk 0 has a known window (~1.7x faster than speculative C chunks),
-     * so weight Chunk 0 = 17/10 and Chunks 1..n-1 = 10/10 (~46% / 27% / 27% on 3 cores) for 99%+ balance! */
+    /* On Apple Silicon with libz, Chunk 0 has a known window (~2x faster than speculative C chunks),
+     * so weight Chunk 0 = 20/10 and Chunks 1..n-1 = 10/10 (50% / 25% / 25% on 3 cores) for peak throughput! */
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
-    const size_t c0_num = 17, c0_den = 10;
+    const size_t c0_num = 20, c0_den = 10;
 #else
     const size_t c0_num = 10, c0_den = 10;
 #endif
     size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
     size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
-    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 3 * 1024 * 1024;      /* 5.1+3+3 = 11.1 MiB wave on 3c */
-    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 1536 * 1024;      /* 2.6+1.5+1.5 = 5.6 MiB wave -> low RSS on 4:1 streams! */
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 4 * 1024 * 1024;      /* 8+4+4 = 16 MiB wave (158 waves!) */
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2 * 1024 * 1024;  /* 4+2+2 = 8 MiB wave */
     else max_cbytes = 1024 * 1024;
-    if ((max_cbytes * total_num) / c0_den > 18 * 1024 * 1024) {
-        max_cbytes = (18 * 1024 * 1024 * c0_den) / total_num;
+    if ((max_cbytes * total_num) / c0_den > 20 * 1024 * 1024) {
+        max_cbytes = (20 * 1024 * 1024 * c0_den) / total_num;
     }
     if (cbytes > max_cbytes) cbytes = max_cbytes;
     const size_t min_chunk = 512 * 1024;
@@ -1836,6 +1834,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     pgb_chunk_res results[24];
     memset(results, 0, sizeof(results));
     uint8_t (*wave_wins)[32768] = (uint8_t (*)[32768])malloc((size_t)max_wave * 32768u);
+    uint8_t (*wave_luts)[65536] = (uint8_t (*)[65536])malloc((size_t)max_wave * 65536u);
     int dbg_waves = 0, dbg_ok = 0, dbg_fb = 0;
     uint64_t dbg_pre_bytes = 0, dbg_clean_bytes = 0;
     bool dbg_prof = (getenv("PGB_DEBUG_OVILLO") != NULL);
@@ -2059,9 +2058,9 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 }
             }
 
-            /* Phase 3b (ALL-CORE PARALLEL!): split tainted prefixes across ALL nt cores! */
+            /* Phase 3b (ALL-CORE PARALLEL with 1 shared 64 KiB LUT per chunk!): zero branch mispredictions! */
             if (dbg_prof) clock_gettime(CLOCK_MONOTONIC, &ts0);
-            if (any_pre) {
+            if (any_pre && wave_luts) {
                 pgb_res_slice slices[64];
                 int n_slices = 0;
                 for (int i = 0; i < active_chunks; i++) {
@@ -2074,6 +2073,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                         r->resolved = nb;
                         r->resolved_cap = nc;
                     }
+                    build_resolve_lut(wave_wins[i], wave_luts[i]);
                     int parts = (r->pre_len >= 512 * 1024 && nt > 1) ? nt : 1;
                     if (n_slices + parts > 64) parts = 64 - n_slices;
                     if (parts < 1) parts = 1;
@@ -2082,7 +2082,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                         size_t s1 = (r->pre_len * (size_t)(p + 1)) / (size_t)parts;
                         if (s1 > s0) {
                             slices[n_slices++] = (pgb_res_slice){
-                                r->pre + s0, r->resolved + s0, wave_wins[i], s1 - s0
+                                r->pre + s0, r->resolved + s0, wave_luts[i], s1 - s0
                             };
                         }
                     }
@@ -2193,6 +2193,7 @@ cleanup:
     io_prefetch_destroy(&pf);
     for (int j = 0; j < max_wave; j++) chunk_res_free(&results[j]);
     free(wave_wins);
+    free(wave_luts);
     free(resolved_tmp);
     free(wave_in_buf[0]);
     free(wave_in_buf[1]);

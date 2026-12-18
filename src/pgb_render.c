@@ -1163,6 +1163,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                         uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(eff_a);
                         if (ca > 0) {
                             uint8_t cap_code = (wpx <= 1.5 && g->line_cap == 1) ? 0 : (uint8_t)g->line_cap;
+                            float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
+                            float me = (float)g->ctm.e, mf = (float)g->ctm.f;
                             for (size_t si = 0; si < rc->path.subs_len; si++) {
                                 const pgb_subpath *sp = &rc->path.subs[si];
                                 if (sp->count < 2) continue;
@@ -1170,12 +1172,13 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                 size_t nseg = sp->closed ? sp->count : (sp->count - 1);
                                 for (size_t k = 0; k < nseg; k++) {
                                     size_t j = (k + 1 == sp->count) ? 0 : (k + 1);
-                                    double x0, y0, x1, y1;
-                                    pgb_mat_apply(g->ctm, pts[k].x, pts[k].y, &x0, &y0);
-                                    pgb_mat_apply(g->ctm, pts[j].x, pts[j].y, &x1, &y1);
+                                    float x0 = ma * pts[k].x + mc * pts[k].y + me;
+                                    float y0 = mb * pts[k].x + md * pts[k].y + mf;
+                                    float x1 = ma * pts[j].x + mc * pts[j].y + me;
+                                    float y1 = mb * pts[j].x + md * pts[j].y + mf;
                                     push_stroke_seg(rc, x0, y0, x1, y1, wpx, cap_code, cr, cg, cb, ca);
                                 }
-                                if (rc->stroke_len >= 131072) flush_stroke_batch(rc);
+                                if (rc->stroke_len >= 262144) flush_stroke_batch(rc);
                             }
                             if (rc->stroke_len >= 65536) flush_stroke_batch(rc);
                         }
@@ -1288,8 +1291,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             rc->tlm = rc->tm;
         } else if ((memcmp(os, "Tj", 2) == 0 || memcmp(os, "TJ", 2) == 0) && rc->has_str) {
             pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
-            double fpx = fabs(rc->font_size) * hypot(t2d.a, t2d.b);
-            if (fpx >= 0.35) {
+            double fpx2 = rc->font_size * rc->font_size * (t2d.a * t2d.a + t2d.b * t2d.b);
+            if (fpx2 >= 0.1225) {
                 flush_stroke_batch(rc);
                 pgb_raster_text(rc->surf, rc->str_buf, rc->str_len, t2d, rc->font_size,
                                 g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
@@ -1441,7 +1444,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             if (rc->in_text) {
                 double a = rc->tm.a * g_cur->ctm.a + rc->tm.b * g_cur->ctm.c;
                 double b = rc->tm.a * g_cur->ctm.b + rc->tm.b * g_cur->ctm.d;
-                if (fabs(rc->font_size) * hypot(a, b) < 0.35) skip_tiny = true;
+                if (rc->font_size * rc->font_size * (a * a + b * b) < 0.1225) skip_tiny = true;
             }
             if (skip_tiny) {
                 while (p < end && parens > 0) {
@@ -1490,7 +1493,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             if (rc->in_text) {
                 double a = rc->tm.a * g_cur->ctm.a + rc->tm.b * g_cur->ctm.c;
                 double b = rc->tm.a * g_cur->ctm.b + rc->tm.b * g_cur->ctm.d;
-                if (fabs(rc->font_size) * hypot(a, b) < 0.35) {
+                if (rc->font_size * rc->font_size * (a * a + b * b) < 0.1225) {
                     const uint8_t *gt = (const uint8_t *)memchr(p, '>', (size_t)(end - p));
                     p = gt ? (gt + 1) : end;
                     continue;
@@ -1535,6 +1538,16 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 pgb_path_close(&rc->path);
                 rc->n_nums = 0;
                 continue;
+            }
+            if (oc == 'f' && rc->stroke_len == 0 && !rc->clip_pending) {
+                gs_state *g = &rc->stk[rc->sp];
+                if (!g->fill_is_pat) {
+                    pgb_raster_fill(rc->surf, &rc->path, g->ctm, false,
+                                    g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
+                    pgb_path_reset(&rc->path);
+                    rc->n_nums = 0;
+                    continue;
+                }
             }
             dispatch_op(rc, os, 1);
         } else if (olen == 2) {

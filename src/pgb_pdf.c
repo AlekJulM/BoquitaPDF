@@ -1311,23 +1311,44 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
                 continue;
             }
 
+            /* Ultra-tight unsigned int header scan (ISO 32000 §7.5.7 ObjStm header has pure uint pairs!) */
             const uint8_t *hp = dec;
             const uint8_t *hend = dec + first;
             for (int i = 0; i < n_objs; i++) {
-                hp = parse_int_ptr(hp, hend, &onums[i]);
-                hp = parse_int_ptr(hp, hend, &ooffs[i]);
+                while (hp < hend && *hp <= ' ') hp++;
+                int v1 = 0; while (hp < hend && (unsigned)(*hp - '0') < 10u) v1 = v1 * 10 + (*hp++ - '0');
+                while (hp < hend && *hp <= ' ') hp++;
+                int v2 = 0; while (hp < hend && (unsigned)(*hp - '0') < 10u) v2 = v2 * 10 + (*hp++ - '0');
+                onums[i] = v1;
+                ooffs[i] = v2;
             }
 
-            for (int i = 0; i < n_objs; i++) {
-                int onum = onums[i];
+            /* Single streaming SIMD memmem scan across the entire ObjStm body!
+             * Skips all non-/Pages objects (/Page, content streams, etc.) in ONE pass! */
+            const uint8_t *body = dec + first;
+            size_t body_len = dlen - (size_t)first;
+            const uint8_t *scan = body;
+            const uint8_t *body_end = body + body_len;
+            int cur_i = 0;
+            int last_parsed_i = -1;
+            while (scan < body_end) {
+                const uint8_t *hit = (const uint8_t *)memmem(scan, (size_t)(body_end - scan), "/Pages", 6);
+                if (!hit) break;
+                scan = hit + 6;
+                if (scan < body_end && !is_ws(*scan) && !is_delim(*scan)) continue;
+                size_t rel = (size_t)(hit - body);
+                while (cur_i + 1 < n_objs && (size_t)ooffs[cur_i + 1] <= rel) cur_i++;
+                if (cur_i == last_parsed_i) continue;
+                last_parsed_i = cur_i;
+                int onum = onums[cur_i];
                 if (onum <= 0 || onum >= c->max_obj) continue;
-                size_t s0 = (size_t)first + (size_t)ooffs[i];
-                size_t s1 = (i + 1 < n_objs) ? ((size_t)first + (size_t)ooffs[i + 1]) : dlen;
-                if (s0 >= dlen || s1 > dlen || s1 <= s0) continue;
+                size_t s0 = (size_t)ooffs[cur_i];
+                size_t s1 = (cur_i + 1 < n_objs) ? (size_t)ooffs[cur_i + 1] : body_len;
+                if (s0 >= body_len || s1 > body_len || s1 <= s0) continue;
                 pgb_pnode_fast node;
                 pgb_pnode_attr attr;
                 bool has_attr = false;
-                if (fast_parse_pages_node(dec + s0, dec + s1, &node, &attr, &has_attr)) {
+                if (fast_parse_pages_node(body + s0, body + s1, &node, &attr, &has_attr)) {
                     if (has_attr) {
                         pthread_mutex_lock(&c->doc->cache_mu);
                         if (c->doc->fast_attrs_len == c->doc->fast_attrs_cap) {
