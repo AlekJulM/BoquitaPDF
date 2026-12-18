@@ -1211,17 +1211,18 @@ static void eval_pts_batch(const pgb_ps_func *fn, const double *us, const double
     }
 }
 
-/* General recursive uniform-cap tile evaluator (32x32 -> 16x16 -> 8x8 -> full pixels):
- * If EVERY perimeter pixel AND center probes of a square block hit the loop iteration cap
- * and yield the exact same RGBA, fill the block interior in O(1); otherwise subdivide! */
+/* General recursive uniform-cap tile evaluator (64x64 -> 32x32 -> 16x16 -> 8x8 -> full pixels):
+ * Fast-rejects non-interior blocks using 9 probe points (4 corners + 4 mid-edges + center) in ~1 us;
+ * only if all 9 probes hit the loop iteration cap with identical RGBA does it verify the full
+ * perimeter and fill the entire block interior in O(1)! */
 static void eval_block_recursive(const ps_grid_ctx *g, int x0, int y0, int bw, int bh) {
     const pgb_ps_func *fn = g->fn;
     pgb_mat m = g->dev_to_dom;
     double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
     int W = g->w;
 
-    /* Base case: evaluate all remaining pixels in small block (<= 8x8) in SIMD batch */
-    if (bw <= 8 || bh <= 8) {
+    /* Base case: evaluate all remaining pixels in small block (bw <= 8 && bh <= 8, max 64 px) */
+    if (bw <= 8 && bh <= 8) {
         double us[64], vs[64];
         int xs[64], ys[64];
         uint8_t rgba[64 * 4], caps[64];
@@ -1248,85 +1249,110 @@ static void eval_block_recursive(const ps_grid_ctx *g, int x0, int y0, int bw, i
         return;
     }
 
-    /* Check perimeter + 4 interior probes of this (bw x bh) block */
-    double us[256], vs[256];
-    int xs[256], ys[256];
-    uint8_t rgba[256 * 4], caps[256];
-    int n = 0;
-    bool all_in = true;
-
-    /* Top & bottom rows */
-    for (int x = x0; x < x0 + bw; x++) {
-        int rlist[2] = { y0, y0 + bh - 1 };
-        for (int k = 0; k < 2; k++) {
-            int y = rlist[k];
-            double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
-            double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
-            if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
-                us[n] = u; vs[n] = v; xs[n] = x; ys[n] = y; n++;
-            } else all_in = false;
-        }
-    }
-    /* Left & right columns (excluding corners) */
-    for (int y = y0 + 1; y < y0 + bh - 1; y++) {
-        int clist[2] = { x0, x0 + bw - 1 };
-        for (int k = 0; k < 2; k++) {
-            int x = clist[k];
-            double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
-            double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
-            if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
-                us[n] = u; vs[n] = v; xs[n] = x; ys[n] = y; n++;
-            } else all_in = false;
-        }
-    }
-    /* 1 center probe for safety on non-simply-connected functions */
-    {
-        int cx = x0 + bw / 2, cy = y0 + bh / 2;
-        double u = m.a * (cx + 0.5) + m.c * (cy + 0.5) + m.e;
-        double v = m.b * (cx + 0.5) + m.d * (cy + 0.5) + m.f;
-        if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
-            us[n] = u; vs[n] = v; xs[n] = cx; ys[n] = cy; n++;
-        } else all_in = false;
-    }
-
-    if (all_in && n > 0) {
-        eval_pts_batch(fn, us, vs, n, rgba, caps);
-        bool all_same_cap = (caps[0] != 0);
-        uint32_t px0;
-        memcpy(&px0, rgba, 4);
-        if (all_same_cap) {
-            for (int i = 1; i < n; i++) {
-                uint32_t pxi; memcpy(&pxi, rgba + (size_t)i * 4u, 4);
-                if (!caps[i] || pxi != px0) { all_same_cap = false; break; }
+    /* Stage 1: Fast 9-probe check (4 corners + 4 edge midpoints + center) when block >= 16 on both axes */
+    if (bw >= 12 && bh >= 12) {
+        int px_c[3] = { x0, x0 + bw / 2, x0 + bw - 1 };
+        int py_c[3] = { y0, y0 + bh / 2, y0 + bh - 1 };
+        double pu[9], pv[9];
+        uint8_t prgba[9 * 4], pcaps[9];
+        bool probes_in = true;
+        int pn = 0;
+        for (int j = 0; j < 3; j++) {
+            for (int i = 0; i < 3; i++) {
+                double u = m.a * (px_c[i] + 0.5) + m.c * (py_c[j] + 0.5) + m.e;
+                double v = m.b * (px_c[i] + 0.5) + m.d * (py_c[j] + 0.5) + m.f;
+                if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
+                    pu[pn] = u; pv[pn] = v; pn++;
+                } else {
+                    probes_in = false;
+                }
             }
         }
-        if (all_same_cap) {
-            /* Uniform capped interior block! Fill entire block in O(1)! */
-            for (int y = y0; y < y0 + bh; y++) {
-                uint32_t *row = (uint32_t *)(g->out_rgba + ((size_t)y * (size_t)W + (size_t)x0) * 4u);
-                for (int x = 0; x < bw; x++) row[x] = px0;
+        if (probes_in && pn == 9) {
+            eval_pts_batch(fn, pu, pv, 9, prgba, pcaps);
+            bool all_p_cap = (pcaps[0] != 0);
+            uint32_t px0;
+            memcpy(&px0, prgba, 4);
+            if (all_p_cap) {
+                for (int i = 1; i < 9; i++) {
+                    uint32_t pxi; memcpy(&pxi, prgba + (size_t)i * 4u, 4);
+                    if (!pcaps[i] || pxi != px0) { all_p_cap = false; break; }
+                }
             }
-            return;
+            if (all_p_cap) {
+                /* Stage 2: Verify full perimeter before O(1) interior fill! (bw, bh <= 64 -> n <= 252) */
+                double us[260], vs[260];
+                uint8_t rgba[260 * 4], caps[260];
+                int n = 0;
+                bool all_in = true;
+                for (int x = x0; x < x0 + bw; x++) {
+                    int rlist[2] = { y0, y0 + bh - 1 };
+                    for (int k = 0; k < 2; k++) {
+                        int y = rlist[k];
+                        double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
+                        double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
+                        if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
+                            us[n] = u; vs[n] = v; n++;
+                        } else all_in = false;
+                    }
+                }
+                for (int y = y0 + 1; y < y0 + bh - 1; y++) {
+                    int clist[2] = { x0, x0 + bw - 1 };
+                    for (int k = 0; k < 2; k++) {
+                        int x = clist[k];
+                        double u = m.a * (x + 0.5) + m.c * (y + 0.5) + m.e;
+                        double v = m.b * (x + 0.5) + m.d * (y + 0.5) + m.f;
+                        if (u >= d0 && u <= d1 && v >= d2 && v <= d3) {
+                            us[n] = u; vs[n] = v; n++;
+                        } else all_in = false;
+                    }
+                }
+                if (all_in && n > 0) {
+                    eval_pts_batch(fn, us, vs, n, rgba, caps);
+                    bool all_same_cap = true;
+                    for (int i = 0; i < n; i++) {
+                        uint32_t pxi; memcpy(&pxi, rgba + (size_t)i * 4u, 4);
+                        if (!caps[i] || pxi != px0) { all_same_cap = false; break; }
+                    }
+                    if (all_same_cap) {
+                        for (int y = y0; y < y0 + bh; y++) {
+                            uint32_t *row = (uint32_t *)(g->out_rgba + ((size_t)y * (size_t)W + (size_t)x0) * 4u);
+                            for (int x = 0; x < bw; x++) row[x] = px0;
+                        }
+                        return;
+                    }
+                }
+            }
         }
     }
 
-    /* Subdivide into 4 quadrants */
-    int hw = bw / 2, hh = bh / 2;
-    eval_block_recursive(g, x0,      y0,      hw,      hh);
-    eval_block_recursive(g, x0 + hw, y0,      bw - hw, hh);
-    eval_block_recursive(g, x0,      y0 + hh, hw,      bh - hh);
-    eval_block_recursive(g, x0 + hw, y0 + hh, bw - hw, bh - hh);
+    /* Subdivide along axes > 8 */
+    if (bw > 8 && bh > 8) {
+        int hw = bw / 2, hh = bh / 2;
+        eval_block_recursive(g, x0,      y0,      hw,      hh);
+        eval_block_recursive(g, x0 + hw, y0,      bw - hw, hh);
+        eval_block_recursive(g, x0,      y0 + hh, hw,      bh - hh);
+        eval_block_recursive(g, x0 + hw, y0 + hh, bw - hw, bh - hh);
+    } else if (bw > 8) {
+        int hw = bw / 2;
+        eval_block_recursive(g, x0,      y0, hw,      bh);
+        eval_block_recursive(g, x0 + hw, y0, bw - hw, bh);
+    } else {
+        int hh = bh / 2;
+        eval_block_recursive(g, x0, y0,      bw, hh);
+        eval_block_recursive(g, x0, y0 + hh, bw, bh - hh);
+    }
 }
 
 static void ps_grid_tile_task(int tile_idx, int wid, void *v) {
     (void)wid;
     ps_grid_ctx *g = (ps_grid_ctx *)v;
-    int tx_cnt = (g->w + 31) / 32;
+    int tx_cnt = (g->w + 63) / 64;
     int ty = tile_idx / tx_cnt;
     int tx = tile_idx % tx_cnt;
-    int x0 = tx * 32, y0 = ty * 32;
-    int bw = g->w - x0; if (bw > 32) bw = 32;
-    int bh = g->h - y0; if (bh > 32) bh = 32;
+    int x0 = tx * 64, y0 = ty * 64;
+    int bw = g->w - x0; if (bw > 64) bw = 64;
+    int bh = g->h - y0; if (bh > 64) bh = 64;
     eval_block_recursive(g, x0, y0, bw, bh);
 }
 
@@ -1458,8 +1484,8 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
     if (fn->main_loop_pc >= 0 && fn->n_in == 2 && fn->loops[fn->code[fn->main_loop_pc].loop_idx].n_counters > 0) {
-        int tx = (w + 31) / 32;
-        int ty = (h + 31) / 32;
+        int tx = (w + 63) / 64;
+        int ty = (h + 63) / 64;
         pgb_parallel_for(tx * ty, nthreads, ps_grid_tile_task, &ctx);
     } else {
         int ntasks = (h + 7) / 8;

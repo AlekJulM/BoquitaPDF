@@ -135,6 +135,9 @@ typedef struct giant_img_ctx {
     uint8_t *row_carry;
     size_t carry_len;
     int cur_src_y;
+    /* Persistent parallel chunk bins (zero calloc/free churn across waves!) */
+    uint32_t *par_r, *par_g, *par_b, *par_c;
+    size_t par_cap;
 } giant_img_ctx;
 
 static void giant_flush_dst_row(giant_img_ctx *g) {
@@ -196,17 +199,19 @@ static void giant_accum_src_row(giant_img_ctx *g, const uint8_t *row) {
             int n = x1 - x0;
             uint32_t sr = 0, sg = 0, sb = 0;
 #if PGB_ARM64
-            uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
             int i = 0;
-            for (; i + 16 <= n; i += 16, p += 48) {
-                uint8x16x3_t rgb = vld3q_u8(p);
-                vr = vpadalq_u8(vr, rgb.val[0]);
-                vg = vpadalq_u8(vg, rgb.val[1]);
-                vb = vpadalq_u8(vb, rgb.val[2]);
+            if (n >= 16) {
+                uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
+                for (; i + 16 <= n; i += 16, p += 48) {
+                    uint8x16x3_t rgb = vld3q_u8(p);
+                    vr = vpadalq_u8(vr, rgb.val[0]);
+                    vg = vpadalq_u8(vg, rgb.val[1]);
+                    vb = vpadalq_u8(vb, rgb.val[2]);
+                }
+                sr = vaddlvq_u16(vr);
+                sg = vaddlvq_u16(vg);
+                sb = vaddlvq_u16(vb);
             }
-            sr = vaddlvq_u16(vr);
-            sg = vaddlvq_u16(vg);
-            sb = vaddlvq_u16(vb);
             for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
 #else
             for (int i = 0; i < n; i++, p += 3) {
@@ -275,17 +280,19 @@ static void giant_par_dy_task(int dy_rel, int wid, void *v) {
                 int n = x1 - x0;
                 uint32_t sr = 0, sg = 0, sb = 0;
 #if PGB_ARM64
-                uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
                 int i = 0;
-                for (; i + 16 <= n; i += 16, p += 48) {
-                    uint8x16x3_t rgb = vld3q_u8(p);
-                    vr = vpadalq_u8(vr, rgb.val[0]);
-                    vg = vpadalq_u8(vg, rgb.val[1]);
-                    vb = vpadalq_u8(vb, rgb.val[2]);
+                if (n >= 16) {
+                    uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
+                    for (; i + 16 <= n; i += 16, p += 48) {
+                        uint8x16x3_t rgb = vld3q_u8(p);
+                        vr = vpadalq_u8(vr, rgb.val[0]);
+                        vg = vpadalq_u8(vg, rgb.val[1]);
+                        vb = vpadalq_u8(vb, rgb.val[2]);
+                    }
+                    sr = vaddlvq_u16(vr);
+                    sg = vaddlvq_u16(vg);
+                    sb = vaddlvq_u16(vb);
                 }
-                sr = vaddlvq_u16(vr);
-                sg = vaddlvq_u16(vg);
-                sb = vaddlvq_u16(vb);
                 for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
 #else
                 for (int i = 0; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
@@ -333,12 +340,20 @@ static int giant_img_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_off
         int n_dy = dy_max - dy_min + 1;
         if (n_dy >= 2) {
             size_t bsz = (size_t)n_dy * (size_t)g->dst_w;
-            uint32_t *br = (uint32_t *)calloc(bsz, sizeof(uint32_t));
-            uint32_t *bg = (uint32_t *)calloc(bsz, sizeof(uint32_t));
-            uint32_t *bb = (uint32_t *)calloc(bsz, sizeof(uint32_t));
-            uint32_t *bc = (uint32_t *)calloc(bsz, sizeof(uint32_t));
-            if (br && bg && bb && bc) {
-                giant_par_ctx pctx = { g, data + pos, g->cur_src_y, avail_rows, dy_min, dy_max, br, bg, bb, bc };
+            if (bsz > g->par_cap) {
+                g->par_r = (uint32_t *)realloc(g->par_r, bsz * sizeof(uint32_t));
+                g->par_g = (uint32_t *)realloc(g->par_g, bsz * sizeof(uint32_t));
+                g->par_b = (uint32_t *)realloc(g->par_b, bsz * sizeof(uint32_t));
+                g->par_c = (uint32_t *)realloc(g->par_c, bsz * sizeof(uint32_t));
+                g->par_cap = (g->par_r && g->par_g && g->par_b && g->par_c) ? bsz : 0;
+            }
+            if (g->par_cap >= bsz) {
+                memset(g->par_r, 0, bsz * sizeof(uint32_t));
+                memset(g->par_g, 0, bsz * sizeof(uint32_t));
+                memset(g->par_b, 0, bsz * sizeof(uint32_t));
+                memset(g->par_c, 0, bsz * sizeof(uint32_t));
+                giant_par_ctx pctx = { g, data + pos, g->cur_src_y, avail_rows, dy_min, dy_max,
+                                       g->par_r, g->par_g, g->par_b, g->par_c };
                 pgb_parallel_for(n_dy, pgb_num_cpus(), giant_par_dy_task, &pctx);
                 for (int r = 0; r < n_dy; r++) {
                     int dy = dy_min + r;
@@ -346,21 +361,18 @@ static int giant_img_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_off
                         if (g->cur_dst_y >= 0) giant_flush_dst_row(g);
                         g->cur_dst_y = dy;
                     }
-                    const uint32_t *sr = br + (size_t)r * (size_t)g->dst_w;
-                    const uint32_t *sg = bg + (size_t)r * (size_t)g->dst_w;
-                    const uint32_t *sb = bb + (size_t)r * (size_t)g->dst_w;
-                    const uint32_t *sc = bc + (size_t)r * (size_t)g->dst_w;
+                    const uint32_t *sr = g->par_r + (size_t)r * (size_t)g->dst_w;
+                    const uint32_t *sg = g->par_g + (size_t)r * (size_t)g->dst_w;
+                    const uint32_t *sb = g->par_b + (size_t)r * (size_t)g->dst_w;
+                    const uint32_t *sc = g->par_c + (size_t)r * (size_t)g->dst_w;
                     for (int x = 0; x < g->dst_w; x++) {
                         g->acc_r[x] += sr[x]; g->acc_g[x] += sg[x];
                         g->acc_b[x] += sb[x]; g->acc_cnt[x] += sc[x];
                     }
                 }
-                free(br); free(bg); free(bb); free(bc);
                 pos += (size_t)avail_rows * rb;
                 g->cur_src_y += avail_rows;
                 avail_rows = 0;
-            } else {
-                free(br); free(bg); free(bb); free(bc);
             }
         }
     }
@@ -452,6 +464,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
 
         free(gi.bin_x0); free(gi.bin_x1);
         free(gi.acc_r); free(gi.acc_g); free(gi.acc_b); free(gi.acc_cnt);
+        free(gi.par_r); free(gi.par_g); free(gi.par_b); free(gi.par_c);
         free(gi.row_carry);
         return 0;
     }

@@ -17,6 +17,7 @@ typedef struct mesh_vtx {
 typedef struct mesh_strip_out {
     int y0, y1;
     uint32_t *px; /* 0 = uncovered, otherwise 0xFFBBGGRR premultiplied opaque */
+    size_t cap;   /* reusable capacity across batches (zero calloc/free churn!) */
 } mesh_strip_out;
 
 static inline void raster_tri_band(const mesh_vtx *a, const mesh_vtx *b, const mesh_vtx *c,
@@ -27,8 +28,7 @@ static inline void raster_tri_band(const mesh_vtx *a, const mesh_vtx *b, const m
 
     float minx = fminf(ax, fminf(bx, cx));
     float maxx = fmaxf(ax, fmaxf(bx, cx));
-    float miny = fminf(ay, fmaxf(ay, 0.0f)); /* computed below */
-    miny = fminf(ay, fminf(by, cy));
+    float miny = fminf(ay, fminf(by, cy));
     float maxy = fmaxf(ay, fmaxf(by, cy));
 
     if (maxx < 0.0f || minx >= (float)W || maxy < (float)by0 || miny >= (float)by1) return;
@@ -126,7 +126,7 @@ static void mesh_decode_strip_task(int sidx, int wid, void *v) {
     int r0 = (sidx * quad_rows) / c->n_strips;
     int r1 = ((sidx + 1) * quad_rows) / c->n_strips;
     if (r0 >= r1) {
-        c->strips[sidx].y0 = 0; c->strips[sidx].y1 = 0; c->strips[sidx].px = NULL;
+        c->strips[sidx].y0 = 0; c->strips[sidx].y1 = 0;
         return;
     }
 
@@ -146,12 +146,19 @@ static void mesh_decode_strip_task(int sidx, int wid, void *v) {
     int by0 = (int)floorf(miny); if (by0 < 0) by0 = 0;
     int by1 = (int)ceilf(maxy) + 1; if (by1 > H) by1 = H;
     if (by0 >= by1) {
-        c->strips[sidx].y0 = 0; c->strips[sidx].y1 = 0; c->strips[sidx].px = NULL;
+        c->strips[sidx].y0 = 0; c->strips[sidx].y1 = 0;
         return;
     }
 
-    uint32_t *band = (uint32_t *)calloc((size_t)(by1 - by0) * (size_t)W, sizeof(uint32_t));
-    if (!band) { c->strips[sidx].px = NULL; return; }
+    size_t need = (size_t)(by1 - by0) * (size_t)W;
+    if (need > c->strips[sidx].cap) {
+        uint32_t *nb = (uint32_t *)realloc(c->strips[sidx].px, need * sizeof(uint32_t));
+        if (!nb) { c->strips[sidx].y0 = 0; c->strips[sidx].y1 = 0; return; }
+        c->strips[sidx].px = nb;
+        c->strips[sidx].cap = need;
+    }
+    uint32_t *band = c->strips[sidx].px;
+    memset(band, 0, need * sizeof(uint32_t));
 
     for (int r = r0; r < r1; r++) {
         const mesh_vtx *row0 = c->verts + (size_t)r * (size_t)vpr;
@@ -165,7 +172,6 @@ static void mesh_decode_strip_task(int sidx, int wid, void *v) {
 
     c->strips[sidx].y0 = by0;
     c->strips[sidx].y1 = by1;
-    c->strips[sidx].px = band;
 }
 
 typedef struct mesh_vtx_conv_ctx {
@@ -191,14 +197,14 @@ static void mesh_conv_rows_task(int r, int wid, void *v) {
                      c->r0 == 0.0 && c->rs == 1.0 && c->g0 == 0.0 && c->gs == 1.0 && c->b0 == 0.0 && c->bs == 1.0);
 
     if (fast_rgb) {
-        double a = m.a * xs, b = m.b * xs, mc = m.c * ys, md = m.d * ys;
-        double e = m.a * x0 + m.c * y0 + m.e;
-        double f = m.b * x0 + m.d * y0 + m.f;
+        float a = (float)(m.a * xs), b = (float)(m.b * xs), mc = (float)(m.c * ys), md = (float)(m.d * ys);
+        float e = (float)(m.a * x0 + m.c * y0 + m.e);
+        float f = (float)(m.b * x0 + m.d * y0 + m.f);
         for (int i = 0; i < c->vpr; i++, p += 7) {
-            uint32_t ux = ((uint32_t)p[0] << 8) | p[1];
-            uint32_t uy = ((uint32_t)p[2] << 8) | p[3];
-            out[i].x = (float)(a * ux + mc * uy + e);
-            out[i].y = (float)(b * ux + md * uy + f);
+            float ux = (float)(((uint32_t)p[0] << 8) | p[1]);
+            float uy = (float)(((uint32_t)p[2] << 8) | p[3]);
+            out[i].x = a * ux + mc * uy + e;
+            out[i].y = b * ux + md * uy + f;
             out[i].r = p[4];
             out[i].g = p[5];
             out[i].b = p[6];
@@ -243,9 +249,10 @@ typedef struct mesh_stream_state {
     uint8_t *prev_row;
     bool has_prev_row;
 
-    /* Reusable vertex buffer across batches (zero malloc/free per batch!) */
+    /* Reusable vertex & strip buffers across batches (zero malloc/free per batch!) */
     mesh_vtx *verts_buf;
     size_t verts_cap;
+    mesh_strip_out strips[32];
 
     uint32_t *out_rgba; /* W * H premultiplied RGBA8 (0xFFBBGGRR or 0) */
 } mesh_stream_state;
@@ -304,9 +311,6 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
     if (n_strips > 32) n_strips = 32;
     if (n_strips < 1) n_strips = 1;
 
-    mesh_strip_out strips[32];
-    memset(strips, 0, sizeof(strips));
-
     mesh_batch_ctx bctx;
     bctx.vpr = st->vpr;
     bctx.n_rows = total_rows;
@@ -314,15 +318,15 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
     bctx.H = st->H;
     bctx.n_strips = n_strips;
     bctx.verts = verts;
-    bctx.strips = strips;
+    bctx.strips = st->strips;
 
     pgb_parallel_for(n_strips, st->nthreads, mesh_decode_strip_task, &bctx);
 
     /* Merge strips onto st->out_rgba in exact painter's order (0 -> n_strips - 1) */
     for (int s = 0; s < n_strips; s++) {
-        if (!strips[s].px) continue;
-        int y0 = strips[s].y0, y1 = strips[s].y1;
-        const uint32_t *src = strips[s].px;
+        int y0 = st->strips[s].y0, y1 = st->strips[s].y1;
+        if (y0 >= y1 || !st->strips[s].px) continue;
+        const uint32_t *src = st->strips[s].px;
         for (int y = y0; y < y1; y++) {
             uint32_t *dst = st->out_rgba + (size_t)y * (size_t)st->W;
             const uint32_t *sr = src + (size_t)(y - y0) * (size_t)st->W;
@@ -330,7 +334,6 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
                 if (sr[x]) dst[x] = sr[x];
             }
         }
-        free(strips[s].px);
     }
 }
 
@@ -451,6 +454,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         free(st.row_buf);
         free(st.prev_row);
         free(st.verts_buf);
+        for (int s = 0; s < 32; s++) free(st.strips[s].px);
 
         /* Store in doc->tex_cache if space available! */
         if (sh_obj_num > 0 && doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
@@ -461,9 +465,19 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         }
     }
 
-    /* Composite mesh_rgba onto dst with alpha, blend mode, clip, and smask */
-    pgb_surface src = { dst->w, dst->h, mesh_rgba, NULL };
-    pgb_composite_surface(dst, &src, pgb_mat_ident(), alpha, bm, smask, nthreads);
+    /* Fast opaque Normal blit (hits s1 on main page & inside mform!) */
+    if (bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask && !dst->clip) {
+        const uint32_t *sp = (const uint32_t *)mesh_rgba;
+        uint32_t *dp = (uint32_t *)dst->rgba;
+        size_t npx = (size_t)dst->w * (size_t)dst->h;
+        for (size_t i = 0; i < npx; i++) {
+            if (sp[i]) dp[i] = sp[i];
+        }
+    } else {
+        /* Composite mesh_rgba onto dst with alpha, blend mode, clip, and smask */
+        pgb_surface src = { dst->w, dst->h, mesh_rgba, NULL };
+        pgb_composite_surface(dst, &src, pgb_mat_ident(), alpha, bm, smask, nthreads);
+    }
 
     if (owned_rgba) free(mesh_rgba);
     return 0;

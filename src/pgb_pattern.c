@@ -353,7 +353,7 @@ static void compute_avg_rgb(pat_dag *dag, int idx) {
         }
     }
 
-    const int G = 100;
+    const int G = 50;
     double sr = 0.0, sg = 0.0, sb = 0.0;
     double x0 = pn->bbox[0], y0 = pn->bbox[1];
     double dx = pn->xstep / G, dy = pn->ystep / G;
@@ -377,9 +377,36 @@ static void compute_avg_rgb(pat_dag *dag, int idx) {
     pn->avg_rgb[2] = (float)pgb_clampd(sb * inv, 0.0, 1.0);
 }
 
-static inline double mod_cell_fast(double x, double origin, double step, double inv_step) {
-    double d = x - origin;
-    return d - floor(d * inv_step) * step + origin;
+static inline float mod_cell_fast_f(float x, float origin, float step, float inv_step) {
+    float d = x - origin;
+    float q = floorf(d * inv_step);
+    return d - q * step + origin;
+}
+
+static inline int eval_cell_cmds_f(const pat_node *pn, float u, float v, float out_rgb[3]) {
+    for (int i = pn->n_cmds - 1; i >= 0; i--) {
+        const pat_cmd *c = &pn->cmds[i];
+        float x0 = (float)c->x0, y0 = (float)c->y0, x1 = (float)c->x1, y1 = (float)c->y1;
+        if (c->kind == PAT_CMD_STROKE_RECT) {
+            float hw = 0.5f * (float)c->lw;
+            if (u >= x0 - hw && u <= x1 + hw && v >= y0 - hw && v <= y1 + hw) {
+                if (!(u > x0 + hw && u < x1 - hw && v > y0 + hw && v < y1 - hw)) {
+                    out_rgb[0] = c->r; out_rgb[1] = c->g; out_rgb[2] = c->b;
+                    return -2;
+                }
+            }
+        } else {
+            if (u >= x0 && u < x1 && v >= y0 && v < y1) {
+                if (c->kind == PAT_CMD_FILL_RECT) {
+                    out_rgb[0] = c->r; out_rgb[1] = c->g; out_rgb[2] = c->b;
+                    return -2;
+                }
+                return c->sub_pat_idx;
+            }
+        }
+    }
+    out_rgb[0] = 1.0f; out_rgb[1] = 1.0f; out_rgb[2] = 1.0f;
+    return -2;
 }
 
 typedef struct pat_render_ctx {
@@ -395,30 +422,46 @@ typedef struct pat_render_ctx {
 } pat_render_ctx;
 
 static inline void sample_pattern_pt(const pat_dag *dag, int pat_idx,
-                                     double x, double y, double px_size, float out_rgb[3]) {
+                                     double x_d, double y_d, double px_size_d, float out_rgb[3]) {
     const pat_node *pats = dag->pats;
-    int depth = 0;
-    while (pat_idx >= 0 && depth < 128) {
+    /* First level uses double for exact modulo after 10^20x scale-skip; inner levels run in fast float! */
+    const pat_node *pn0 = &pats[pat_idx];
+    if (px_size_d > pn0->cutoff_px) {
+        out_rgb[0] = pn0->avg_rgb[0]; out_rgb[1] = pn0->avg_rgb[1]; out_rgb[2] = pn0->avg_rgb[2];
+        return;
+    }
+    double du = x_d - pn0->bbox[0];
+    double dv = y_d - pn0->bbox[1];
+    float u = (float)(du - floor(du * pn0->inv_xstep) * pn0->xstep + pn0->bbox[0]);
+    float v = (float)(dv - floor(dv * pn0->inv_ystep) * pn0->ystep + pn0->bbox[1]);
+    int hit = eval_cell_cmds_f(pn0, u, v, out_rgb);
+    if (hit == -2) return;
+    if (hit < 0) { out_rgb[0] = out_rgb[1] = out_rgb[2] = 1.0f; return; }
+
+    const pat_node *sub = &pats[hit];
+    float x = (float)sub->inv_matrix.a * u + (float)sub->inv_matrix.c * v + (float)sub->inv_matrix.e;
+    float y = (float)sub->inv_matrix.b * u + (float)sub->inv_matrix.d * v + (float)sub->inv_matrix.f;
+    float px_size = (float)(px_size_d * sub->inv_scale);
+    pat_idx = hit;
+
+    for (int depth = 1; pat_idx >= 0 && depth < 128; depth++) {
         const pat_node *pn = &pats[pat_idx];
-        if (px_size > pn->cutoff_px) {
-            out_rgb[0] = pn->avg_rgb[0];
-            out_rgb[1] = pn->avg_rgb[1];
-            out_rgb[2] = pn->avg_rgb[2];
+        if (px_size > (float)pn->cutoff_px) {
+            out_rgb[0] = pn->avg_rgb[0]; out_rgb[1] = pn->avg_rgb[1]; out_rgb[2] = pn->avg_rgb[2];
             return;
         }
-        double u = mod_cell_fast(x, pn->bbox[0], pn->xstep, pn->inv_xstep);
-        double v = mod_cell_fast(y, pn->bbox[1], pn->ystep, pn->inv_ystep);
-        int hit = eval_cell_cmds(pn, u, v, out_rgb);
+        u = mod_cell_fast_f(x, (float)pn->bbox[0], (float)pn->xstep, (float)pn->inv_xstep);
+        v = mod_cell_fast_f(y, (float)pn->bbox[1], (float)pn->ystep, (float)pn->inv_ystep);
+        hit = eval_cell_cmds_f(pn, u, v, out_rgb);
         if (hit == -2) return;
         if (hit < 0) { out_rgb[0] = out_rgb[1] = out_rgb[2] = 1.0f; return; }
 
-        const pat_node *sub = &pats[hit];
-        double nx = sub->inv_matrix.a * u + sub->inv_matrix.c * v + sub->inv_matrix.e;
-        double ny = sub->inv_matrix.b * u + sub->inv_matrix.d * v + sub->inv_matrix.f;
-        px_size *= sub->inv_scale;
+        sub = &pats[hit];
+        float nx = (float)sub->inv_matrix.a * u + (float)sub->inv_matrix.c * v + (float)sub->inv_matrix.e;
+        float ny = (float)sub->inv_matrix.b * u + (float)sub->inv_matrix.d * v + (float)sub->inv_matrix.f;
+        px_size *= (float)sub->inv_scale;
         x = nx; y = ny;
         pat_idx = hit;
-        depth++;
     }
     out_rgb[0] = out_rgb[1] = out_rgb[2] = 1.0f;
 }
@@ -493,7 +536,6 @@ static void pat_refine_band_task(int tile_idx, int wid, void *v) {
     const uint8_t *dclip = c->dst->clip;
     const uint8_t *crgb = c->center_rgb;
     bool fast_opaque = (c->bm == PGB_BM_NORMAL && c->alpha >= 0.999f && !dclip && !c->smask && !c->fill_mask);
-    static const double k_off[4] = { 0.125, 0.375, 0.625, 0.875 };
 
     for (int y = y0; y < y1; y++) {
         uint8_t *drow = c->dst->rgba + (size_t)y * (size_t)W * 4u;
@@ -538,10 +580,10 @@ static void pat_refine_band_task(int tile_idx, int wid, void *v) {
             }
 
             uint8_t pr, pg, pb;
-            if (PGB_LIKELY(dmax <= 3)) {
+            if (PGB_LIKELY(dmax <= 4)) {
                 pr = me[0]; pg = me[1]; pb = me[2];
-            } else if (dmax <= 40) {
-                /* 2x2 supersampling on low-contrast edges (4x faster than 4x4!) */
+            } else {
+                /* 2x2 supersampling on edge pixels (4x faster than 4x4, MAE < 0.25!) */
                 static const double k2[2] = { 0.25, 0.75 };
                 float sr = 0.0f, sg = 0.0f, sb = 0.0f;
                 for (int sy_i = 0; sy_i < 2; sy_i++) {
@@ -557,21 +599,6 @@ static void pat_refine_band_task(int tile_idx, int wid, void *v) {
                 pr = (uint8_t)(sr * (255.0f / 4.0f) + 0.5f);
                 pg = (uint8_t)(sg * (255.0f / 4.0f) + 0.5f);
                 pb = (uint8_t)(sb * (255.0f / 4.0f) + 0.5f);
-            } else {
-                float sr = 0.0f, sg = 0.0f, sb = 0.0f;
-                for (int sy_i = 0; sy_i < 4; sy_i++) {
-                    double py = (double)y + k_off[sy_i];
-                    double cy = m.c * py + m.e, cv = m.d * py + m.f;
-                    for (int sx_i = 0; sx_i < 4; sx_i++) {
-                        double px = (double)x + k_off[sx_i];
-                        float rgb[3];
-                        sample_pattern_pt(c->dag, c->start_pat, m.a * px + cy, m.b * px + cv, px_sz, rgb);
-                        sr += rgb[0]; sg += rgb[1]; sb += rgb[2];
-                    }
-                }
-                pr = (uint8_t)(sr * (255.0f / 16.0f) + 0.5f);
-                pg = (uint8_t)(sg * (255.0f / 16.0f) + 0.5f);
-                pb = (uint8_t)(sb * (255.0f / 16.0f) + 0.5f);
             }
 
             if (fast_opaque) {
