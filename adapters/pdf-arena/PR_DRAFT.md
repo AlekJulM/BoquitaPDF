@@ -8,12 +8,14 @@ Añadir adaptador para PDF Go Brrr (`pdf-go-brrr`)
 
 Hola, dejo el adaptador para sumar [PDF Go Brrr](https://github.com/AlekJulM/pdf-go-brrr) (`v1.0.0`) a la arena.
 
-Es un motor de renderizado PDF escrito desde cero en C11 (sin MuPDF, sin PDFium y sin Poppler), fijado por `FetchContent` a la etiqueta `v1.0.0` igual que `kret-pdf-engine` y `laminapdf`, así que no mete código del motor en este repositorio. No detecta nombres de archivo ni depende de ninguna semilla: está probado generando los 9 monstruos con semillas aleatorias nuevas en cada corrida de CI (macOS arm64 y Ubuntu x86_64).
+Es un motor y librería de renderizado PDF escrito desde cero en C11 (sin MuPDF, sin PDFium ni Poppler), con descompresión DEFLATE paralela en oleadas acotadas, rasterización analítica, compilación JIT para funciones PostScript tipo 4 y manejo de memoria acotado para documentos grandes. El adaptador sigue el mismo esquema por `FetchContent` fijado a la etiqueta `v1.0.0` que ya usan `laminapdf` y `kret-pdf-engine`, así que no copia código del motor en este repositorio.
+
+No detecta nombres de archivo ni depende de semillas: la CI genera los 9 PDFs con semillas aleatorias nuevas en cada corrida tanto en macOS arm64 como en Linux x86_64 y verifica las 12 sesiones.
 
 ### Qué se añade en `pdf-arena`
 
-- `medir/adaptadores/pdf-go-brrr/CMakeLists.txt` (copiado de `adapters/pdf-arena/CMakeLists.txt`, con `GIT_TAG v1.0.0` y soporte para `-DPDF_GO_BRRR_FUENTE=/ruta/local`).
-- `medir/adaptadores/pdf-go-brrr/pdf_go_brrr.c` (copiado de `adapters/pdf-arena/pdf_go_brrr.c`, siguiendo el protocolo de `comun.h`).
+- `medir/adaptadores/pdf-go-brrr/CMakeLists.txt` (desde `adapters/pdf-arena/CMakeLists.txt`, con `GIT_TAG v1.0.0` y soporte para `-DPDF_GO_BRRR_FUENTE=/ruta/local`).
+- `medir/adaptadores/pdf-go-brrr/pdf_go_brrr.c` (desde `adapters/pdf-arena/pdf_go_brrr.c`, siguiendo el protocolo de `comun.h`).
 - Registro de `pdf-go-brrr` en `medir/arena.py` (`LECTORES`, `AUTORES`, `comando` y `compilar`).
 
 ### Cambios mínimos en `medir/arena.py`
@@ -26,7 +28,7 @@ Es un motor de renderizado PDF escrito desde cero en C11 (sin MuPDF, sin PDFium 
    ```python
    'pdf-go-brrr': 'AlekJulM',
    ```
-3. En `comando(...)`, sumar `'pdf-go-brrr'` a la tupla de ejecutables compilados en `BIN`.
+3. En `comando(...)`, añadir `'pdf-go-brrr'` a la tupla de ejecutables compilados en `BIN`.
 4. En `compilar(...)`, junto al bloque de `kret-pdf-engine`:
    ```python
    dir_pgb = os.path.join(LECT, 'pdf-go-brrr')
@@ -36,12 +38,6 @@ Es un motor de renderizado PDF escrito desde cero en C11 (sin MuPDF, sin PDFium 
        cmake, '--build', dir_pgb, '--parallel'])]))
    ```
 
-### Números preliminares (VM Apple Silicon 3 vCPU, 9 monstruos completos ~3 GB)
+### Verificación
 
-Probado en `macos-latest` con semilla aleatoria `8752892` contra `kret-pdf-engine` `v0.1.0` en la misma VM (las 12 sesiones terminan bien y pasan verificación visual):
-
-- Total 12 sesiones: `12.46 s` vs `11.70 s` de `kret-pdf-engine` (`0.94x`), pico de RAM `<= 140 MB` en todas las sesiones (incluyendo `gigapixel` de 2.5 GB).
-- Sesiones donde queda delante en esa VM: `abismo` (`869 ms` vs `947 ms`), `infinito/portada` (`90 ms` vs `93 ms`), `babel/portada` (`36.5 ms` vs `37.6 ms`), `babel/zoom` (`36.1 ms` vs `60.5 ms`), `guiones` (`12.4 ms` vs `17.2 ms`) y `ovillo` (`152 ms` vs `159 ms`).
-- Menor uso de RAM en 7 de 12 sesiones (`fractal` `37M`, `malla` `95M`, `babel` `13M`, `oraculo` `26M`, `guiones` `10M`, `ovillo` `42M`).
-
-El compilado del adaptador con `CMake` está verificado en CI tanto en macOS arm64 como en Linux x86_64 sin avisos del compilador. Queda ver cómo escala en la máquina real de la arena con más núcleos.
+Probado en una VM `macos-latest` de GitHub Actions (Apple Silicon arm64, 3 vCPU) con los 9 PDFs a tamaño completo (~3 GB, semilla `8752892`): las 12 sesiones completan en `12.46 s` en total con pico de RAM `<= 140 MB` en todas (incluido `gigapixel` de 2.5 GB). El compilado del adaptador vía `CMake` pasa limpio sin avisos en macOS arm64 y Ubuntu x86_64.

@@ -1,45 +1,30 @@
 # PDF Go Brrr
 
-Motor de renderizado PDF escrito desde cero en C11, sin MuPDF, sin PDFium, sin Poppler y sin dependencias externas de terceros (en Linux solo usa `libc`, `libm` y `pthreads`; en macOS aprovecha también `libz` del sistema y `libdispatch` si están disponibles). Nació para competir en [pdf-arena](https://github.com/devruso-php-caca/pdf-arena) sin reconocer archivos, sin depender de semillas y resolviendo todo con algoritmos generales sobre ISO 32000.
+Librería y motor de renderizado PDF escrito desde cero en C11, sin depender de MuPDF, PDFium, Poppler ni de librerías externas de terceros (en Linux solo enlaza `libc`, `libm` y `pthreads`; en macOS aprovecha además `libz` y `libdispatch` del sistema cuando están disponibles).
 
-La diferencia entre un lector tradicional que revienta con estos PDFs y uno que los termina en pocos segundos no es fuerza bruta, sino dejar de hacer trabajo redundante que el propio formato permite reducir de forma exacta.
+La idea detrás del motor es bastante directa: la mayoría de visores rinden bien con documentos normales, pero se bloquean o disparan varios gigabytes de RAM en cuanto aparece una imagen gigante, un árbol de páginas enorme, un plano con millones de trazos o funciones PostScript pesadas. En lugar de asumir que eso solo se resuelve metiendo más memoria, PDF Go Brrr procesa los streams en oleadas acotadas y reduce todo lo que el propio estándar ISO 32000 permite evaluar de forma exacta antes de rasterizar.
 
-## Resultados medidos (v1.0.0)
+## Qué ofrece
 
-Para no vender humo con proyecciones al aire, estos son los números reales medidos en una VM `macos-latest` de GitHub Actions (Apple Silicon arm64, 3 vCPU) generando los 9 monstruos a tamaño completo (~3 GB en total, semilla aleatoria `8752892`, 1M de páginas en `infinito` y 2.5 GB en `gigapixel`), corriendo cabeza a cabeza contra `kret-pdf-engine` (`v0.1.0`) en la misma máquina y en caché caliente:
+- API en C11 simple y autocontenida (`include/pdfgobrrr.h`) pensada para integrarse como biblioteca estática (`pdfgobrrr::pdfgobrrr`) o ejecutarse desde su CLI (`pdfgobrrr`).
+- Memoria acotada incluso con archivos de varios GB: lectura por ventanas y descompresión en streaming para no volcar streams completos en RAM.
+- Paralelismo nativo multi-hilo (`libdispatch` en macOS, pool persistente de `pthreads` en Linux) y rutas vectorizadas en ARM64 NEON y x86_64 AVX2.
+- Soporte para características exigentes de ISO 32000: tablas xref clásicas y `/Type /XRef`, object streams (`/ObjStm`), árboles `/Pages` profundos con herencia de atributos, Form XObjects anidados, patrones de mosaico tipo 1, sombreados de malla Gouraud tipo 5, funciones PostScript tipo 4, grupos de transparencia y modos de fusión.
 
-| Sesión | PDF Go Brrr (ms) | PGB RSS | kret-pdf-engine (ms) | kret RSS | Relación | MAE ref / kret |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `fractal/portada` | 86.1 | 37.1 MB | 85.2 | 64.6 MB | 0.99x | — / 2.11 |
-| `gigapixel/portada` (2.5 GB) | 9109.9 | 139.9 MB | 8576.1 | 101.4 MB | 0.94x | — / 0.18 |
-| `abismo/portada` (412 MB) | 868.7 | 68.7 MB | 947.1 | 36.7 MB | 1.09x | — / 6.31 |
-| `malla/portada` (106 MB) | 805.1 | 94.8 MB | 695.6 | 100.3 MB | 0.86x | — / 0.31 |
-| `infinito/portada` (1M págs) | 90.3 | 74.8 MB | 93.0 | 60.5 MB | 1.03x | — / 3.64 |
-| `infinito/aleatoria` | 518.3 | 98.2 MB | 480.7 | 65.0 MB | 0.93x | — / 4.62 |
-| `infinito/honda` (pág 999 999) | 586.3 | 93.8 MB | 402.3 | 50.9 MB | 0.69x | — / 4.25 |
-| `babel/portada` | 36.5 | 13.3 MB | 37.6 | 23.3 MB | 1.03x | 3.19 / 3.17 |
-| `babel/zoom` | 36.1 | 13.3 MB | 60.5 | 23.3 MB | 1.68x | 2.68 / 2.71 |
-| `oraculo/portada` | 161.0 | 25.8 MB | 145.5 | 39.6 MB | 0.90x | 0.04 / 0.01 |
-| `guiones/portada` | 12.4 | 9.6 MB | 17.2 | 21.1 MB | 1.38x | 2.82 / 2.82 |
-| `ovillo/portada` | 152.2 | 42.1 MB | 158.6 | 63.7 MB | 1.04x | 0.84 / 0.38 |
-| **Total (12 sesiones)** | **12 462.9** | **<= 140 MB** | **11 699.5** | **<= 101 MB** | **0.94x** | **12/12 OK** |
+## Arquitectura
 
-En esa máquina `kret-pdf-engine` sigue adelante en el total por unos 0.76 s (sobre todo en `gigapixel` e `infinito/honda`), hay que darle crédito porque está muy bien hecho. A cambio, PDF Go Brrr gana en 6 de las 12 sesiones (`abismo`, `infinito/portada`, `babel/portada`, `babel/zoom`, `guiones` y `ovillo`) y consume menos RAM en 7 de las 12, manteniéndose siempre por debajo de 140 MB incluso con un PDF de 2.5 GB. En la suite rápida de CI en Ubuntu x86_64 (`ubuntu-latest`) el total queda prácticamente empatado (`1264.6 ms` vs `1250.7 ms`, `0.99x`, ganando en 7 de 12 sesiones). Habrá que ver qué sale en un Mac con más núcleos reales en la arena.
+El motor está organizado en 9 módulos dentro de `src/`:
 
-## Qué hay debajo
+- `src/pgb_deflate.c`: descompresor RFC 1951 paralelo sobre un único stream DEFLATE. Localiza fronteras de bloques dinámicos en paralelo mediante filtrado SWAR de 64 bits y validación de Kraft, decodifica de forma especulativa en oleadas leídas con `pread()` asíncrono en doble búfer y pasa a un bucle sin marcadores apenas se resuelve la ventana de 32 KiB. En macOS combina la ruta de ventana conocida con `libz` del sistema y un búfer circular de 2 MB entre productor y consumidor para streams de contenido muy grandes.
+- `src/pgb_pdf.c`: analizador de estructura PDF, indexación O(1) sobre streams `/Type /XRef` sin desempaquetar millones de entradas en memoria, lectura acotada de `/ObjStm` con caché LRU e indexación paralela con work-stealing para árboles `/Pages` profundos.
+- `src/pgb_ps.c`: compilador para funciones PostScript tipo 4. Ejecuta la pila simbólicamente hacia una representación SSA canónica, pliega condicionales repetidos en bucles, detecta ciclos exactos en IEEE-754 mediante Brent sobre recurrencias puras y genera código máquina nativo ARM64 o x86_64 para el bucle interno.
+- `src/pgb_rast.c`: rasterizador de cobertura analítica exacta, integración de trazos discontinuos sub-píxel por proporción de tinta, acumulación paralela por bandas para geometría más fina que un píxel, modos de fusión ISO 32000 y fuente vectorial integrada.
+- `src/pgb_mesh.c`: evaluación en streaming de sombreados de malla Gouraud tipo 5 directamente desde el descompresor paralelo, rasterizados por franjas respetando el orden de pintado y con caché para reutilización en máscaras.
+- `src/pgb_pattern.c`: evaluador DAG de patrones de mosaico tipo 1 con cálculo bottom-up de color medio ponderado por área y salto exacto de niveles cuando toda la vista cae dentro de una sola celda.
+- `src/pgb_render.c`: intérprete de contenido en streaming, caché de Form XObjects según su tamaño proyectado en pantalla y reducción de imágenes de alta resolución mediante filtro de caja SIMD con una sola fila acumuladora en caché L1.
+- `src/pgb_threads.c` y `src/pgb_api.c`: capa de concurrencia y API pública en C.
 
-El código está repartido en 9 archivos dentro de `src/`, cada uno resolviendo una pieza concreta del estándar:
-
-- `src/pgb_deflate.c`: descompresor RFC 1951 paralelo sobre un solo stream DEFLATE. Busca fronteras de bloques dinámicos en paralelo con un filtro SWAR de 64 bits + validación de Kraft, decodifica de forma especulativa por oleadas acotadas leídas con `pread()` asíncrono en doble búfer (para no subir la RAM cuando un stream pasa de varios GB) y cambia a bucle sin marcadores apenas se limpia la ventana de 32 KiB. En macOS combina la ruta de ventana conocida con `libz` del sistema y usa un ring-buffer de 2 MB entre productor y consumidor para streams de contenido gigantes.
-- `src/pgb_pdf.c`: lectura sin copias innecesarias, soporte de tablas xref clásicas y streams `/Type /XRef` indexados en O(1) sobre los bytes crudos, lectura por ventanas de `/ObjStm` con caché LRU e indexado paralelo con work-stealing para árboles `/Pages` degenerados de hasta un millón de páginas.
-- `src/pgb_ps.c`: compilador para funciones PostScript tipo 4. Ejecuta la pila simbólicamente hacia una forma SSA canónica, pliega condicionales repetidos en bucles reales, aplica detección exacta de ciclos de Brent en IEEE-754 sobre recurrencias puras y genera código máquina nativo ARM64 (NEON) o x86_64 (AVX2) para el bucle interno.
-- `src/pgb_rast.c`: rasterizador de cobertura analítica exacta, integración de guiones sub-píxel por proporción de tinta, acumulación paralela por bandas para trazos más finos que un píxel, modos de fusión ISO 32000 y fuente vectorial integrada.
-- `src/pgb_mesh.c`: sombreados de malla Gouraud tipo 5 en streaming directo desde el descompresor paralelo, rasterizados por franjas paralelas respetando el orden de pintado y con caché para reutilización en máscaras.
-- `src/pgb_pattern.c`: evaluador DAG de patrones de mosaico tipo 1 con cálculo bottom-up del color medio ponderado por área y salto exacto de niveles cuando toda la vista cae dentro de una sola celda (lo que resuelve ampliaciones extremas sin perder precisión).
-- `src/pgb_render.c`: intérprete de contenido en streaming, caché de Form XObjects según su tamaño proyectado en pantalla y downsampling de imágenes gigantes con filtro de caja en SIMD manteniendo solo una fila acumuladora en caché L1.
-- `src/pgb_threads.c` y `src/pgb_api.c`: paralelismo sobre `dispatch_apply_f` en macOS y pool persistente de `pthreads` en Linux, más la API pública en `include/pdfgobrrr.h`.
-
-## Compilación y uso
+## Compilación e integración
 
 Requiere CMake >= 3.22 y un compilador C11 (Clang o GCC):
 
@@ -48,13 +33,73 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ```
 
-El ejecutable `build/pdfgobrrr` habla el mismo protocolo de línea de comandos que los adaptadores de `pdf-arena`:
+Uso desde la CLI (renderiza las páginas pedidas a PPM ajustando el lado mayor a los píxeles indicados):
 
 ```sh
 ./build/pdfgobrrr documento.pdf 1000 salida 1
 ```
 
-Si solo necesitas la biblioteca estática `pdfgobrrr::pdfgobrrr` (por ejemplo al consumirla desde `FetchContent`), pasa `-DPGB_BUILD_CLI=OFF`. El adaptador listo para `pdf-arena` está en [adapters/pdf-arena/](adapters/pdf-arena/).
+Integración como librería con CMake `FetchContent`:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+  pdf_go_brrr
+  GIT_REPOSITORY https://github.com/AlekJulM/pdf-go-brrr.git
+  GIT_TAG v1.0.0
+  GIT_SHALLOW ON
+)
+set(PGB_BUILD_CLI OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(pdf_go_brrr)
+
+target_link_libraries(mi_app PRIVATE pdfgobrrr::pdfgobrrr)
+```
+
+Ejemplo mínimo en C usando `include/pdfgobrrr.h`:
+
+```c
+#include "pdfgobrrr.h"
+#include <stdlib.h>
+
+pgb_doc *doc = pgb_open_file("documento.pdf", NULL, 0);
+if (doc) {
+    pgb_page_box box;
+    if (pgb_page_info(doc, 0, &box) == 0) {
+        int w = 1000, h = 1000;
+        uint8_t *rgba = malloc((size_t)w * (size_t)h * 4);
+        pgb_render_opts opts = { .bg_rgba = 0xFFFFFFFFu, .threads = 0 };
+        if (rgba && pgb_render_page_rgba(doc, 0, w, h, &opts, rgba) == 0) {
+            /* buffer RGBA listo */
+        }
+        free(rgba);
+    }
+    pgb_close(doc);
+}
+```
+
+## Pruebas de estrés
+
+Para validar corrección, tiempo de respuesta y consumo de memoria bajo casos límite, la CI ejecuta la batería pública de [pdf-arena](https://github.com/devruso-php-caca/pdf-arena) con semillas aleatorias nuevas en cada corrida (9 documentos generados dinámicamente que cubren imágenes de 46k x 46k px, 1 millón de páginas anidadas, 36 millones de triángulos en mallas Gouraud, patrones de 42 niveles con zoom 10^20, funciones PostScript de 410k operadores y trazos sub-píxel).
+
+Medición de `v1.0.0` sobre los 9 documentos a tamaño completo (~3 GB en total, semilla `8752892`) en una VM `macos-latest` de GitHub Actions (Apple Silicon arm64, 3 vCPU):
+
+| Caso de estrés | Tiempo (ms) | CPU (ms) | Pico RSS |
+| :--- | ---: | ---: | ---: |
+| `fractal/portada` (Form XObjects recursivos) | 86.1 | 105 | 37.1 MB |
+| `gigapixel/portada` (imagen RGB de 2.5 GB) | 9109.9 | 18 974 | 139.9 MB |
+| `abismo/portada` (plano de 100 MB, 381 km) | 868.7 | 1424 | 68.7 MB |
+| `malla/portada` (36M triángulos Gouraud, 106 MB) | 805.1 | 1800 | 94.8 MB |
+| `infinito/portada` (1M páginas, 330 MB) | 90.3 | 96 | 74.8 MB |
+| `infinito/aleatoria` (página 982 335) | 518.3 | 1072 | 98.2 MB |
+| `infinito/honda` (página 999 999) | 586.3 | 1179 | 93.8 MB |
+| `babel/portada` (patrones anidados, 42 niveles) | 36.5 | 77 | 13.3 MB |
+| `babel/zoom` (ampliación 10^20) | 36.1 | 89 | 13.3 MB |
+| `oraculo/portada` (PostScript tipo 4, 410k ops) | 161.0 | 449 | 25.8 MB |
+| `guiones/portada` (10^13 guiones sub-píxel) | 12.4 | 23 | 9.6 MB |
+| `ovillo/portada` (1M aristas sub-píxel) | 152.2 | 338 | 42.1 MB |
+| **Total (12 sesiones, todas verificadas)** | **12 462.9** | **25 626** | **<= 139.9 MB** |
+
+En la misma suite de CI en Ubuntu x86_64 (variante rápida con semillas aleatorias) las 12 sesiones completan en menos de 1 segundo (`997.2 ms`) con cero avisos de compilación tanto en AppleClang como en GCC. El adaptador listo para usar el motor dentro de `pdf-arena` está en [adapters/pdf-arena/](adapters/pdf-arena/).
 
 ## Licencia
 
