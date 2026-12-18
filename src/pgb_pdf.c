@@ -1498,6 +1498,24 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
     memset(out, 0, sizeof(*out));
     if (page_index < 0 || page_index >= doc->page_count) return -1;
 
+    /* O(1) cache hit when pgb_render_page follows pgb_page_info (avoids 2x 1M-node tree walk!) */
+    if (doc->last_page_idx == page_index && doc->last_page_num > 0) {
+        pgb_obj *pdict = pgb_load_obj(doc, doc->last_page_num);
+        if (pdict && pdict->type == PGB_OBJ_DICT) {
+            out->page_obj_num = doc->last_page_num;
+            out->page_dict = pdict;
+            out->box = doc->last_page_box;
+            pgb_obj *pres = pgb_dict_get(pdict, "Resources");
+            if (pres) {
+                out->resources = (pres->type == PGB_OBJ_REF) ? pgb_load_obj(doc, pres->u.ref.num) : NULL;
+            } else if (doc->last_res_ref > 0) {
+                out->resources = pgb_load_obj(doc, doc->last_res_ref);
+            }
+            return 0;
+        }
+        pgb_obj_free(pdict);
+    }
+
     double inh_mb[4] = {0, 0, 612, 792};
     bool has_mb = false; (void)has_mb;
     int inh_rot = 0;
@@ -1657,12 +1675,11 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
     if (!(uu > 0.0) || !isfinite(uu)) uu = 1.0;
 
     pgb_obj *final_res = NULL;
+    bool used_inline_ancestor_res = false;
     pgb_obj *pres = pgb_dict_get(pdict, "Resources");
     if (pres) {
         if (pres->type == PGB_OBJ_REF) final_res = pgb_load_obj(doc, pres->u.ref.num);
         else {
-            /* Borrowed from pdict -> leave final_res = NULL and let caller read pdict's Resources,
-             * OR steal cleanly? Let's load ref or steal from inh_res_inline. */
             final_res = NULL;
         }
         pgb_obj_free(inh_res_inline);
@@ -1671,6 +1688,7 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
         pgb_obj_free(inh_res_inline);
     } else {
         final_res = inh_res_inline;
+        if (inh_res_inline) used_inline_ancestor_res = true;
     }
 
     out->page_obj_num = target_page_num;
@@ -1682,6 +1700,13 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
     out->box.y1 = inh_mb[3];
     out->box.user_unit = uu;
     out->box.rotate = inh_rot;
+
+    if (!used_inline_ancestor_res) {
+        doc->last_page_idx = page_index;
+        doc->last_page_num = target_page_num;
+        doc->last_page_box = out->box;
+        doc->last_res_ref = pres ? 0 : inh_res_ref;
+    }
     return 0;
 }
 

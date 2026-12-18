@@ -10,15 +10,12 @@ int pgb_page_count(pgb_doc *doc) {
 
 int pgb_page_info(pgb_doc *doc, int page_index, pgb_page_box *out_box) {
     if (!doc || !out_box) return -1;
-    if (doc->last_page_idx == page_index) {
+    if (doc->last_page_idx == page_index && doc->last_page_num > 0) {
         *out_box = doc->last_page_box;
         return 0;
     }
     pgb_page_resolved pr;
     if (pgb_resolve_page(doc, page_index, &pr) != 0) return -1;
-    doc->last_page_idx = page_index;
-    doc->last_page_num = pr.page_obj_num;
-    doc->last_page_box = pr.box;
     *out_box = pr.box;
     pgb_page_resolved_free(&pr);
     return 0;
