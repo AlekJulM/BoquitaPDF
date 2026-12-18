@@ -34,17 +34,18 @@ jobs:
 
       - name: Generate ALL 9 FULL-SIZE seeded monsters (~3 GB) + references
         run: |
-          python3 -m pip install -q numpy
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q numpy
           SEED="${{ github.event.inputs.seed }}"
           if [ -z "$SEED" ]; then SEED=$((RANDOM * 1000 + RANDOM)); fi
           echo "=== Generating full 9 monsters with seed $SEED ==="
-          python3 /tmp/pdf-arena/generar.py todos --out /tmp/pdf-arena/out --semilla "$SEED"
-          python3 /tmp/pdf-arena/medir/referencia.py
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py todos --out /tmp/pdf-arena/out --semilla "$SEED"
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py
           ls -lh /tmp/pdf-arena/out
 
       - name: Run full 12-session head-to-head benchmark (PDF Go Brrr vs kret-pdf-engine)
         run: |
-          python3 tests/verify.py \
+          /tmp/venv/bin/python3 tests/verify.py \
             --pgb ./build/pdfgobrrr \
             --kret /tmp/kret-bin/kret-pdf-engine \
             --pdfs /tmp/pdf-arena/out \

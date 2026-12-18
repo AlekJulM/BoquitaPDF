@@ -219,20 +219,23 @@ static inline void bitr_init(pgb_bitr *br, const uint8_t *data, size_t len, uint
     br->end = data + len;
     br->buf = 0;
     br->bits = 0;
-    if (br->p < br->end) {
-        if (br->p + 8 <= br->end) {
-            br->buf = load_le64(br->p) >> rem;
-            br->p += 8;
-            br->bits = 64 - rem;
-        } else {
-            int shift = 0;
-            while (br->p < br->end) {
-                br->buf |= (uint64_t)(*br->p++) << shift;
-                shift += 8;
-            }
+    if (br->p + 8 <= br->end) {
+        br->buf = load_le64(br->p) >> rem;
+        br->p += 7;
+        br->bits = 56 - rem;
+        br->buf &= (1ULL << br->bits) - 1ULL;
+    } else {
+        int shift = 0;
+        while (br->p < br->end && shift < 56) {
+            br->buf |= (uint64_t)(*br->p++) << shift;
+            shift += 8;
+        }
+        if (shift > rem) {
             br->buf >>= rem;
             br->bits = shift - rem;
-            if (br->bits < 0) br->bits = 0;
+        } else {
+            br->buf = 0;
+            br->bits = 0;
         }
     }
 }
@@ -242,13 +245,15 @@ static inline uint64_t bitr_pos(const pgb_bitr *br) {
 }
 
 static inline void bitr_refill(pgb_bitr *br) {
+    if (br->bits >= 56) return;
     if (PGB_LIKELY(br->p + 8 <= br->end)) {
         br->buf |= load_le64(br->p) << br->bits;
         int adv = (63 - br->bits) >> 3;
         br->p += adv;
         br->bits += adv << 3;
+        br->buf &= (1ULL << br->bits) - 1ULL;
     } else {
-        while (br->bits <= 56 && br->p < br->end) {
+        while (br->bits <= 55 && br->p < br->end) {
             br->buf |= (uint64_t)(*br->p++) << br->bits;
             br->bits += 8;
         }
@@ -496,10 +501,13 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                 if (PGB_LIKELY(br.p + 16 <= br.end && pos + 320 <= cap)) {
                     for (;;) {
                         /* Refill 64-bit bitbuffer branchlessly */
-                        br.buf |= load_le64(br.p) << br.bits;
-                        int adv = (63 - br.bits) >> 3;
-                        br.p += adv;
-                        br.bits += adv << 3;
+                        if (br.bits < 56) {
+                            br.buf |= load_le64(br.p) << br.bits;
+                            int adv = (63 - br.bits) >> 3;
+                            br.p += adv;
+                            br.bits += adv << 3;
+                            br.buf &= (1ULL << br.bits) - 1ULL;
+                        }
 
                         uint32_t e = ltab[br.buf & PGB_FAST_MASK];
                         if (PGB_LIKELY((int32_t)e < 0)) {
@@ -563,6 +571,7 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                             br.buf |= load_le64(br.p) << br.bits;
                             int a2 = (63 - br.bits) >> 3;
                             br.p += a2; br.bits += a2 << 3;
+                            br.buf &= (1ULL << br.bits) - 1ULL;
                         }
 
                         uint32_t de = dtab[br.buf & PGB_DIST_MASK];
@@ -957,9 +966,12 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                     }
                     if (PGB_LIKELY(br.p + 16 <= br.end && clean_pos + 320 <= clean_cap)) {
                         for (;;) {
-                            br.buf |= load_le64(br.p) << br.bits;
-                            int adv = (63 - br.bits) >> 3;
-                            br.p += adv; br.bits += adv << 3;
+                            if (br.bits < 56) {
+                                br.buf |= load_le64(br.p) << br.bits;
+                                int adv = (63 - br.bits) >> 3;
+                                br.p += adv; br.bits += adv << 3;
+                                br.buf &= (1ULL << br.bits) - 1ULL;
+                            }
 
                             uint32_t e = ltab[br.buf & PGB_FAST_MASK];
                             if (PGB_LIKELY((int32_t)e < 0)) {
@@ -1005,6 +1017,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                                 br.buf |= load_le64(br.p) << br.bits;
                                 int a2 = (63 - br.bits) >> 3;
                                 br.p += a2; br.bits += a2 << 3;
+                                br.buf &= (1ULL << br.bits) - 1ULL;
                             }
                             uint32_t de = dtab[br.buf & PGB_DIST_MASK];
                             if (PGB_UNLIKELY(de & HUFF_SUB_FLAG)) {

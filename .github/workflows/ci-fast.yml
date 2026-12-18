@@ -28,24 +28,25 @@ jobs:
 
       - name: Generate seeded monsters (fast suite) + reference PPMs
         run: |
-          python3 -m pip install -q numpy
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q numpy
           SEED=$RANDOM
           echo "Using random seed: $SEED"
           mkdir -p /tmp/pdfs
-          python3 /tmp/pdf-arena/generar.py fractal   --out /tmp/pdfs --semilla $SEED
-          python3 /tmp/pdf-arena/generar.py babel     --out /tmp/pdfs --semilla $SEED
-          python3 /tmp/pdf-arena/generar.py oraculo   --out /tmp/pdfs --semilla $SEED
-          python3 /tmp/pdf-arena/generar.py guiones   --out /tmp/pdfs --semilla $SEED
-          python3 /tmp/pdf-arena/generar.py ovillo    --out /tmp/pdfs --semilla $SEED
-          python3 /tmp/pdf-arena/generar.py abismo    --out /tmp/pdfs --niveles 8 --semilla $SEED
-          python3 /tmp/pdf-arena/generar.py malla     --out /tmp/pdfs --rejilla 1000 --semilla $SEED
-          python3 /tmp/pdf-arena/generar.py infinito  --out /tmp/pdfs --paginas 50000 --semilla $SEED
-          python3 /tmp/pdf-arena/generar.py gigapixel --out /tmp/pdfs --lado 6000 --semilla $SEED
-          python3 /tmp/pdf-arena/medir/referencia.py
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py fractal   --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py babel     --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py oraculo   --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py guiones   --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py ovillo    --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo    --out /tmp/pdfs --niveles 8 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py malla     --out /tmp/pdfs --rejilla 1000 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py infinito  --out /tmp/pdfs --paginas 50000 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py gigapixel --out /tmp/pdfs --lado 6000 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py
 
       - name: Verify accuracy & head-to-head benchmark vs kret-pdf-engine
         run: |
-          python3 tests/verify.py \
+          /tmp/venv/bin/python3 tests/verify.py \
             --pgb ./build/pdfgobrrr \
             --kret /tmp/kret-bin/kret-pdf-engine \
             --pdfs /tmp/pdfs \
