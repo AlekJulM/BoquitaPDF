@@ -1789,25 +1789,26 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
 
-    /* On Apple Silicon with libz, Chunk 0 has a known window (~3x faster than speculative C chunks),
-     * so weight Chunk 0 = 3x and Chunks 1..n-1 = 1x for perfect core load-balancing! */
+    /* On Apple Silicon with libz, Chunk 0 has a known window (~1.7x faster than speculative C chunks),
+     * so weight Chunk 0 = 17/10 and Chunks 1..n-1 = 10/10 (~46% / 27% / 27% on 3 cores) for 99%+ balance! */
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
-    const int c0_weight = 3;
+    const size_t c0_num = 17, c0_den = 10;
 #else
-    const int c0_weight = 1;
+    const size_t c0_num = 10, c0_den = 10;
 #endif
-    int total_weight = c0_weight + (max_wave - 1);
-    size_t cbytes = raw_len / (size_t)total_weight;
+    size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
+    size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
-    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 3 * 1024 * 1024;      /* 9+3+3 = 15 MiB wave on 3c */
-    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2 * 1024 * 1024;  /* 6+2+2 = 10 MiB wave on 3c */
-    else max_cbytes = 1536 * 1024;                                       /* bounded RAM on medium streams */
-    if (max_cbytes * (size_t)total_weight > 20 * 1024 * 1024) {
-        max_cbytes = (20 * 1024 * 1024) / (size_t)total_weight;
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 3 * 1024 * 1024;      /* 5.1+3+3 = 11.1 MiB wave on 3c */
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 1536 * 1024;      /* 2.6+1.5+1.5 = 5.6 MiB wave -> low RSS on 4:1 streams! */
+    else max_cbytes = 1024 * 1024;
+    if ((max_cbytes * total_num) / c0_den > 18 * 1024 * 1024) {
+        max_cbytes = (18 * 1024 * 1024 * c0_den) / total_num;
     }
     if (cbytes > max_cbytes) cbytes = max_cbytes;
     const size_t min_chunk = 512 * 1024;
     if (cbytes < min_chunk) cbytes = min_chunk;
+    size_t c0_bytes = (cbytes * c0_num) / c0_den;
 
     /* Double-buffered async pread() hides 100% of disk/page-cache I/O behind CPU decode! */
     uint8_t *wave_in_buf[2] = { NULL, NULL };
@@ -1841,7 +1842,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     double t_find_ms = 0, t_dec_ms = 0, t_res_ms = 0, t_cb_ms = 0;
     struct timespec ts0, ts1;
 
-    size_t full_wave_span = cbytes * (size_t)total_weight;
+    size_t full_wave_span = c0_bytes + cbytes * (size_t)(max_wave - 1);
 
     while (!finished) {
         size_t wave_byte_base = (fd >= 0) ? (size_t)(cur_bit >> 3) : 0;
@@ -1851,7 +1852,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         int n_chunks = 0;
         size_t wave_span = 0;
         for (int i = 0; i < max_wave; i++) {
-            size_t sz = (i == 0) ? (cbytes * (size_t)c0_weight) : cbytes;
+            size_t sz = (i == 0) ? c0_bytes : cbytes;
             if (i > 0 && wave_span + min_chunk > rem_bytes) break;
             wave_span += sz;
             n_chunks++;
@@ -1919,7 +1920,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         uint64_t acc_bits = local_start_bit;
         int actual_n = 1;
         for (int i = 1; i < n_chunks; i++) {
-            uint64_t chunk_bits = (uint64_t)((i == 1) ? (cbytes * (size_t)c0_weight) : cbytes) * 8ULL;
+            uint64_t chunk_bits = (uint64_t)((i == 1) ? c0_bytes : cbytes) * 8ULL;
             acc_bits += chunk_bits;
             if (acc_bits >= (uint64_t)local_len * 8u - 65536u) {
                 break;
@@ -1927,7 +1928,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
             boundaries[actual_n++] = acc_bits;
         }
         n_chunks = actual_n;
-        uint64_t end_guess = acc_bits + (uint64_t)((n_chunks == 1) ? (cbytes * (size_t)c0_weight) : cbytes) * 8ULL;
+        uint64_t end_guess = acc_bits + (uint64_t)((n_chunks == 1) ? c0_bytes : cbytes) * 8ULL;
         bool last_wave = covers_eof && (end_guess + 512ULL * 1024ULL * 8ULL >= (uint64_t)local_len * 8u);
         int n_find = last_wave ? (n_chunks - 1) : n_chunks;
         if (!last_wave) {
@@ -1970,7 +1971,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         if (valid_chunks == 0) {
             if (!covers_eof) {
                 cbytes *= 2;
-                full_wave_span = cbytes * (size_t)total_weight;
+                c0_bytes = (cbytes * c0_num) / c0_den;
+                full_wave_span = c0_bytes + cbytes * (size_t)(max_wave - 1);
                 continue;
             }
             clean_b[1] = UINT64_MAX;

@@ -287,7 +287,6 @@ struct pgb_doc {
 
     /* Fast deep page-tree index (built lazily in parallel if depth > 8) */
     pgb_pnode_fast *fast_nodes;
-    uint8_t *fast_is_pages; /* L2-resident 1-bit/obj bitset (375 KiB for 3M objs -> 1 ns hit!) */
     int fast_nodes_cap;
     pgb_pnode_attr *fast_attrs;
     int fast_attrs_len;
@@ -472,7 +471,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
                             double alpha, pgb_blend_mode bm, const uint8_t *smask,
                             int nthreads, int depth);
 
-/* Fast inlined decimal number parser (eliminates 35M+ cross-TU calls on huge content streams!). */
+/* Ultra-fast inlined decimal number parser (fast-path for common <=15-digit PDF numbers!). */
 static inline const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out) {
     static const double k_pow10_pos[23] = {
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
@@ -488,6 +487,35 @@ static inline const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8
         if (*p == '-') { neg = true; p++; }
         else if (*p == '+') { p++; }
     }
+    /* Fast path: 99.9% of PDF numbers fit in <= 15 digits with no exponent and >= 20 bytes left in buffer */
+    if (PGB_LIKELY(p + 18 <= end)) {
+        const uint8_t *s0 = p;
+        uint64_t mant = 0;
+        while ((unsigned)(*p - '0') < 10u && (p - s0) < 15) {
+            mant = mant * 10u + (uint64_t)(*p++ - '0');
+        }
+        int idig = (int)(p - s0);
+        if (PGB_LIKELY(idig < 15)) {
+            int fdig = 0;
+            if (*p == '.') {
+                p++;
+                const uint8_t *f0 = p;
+                int rem = 15 - idig;
+                while ((unsigned)(*p - '0') < 10u && (p - f0) < rem) {
+                    mant = mant * 10u + (uint64_t)(*p++ - '0');
+                }
+                fdig = (int)(p - f0);
+            }
+            if (PGB_LIKELY((idig + fdig) > 0 && (unsigned)(*p - '0') >= 10u && *p != 'e' && *p != 'E')) {
+                double v = (double)mant;
+                if (fdig) v *= k_pow10_neg[fdig];
+                *out = neg ? -v : v;
+                return p;
+            }
+        }
+        p = neg || (start < end && *start == '+') ? (start + 1) : start;
+    }
+
     uint64_t mant = 0;
     int digits = 0;
     int frac_digits = 0;

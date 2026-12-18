@@ -1390,19 +1390,24 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             continue;
         }
 
-        /* Number */
+        /* Number (tight consecutive-number fast loop for 35M+ numbers in huge vector streams!) */
         if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') {
-            double v = 0.0;
-            const uint8_t *np = pgb_fast_parse_double(p, end, &v);
-            if (np > p) {
-                if (rc->in_array) {
+            for (;;) {
+                double v = 0.0;
+                const uint8_t *np = pgb_fast_parse_double(p, end, &v);
+                if (PGB_UNLIKELY(np == p)) break;
+                if (PGB_UNLIKELY(rc->in_array)) {
                     if (rc->n_arr_nums < 64) rc->arr_nums[rc->n_arr_nums++] = v;
                 } else {
                     if (rc->n_nums < 64) rc->nums[rc->n_nums++] = v;
                 }
                 p = np;
-                continue;
+                while (p < end && *p <= ' ') p++;
+                if (p >= end) break;
+                uint8_t nc = *p;
+                if (!((nc >= '0' && nc <= '9') || nc == '-' || nc == '+' || nc == '.')) break;
             }
+            continue;
         }
 
         if (c == '[') {
