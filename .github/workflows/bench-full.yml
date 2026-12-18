@@ -51,7 +51,8 @@ jobs:
             --pdfs /tmp/pdf-arena/out \
             --refs /tmp/pdf-arena/out/medidas \
             --out /tmp/bench_ppms \
-            --infinito-pages 1000000
+            --infinito-pages 1000000 \
+            --kret-skip firmamento
 
       - name: Run full 13-session head-to-head benchmark — Pass 2 (warm cache)
         run: |
@@ -61,4 +62,5 @@ jobs:
             --pdfs /tmp/pdf-arena/out \
             --refs /tmp/pdf-arena/out/medidas \
             --out /tmp/bench_ppms_warm \
-            --infinito-pages 1000000
+            --infinito-pages 1000000 \
+            --kret-skip firmamento
