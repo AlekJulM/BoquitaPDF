@@ -1563,21 +1563,73 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             }
             dispatch_op(rc, os, 1);
         } else if (olen == 2) {
-            if (os[0] == 'r' && os[1] == 'e' && rc->n_nums >= 4) {
-                int nn = rc->n_nums;
-                pgb_path_rect(&rc->path, rc->nums[nn - 4], rc->nums[nn - 3], rc->nums[nn - 2], rc->nums[nn - 1]);
+            uint32_t op2 = ((uint32_t)os[0] << 8) | (uint32_t)os[1];
+            int nn = rc->n_nums;
+            switch (op2) {
+            case (('r' << 8) | 'e'):
+                if (nn >= 4) pgb_path_rect(&rc->path, rc->nums[nn - 4], rc->nums[nn - 3], rc->nums[nn - 2], rc->nums[nn - 1]);
                 rc->n_nums = 0;
                 continue;
-            }
-            if (os[0] == 'r' && os[1] == 'g' && rc->n_nums >= 3) {
-                int nn = rc->n_nums;
-                gs_state *g = &rc->stk[rc->sp];
-                g->fr = (float)pgb_clampd(rc->nums[nn - 3], 0.0, 1.0);
-                g->fg = (float)pgb_clampd(rc->nums[nn - 2], 0.0, 1.0);
-                g->fb = (float)pgb_clampd(rc->nums[nn - 1], 0.0, 1.0);
-                g->fill_is_pat = false;
+            case (('r' << 8) | 'g'):
+                if (nn >= 3) {
+                    gs_state *g = &rc->stk[rc->sp];
+                    g->fr = (float)pgb_clampd(rc->nums[nn - 3], 0.0, 1.0);
+                    g->fg = (float)pgb_clampd(rc->nums[nn - 2], 0.0, 1.0);
+                    g->fb = (float)pgb_clampd(rc->nums[nn - 1], 0.0, 1.0);
+                    g->fill_is_pat = false;
+                }
                 rc->n_nums = 0;
                 continue;
+            case (('R' << 8) | 'G'):
+                if (nn >= 3) {
+                    gs_state *g = &rc->stk[rc->sp];
+                    g->sr = (float)pgb_clampd(rc->nums[nn - 3], 0.0, 1.0);
+                    g->sg = (float)pgb_clampd(rc->nums[nn - 2], 0.0, 1.0);
+                    g->sb = (float)pgb_clampd(rc->nums[nn - 1], 0.0, 1.0);
+                }
+                rc->n_nums = 0;
+                continue;
+            case (('B' << 8) | 'T'):
+                rc->in_text = true;
+                rc->tm = pgb_mat_ident();
+                rc->tlm = pgb_mat_ident();
+                rc->n_nums = 0;
+                continue;
+            case (('E' << 8) | 'T'):
+                rc->in_text = false;
+                rc->n_nums = 0;
+                continue;
+            case (('T' << 8) | 'f'):
+                if (nn >= 1) rc->font_size = rc->nums[nn - 1];
+                rc->n_nums = 0;
+                continue;
+            case (('T' << 8) | 'd'):
+            case (('T' << 8) | 'D'):
+                if (nn >= 2) {
+                    double tx = rc->nums[nn - 2], ty = rc->nums[nn - 1];
+                    rc->tlm.e += tx * rc->tlm.a + ty * rc->tlm.c;
+                    rc->tlm.f += tx * rc->tlm.b + ty * rc->tlm.d;
+                    rc->tm = rc->tlm;
+                }
+                rc->n_nums = 0;
+                continue;
+            case (('T' << 8) | 'm'):
+                if (nn >= 6) {
+                    rc->tm = (pgb_mat){ rc->nums[nn-6], rc->nums[nn-5], rc->nums[nn-4],
+                                        rc->nums[nn-3], rc->nums[nn-2], rc->nums[nn-1] };
+                    rc->tlm = rc->tm;
+                }
+                rc->n_nums = 0;
+                continue;
+            case (('T' << 8) | 'j'):
+            case (('T' << 8) | 'J'):
+                if (!rc->has_str) {
+                    rc->n_nums = 0;
+                    continue;
+                }
+                break;
+            default:
+                break;
             }
             dispatch_op(rc, os, 2);
         } else if (olen > 0) {

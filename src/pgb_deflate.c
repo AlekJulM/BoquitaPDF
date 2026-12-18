@@ -957,6 +957,21 @@ static void chunk_res_free(pgb_chunk_res *c) {
 /* Fast SIMD copy of uint16_t LZ77 matches inside tainted prefix once pre_len >= 32768 */
 static inline void pgb_copy_match_u16(uint16_t *dst, size_t dist, size_t len, size_t avail_after) {
     const uint16_t *src = dst - dist;
+    if (PGB_LIKELY(dist >= 16 && avail_after >= len + 16)) {
+        size_t n = 0;
+        do {
+#if PGB_ARM64
+            vst1q_u16(dst + n, vld1q_u16(src + n));
+            vst1q_u16(dst + n + 8, vld1q_u16(src + n + 8));
+#elif PGB_AVX2
+            _mm256_storeu_si256((__m256i *)(dst + n), _mm256_loadu_si256((const __m256i *)(src + n)));
+#else
+            memcpy(dst + n, src + n, 32);
+#endif
+            n += 16;
+        } while (n < len);
+        return;
+    }
     if (PGB_LIKELY(dist >= 8 && avail_after >= len + 8)) {
         size_t n = 0;
         do {
@@ -984,11 +999,32 @@ static inline void pgb_copy_match_u16(uint16_t *dst, size_t dist, size_t len, si
         for (size_t i = 0; i < len; i++) dst[i] = v;
         return;
     }
-    if (dist == 3 && len >= 6 && avail_after >= len + 6) {
+    if (dist == 3 && len >= 6 && avail_after >= len + 12) {
         uint16_t a = src[0], b = src[1], c = src[2];
         dst[0] = a; dst[1] = b; dst[2] = c;
         dst[3] = a; dst[4] = b; dst[5] = c;
-        for (size_t n = 6; n < len; n += 6) memcpy(dst + n, dst, 12);
+        dst[6] = a; dst[7] = b; dst[8] = c;
+        dst[9] = a; dst[10] = b; dst[11] = c;
+        for (size_t n = 12; n < len; n += 12) memcpy(dst + n, dst, 24);
+        return;
+    }
+    if (dist == 6 && len >= 6 && avail_after >= len + 12) {
+        memcpy(dst, src, 12);
+        memcpy(dst + 6, dst, 12);
+        for (size_t n = 12; n < len; n += 12) memcpy(dst + n, dst, 24);
+        return;
+    }
+    if (dist == 2 && len >= 8 && avail_after >= len + 8) {
+        uint16_t a = src[0], b = src[1];
+        dst[0] = a; dst[1] = b; dst[2] = a; dst[3] = b;
+        dst[4] = a; dst[5] = b; dst[6] = a; dst[7] = b;
+        for (size_t n = 8; n < len; n += 8) memcpy(dst + n, dst, 16);
+        return;
+    }
+    if (dist == 4 && len >= 8 && avail_after >= len + 8) {
+        memcpy(dst, src, 8);
+        memcpy(dst + 4, dst, 8);
+        for (size_t n = 8; n < len; n += 8) memcpy(dst + n, dst, 16);
         return;
     }
     for (size_t i = 0; i < len; i++) dst[i] = src[i];
@@ -1874,11 +1910,12 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
     size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
-    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 3 * 1024 * 1024;      /* 5.4+3+3 = 11.4 MiB wave */
-    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2 * 1024 * 1024;  /* 3.6+2+2 = 7.6 MiB wave */
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 3 * 1024 * 1024;
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2 * 1024 * 1024;
     else max_cbytes = 1024 * 1024;
-    if ((max_cbytes * total_num) / c0_den > 18 * 1024 * 1024) {
-        max_cbytes = (18 * 1024 * 1024 * c0_den) / total_num;
+    size_t max_wave_in = (nt >= 6) ? (24 * 1024 * 1024) : (18 * 1024 * 1024);
+    if ((max_cbytes * total_num) / c0_den > max_wave_in) {
+        max_cbytes = (max_wave_in * c0_den) / total_num;
     }
     if (cbytes > max_cbytes) cbytes = max_cbytes;
     const size_t min_chunk = 512 * 1024;

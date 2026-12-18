@@ -1,5 +1,8 @@
 #include "pgb_internal.h"
 #include <unistd.h>
+#if PGB_APPLE
+#include <sys/sysctl.h>
+#endif
 
 int pgb_num_cpus(void) {
     const char *env = getenv("PGB_THREADS");
@@ -7,6 +10,16 @@ int pgb_num_cpus(void) {
         int v = atoi(env);
         if (v >= 1 && v <= 128) return v;
     }
+#if PGB_APPLE
+    /* On heterogeneous Apple Silicon (e.g. M1 Pro: 8 P-cores + 2 slow E-cores),
+     * running barrier-synchronized parallel waves exclusively on P-cores prevents
+     * ~2.2x slower E-cores from stalling every wave barrier and inflating RSS! */
+    int pcores = 0;
+    size_t sz = sizeof(pcores);
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &pcores, &sz, NULL, 0) == 0 && pcores >= 1 && pcores <= 64) {
+        return pcores;
+    }
+#endif
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n < 1) n = 1;
     if (n > 64) n = 64;

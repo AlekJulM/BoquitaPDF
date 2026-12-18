@@ -1178,8 +1178,13 @@ typedef struct pgb_objstm_scan_ctx {
     int max_obj;
 } pgb_objstm_scan_ctx;
 
-/* Work-stealing 4 MiB batched sequential pread() + reusable z_stream ObjStm scanner:
- * Zero atomic false sharing, zero mmap RSS bloat, perfect core load-balancing! */
+typedef struct local_attr_item {
+    int onum;
+    pgb_pnode_attr attr;
+} local_attr_item;
+
+/* Work-stealing 2 MiB batched sequential pread() + reusable z_stream ObjStm scanner:
+ * Zero atomic false sharing, zero per-node mutex contention, skips non-/Pages ObjStms before header parse! */
 static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
     (void)slice_idx;
     (void)wid;
@@ -1188,7 +1193,7 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
     int fd = c->doc->fd;
     size_t flen = c->doc->file_size;
 
-    const size_t IO_WIN = 4 * 1024 * 1024;
+    const size_t IO_WIN = 2 * 1024 * 1024;
     size_t io_cap = IO_WIN;
     uint8_t *io_buf = (uint8_t *)malloc(io_cap);
     size_t io_off = 0, io_len = 0;
@@ -1198,6 +1203,8 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
     if (!io_buf || !out_buf) { free(io_buf); free(out_buf); return; }
 
     int stack_nums[4096], stack_offs[4096];
+    local_attr_item *la = NULL;
+    int la_len = 0, la_cap = 0;
 
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
     z_stream zs;
@@ -1206,9 +1213,9 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
 #endif
 
     for (;;) {
-        int i0 = __atomic_fetch_add(&c->next_idx, 16, __ATOMIC_RELAXED);
+        int i0 = __atomic_fetch_add(&c->next_idx, 4, __ATOMIC_RELAXED);
         if (i0 >= c->n_stms) break;
-        int i1 = i0 + 16;
+        int i1 = i0 + 4;
         if (i1 > c->n_stms) i1 = c->n_stms;
 
         for (int idx = i0; idx < i1; idx++) {
@@ -1302,6 +1309,14 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
             }
             if ((size_t)first >= dlen) { if (dec_owned) free(dec); continue; }
 
+            /* Pre-scan body for "/Pages" BEFORE parsing ObjStm header integers!
+             * Skips header parsing completely on all pure-/Outlines and pure-/Page ObjStms (~50%!) */
+            const uint8_t *body = dec + first;
+            size_t body_len = dlen - (size_t)first;
+            const uint8_t *body_end = body + body_len;
+            const uint8_t *hit = (const uint8_t *)memmem(body, body_len, "/Pages", 6);
+            if (!hit) { if (dec_owned) free(dec); continue; }
+
             int *onums = (n_objs <= 4096) ? stack_nums : (int *)malloc((size_t)n_objs * sizeof(int));
             int *ooffs = (n_objs <= 4096) ? stack_offs : (int *)malloc((size_t)n_objs * sizeof(int));
             if (!onums || !ooffs) {
@@ -1323,50 +1338,43 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
                 ooffs[i] = v2;
             }
 
-            /* Single streaming SIMD memmem scan across the entire ObjStm body!
-             * Skips all non-/Pages objects (/Page, content streams, etc.) in ONE pass! */
-            const uint8_t *body = dec + first;
-            size_t body_len = dlen - (size_t)first;
-            const uint8_t *scan = body;
-            const uint8_t *body_end = body + body_len;
             int cur_i = 0;
             int last_parsed_i = -1;
-            while (scan < body_end) {
-                const uint8_t *hit = (const uint8_t *)memmem(scan, (size_t)(body_end - scan), "/Pages", 6);
-                if (!hit) break;
-                scan = hit + 6;
-                if (scan < body_end && !is_ws(*scan) && !is_delim(*scan)) continue;
-                size_t rel = (size_t)(hit - body);
-                while (cur_i + 1 < n_objs && (size_t)ooffs[cur_i + 1] <= rel) cur_i++;
-                if (cur_i == last_parsed_i) continue;
-                last_parsed_i = cur_i;
-                int onum = onums[cur_i];
-                if (onum <= 0 || onum >= c->max_obj) continue;
-                size_t s0 = (size_t)ooffs[cur_i];
-                size_t s1 = (cur_i + 1 < n_objs) ? (size_t)ooffs[cur_i + 1] : body_len;
-                if (s0 >= body_len || s1 > body_len || s1 <= s0) continue;
-                pgb_pnode_fast node;
-                pgb_pnode_attr attr;
-                bool has_attr = false;
-                if (fast_parse_pages_node(body + s0, body + s1, &node, &attr, &has_attr)) {
-                    if (has_attr) {
-                        pthread_mutex_lock(&c->doc->cache_mu);
-                        if (c->doc->fast_attrs_len == c->doc->fast_attrs_cap) {
-                            int nc = c->doc->fast_attrs_cap ? c->doc->fast_attrs_cap * 2 : 512;
-                            pgb_pnode_attr *na = (pgb_pnode_attr *)realloc(c->doc->fast_attrs, (size_t)nc * sizeof(pgb_pnode_attr));
-                            if (na) { c->doc->fast_attrs = na; c->doc->fast_attrs_cap = nc; }
+            for (;;) {
+                const uint8_t *scan = hit + 6;
+                if (!(scan < body_end && !is_ws(*scan) && !is_delim(*scan))) {
+                    size_t rel = (size_t)(hit - body);
+                    while (cur_i + 1 < n_objs && (size_t)ooffs[cur_i + 1] <= rel) cur_i++;
+                    if (cur_i != last_parsed_i) {
+                        last_parsed_i = cur_i;
+                        int onum = onums[cur_i];
+                        if (onum > 0 && onum < c->max_obj) {
+                            size_t s0 = (size_t)ooffs[cur_i];
+                            size_t s1 = (cur_i + 1 < n_objs) ? (size_t)ooffs[cur_i + 1] : body_len;
+                            if (s0 < body_len && s1 <= body_len && s1 > s0) {
+                                pgb_pnode_fast node;
+                                pgb_pnode_attr attr;
+                                bool has_attr = false;
+                                if (fast_parse_pages_node(body + s0, body + s1, &node, &attr, &has_attr)) {
+                                    c->nodes[onum] = node;
+                                    if (has_attr) {
+                                        if (la_len == la_cap) {
+                                            int nc = la_cap ? la_cap * 2 : 256;
+                                            local_attr_item *nla = (local_attr_item *)realloc(la, (size_t)nc * sizeof(local_attr_item));
+                                            if (nla) { la = nla; la_cap = nc; }
+                                        }
+                                        if (la_len < la_cap) {
+                                            la[la_len++] = (local_attr_item){ onum, attr };
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if (c->doc->fast_attrs_len < c->doc->fast_attrs_cap) {
-                            int aidx = c->doc->fast_attrs_len++;
-                            c->doc->fast_attrs[aidx] = attr;
-                            node.attr_idx = 2 + aidx;
-                        } else {
-                            node.attr_idx = 0;
-                        }
-                        pthread_mutex_unlock(&c->doc->cache_mu);
                     }
-                    c->nodes[onum] = node;
                 }
+                if (scan >= body_end) break;
+                hit = (const uint8_t *)memmem(scan, (size_t)(body_end - scan), "/Pages", 6);
+                if (!hit) break;
             }
 
             if (onums != stack_nums) free(onums);
@@ -1374,6 +1382,23 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
             if (dec_owned) free(dec);
         }
     }
+
+    if (la_len > 0) {
+        pthread_mutex_lock(&c->doc->cache_mu);
+        if (c->doc->fast_attrs_len + la_len > c->doc->fast_attrs_cap) {
+            int nc = c->doc->fast_attrs_cap ? c->doc->fast_attrs_cap * 2 : 512;
+            while (nc < c->doc->fast_attrs_len + la_len) nc *= 2;
+            pgb_pnode_attr *na = (pgb_pnode_attr *)realloc(c->doc->fast_attrs, (size_t)nc * sizeof(pgb_pnode_attr));
+            if (na) { c->doc->fast_attrs = na; c->doc->fast_attrs_cap = nc; }
+        }
+        for (int k = 0; k < la_len && c->doc->fast_attrs_len < c->doc->fast_attrs_cap; k++) {
+            int aidx = c->doc->fast_attrs_len++;
+            c->doc->fast_attrs[aidx] = la[k].attr;
+            c->nodes[la[k].onum].attr_idx = 2 + aidx;
+        }
+        pthread_mutex_unlock(&c->doc->cache_mu);
+    }
+    free(la);
 
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
     if (zs_ok) inflateEnd(&zs);
