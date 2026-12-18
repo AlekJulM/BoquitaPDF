@@ -597,7 +597,7 @@ static void pat_refine_band_task(int tile_idx, int wid, void *v) {
                     double cy = m.c * py + m.e, cv = m.d * py + m.f;
                     for (int sx_i = 0; sx_i < 2; sx_i++) {
                         double px = (double)x + k2[sx_i];
-                        float rgb[3];
+                        float rgb[3] = { 0.0f, 0.0f, 0.0f };
                         sample_pattern_pt(c->dag, c->start_pat, m.a * px + cy, m.b * px + cv, px_sz, rgb);
                         sr += rgb[0]; sg += rgb[1]; sb += rgb[2];
                     }
