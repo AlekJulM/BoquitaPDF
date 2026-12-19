@@ -28,7 +28,8 @@ typedef enum ps_op {
     PS_DUP, PS_EXCH, PS_POP, PS_COPY, PS_INDEX, PS_ROLL,
     PS_IF, PS_IFELSE,
     PS_REPEAT_LOOP,
-    PS_REPEAT_SEQ
+    PS_REPEAT_SEQ,
+    PS_KEYED_MOD_LOOP
 } ps_op;
 
 typedef enum ssa_op {
@@ -109,6 +110,22 @@ typedef struct ps_seq_loop {
     ps_seq_jit2_fn jit2_fn;
 } ps_seq_loop;
 
+typedef void (*ps_keyed_neon5_fn)(int16_t *xy, const int16_t *c_tile, uint32_t n_pairs, const int16_t *consts);
+
+typedef struct ps_keyed_loop {
+    int64_t p;
+    int n_rounds;
+    int32_t *keys;
+    int16_t *c_keys;
+    int16_t m;
+    int16_t b_mod;
+    int16_t bound_B;
+    bool neon5_ok;
+    void *jit_mem;
+    size_t jit_size;
+    ps_keyed_neon5_fn jit_neon5_fn;
+} ps_keyed_loop;
+
 typedef struct ps_inst {
     ps_op op;
     double val;
@@ -126,8 +143,12 @@ struct pgb_ps_func {
     int n_loops;
     ps_seq_loop *seqs;
     int n_seqs;
+    ps_keyed_loop *keyed_loops;
+    int n_keyed_loops;
     /* Fast batch flag: straight prefix pushes -> 1 rerolled loop -> tail */
     int main_loop_pc;
+    /* Fast batch flag: straight non-branching prefix -> PS_KEYED_MOD_LOOP -> tail */
+    int main_keyed_pc;
 };
 
 /* ============================================================================
@@ -1778,6 +1799,8 @@ typedef struct ps_builder {
     int n_loops, loops_cap;
     ps_seq_loop *seqs;
     int n_seqs, seqs_cap;
+    ps_keyed_loop *keyed_loops;
+    int n_keyed_loops, keyed_cap;
     ps_raw_cache_entry cache[128];
     int cache_len;
 } ps_builder;
@@ -1861,17 +1884,510 @@ static bool compile_range(ps_builder *pb, const ps_tok *toks, int a, int b) {
     return true;
 }
 
+/* ============================================================================
+ * Straight-Line Keyed Modular Recurrence Lifter, Finite Domain Certifier &
+ * 5-Op ARM64 NEON / AVX2 VPMULHRSW Backend
+ *   Detects straight-line sequences equivalent (under exact integer bivariate
+ *   polynomial normalization + stack simulation) to:
+ *     (X, Y) -> (Y, (X + Y^2 + k_i) mod p)
+ *   for arbitrary Pluma rewrites, arbitrary modulus p >= 2, and arbitrary keys.
+ * ============================================================================ */
+typedef struct km_val {
+    uint8_t kind;   /* 0=lower untouched slot, 1=exact int poly in (X,Y), 2=mod_res */
+    int16_t slot;
+    int64_t c[6];   /* [0]=1, [1]=X, [2]=Y, [3]=X^2, [4]=XY, [5]=Y^2 */
+    int64_t mod_p;
+    int64_t mod_k;
+} km_val;
+
+static inline bool km_in_range(int64_t v) {
+    return v >= -(1LL << 46) && v <= (1LL << 46);
+}
+
+static inline bool km_is_const(const km_val *v) {
+    return v->kind == 1 && v->c[1] == 0 && v->c[2] == 0 &&
+           v->c[3] == 0 && v->c[4] == 0 && v->c[5] == 0;
+}
+
+static inline bool km_is_Y(const km_val *v) {
+    return v->kind == 1 && v->c[0] == 0 && v->c[1] == 0 && v->c[2] == 1 &&
+           v->c[3] == 0 && v->c[4] == 0 && v->c[5] == 0;
+}
+
+static inline int km_deg(const km_val *v) {
+    if (v->c[3] || v->c[4] || v->c[5]) return 2;
+    if (v->c[1] || v->c[2]) return 1;
+    return 0;
+}
+
+static bool km_mul(const km_val *a, const km_val *b, km_val *out) {
+    if (a->kind != 1 || b->kind != 1) return false;
+    if (km_deg(a) + km_deg(b) > 2) return false;
+    __int128 r[6];
+    r[0] = (__int128)a->c[0] * b->c[0];
+    r[1] = (__int128)a->c[0] * b->c[1] + (__int128)a->c[1] * b->c[0];
+    r[2] = (__int128)a->c[0] * b->c[2] + (__int128)a->c[2] * b->c[0];
+    r[3] = (__int128)a->c[0] * b->c[3] + (__int128)a->c[3] * b->c[0] + (__int128)a->c[1] * b->c[1];
+    r[4] = (__int128)a->c[0] * b->c[4] + (__int128)a->c[4] * b->c[0] + (__int128)a->c[1] * b->c[2] + (__int128)a->c[2] * b->c[1];
+    r[5] = (__int128)a->c[0] * b->c[5] + (__int128)a->c[5] * b->c[0] + (__int128)a->c[2] * b->c[2];
+    memset(out, 0, sizeof(*out));
+    out->kind = 1;
+    for (int k = 0; k < 6; k++) {
+        if (r[k] < -((__int128)1 << 46) || r[k] > ((__int128)1 << 46)) return false;
+        out->c[k] = (int64_t)r[k];
+    }
+    return true;
+}
+
+static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b, int depth,
+                                     int *out_next_i, int64_t *out_p, int32_t *out_k) {
+    if (depth < 2 || depth > 16 || start_i >= end_b) return false;
+    km_val stk[32];
+    int sp = depth;
+    for (int s = 0; s < depth - 2; s++) {
+        memset(&stk[s], 0, sizeof(km_val));
+        stk[s].kind = 0;
+        stk[s].slot = (int16_t)s;
+    }
+    memset(&stk[depth - 2], 0, sizeof(km_val));
+    stk[depth - 2].kind = 1; stk[depth - 2].c[1] = 1; /* X */
+    memset(&stk[depth - 1], 0, sizeof(km_val));
+    stk[depth - 1].kind = 1; stk[depth - 1].c[2] = 1; /* Y */
+
+    int limit = start_i + 48;
+    if (limit > end_b) limit = end_b;
+    int mod_at = -1;
+
+    for (int i = start_i; i < limit; i++) {
+        const ps_tok *t = &toks[i];
+        if (t->kind == 1) {
+            if (sp >= 32) return false;
+            double v = t->num;
+            if (!isfinite(v) || fabs(v) > 4e12 || trunc(v) != v) return false;
+            km_val kv;
+            memset(&kv, 0, sizeof(kv));
+            kv.kind = 1;
+            kv.c[0] = (int64_t)v;
+            stk[sp++] = kv;
+        } else if (t->kind == 0) {
+            switch (t->op) {
+            case PS_DUP:
+                if (sp < 1 || sp >= 32) return false;
+                stk[sp] = stk[sp - 1]; sp++;
+                break;
+            case PS_POP:
+                if (sp < 1) return false;
+                sp--;
+                break;
+            case PS_EXCH:
+                if (sp < 2) return false;
+                { km_val tmp = stk[sp - 1]; stk[sp - 1] = stk[sp - 2]; stk[sp - 2] = tmp; }
+                break;
+            case PS_INDEX:
+                if (sp < 2 || !km_is_const(&stk[sp - 1])) return false;
+                {
+                    int64_t idx = stk[--sp].c[0];
+                    if (idx < 0 || idx >= sp || sp >= 32) return false;
+                    stk[sp] = stk[sp - 1 - (int)idx]; sp++;
+                }
+                break;
+            case PS_COPY:
+                if (sp < 1 || !km_is_const(&stk[sp - 1])) return false;
+                {
+                    int64_t n = stk[--sp].c[0];
+                    if (n < 0 || n > sp || sp + n > 32) return false;
+                    for (int k = 0; k < (int)n; k++) stk[sp + k] = stk[sp - (int)n + k];
+                    sp += (int)n;
+                }
+                break;
+            case PS_ROLL:
+                if (sp < 2 || !km_is_const(&stk[sp - 1]) || !km_is_const(&stk[sp - 2])) return false;
+                {
+                    int64_t j = stk[--sp].c[0];
+                    int64_t n = stk[--sp].c[0];
+                    if (n < 0 || n > sp) return false;
+                    if (n > 1) {
+                        j %= n; if (j < 0) j += n;
+                        km_val tmp[32];
+                        for (int k = 0; k < (int)n; k++) tmp[(k + (int)j) % (int)n] = stk[sp - (int)n + k];
+                        for (int k = 0; k < (int)n; k++) stk[sp - (int)n + k] = tmp[k];
+                    }
+                }
+                break;
+            case PS_ADD:
+                if (sp < 2 || stk[sp - 2].kind != 1 || stk[sp - 1].kind != 1) return false;
+                for (int k = 0; k < 6; k++) {
+                    int64_t s = stk[sp - 2].c[k] + stk[sp - 1].c[k];
+                    if (!km_in_range(s)) return false;
+                    stk[sp - 2].c[k] = s;
+                }
+                sp--;
+                break;
+            case PS_SUB:
+                if (sp < 2 || stk[sp - 2].kind != 1 || stk[sp - 1].kind != 1) return false;
+                for (int k = 0; k < 6; k++) {
+                    int64_t s = stk[sp - 2].c[k] - stk[sp - 1].c[k];
+                    if (!km_in_range(s)) return false;
+                    stk[sp - 2].c[k] = s;
+                }
+                sp--;
+                break;
+            case PS_NEG:
+                if (sp < 1 || stk[sp - 1].kind != 1) return false;
+                for (int k = 0; k < 6; k++) stk[sp - 1].c[k] = -stk[sp - 1].c[k];
+                break;
+            case PS_MUL:
+                if (sp < 2) return false;
+                {
+                    km_val prod;
+                    if (!km_mul(&stk[sp - 2], &stk[sp - 1], &prod)) return false;
+                    stk[sp - 2] = prod;
+                    sp--;
+                }
+                break;
+            case PS_DIV:
+            case PS_IDIV:
+                if (sp < 2 || stk[sp - 2].kind != 1 || !km_is_const(&stk[sp - 1]) || stk[sp - 1].c[0] != 1) return false;
+                sp--;
+                break;
+            case PS_CVI:
+            case PS_CVR:
+            case PS_TRUNC:
+            case PS_FLOOR:
+            case PS_CEIL:
+            case PS_ROUND:
+                if (sp < 1 || stk[sp - 1].kind != 1) return false;
+                break;
+            case PS_ABS:
+                if (sp < 1 || stk[sp - 1].kind != 1) return false;
+                for (int k = 0; k < 6; k++) if (stk[sp - 1].c[k] < 0) return false;
+                break;
+            case PS_MOD:
+                if (sp < 2 || mod_at >= 0) return false;
+                if (stk[sp - 2].kind != 1 || !km_is_const(&stk[sp - 1])) return false;
+                {
+                    int64_t p = stk[sp - 1].c[0];
+                    if (p < 2 || p >= (1LL << 30)) return false;
+                    const km_val *a = &stk[sp - 2];
+                    /* Certify dividend a(X,Y) >= 0 on X,Y >= 0 and fits exact binary64 integers */
+                    for (int k = 0; k < 6; k++) if (a->c[k] < 0) return false;
+                    if ((a->c[1] % p) != 1 || (a->c[5] % p) != 1 ||
+                        (a->c[2] % p) != 0 || (a->c[3] % p) != 0 || (a->c[4] % p) != 0) return false;
+                    __int128 pm1 = (__int128)(p - 1);
+                    __int128 max_v = (__int128)a->c[0] +
+                                     ((__int128)a->c[1] + a->c[2]) * pm1 +
+                                     ((__int128)a->c[3] + a->c[4] + a->c[5]) * pm1 * pm1;
+                    if (max_v >= ((__int128)1 << 52)) return false;
+                    km_val res;
+                    memset(&res, 0, sizeof(res));
+                    res.kind = 2;
+                    res.mod_p = p;
+                    res.mod_k = a->c[0] % p;
+                    stk[sp - 2] = res;
+                    sp--;
+                    mod_at = i;
+                }
+                break;
+            default:
+                return false;
+            }
+        } else {
+            return false;
+        }
+
+        if (mod_at >= 0) {
+            if (sp == depth && km_is_Y(&stk[depth - 2]) && stk[depth - 1].kind == 2) {
+                bool lower_ok = true;
+                for (int s = 0; s < depth - 2; s++) {
+                    if (stk[s].kind != 0 || stk[s].slot != s) { lower_ok = false; break; }
+                }
+                if (lower_ok) {
+                    *out_next_i = i + 1;
+                    *out_p = stk[depth - 1].mod_p;
+                    *out_k = (int32_t)stk[depth - 1].mod_k;
+                    return true;
+                }
+            }
+            if (i - mod_at >= 8) return false;
+        }
+    }
+    return false;
+}
+
+static inline int64_t j_round_half_up(int64_t a) {
+    int64_t num = a + 16384;
+    return (num >= 0) ? (num / 32768) : -((-num + 32767) / 32768);
+}
+
+/* Astra Report 2 §1.4 exact finite acceptance test for 5-op int16 NEON/AVX2 kernel */
+static bool certify_neon5_domain(ps_keyed_loop *K) {
+    K->neon5_ok = false;
+    K->c_keys = NULL;
+    if ((K->p & 1) == 0 || K->p < 3 || K->p >= 32768 || K->n_rounds <= 0) return false;
+    int32_t p = (int32_t)K->p;
+    int32_t k_star = p / 2;
+
+    uint16_t p_inv = 1;
+    for (int it = 0; it < 4; it++) p_inv = (uint16_t)(p_inv * (uint16_t)(2u - (uint16_t)p * p_inv));
+    if ((uint16_t)((uint16_t)p * p_inv) != 1u) return false;
+
+    int16_t *ck = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
+    if (!ck) return false;
+    int32_t c_min = 32767, c_max = -32768;
+    for (int i = 0; i < K->n_rounds; i++) {
+        int32_t ki = (K->keys[i] > k_star) ? (K->keys[i] - p) : K->keys[i];
+        int16_t ci = (int16_t)(uint16_t)((int32_t)ki * (int32_t)p_inv);
+        ck[i] = ci;
+        if (ci < c_min) c_min = ci;
+        if (ci > c_max) c_max = ci;
+    }
+
+    int32_t m0 = (32768 + p / 2) / p;
+    int32_t cands[3] = { m0, m0 - 1, m0 + 1 };
+    for (int ci = 0; ci < 3; ci++) {
+        int32_t m = cands[ci];
+        if (m < 1 || m >= 32768) continue;
+        int64_t b = (int64_t)m * (int64_t)p;
+        int32_t B = k_star + (p / 2) + (int32_t)llabs(32768 - b) + 1;
+        for (int fp = 0; fp < 6; fp++) {
+            if (B < k_star || B >= 32768) break;
+            if (j_round_half_up((int64_t)B * (int64_t)B) >= 32768) break;
+            int64_t f_min = (1LL << 60), f_max = -(1LL << 60);
+            for (int64_t y = 0; y <= B; y++) {
+                int64_t y2 = y * y;
+                int64_t fv = y2 - b * j_round_half_up(y2);
+                if (fv < f_min) f_min = fv;
+                if (fv > f_max) f_max = fv;
+            }
+            int64_t r_min = f_min - B;
+            int64_t r_max = f_max + B;
+            if (r_min < -32768 || r_max > 32767) break;
+            int64_t h_min = j_round_half_up(-(int64_t)m * r_max);
+            int64_t h_max = j_round_half_up(-(int64_t)m * r_min);
+            if ((int64_t)c_min + h_min < -32768 || (int64_t)c_max + h_max > 32767) break;
+            int64_t g_max = 0;
+            for (int64_t r = r_min; r <= r_max; r++) {
+                int64_t g = r + (int64_t)p * j_round_half_up(-(int64_t)m * r);
+                int64_t ag = g < 0 ? -g : g;
+                if (ag > g_max) g_max = ag;
+            }
+            int64_t req_B = g_max + k_star;
+            if (req_B <= B) {
+                K->c_keys = ck;
+                K->m = (int16_t)m;
+                K->b_mod = (int16_t)(uint16_t)b;
+                K->bound_B = (int16_t)B;
+                K->neon5_ok = true;
+                return true;
+            }
+            if (req_B >= 32768) break;
+            B = (int32_t)req_B;
+        }
+    }
+    free(ck);
+    return false;
+}
+
+#if PGB_APPLE && PGB_ARM64
+static bool jit_compile_keyed_neon5(ps_keyed_loop *K) {
+    if (!K->neon5_ok) return false;
+    uint32_t code[512];
+    arm64_emit em = { code, 0, 512 };
+
+    /* Save callee-saved d8..d15 */
+    a64(&em, 0x6DBC27E8u); /* stp d8,  d9,  [sp, #-64]! */
+    a64(&em, 0x6D012FEAu); /* stp d10, d11, [sp, #16]   */
+    a64(&em, 0x6D0237ECu); /* stp d12, d13, [sp, #32]   */
+    a64(&em, 0x6D033FEEu); /* stp d14, d15, [sp, #48]   */
+
+    /* Load replicated constants v28=b_mod, v29=-m, v30=p from [x3] */
+    a64(&em, 0x3DC00060u | (0u << 10) | 28u);
+    a64(&em, 0x3DC00060u | (1u << 10) | 29u);
+    a64(&em, 0x3DC00060u | (2u << 10) | 30u);
+
+    /* Load 12 X vectors (v0..v11) and 12 Y vectors (v12..v23) from [x0] */
+    for (uint32_t r = 0; r < 24; r++) {
+        a64(&em, 0x3DC00000u | (r << 10) | r);
+    }
+
+    a64(&em, 0xAA0103E9u); /* mov x9, x1  */
+    a64(&em, 0x2A0203EAu); /* mov w10, w2 */
+    int br_done = em.len;
+    a64(&em, 0x3400000Au); /* cbz w10, done_lbl */
+
+    int pair_loop = em.len;
+    for (int half = 0; half < 2; half++) {
+        uint32_t d_base = (half == 0) ? 0u : 12u;
+        uint32_t y_base = (half == 0) ? 12u : 0u;
+        for (uint32_t g = 0; g < 3; g++) {
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t yj = y_base + 4u * g + i;
+                uint32_t ti = 24u + i;
+                a64(&em, 0x6E60B400u | (yj << 16) | (yj << 5) | ti); /* sqrdmulh ti.8h, yj.8h, yj.8h */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t yj = y_base + 4u * g + i;
+                a64(&em, 0x4E609400u | (yj << 16) | (yj << 5) | dj); /* mla dj.8h, yj.8h, yj.8h */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 24u + i;
+                a64(&em, 0x6E609400u | (28u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v28.8h */
+            }
+            if (g < 2) a64(&em, 0x4C402538u); /* ld1 {v24.8h-v27.8h}, [x9] */
+            else       a64(&em, 0x4CDF2538u); /* ld1 {v24.8h-v27.8h}, [x9], #64 */
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 24u + i;
+                a64(&em, 0x6E408400u | (29u << 16) | (dj << 5) | ti); /* sqrdmlah ti.8h, dj.8h, v29.8h */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 24u + i;
+                a64(&em, 0x4E609400u | (30u << 16) | (ti << 5) | dj); /* mla dj.8h, ti.8h, v30.8h */
+            }
+        }
+    }
+    a64(&em, 0x7100054Au); /* subs w10, w10, #1 */
+    {
+        int disp = pair_loop - em.len;
+        a64(&em, 0x54000001u | (((uint32_t)disp & 0x7FFFFu) << 5)); /* b.ne pair_loop */
+    }
+
+    int done_lbl = em.len;
+    em.buf[br_done] |= ((uint32_t)(done_lbl - br_done) & 0x7FFFFu) << 5;
+
+    for (uint32_t r = 0; r < 24; r++) {
+        a64(&em, 0x3D800000u | (r << 10) | r);
+    }
+
+    a64(&em, 0x6D433FEEu); /* ldp d14, d15, [sp, #48] */
+    a64(&em, 0x6D4237ECu); /* ldp d12, d13, [sp, #32] */
+    a64(&em, 0x6D412FEAu); /* ldp d10, d11, [sp, #16] */
+    a64(&em, 0x6CC427E8u); /* ldp d8,  d9,  [sp], #64 */
+    a64(&em, 0xD65F03C0u); /* ret */
+
+    size_t sz = (size_t)em.len * 4u;
+    size_t alloc_sz = (sz + 4095u) & ~4095u;
+    void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (mem == MAP_FAILED) return false;
+    pthread_jit_write_protect_np(0);
+    memcpy(mem, code, sz);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(mem, sz);
+    K->jit_mem = mem;
+    K->jit_size = alloc_sz;
+    K->jit_neon5_fn = (ps_keyed_neon5_fn)mem;
+    return true;
+}
+#endif
+
+static void exec_keyed_loop_scalar(const ps_keyed_loop *K, double *top2) {
+    int64_t x = (int64_t)top2[0];
+    int64_t y = (int64_t)top2[1];
+    int64_t p = K->p;
+    const int32_t *keys = K->keys;
+    int nr = K->n_rounds;
+    if (p < 32768 && x >= 0 && x < p && y >= 0 && y < p) {
+        uint32_t ux = (uint32_t)x, uy = (uint32_t)y, up = (uint32_t)p;
+        uint64_t inv = ((1ULL << 48) + (uint64_t)up - 1u) / (uint64_t)up;
+        for (int i = 0; i < nr; i++) {
+            uint32_t a = ux + uy * uy + (uint32_t)keys[i];
+            uint32_t q = (uint32_t)(((uint64_t)a * inv) >> 48);
+            uint32_t r = a - q * up;
+            if ((int32_t)r < 0) r += up;
+            if (r >= up) r -= up;
+            ux = uy;
+            uy = r;
+        }
+        top2[0] = (double)ux;
+        top2[1] = (double)uy;
+        return;
+    }
+    for (int i = 0; i < nr; i++) {
+        int64_t nxt = (x + y * y + (int64_t)keys[i]) % p;
+        x = y;
+        y = nxt;
+    }
+    top2[0] = (double)x;
+    top2[1] = (double)y;
+}
+
+static bool compile_straight_keyed(ps_builder *pb, const ps_tok *toks, int a, int b, int n_in) {
+    int i = a, depth = n_in;
+    while (i < b) {
+        if (toks[i].kind == 2) {
+            return compile_range(pb, toks, i, b);
+        }
+        if (depth >= 2 && depth <= 16) {
+            int next_i = 0;
+            int64_t p0 = 0;
+            int32_t k0 = 0;
+            if (try_lift_keyed_mod_round(toks, i, b, depth, &next_i, &p0, &k0)) {
+                int cap = 256, n_rounds = 0;
+                int32_t *keys = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+                if (!keys) return false;
+                keys[n_rounds++] = k0;
+                int cur = next_i;
+                while (cur < b) {
+                    int ni = 0; int64_t pi = 0; int32_t ki = 0;
+                    if (!try_lift_keyed_mod_round(toks, cur, b, depth, &ni, &pi, &ki) || pi != p0) break;
+                    if (n_rounds >= cap) {
+                        cap *= 2;
+                        int32_t *nk = (int32_t *)realloc(keys, (size_t)cap * sizeof(int32_t));
+                        if (!nk) { free(keys); return false; }
+                        keys = nk;
+                    }
+                    keys[n_rounds++] = ki;
+                    cur = ni;
+                }
+                if (n_rounds >= 8) {
+                    if (pb->n_keyed_loops >= pb->keyed_cap) {
+                        pb->keyed_cap = pb->keyed_cap ? pb->keyed_cap * 2 : 4;
+                        pb->keyed_loops = (ps_keyed_loop *)realloc(pb->keyed_loops, (size_t)pb->keyed_cap * sizeof(ps_keyed_loop));
+                    }
+                    int kidx = pb->n_keyed_loops++;
+                    ps_keyed_loop *K = &pb->keyed_loops[kidx];
+                    memset(K, 0, sizeof(*K));
+                    K->p = p0;
+                    K->n_rounds = n_rounds;
+                    K->keys = keys;
+                    certify_neon5_domain(K);
+                    pb_emit(pb, (ps_inst){ PS_KEYED_MOD_LOOP, 0.0, n_rounds, 0, kidx });
+                    i = cur;
+                    continue;
+                }
+                free(keys);
+            }
+        }
+        if (toks[i].kind == 1) pb_emit(pb, (ps_inst){ PS_PUSH, toks[i].num, 0, 0, -1 });
+        else if (toks[i].kind == 0 && toks[i].op != PS_NOP) pb_emit(pb, (ps_inst){ toks[i].op, 0.0, 0, 0, -1 });
+        depth = track_op_delta(toks, i, depth);
+        i++;
+    }
+    return true;
+}
+
 static bool compile_top_level(ps_builder *pb, const ps_tok *toks, int a, int b, int n_in) {
     int if_count = 0;
+    int brace_count = 0;
     for (int i = a; i < b; i++) {
         if (toks[i].kind == 2) {
+            brace_count++;
             int c = find_matching_brace(toks, b, i);
             if (c < 0) return false;
             if (c + 1 < b && toks[c + 1].kind == 0 && toks[c + 1].op == PS_IF) if_count++;
             i = c;
         }
     }
-    if (if_count < 2) return compile_range(pb, toks, a, b);
+    if (if_count < 2) {
+        if (brace_count == 0 && (b - a) >= 64) {
+            return compile_straight_keyed(pb, toks, a, b, n_in);
+        }
+        return compile_range(pb, toks, a, b);
+    }
 
     int i = a, depth = n_in;
     int seg_tok = a, seg_code = pb->len, seg_depth = n_in;
@@ -2125,7 +2641,8 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     if (!compile_top_level(&pb, toks, a, b, n_in)) {
         free(toks); free(pb.code);
         for (int i = 0; i < pb.n_loops; i++) { free(pb.loops[i].nodes); free(pb.loops[i].consts); }
-        free(pb.loops); free(pb.seqs);
+        for (int i = 0; i < pb.n_keyed_loops; i++) { free(pb.keyed_loops[i].keys); free(pb.keyed_loops[i].c_keys); }
+        free(pb.loops); free(pb.seqs); free(pb.keyed_loops);
         return NULL;
     }
     free(toks);
@@ -2138,6 +2655,11 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     for (int i = 0; i < pb.n_seqs; i++) {
         jit_compile_seq_arm64_simd2(&pb.seqs[i], pb.loops);
     }
+#if PGB_APPLE
+    for (int i = 0; i < pb.n_keyed_loops; i++) {
+        jit_compile_keyed_neon5(&pb.keyed_loops[i]);
+    }
+#endif
 #elif PGB_AVX2 && defined(__linux__)
     for (int i = 0; i < pb.n_loops; i++) {
         jit_compile_loop_x86_avx2(&pb.loops[i]);
@@ -2152,6 +2674,7 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     fn->code = pb.code; fn->code_len = pb.len;
     fn->loops = pb.loops; fn->n_loops = pb.n_loops;
     fn->seqs = pb.seqs; fn->n_seqs = pb.n_seqs;
+    fn->keyed_loops = pb.keyed_loops; fn->n_keyed_loops = pb.n_keyed_loops;
 
     /* Detect fast SIMD batch pattern: pure PUSH prefix followed by a single big PS_REPEAT_LOOP! */
     fn->main_loop_pc = -1;
@@ -2161,6 +2684,21 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
             fn->main_loop_pc = pc;
         }
         break;
+    }
+    /* Detect fast keyed modular loop pattern: non-branching prefix -> PS_KEYED_MOD_LOOP -> tail */
+    fn->main_keyed_pc = -1;
+    if (fn->n_keyed_loops > 0) {
+        for (int pc = 0; pc < fn->code_len; pc++) {
+            ps_op op = fn->code[pc].op;
+            if (op == PS_KEYED_MOD_LOOP) {
+                fn->main_keyed_pc = pc;
+                break;
+            }
+            if (op == PS_IF || op == PS_IFELSE || op == PS_NOP ||
+                op == PS_REPEAT_LOOP || op == PS_REPEAT_SEQ) {
+                break;
+            }
+        }
     }
     return fn;
 }
@@ -2179,6 +2717,12 @@ void pgb_ps_free(pgb_ps_func *fn) {
         if (fn->seqs[i].jit_mem) munmap(fn->seqs[i].jit_mem, fn->seqs[i].jit_size);
     }
     free(fn->seqs);
+    for (int i = 0; i < fn->n_keyed_loops; i++) {
+        free(fn->keyed_loops[i].keys);
+        free(fn->keyed_loops[i].c_keys);
+        if (fn->keyed_loops[i].jit_mem) munmap(fn->keyed_loops[i].jit_mem, fn->keyed_loops[i].jit_size);
+    }
+    free(fn->keyed_loops);
     free(fn);
 }
 
@@ -2249,6 +2793,9 @@ static void eval_from_pc(const pgb_ps_func *fn, int start_pc, double *stk, int s
             break;
         case PS_REPEAT_SEQ:
             exec_seq_loop_scalar(fn, &fn->seqs[ins->loop_idx], stk + (sp - fn->seqs[ins->loop_idx].stack_depth), ins->j1);
+            break;
+        case PS_KEYED_MOD_LOOP:
+            if (sp >= 2) exec_keyed_loop_scalar(&fn->keyed_loops[ins->loop_idx], stk + (sp - 2));
             break;
         }
     }
@@ -2544,6 +3091,228 @@ static void exec_avx2_cycle_fast(const ps_rerolled_loop *L, double s4[16][4], in
 }
 #endif
 
+static int eval_prefix_to_pc(const pgb_ps_func *fn, int stop_pc, double *stk, int sp) {
+    const ps_inst *code = fn->code;
+    for (int pc = 0; pc < stop_pc; pc++) {
+        const ps_inst *ins = &code[pc];
+        switch (ins->op) {
+        case PS_PUSH:  if (sp < 128) stk[sp++] = ins->val; break;
+        case PS_ADD:   stk[sp - 2] += stk[sp - 1]; sp--; break;
+        case PS_SUB:   stk[sp - 2] -= stk[sp - 1]; sp--; break;
+        case PS_MUL:   stk[sp - 2] *= stk[sp - 1]; sp--; break;
+        case PS_DIV:   stk[sp - 2] /= stk[sp - 1]; sp--; break;
+        case PS_IDIV:  { int64_t b = (int64_t)stk[sp-1], a = (int64_t)stk[sp-2]; stk[sp-2] = b ? (double)(a/b) : 0.0; sp--; } break;
+        case PS_MOD:   { int64_t b = (int64_t)stk[sp-1], a = (int64_t)stk[sp-2]; stk[sp-2] = b ? (double)(a%b) : 0.0; sp--; } break;
+        case PS_NEG:   stk[sp - 1] = -stk[sp - 1]; break;
+        case PS_ABS:   stk[sp - 1] = fabs(stk[sp - 1]); break;
+        case PS_CEIL:  stk[sp - 1] = ceil(stk[sp - 1]); break;
+        case PS_FLOOR: stk[sp - 1] = floor(stk[sp - 1]); break;
+        case PS_ROUND: stk[sp - 1] = floor(stk[sp - 1] + 0.5); break;
+        case PS_TRUNC: stk[sp - 1] = trunc(stk[sp - 1]); break;
+        case PS_SQRT:  stk[sp - 1] = sqrt(stk[sp - 1]); break;
+        case PS_SIN:   stk[sp - 1] = fast_sin_deg(stk[sp - 1]); break;
+        case PS_COS:   stk[sp - 1] = fast_cos_deg(stk[sp - 1]); break;
+        case PS_ATAN:  { double a = atan2(stk[sp-2], stk[sp-1]) * (180.0 / M_PI); if (a < 0.0) a += 360.0; stk[sp-2] = a; sp--; } break;
+        case PS_EXP:   stk[sp - 2] = pow(stk[sp - 2], stk[sp - 1]); sp--; break;
+        case PS_LN:    stk[sp - 1] = log(stk[sp - 1]); break;
+        case PS_LOG:   stk[sp - 1] = log10(stk[sp - 1]); break;
+        case PS_CVI:   stk[sp - 1] = trunc(stk[sp - 1]); break;
+        case PS_CVR:   break;
+        case PS_EQ:    stk[sp - 2] = (stk[sp - 2] == stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
+        case PS_NE:    stk[sp - 2] = (stk[sp - 2] != stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
+        case PS_GT:    stk[sp - 2] = (stk[sp - 2] >  stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
+        case PS_GE:    stk[sp - 2] = (stk[sp - 2] >= stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
+        case PS_LT:    stk[sp - 2] = (stk[sp - 2] <  stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
+        case PS_LE:    stk[sp - 2] = (stk[sp - 2] <= stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
+        case PS_AND:   stk[sp - 2] = (double)((int64_t)stk[sp - 2] & (int64_t)stk[sp - 1]); sp--; break;
+        case PS_OR:    stk[sp - 2] = (double)((int64_t)stk[sp - 2] | (int64_t)stk[sp - 1]); sp--; break;
+        case PS_XOR:   stk[sp - 2] = (double)((int64_t)stk[sp - 2] ^ (int64_t)stk[sp - 1]); sp--; break;
+        case PS_NOT:   stk[sp - 1] = (stk[sp - 1] == 0.0) ? 1.0 : 0.0; break;
+        case PS_BITSHIFT:
+            { int sh = (int)stk[sp-1]; uint64_t v = (uint64_t)(int64_t)stk[sp-2]; stk[sp-2] = (double)(int64_t)(sh >= 0 ? (v<<sh) : (v>>(-sh))); sp--; } break;
+        case PS_DUP:   stk[sp] = stk[sp - 1]; sp++; break;
+        case PS_POP:   sp--; break;
+        case PS_EXCH:  { double t = stk[sp - 1]; stk[sp - 1] = stk[sp - 2]; stk[sp - 2] = t; } break;
+        case PS_INDEX: { int idx = (int)stk[--sp]; stk[sp] = stk[sp - 1 - idx]; sp++; } break;
+        case PS_COPY:  { int n = (int)stk[--sp]; for (int k = 0; k < n; k++) stk[sp + k] = stk[sp - n + k]; sp += n; } break;
+        case PS_ROLL:
+            {
+                int j = (int)stk[--sp], n = (int)stk[--sp];
+                if (n > 0 && n <= sp) {
+                    j %= n; if (j < 0) j += n;
+                    double tmp[32];
+                    for (int k = 0; k < n; k++) tmp[(k + j) % n] = stk[sp - n + k];
+                    for (int k = 0; k < n; k++) stk[sp - n + k] = tmp[k];
+                }
+            }
+            break;
+        default: break;
+        }
+    }
+    return sp;
+}
+
+#if (PGB_APPLE && PGB_ARM64) || PGB_AVX2
+static inline int32_t km_canon_p(int32_t v, int32_t p) {
+    int32_t r = v % p;
+    return r < 0 ? r + p : r;
+}
+#endif
+
+static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int kpc,
+                              uint8_t *out_rgba, int w,
+                              const uint16_t *px_x, const uint16_t *px_y,
+                              int32_t *xs, int32_t *ys, int count) {
+    int32_t p = (int32_t)K->p;
+    int32_t half_p = p / 2;
+    int nr = K->n_rounds;
+
+#if PGB_APPLE && PGB_ARM64
+    if (K->neon5_ok && K->jit_neon5_fn) {
+        int n_batches = (count + 95) / 96;
+        int16_t xy_buf[32 * 192] __attribute__((aligned(64)));
+        int16_t tile_buf[256 * 32] __attribute__((aligned(64)));
+        int16_t consts_vec[24] __attribute__((aligned(16)));
+        for (int i = 0; i < 8; i++) {
+            consts_vec[i]      = K->b_mod;
+            consts_vec[8 + i]  = (int16_t)(-K->m);
+            consts_vec[16 + i] = (int16_t)p;
+        }
+        for (int b = 0; b < n_batches; b++) {
+            int base = b * 96;
+            int16_t *bx = &xy_buf[b * 192];
+            int16_t *by = bx + 96;
+            for (int l = 0; l < 96; l++) {
+                int idx = base + l;
+                if (idx < count) {
+                    int32_t xv = xs[idx], yv = ys[idx];
+                    bx[l] = (int16_t)((xv > half_p) ? (xv - p) : xv);
+                    by[l] = (int16_t)((yv > half_p) ? (yv - p) : yv);
+                } else {
+                    bx[l] = 0; by[l] = 0;
+                }
+            }
+        }
+        int total_pairs = nr / 2;
+        for (int po = 0; po < total_pairs; po += 128) {
+            int tp = total_pairs - po;
+            if (tp > 128) tp = 128;
+            int tr = tp * 2;
+            const int16_t *ck = K->c_keys + po * 2;
+            for (int r = 0; r < tr; r++) {
+                int16x8_t v = vdupq_n_s16(ck[r]);
+                int16_t *dst = &tile_buf[r * 32];
+                vst1q_s16(dst,      v);
+                vst1q_s16(dst + 8,  v);
+                vst1q_s16(dst + 16, v);
+                vst1q_s16(dst + 24, v);
+            }
+            for (int b = 0; b < n_batches; b++) {
+                K->jit_neon5_fn(&xy_buf[b * 192], tile_buf, (uint32_t)tp, consts_vec);
+            }
+        }
+        bool odd_tail = (nr & 1) != 0;
+        int32_t last_k = odd_tail ? K->keys[nr - 1] : 0;
+        for (int b = 0; b < n_batches; b++) {
+            int base = b * 96;
+            int lim = count - base;
+            if (lim > 96) lim = 96;
+            const int16_t *bx = &xy_buf[b * 192];
+            const int16_t *by = bx + 96;
+            for (int l = 0; l < lim; l++) {
+                int32_t xf = km_canon_p((int32_t)bx[l], p);
+                int32_t yf = km_canon_p((int32_t)by[l], p);
+                if (odd_tail) {
+                    int32_t nxt = (int32_t)(((int64_t)xf + (int64_t)yf * yf + last_k) % p);
+                    xf = yf; yf = nxt;
+                }
+                double stk[128], rgb[4] = { 0 };
+                stk[0] = (double)xf; stk[1] = (double)yf;
+                eval_from_pc(fn, kpc + 1, stk, 2, rgb);
+                uint8_t *dst = out_rgba + ((size_t)px_y[base + l] * (size_t)w + (size_t)px_x[base + l]) * 4u;
+                write_rgb_px(dst, fn->n_out, rgb);
+            }
+        }
+        return;
+    }
+#elif PGB_AVX2
+    if (K->neon5_ok) {
+        int n_vecs = (count + 15) / 16;
+        int16_t x_buf[3072] __attribute__((aligned(32)));
+        int16_t y_buf[3072] __attribute__((aligned(32)));
+        for (int i = 0; i < count; i++) {
+            x_buf[i] = (int16_t)((xs[i] > half_p) ? (xs[i] - p) : xs[i]);
+            y_buf[i] = (int16_t)((ys[i] > half_p) ? (ys[i] - p) : ys[i]);
+        }
+        for (int i = count; i < n_vecs * 16; i++) { x_buf[i] = 0; y_buf[i] = 0; }
+        __m256i vb = _mm256_set1_epi16(K->b_mod);
+        __m256i vnegm = _mm256_set1_epi16((int16_t)(-K->m));
+        __m256i vp = _mm256_set1_epi16((int16_t)p);
+        int total_pairs = nr / 2;
+        const int16_t *ck = K->c_keys;
+        for (int b = 0; b < n_vecs; b += 4) {
+            int nv = n_vecs - b;
+            if (nv > 4) nv = 4;
+            __m256i X0 = _mm256_load_si256((const __m256i *)(x_buf + b * 16));
+            __m256i Y0 = _mm256_load_si256((const __m256i *)(y_buf + b * 16));
+            __m256i X1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 1) * 16)) : _mm256_setzero_si256();
+            __m256i Y1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 1) * 16)) : _mm256_setzero_si256();
+            __m256i X2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 2) * 16)) : _mm256_setzero_si256();
+            __m256i Y2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 2) * 16)) : _mm256_setzero_si256();
+            __m256i X3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 3) * 16)) : _mm256_setzero_si256();
+            __m256i Y3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 3) * 16)) : _mm256_setzero_si256();
+            #define AVX2_STEP(D, Y, VC) do { \
+                __m256i q_ = _mm256_mulhrs_epi16((Y), (Y)); \
+                __m256i r_ = _mm256_sub_epi16(_mm256_add_epi16((D), _mm256_mullo_epi16((Y), (Y))), _mm256_mullo_epi16(q_, vb)); \
+                __m256i t_ = _mm256_add_epi16((VC), _mm256_mulhrs_epi16(r_, vnegm)); \
+                (D) = _mm256_add_epi16(r_, _mm256_mullo_epi16(t_, vp)); \
+            } while (0)
+            for (int r = 0; r < total_pairs * 2; r += 2) {
+                __m256i vc0 = _mm256_set1_epi16(ck[r]);
+                AVX2_STEP(X0, Y0, vc0); AVX2_STEP(X1, Y1, vc0);
+                AVX2_STEP(X2, Y2, vc0); AVX2_STEP(X3, Y3, vc0);
+                __m256i vc1 = _mm256_set1_epi16(ck[r + 1]);
+                AVX2_STEP(Y0, X0, vc1); AVX2_STEP(Y1, X1, vc1);
+                AVX2_STEP(Y2, X2, vc1); AVX2_STEP(Y3, X3, vc1);
+            }
+            #undef AVX2_STEP
+            _mm256_store_si256((__m256i *)(x_buf + b * 16), X0);
+            _mm256_store_si256((__m256i *)(y_buf + b * 16), Y0);
+            if (nv > 1) { _mm256_store_si256((__m256i *)(x_buf + (b + 1) * 16), X1); _mm256_store_si256((__m256i *)(y_buf + (b + 1) * 16), Y1); }
+            if (nv > 2) { _mm256_store_si256((__m256i *)(x_buf + (b + 2) * 16), X2); _mm256_store_si256((__m256i *)(y_buf + (b + 2) * 16), Y2); }
+            if (nv > 3) { _mm256_store_si256((__m256i *)(x_buf + (b + 3) * 16), X3); _mm256_store_si256((__m256i *)(y_buf + (b + 3) * 16), Y3); }
+        }
+        bool odd_tail = (nr & 1) != 0;
+        int32_t last_k = odd_tail ? K->keys[nr - 1] : 0;
+        for (int i = 0; i < count; i++) {
+            int32_t xf = km_canon_p((int32_t)x_buf[i], p);
+            int32_t yf = km_canon_p((int32_t)y_buf[i], p);
+            if (odd_tail) {
+                int32_t nxt = (int32_t)(((int64_t)xf + (int64_t)yf * yf + last_k) % p);
+                xf = yf; yf = nxt;
+            }
+            double stk[128], rgb[4] = { 0 };
+            stk[0] = (double)xf; stk[1] = (double)yf;
+            eval_from_pc(fn, kpc + 1, stk, 2, rgb);
+            uint8_t *dst = out_rgba + ((size_t)px_y[i] * (size_t)w + (size_t)px_x[i]) * 4u;
+            write_rgb_px(dst, fn->n_out, rgb);
+        }
+        return;
+    }
+#endif
+
+    /* Tier 2 / Tier 3 portable exact fallback (handles even p, p >= 32768, and non-AVX2 CPUs) */
+    (void)half_p;
+    for (int i = 0; i < count; i++) {
+        double stk[128], rgb[4] = { 0 };
+        stk[0] = (double)xs[i]; stk[1] = (double)ys[i];
+        exec_keyed_loop_scalar(K, stk);
+        eval_from_pc(fn, kpc + 1, stk, 2, rgb);
+        uint8_t *dst = out_rgba + ((size_t)px_y[i] * (size_t)w + (size_t)px_x[i]) * 4u;
+        write_rgb_px(dst, fn->n_out, rgb);
+    }
+}
+
 static void ps_grid_row_task(int tile_idx, int wid, void *v) {
     (void)wid;
     ps_grid_ctx *g = (ps_grid_ctx *)v;
@@ -2555,6 +3324,54 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
     const pgb_ps_func *fn = g->fn;
     pgb_mat m = g->dev_to_dom;
     double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
+
+    /* Fast path for straight-line keyed modular recurrences (e.g. Feistel shaders) */
+    if (fn->main_keyed_pc >= 0 && fn->n_in == 2 && g->w <= 65535 && g->h <= 65535) {
+        int kpc = fn->main_keyed_pc;
+        const ps_keyed_loop *K = &fn->keyed_loops[fn->code[kpc].loop_idx];
+        double pd = (double)K->p;
+        uint16_t px_x[3072], px_y[3072];
+        int32_t xs[3072], ys[3072];
+        int count = 0;
+        for (int y = y0; y < y1; y++) {
+            uint8_t *row = g->out_rgba + (size_t)y * (size_t)g->w * 4u;
+            double py = (double)y + 0.5;
+            double bx = m.c * py + m.e + m.a * 0.5;
+            double by = m.d * py + m.f + m.b * 0.5;
+            for (int x = 0; x < g->w; x++) {
+                double u = bx + m.a * (double)x;
+                double v2 = by + m.b * (double)x;
+                if (!(u >= d0 && u <= d1 && v2 >= d2 && v2 <= d3)) {
+                    memset(row + x * 4, 0, 4);
+                    continue;
+                }
+                double stk[128];
+                stk[0] = pgb_clampd(u, fn->domain[0], fn->domain[1]);
+                stk[1] = pgb_clampd(v2, fn->domain[2], fn->domain[3]);
+                int sp = eval_prefix_to_pc(fn, kpc, stk, 2);
+                if (sp == 2 && stk[0] >= 0.0 && stk[0] < pd && stk[1] >= 0.0 && stk[1] < pd &&
+                    trunc(stk[0]) == stk[0] && trunc(stk[1]) == stk[1]) {
+                    px_x[count] = (uint16_t)x;
+                    px_y[count] = (uint16_t)y;
+                    xs[count] = (int32_t)stk[0];
+                    ys[count] = (int32_t)stk[1];
+                    count++;
+                    if (count == 3072) {
+                        flush_keyed_strip(fn, K, kpc, g->out_rgba, g->w, px_x, px_y, xs, ys, count);
+                        count = 0;
+                    }
+                } else {
+                    double rgb[4] = { 0 };
+                    eval_from_pc(fn, kpc, stk, sp, rgb);
+                    write_rgb_px(row + x * 4, fn->n_out, rgb);
+                }
+            }
+        }
+        if (count > 0) {
+            flush_keyed_strip(fn, K, kpc, g->out_rgba, g->w, px_x, px_y, xs, ys, count);
+        }
+        return;
+    }
 
     int lpc = fn->main_loop_pc;
     const ps_rerolled_loop *L = (lpc >= 0) ? &fn->loops[fn->code[lpc].loop_idx] : NULL;

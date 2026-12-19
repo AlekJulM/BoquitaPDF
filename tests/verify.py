@@ -101,8 +101,10 @@ def main():
         ("babel", "zoom", 2),
         ("oraculo", "portada", 1),
         ("firmamento", "portada", 1),
+        ("enigma", "portada", 1),
         ("guiones", "portada", 1),
         ("ovillo", "portada", 1),
+        ("cebolla", "portada", 1),
     ]
 
     hdr = f"{'TEST':<20} | {'PGB ms':>8} {'CPU':>7} {'RSS':>6} | {'KRET ms':>8} {'CPU':>7} {'RSS':>6} | {'SPEEDUP':>7} | {'MAE ref':>7} {'MAE kret':>8}"
