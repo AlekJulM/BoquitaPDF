@@ -2050,12 +2050,7 @@ static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b,
                 if (sp < 2 || stk[sp - 2].kind != 1 || !km_is_const(&stk[sp - 1]) || stk[sp - 1].c[0] != 1) return false;
                 sp--;
                 break;
-            case PS_CVI:
             case PS_CVR:
-            case PS_TRUNC:
-            case PS_FLOOR:
-            case PS_CEIL:
-            case PS_ROUND:
                 if (sp < 1 || stk[sp - 1].kind != 1) return false;
                 break;
             case PS_ABS:
