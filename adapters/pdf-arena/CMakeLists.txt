@@ -10,7 +10,7 @@ cmake_minimum_required(VERSION 3.22)
 project(arena_boquitapdf C)
 
 set(BOQUITAPDF_GIT https://github.com/AlekJulM/BoquitaPDF.git CACHE STRING "Repositorio de BoquitaPDF")
-set(BOQUITAPDF_REF v1.5.0 CACHE STRING "Etiqueta o commit de BoquitaPDF")
+set(BOQUITAPDF_REF v1.5.1 CACHE STRING "Etiqueta o commit de BoquitaPDF")
 set(BOQUITAPDF_FUENTE "" CACHE PATH "Código local de BoquitaPDF (en lugar de descargarlo)")
 
 include(FetchContent)

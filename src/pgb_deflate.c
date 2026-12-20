@@ -1333,18 +1333,18 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
         size_t win_pad = 32768;
         size_t est_clean = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX
                                       ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 131072);
-        if (est_clean < 131072) est_clean = 131072;
-        if (est_clean > 4 * 1024 * 1024) est_clean = 4 * 1024 * 1024;
+        if (est_clean < 262144) est_clean = 262144;
+        if (est_clean > 7 * 1024 * 1024) est_clean = 7 * 1024 * 1024;
         size_t need_cap = win_pad + est_clean;
         if (out->clean_cap < need_cap) {
             uint8_t *nc = (uint8_t *)realloc(out->clean, need_cap);
             if (nc) { out->clean = nc; out->clean_cap = need_cap; }
         }
-        if (out->tp_p1_cap < 131072) {
-            uint8_t *np1 = (uint8_t *)realloc(out->tp_p1, 131072);
-            if (np1) { out->tp_p1 = np1; out->tp_p1_cap = 131072; }
+        if (out->tp_p1_cap < 262144) {
+            uint8_t *np1 = (uint8_t *)realloc(out->tp_p1, 262144);
+            if (np1) { out->tp_p1 = np1; out->tp_p1_cap = 262144; }
         }
-        if (out->clean && out->clean_cap >= win_pad + 131072 && out->tp_p1 && out->tp_p1_cap >= 131072) {
+        if (out->clean && out->clean_cap >= win_pad + 262144 && out->tp_p1 && out->tp_p1_cap >= 262144) {
             z_stream z0;
             memset(&z0, 0, sizeof(z0));
             memset(&out->tp_z1, 0, sizeof(out->tp_z1));
@@ -1380,12 +1380,12 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                     bool z1_done = false, z1_bfinal = false;
                     uint64_t z0_bit = start_bit, z1_bit = start_bit;
 
-                    /* Fast 2-step Z_NO_FLUSH Dual Probe (64K -> 128K): catches clean convergence
-                     * without wasting 512 KiB on persistent-taint streams! */
-                    static const size_t k_probe_steps[2] = { 65536u, 131072u };
+                    /* Fast 3-step Z_NO_FLUSH Dual Probe (64K -> 256K): catches clean convergence
+                     * on huge image streams while capping wasted work on persistent-taint streams! */
+                    static const size_t k_probe_steps[3] = { 65536u, 131072u, 262144u };
                     bool probe_ok = true;
                     bool clean_converged = false;
-                    for (int ps = 0; ps < 2; ps++) {
+                    for (int ps = 0; ps < 3; ps++) {
                         size_t lim = k_probe_steps[ps];
                         int rc0 = tp_inflate_bounded(&z0, raw, bulk_end, in_end, stop_bit,
                                                      &out->clean, &out->clean_cap, &p0_pos, win_pad + lim,
@@ -1461,7 +1461,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                                 if (!(out->tp_roots[root >> 6] & bit)) {
                                     out->tp_roots[root >> 6] |= bit;
                                     n_roots++;
-                                    if (n_roots > 4) { pair_valid = false; break; }
+                                    if (n_roots > 16) { pair_valid = false; break; }
                                 }
                             }
                         }
@@ -2448,10 +2448,10 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
     size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
-    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 1280 * 1024;
-    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 1024 * 1024;
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 2560 * 1024;
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 1536 * 1024;
     else max_cbytes = 768 * 1024;
-    size_t max_wave_in = (nt >= 6) ? (10 * 1024 * 1024) : (6 * 1024 * 1024);
+    size_t max_wave_in = (nt >= 6) ? (12 * 1024 * 1024) : (8 * 1024 * 1024);
     if ((max_cbytes * total_num) / c0_den > max_wave_in) {
         max_cbytes = (max_wave_in * c0_den) / total_num;
     }

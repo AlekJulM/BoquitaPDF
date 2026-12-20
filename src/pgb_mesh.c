@@ -490,7 +490,7 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
 static int mesh_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
     (void)byte_offset;
     mesh_stream_state *st = (mesh_stream_state *)v;
-    const size_t batch_rows = 512;
+    const size_t batch_rows = 1536;
     const size_t batch_bytes = batch_rows * st->row_bytes;
 
     size_t pos = 0;
