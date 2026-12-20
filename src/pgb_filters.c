@@ -512,7 +512,7 @@ static int jpeg_decode_huff(jpeg_bitr *br, const jpeg_huff *h) {
 static inline int jpeg_extend(int v, int bits) {
     if (bits <= 0) return 0;
     int vt = 1 << (bits - 1);
-    if (v < vt) v += (-1 << bits) + 1;
+    if (v < vt) v += -(1 << bits) + 1;
     return v;
 }
 

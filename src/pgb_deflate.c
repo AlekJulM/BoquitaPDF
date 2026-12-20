@@ -1723,6 +1723,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
             if ((uint16_t)(len ^ 0xFFFFu) != nlen || br.p + len > br.end) goto spec_fail;
             if (in_pre) {
                 if (pre_len + len > pre_cap) {
+                    if (pre_len + len > 64ULL * 1024ULL * 1024ULL) goto spec_fail;
                     size_t nc = pre_cap * 2;
                     while (nc < pre_len + len + 4096) nc *= 2;
                     uint16_t *np = (uint16_t *)realloc(pre, nc * sizeof(uint16_t));
@@ -1737,6 +1738,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                 }
             } else {
                 if (clean_pos + len + 64 > clean_cap) {
+                    if (clean_pos + len + 64 > 128ULL * 1024ULL * 1024ULL) goto spec_fail;
                     size_t nc = clean_cap * 2;
                     while (nc < clean_pos + len + 65536) nc *= 2;
                     uint8_t *nc_buf = (uint8_t *)realloc(clean, nc);
@@ -1764,6 +1766,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                 if (!in_pre) {
                     /* ============== ZERO-MARKER ULTRA-FAST LOOP ============== */
                     if (PGB_UNLIKELY(clean_pos + 320 > clean_cap)) {
+                        if (clean_pos + 320 > 128ULL * 1024ULL * 1024ULL) goto spec_fail;
                         size_t nc = clean_cap * 2;
                         while (nc < clean_pos + 65536) nc *= 2;
                         uint8_t *nb = (uint8_t *)realloc(clean, nc);
@@ -1915,6 +1918,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                 } else {
                     /* ============== PREFIX MARKER MODE (with blazing SIMD hot loop once pre_len >= 32768!) ============== */
                     if (PGB_UNLIKELY(pre_len + 320 > pre_cap)) {
+                        if (pre_len + 320 > 64ULL * 1024ULL * 1024ULL) goto spec_fail;
                         size_t nc = pre_cap * 2;
                         while (nc < pre_len + 65536) nc *= 2;
                         uint16_t *np = (uint16_t *)realloc(pre, nc * sizeof(uint16_t));
@@ -3277,9 +3281,11 @@ typedef struct pgb_collect_ctx {
 static int collect_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
     (void)byte_offset;
     pgb_collect_ctx *c = (pgb_collect_ctx *)v;
+    if (c->len + len > 256ULL * 1024ULL * 1024ULL) return -1;
     if (c->len + len > c->cap) {
         size_t nc = c->cap ? c->cap * 2 : (len * 2 + 65536);
         while (nc < c->len + len) nc *= 2;
+        if (nc > 256ULL * 1024ULL * 1024ULL + 65536ULL) nc = 256ULL * 1024ULL * 1024ULL + 65536ULL;
         uint8_t *nb = (uint8_t *)realloc(c->buf, nc);
         if (!nb) return -1;
         c->buf = nb;

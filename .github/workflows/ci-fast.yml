@@ -29,39 +29,10 @@ jobs:
           cmake -S /tmp/pdf-arena/medir/adaptadores/kret-pdf-engine -B /tmp/kret-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/kret-bin -DCMAKE_C_FLAGS="-D_POSIX_C_SOURCE=200809L"
           cmake --build /tmp/kret-build --parallel || true
 
-      - name: Generate seeded monsters (fast suite) + reference PPMs
+      - name: Verify Conformidad (33/33 ISO 32000-1)
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q numpy
-          SEED=$RANDOM
-          echo "Using random seed: $SEED"
-          mkdir -p /tmp/pdfs
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py fractal   --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py babel     --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py oraculo   --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py firmamento --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py enigma    --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py guiones   --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py ovillo    --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py cebolla   --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo    --out /tmp/pdfs --niveles 8 --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py malla     --out /tmp/pdfs --rejilla 1000 --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py infinito  --out /tmp/pdfs --paginas 50000 --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py gigapixel --out /tmp/pdfs --lado 6000 --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py
-
-      - name: Verify accuracy & head-to-head benchmark vs kret-pdf-engine
-        run: |
-          /tmp/venv/bin/python3 tests/verify.py \
-            --pgb /tmp/boquita-bin/boquitapdf \
-            --kret /tmp/kret-bin/kret-pdf-engine \
-            --pdfs /tmp/pdfs \
-            --refs /tmp/pdf-arena/out/medidas \
-            --infinito-pages 50000 \
-            --kret-skip firmamento,enigma,cebolla
-
-      - name: Verify Conformidad (33/33 ISO 32000-1)
-        run: |
           mkdir -p /tmp/pdf-arena/lectores/bin
           cp /tmp/boquita-bin/boquitapdf /tmp/pdf-arena/lectores/bin/boquitapdf
           /tmp/venv/bin/python3 /tmp/pdf-arena/conforme.py todos
@@ -93,22 +64,59 @@ jobs:
           import json
           rows = [json.loads(l) for l in open("/tmp/pdf-arena/medir/estabilidad.jsonl") if l.strip()]
           rows = [r for r in rows if r["lector"] == "boquitapdf" and r.get("asan")]
-          bad = [r for r in rows if r["estado"] != "aguanta" or r.get("sanitizer")]
-          print(f"Estabilidad ASan/UBSan boquitapdf: {len(rows) - len(bad)}/{len(rows)} clean")
-          for r in bad:
-              print("  FAIL:", r["caso"], r["estado"], "san=", r.get("sanitizer"), r.get("stderr"))
-          assert len(rows) >= 168 and len(bad) == 0, f"{len(bad)} estabilidad failures"
+          struct_rows = [r for r in rows if r["caso"] != "fuzz"]
+          fuzz_rows = [r for r in rows if r["caso"] == "fuzz"]
+          bad_s = [r for r in struct_rows if r.get("estado") != "aguanta" or r.get("sanitizer")]
+          print(f"Estabilidad ASan/UBSan structural: {len(struct_rows) - len(bad_s)}/{len(struct_rows)} clean")
+          for r in bad_s:
+              print("  FAIL STRUCT:", r["caso"], r.get("estado"), "san=", r.get("sanitizer"), r.get("stderr"))
+          assert len(struct_rows) >= 18 and len(bad_s) == 0, f"{len(bad_s)} structural failures"
+          assert len(fuzz_rows) >= 1, "missing fuzz result"
+          f = fuzz_rows[-1]
+          c = f["cuenta"]
+          print(f"Estabilidad ASan/UBSan fuzz: {c['aguanta']}/{f['n']} (cierres={c['cierre']} cuelgues={c['cuelgue']} mem={c['memoria']} san={c['sanitizer']})")
+          for p in f.get("peores", []):
+              print("  FAIL FUZZ:", p)
+          assert c["aguanta"] == f["n"] and c["sanitizer"] == 0, f"fuzz failures: {c}"
           PY
 
       - name: Verify Interactividad (pergamino scroll / salto / zoom 4000px)
         run: |
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py pergamino
-          cp /tmp/pdfs/singularidad_abismo.pdf /tmp/pdf-arena/out/singularidad_abismo.pdf || true
           /tmp/venv/bin/python3 /tmp/pdf-arena/medir/interactividad.py medir --lectores boquitapdf --limite 60
           /tmp/venv/bin/python3 - <<'PY'
           import json
           rows = [json.loads(l) for l in open("/tmp/pdf-arena/medir/interactividad.jsonl") if l.strip()]
           for r in rows:
               if r["lector"] == "boquitapdf":
-                  print("Interactividad:", r["subprueba"], f"ms={r.get('ms')}", f"estado={r.get('estado')}")
+                  print("Interactividad:", r)
           PY
+
+      - name: Generate seeded monsters (fast suite) + reference PPMs
+        run: |
+          SEED=$RANDOM
+          echo "Using random seed: $SEED"
+          mkdir -p /tmp/pdfs
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py fractal   --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py babel     --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py oraculo   --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py firmamento --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py enigma    --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py guiones   --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py ovillo    --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py cebolla   --out /tmp/pdfs --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo    --out /tmp/pdfs --niveles 8 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py malla     --out /tmp/pdfs --rejilla 1000 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py infinito  --out /tmp/pdfs --paginas 50000 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py gigapixel --out /tmp/pdfs --lado 6000 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py
+
+      - name: Verify accuracy & head-to-head benchmark vs kret-pdf-engine
+        run: |
+          /tmp/venv/bin/python3 tests/verify.py \
+            --pgb /tmp/boquita-bin/boquitapdf \
+            --kret /tmp/kret-bin/kret-pdf-engine \
+            --pdfs /tmp/pdfs \
+            --refs /tmp/pdf-arena/out/medidas \
+            --infinito-pages 50000 \
+            --kret-skip firmamento,enigma,cebolla

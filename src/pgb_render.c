@@ -792,9 +792,11 @@ static bool eval_cs_obj_rgb(pgb_doc *doc, const pgb_obj *cs_raw,
         } else if ((strcmp(tag, "Indexed") == 0 || strcmp(tag, "I") == 0) && cs->u.arr.len >= 4 && n_comps >= 1) {
             int64_t hival = 255;
             pgb_obj_as_int(cs->u.arr.items[2], &hival);
-            if (hival < 0) hival = 0; if (hival > 255) hival = 255;
+            if (hival < 0) hival = 0;
+            if (hival > 255) hival = 255;
             int idx = (int)llround(comps[0]);
-            if (idx < 0) idx = 0; if (idx > (int)hival) idx = (int)hival;
+            if (idx < 0) idx = 0;
+            if (idx > (int)hival) idx = (int)hival;
             int base_nc = cs_num_comps(doc, cs->u.arr.items[1], depth + 1);
             bool lo = false;
             pgb_obj *lookup = pgb_resolve(doc, cs->u.arr.items[3], &lo);
@@ -2416,6 +2418,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
 
         /* Number (tight consecutive-number fast loop for 35M+ numbers in huge vector streams!) */
         if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') {
+            const uint8_t *num_start = p;
             for (;;) {
                 double v = 0.0;
                 const uint8_t *np = pgb_fast_parse_double(p, end, &v);
@@ -2431,6 +2434,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 uint8_t nc = *p;
                 if (!((nc >= '0' && nc <= '9') || nc == '-' || nc == '+' || nc == '.')) break;
             }
+            if (PGB_UNLIKELY(p == num_start)) p++;
             continue;
         }
 
