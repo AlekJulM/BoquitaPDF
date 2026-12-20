@@ -3062,8 +3062,9 @@ static int content_stream_cb(const uint8_t *data, size_t len, uint64_t byte_offs
 static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
     if (!stm || stm->type != PGB_OBJ_STREAM) return;
     int pred = 1;
-    /* Stream directly through parallel DEFLATE for huge content streams (zero prelex overhead!). */
-    if (pgb_stream_is_flate(stm, &pred, NULL, NULL, NULL) && pred <= 1 && stm->u.stm.data_len >= 4 * 1024 * 1024) {
+    /* Stream directly through parallel DEFLATE for massive content streams (>= 32 MB compressed),
+     * and low-RSS overlapped pipelined inflate for medium streams (256 KB..32 MB). */
+    if (pgb_stream_is_flate(stm, &pred, NULL, NULL, NULL) && pred <= 1 && stm->u.stm.data_len >= 32 * 1024 * 1024) {
         if (rc->doc->fd >= 0) {
             if (rc->nthreads > 1) {
                 pgb_inflate_zlib_parallel_stream_fd(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,

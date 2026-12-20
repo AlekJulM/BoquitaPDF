@@ -1,7 +1,7 @@
 #include "pgb_internal.h"
 
 const char *pgb_version(void) {
-    return "1.6.0";
+    return "2.0.0";
 }
 
 int pgb_page_count(pgb_doc *doc) {
