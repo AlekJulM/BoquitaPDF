@@ -111,6 +111,9 @@ typedef struct ps_seq_loop {
 } ps_seq_loop;
 
 typedef void (*ps_keyed_neon5_fn)(int16_t *xy, const int16_t *c_tile, uint32_t n_pairs, const int16_t *consts);
+typedef void (*ps_keyed_neon5_dual_fn)(int16_t *xy_neon, const int16_t *c_tile, uint32_t n_pairs,
+                                       const int16_t *consts, uint64_t *xy_sc,
+                                       const uint64_t *const *A_ptrs);
 
 typedef struct ps_keyed_loop {
     int64_t p;
@@ -124,6 +127,11 @@ typedef struct ps_keyed_loop {
     void *jit_mem;
     size_t jit_size;
     ps_keyed_neon5_fn jit_neon5_fn;
+    uint64_t *sc_table;
+    const uint64_t **sc_A_ptrs;
+    void *jit_dual_mem;
+    size_t jit_dual_size;
+    ps_keyed_neon5_dual_fn jit_dual_fn;
 } ps_keyed_loop;
 
 typedef struct ps_inst {
@@ -2280,6 +2288,174 @@ static bool jit_compile_keyed_neon5(ps_keyed_loop *K) {
     K->jit_neon5_fn = (ps_keyed_neon5_fn)mem;
     return true;
 }
+
+/* Astra Pass 2 §2.3-2.4: Dual-issue heterogeneous ARM64 JIT running 12 NEON vectors
+ * (96 pixels, 5-op modular int16) AND 10 scalar L1D-table pixels (2 insns/round,
+ * 2 scalar rounds per NEON round -> 20 scalar pixels per dual batch = 116 pixels/batch)
+ * simultaneously across the 4 NEON pipes + 6 scalar ALU / 3 load pipes per P-core! */
+static bool jit_compile_keyed_neon5_dual(ps_keyed_loop *K) {
+    if (!K->neon5_ok || K->p < 3 || K->p > 8192 || K->n_rounds < 4) return false;
+
+    int32_t p = (int32_t)K->p;
+    int32_t tlen = 3 * p - 2;
+    uint64_t *tbl = (uint64_t *)malloc((size_t)tlen * sizeof(uint64_t));
+    const uint64_t **aptrs = (const uint64_t **)malloc((size_t)K->n_rounds * sizeof(uint64_t *));
+    if (!tbl || !aptrs) { free(tbl); free(aptrs); return false; }
+    for (int32_t t = 0; t < tlen; t++) {
+        uint32_t r = (uint32_t)(t % p);
+        uint32_t r2 = (uint32_t)(((uint64_t)r * r) % (uint32_t)p);
+        tbl[t] = (uint64_t)r | ((uint64_t)r2 << 32);
+    }
+    for (int i = 0; i < K->n_rounds; i++) {
+        int32_t ki = K->keys[i] % p;
+        if (ki < 0) ki += p;
+        aptrs[i] = &tbl[ki];
+    }
+
+    uint32_t code[1024];
+    arm64_emit em = { code, 0, 1024 };
+
+    /* 144-byte aligned stack frame: [sp+0..63]=d8..d15, [sp+64..143]=x19..x28 */
+    a64(&em, 0x6DB727E8u); /* stp d8,  d9,  [sp, #-144]! (-144/8 = -18 = 0x6E; 0x6D800000 | (0x6E<<15) = 0x6DB70000) */
+    a64(&em, 0x6D012FEAu); /* stp d10, d11, [sp, #16]  */
+    a64(&em, 0x6D0237ECu); /* stp d12, d13, [sp, #32]  */
+    a64(&em, 0x6D033FEEu); /* stp d14, d15, [sp, #48]  */
+    a64(&em, 0xA90453F3u); /* stp x19, x20, [sp, #64]  */
+    a64(&em, 0xA9055BF5u); /* stp x21, x22, [sp, #80]  */
+    a64(&em, 0xA90663F7u); /* stp x23, x24, [sp, #96]  */
+    a64(&em, 0xA9076BF9u); /* stp x25, x26, [sp, #112] */
+    a64(&em, 0xA90873FBu); /* stp x27, x28, [sp, #128] */
+
+    /* Load NEON replicated constants from [x3], copy x1->x9, w2->w10 BEFORE loading SX/SY! */
+    a64(&em, 0x3DC00060u | (0u << 10) | 28u);
+    a64(&em, 0x3DC00060u | (1u << 10) | 29u);
+    a64(&em, 0x3DC00060u | (2u << 10) | 30u);
+    for (uint32_t r = 0; r < 24; r++) {
+        a64(&em, 0x3DC00000u | (r << 10) | r);
+    }
+    a64(&em, 0xAA0103E9u); /* mov x9, x1  */
+    a64(&em, 0x2A0203EAu); /* mov w10, w2 */
+
+    /* 10 scalar pixel pairs in GP regs disjoint from {x0, x4, x5, x9, x10, x16, x17, x18, x28..x31} */
+    static const uint32_t sx[10] = { 1, 2, 3, 6, 7, 8, 11, 12, 13, 14 };
+    static const uint32_t sy[10] = { 15, 19, 20, 21, 22, 23, 24, 25, 26, 27 };
+    for (uint32_t k = 0; k < 10; k++) {
+        a64(&em, 0xF9400000u | (k << 10) | (4u << 5) | sx[k]);           /* ldr sx[k], [x4, #k*8] */
+        a64(&em, 0xF9400000u | ((10u + k) << 10) | (4u << 5) | sy[k]);   /* ldr sy[k], [x4, #(10+k)*8] */
+    }
+
+    int br_done = em.len;
+    a64(&em, 0x3400000Au); /* cbz w10, done_lbl */
+
+    int pair_loop = em.len;
+    for (int half = 0; half < 2; half++) {
+        uint32_t d_base = (half == 0) ? 0u : 12u;
+        uint32_t y_base = (half == 0) ? 12u : 0u;
+
+        /* Start scalar round 0 (updates sx[0..9] from sx[k] + (sy[k]>>32)) */
+        a64(&em, 0xF8408400u | (5u << 5) | 16u); /* ldr x16, [x5], #8 */
+
+        for (uint32_t g = 0; g < 3; g++) {
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t yj = y_base + 4u * g + i;
+                uint32_t ti = 24u + i;
+                a64(&em, 0x6E60B400u | (yj << 16) | (yj << 5) | ti); /* sqrdmulh ti.8h, yj.8h, yj.8h */
+            }
+            if (g == 1) {
+                /* Interleave scalar round 0 second half (k = 5..9) */
+                for (uint32_t k = 5; k < 10; k++) {
+                    a64(&em, 0x8B408000u | (sy[k] << 16) | (sx[k] << 5) | 17u); /* add x17, sx[k], sy[k], lsr #32 */
+                    a64(&em, 0xF8605800u | (17u << 16) | (16u << 5) | sx[k]);   /* ldr sx[k], [x16, w17, uxtw #3] */
+                }
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t yj = y_base + 4u * g + i;
+                a64(&em, 0x4E609400u | (yj << 16) | (yj << 5) | dj); /* mla dj.8h, yj.8h, yj.8h */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 24u + i;
+                a64(&em, 0x6E609400u | (28u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v28.8h */
+            }
+            if (g == 0) {
+                /* Interleave scalar round 0 first half (k = 0..4) */
+                for (uint32_t k = 0; k < 5; k++) {
+                    a64(&em, 0x8B408000u | (sy[k] << 16) | (sx[k] << 5) | 17u);
+                    a64(&em, 0xF8605800u | (17u << 16) | (16u << 5) | sx[k]);
+                }
+            } else if (g == 1) {
+                /* Start scalar round 1 (updates sy[0..9] from sy[k] + (sx[k]>>32)), k = 0..4 */
+                a64(&em, 0xF8408400u | (5u << 5) | 16u); /* ldr x16, [x5], #8 */
+                for (uint32_t k = 0; k < 5; k++) {
+                    a64(&em, 0x8B408000u | (sx[k] << 16) | (sy[k] << 5) | 17u);
+                    a64(&em, 0xF8605800u | (17u << 16) | (16u << 5) | sy[k]);
+                }
+            } else {
+                /* Finish scalar round 1 (k = 5..9) */
+                for (uint32_t k = 5; k < 10; k++) {
+                    a64(&em, 0x8B408000u | (sx[k] << 16) | (sy[k] << 5) | 17u);
+                    a64(&em, 0xF8605800u | (17u << 16) | (16u << 5) | sy[k]);
+                }
+            }
+            if (g < 2) a64(&em, 0x4C402538u); /* ld1 {v24.8h-v27.8h}, [x9] */
+            else       a64(&em, 0x4CDF2538u); /* ld1 {v24.8h-v27.8h}, [x9], #64 */
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 24u + i;
+                a64(&em, 0x6E408400u | (29u << 16) | (dj << 5) | ti); /* sqrdmlah ti.8h, dj.8h, v29.8h */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 24u + i;
+                a64(&em, 0x4E609400u | (30u << 16) | (ti << 5) | dj); /* mla dj.8h, ti.8h, v30.8h */
+            }
+        }
+    }
+    a64(&em, 0x7100054Au); /* subs w10, w10, #1 */
+    {
+        int disp = pair_loop - em.len;
+        a64(&em, 0x54000001u | (((uint32_t)disp & 0x7FFFFu) << 5)); /* b.ne pair_loop */
+    }
+
+    int done_lbl = em.len;
+    em.buf[br_done] |= ((uint32_t)(done_lbl - br_done) & 0x7FFFFu) << 5;
+
+    for (uint32_t r = 0; r < 24; r++) {
+        a64(&em, 0x3D800000u | (r << 10) | r);
+    }
+    for (uint32_t k = 0; k < 10; k++) {
+        a64(&em, 0xF9000000u | (k << 10) | (4u << 5) | sx[k]);           /* str sx[k], [x4, #k*8] */
+        a64(&em, 0xF9000000u | ((10u + k) << 10) | (4u << 5) | sy[k]);   /* str sy[k], [x4, #(10+k)*8] */
+    }
+
+    a64(&em, 0xA94873FBu); /* ldp x27, x28, [sp, #128] */
+    a64(&em, 0xA9476BF9u); /* ldp x25, x26, [sp, #112] */
+    a64(&em, 0xA94663F7u); /* ldp x23, x24, [sp, #96]  */
+    a64(&em, 0xA9455BF5u); /* ldp x21, x22, [sp, #80]  */
+    a64(&em, 0xA94453F3u); /* ldp x19, x20, [sp, #64]  */
+    a64(&em, 0x6D433FEEu); /* ldp d14, d15, [sp, #48]  */
+    a64(&em, 0x6D4237ECu); /* ldp d12, d13, [sp, #32]  */
+    a64(&em, 0x6D412FEAu); /* ldp d10, d11, [sp, #16]  */
+    a64(&em, 0x6CC927E8u); /* ldp d8,  d9,  [sp], #144 (+144/8 = +18 = 0x12; 0x6CC00000 | (0x12<<15) = 0x6CC90000) */
+    a64(&em, 0xD65F03C0u); /* ret */
+
+    size_t sz = (size_t)em.len * 4u;
+    size_t alloc_sz = (sz + 4095u) & ~4095u;
+    void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (mem == MAP_FAILED) { free(tbl); free(aptrs); return false; }
+    pthread_jit_write_protect_np(0);
+    memcpy(mem, code, sz);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(mem, sz);
+    K->sc_table = tbl;
+    K->sc_A_ptrs = aptrs;
+    K->jit_dual_mem = mem;
+    K->jit_dual_size = alloc_sz;
+    K->jit_dual_fn = (ps_keyed_neon5_dual_fn)mem;
+    return true;
+}
 #endif
 
 static void exec_keyed_loop_scalar(const ps_keyed_loop *K, double *top2) {
@@ -2809,6 +2985,7 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
 #if PGB_APPLE
     for (int i = 0; i < pb.n_keyed_loops; i++) {
         jit_compile_keyed_neon5(&pb.keyed_loops[i]);
+        jit_compile_keyed_neon5_dual(&pb.keyed_loops[i]);
     }
 #endif
 #elif PGB_AVX2 && defined(__linux__)
@@ -2890,7 +3067,10 @@ void pgb_ps_free(pgb_ps_func *fn) {
     for (int i = 0; i < fn->n_keyed_loops; i++) {
         free(fn->keyed_loops[i].keys);
         free(fn->keyed_loops[i].c_keys);
+        free(fn->keyed_loops[i].sc_table);
+        free(fn->keyed_loops[i].sc_A_ptrs);
         if (fn->keyed_loops[i].jit_mem) munmap(fn->keyed_loops[i].jit_mem, fn->keyed_loops[i].jit_size);
+        if (fn->keyed_loops[i].jit_dual_mem) munmap(fn->keyed_loops[i].jit_dual_mem, fn->keyed_loops[i].jit_dual_size);
     }
     free(fn->keyed_loops);
     free(fn);
@@ -3367,6 +3547,148 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
     int nr = K->n_rounds;
 
 #if PGB_APPLE && PGB_ARM64
+    if (K->neon5_ok && K->jit_dual_fn && nr >= 4 && count >= 116) {
+        /* Dual-issue heterogeneous path: 116 pixels per batch (96 NEON + 2x10 L1D scalar) */
+        int n_batches = (count + 115) / 116;
+        int16_t xy_buf[24 * 192] __attribute__((aligned(64)));
+        uint64_t sc_a[24 * 20] __attribute__((aligned(64)));
+        uint64_t sc_b[24 * 20] __attribute__((aligned(64)));
+        int16_t tile_buf[256 * 32] __attribute__((aligned(64)));
+        int16_t consts_vec[24] __attribute__((aligned(16)));
+        for (int i = 0; i < 8; i++) {
+            consts_vec[i]      = K->b_mod;
+            consts_vec[8 + i]  = (int16_t)(-K->m);
+            consts_vec[16 + i] = (int16_t)p;
+        }
+        const uint64_t *tbl = K->sc_table;
+        for (int b = 0; b < n_batches; b++) {
+            int base = b * 116;
+            int16_t *bx = &xy_buf[b * 192];
+            int16_t *by = bx + 96;
+            for (int l = 0; l < 96; l++) {
+                int idx = base + l;
+                if (idx < count) {
+                    int32_t xv = xs[idx], yv = ys[idx];
+                    bx[l] = (int16_t)((xv > half_p) ? (xv - p) : xv);
+                    by[l] = (int16_t)((yv > half_p) ? (yv - p) : yv);
+                } else {
+                    bx[l] = 0; by[l] = 0;
+                }
+            }
+            uint64_t *sa = &sc_a[b * 20];
+            uint64_t *sb = &sc_b[b * 20];
+            for (int l = 0; l < 10; l++) {
+                int idx_a = base + 96 + l;
+                if (idx_a < count) {
+                    sa[l]      = tbl[km_canon_p(xs[idx_a], p)];
+                    sa[10 + l] = tbl[km_canon_p(ys[idx_a], p)];
+                } else {
+                    sa[l] = tbl[0]; sa[10 + l] = tbl[0];
+                }
+                int idx_b = base + 106 + l;
+                if (idx_b < count) {
+                    sb[l]      = tbl[km_canon_p(xs[idx_b], p)];
+                    sb[10 + l] = tbl[km_canon_p(ys[idx_b], p)];
+                } else {
+                    sb[l] = tbl[0]; sb[10 + l] = tbl[0];
+                }
+            }
+        }
+
+        int total_pairs = nr / 2;
+        int half_pairs = total_pairs / 2;
+        /* First half of NEON pairs: advances sc_a by 4 * half_pairs rounds */
+        for (int po = 0; po < half_pairs; po += 128) {
+            int tp = half_pairs - po;
+            if (tp > 128) tp = 128;
+            int tr = tp * 2;
+            const int16_t *ck = K->c_keys + po * 2;
+            for (int r = 0; r < tr; r++) {
+                int16x8_t v = vdupq_n_s16(ck[r]);
+                int16_t *dst = &tile_buf[r * 32];
+                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
+                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
+            }
+            const uint64_t *const *ap = K->sc_A_ptrs + po * 4;
+            for (int b = 0; b < n_batches; b++) {
+                K->jit_dual_fn(&xy_buf[b * 192], tile_buf, (uint32_t)tp, consts_vec, &sc_a[b * 20], ap);
+            }
+        }
+        /* Second half of NEON pairs: advances sc_b by 4 * half_pairs rounds */
+        for (int po = half_pairs; po < 2 * half_pairs; po += 128) {
+            int tp = 2 * half_pairs - po;
+            if (tp > 128) tp = 128;
+            int tr = tp * 2;
+            const int16_t *ck = K->c_keys + po * 2;
+            for (int r = 0; r < tr; r++) {
+                int16x8_t v = vdupq_n_s16(ck[r]);
+                int16_t *dst = &tile_buf[r * 32];
+                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
+                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
+            }
+            const uint64_t *const *ap = K->sc_A_ptrs + (po - half_pairs) * 4;
+            for (int b = 0; b < n_batches; b++) {
+                K->jit_dual_fn(&xy_buf[b * 192], tile_buf, (uint32_t)tp, consts_vec, &sc_b[b * 20], ap);
+            }
+        }
+        /* Optional extra NEON pair if total_pairs is odd */
+        if (2 * half_pairs < total_pairs && K->jit_neon5_fn) {
+            const int16_t *ck = K->c_keys + (2 * half_pairs) * 2;
+            for (int r = 0; r < 2; r++) {
+                int16x8_t v = vdupq_n_s16(ck[r]);
+                int16_t *dst = &tile_buf[r * 32];
+                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
+                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
+            }
+            for (int b = 0; b < n_batches; b++) {
+                K->jit_neon5_fn(&xy_buf[b * 192], tile_buf, 1u, consts_vec);
+            }
+        }
+
+        bool odd_tail = (nr & 1) != 0;
+        int32_t last_k = odd_tail ? K->keys[nr - 1] : 0;
+        int sc_done = 4 * half_pairs;
+        for (int b = 0; b < n_batches; b++) {
+            int base = b * 116;
+            const int16_t *bx = &xy_buf[b * 192];
+            const int16_t *by = bx + 96;
+            int lim_n = count - base;
+            if (lim_n > 96) lim_n = 96;
+            for (int l = 0; l < lim_n; l++) {
+                int32_t xf = km_canon_p((int32_t)bx[l], p);
+                int32_t yf = km_canon_p((int32_t)by[l], p);
+                if (odd_tail) {
+                    int32_t nxt = (int32_t)(((int64_t)xf + (int64_t)yf * yf + last_k) % p);
+                    xf = yf; yf = nxt;
+                }
+                double stk[128], rgb[4] = { 0 };
+                stk[0] = (double)xf; stk[1] = (double)yf;
+                eval_from_pc(fn, kpc + 1, stk, 2, rgb);
+                uint8_t *dst = out_rgba + ((size_t)px_y[base + l] * (size_t)w + (size_t)px_x[base + l]) * 4u;
+                write_rgb_px(dst, fn->n_out, rgb);
+            }
+            for (int gsc = 0; gsc < 2; gsc++) {
+                const uint64_t *sc = (gsc == 0) ? &sc_a[b * 20] : &sc_b[b * 20];
+                int off = 96 + gsc * 10;
+                for (int l = 0; l < 10 && base + off + l < count; l++) {
+                    uint64_t sxv = sc[l], syv = sc[10 + l];
+                    for (int r = sc_done; r < nr; r++) {
+                        uint32_t idx = (uint32_t)sxv + (uint32_t)(syv >> 32);
+                        uint64_t nxt = K->sc_A_ptrs[r][idx];
+                        sxv = syv; syv = nxt;
+                    }
+                    double stk[128], rgb[4] = { 0 };
+                    stk[0] = (double)(uint32_t)sxv;
+                    stk[1] = (double)(uint32_t)syv;
+                    eval_from_pc(fn, kpc + 1, stk, 2, rgb);
+                    int idx_p = base + off + l;
+                    uint8_t *dst = out_rgba + ((size_t)px_y[idx_p] * (size_t)w + (size_t)px_x[idx_p]) * 4u;
+                    write_rgb_px(dst, fn->n_out, rgb);
+                }
+            }
+        }
+        return;
+    }
     if (K->neon5_ok && K->jit_neon5_fn) {
         int n_batches = (count + 95) / 96;
         int16_t xy_buf[32 * 192] __attribute__((aligned(64)));
@@ -3512,15 +3834,513 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
     }
 }
 
+static void ps_grid_row_task(int tile_idx, int wid, void *v);
+
+/* ============================================================================
+ * Certified Outward Interval-Arithmetic Tile Coarsening (Astra Pass 1 §4 C2)
+ * Evaluates 16x16 -> 8x8 -> 4x4 tiles in outward-rounded IEEE-754 interval
+ * arithmetic over the SSA DAG. Certifies uniform escape counts AND invariant
+ * interior boxes (period 1..4, trap-free) before falling back to per-pixel JIT.
+ * ============================================================================ */
+typedef struct ps_iv { double lo, hi; } ps_iv;
+
+static inline double ps_iv_dn(double x) {
+    if (!isfinite(x)) return -INFINITY;
+    return x - (fabs(x) * 4.440892098500626e-16 + 2.2250738585072014e-308);
+}
+static inline double ps_iv_up(double x) {
+    if (!isfinite(x)) return INFINITY;
+    return x + (fabs(x) * 4.440892098500626e-16 + 2.2250738585072014e-308);
+}
+static inline ps_iv ps_iv_add(ps_iv a, ps_iv b) {
+    ps_iv r = { ps_iv_dn(a.lo + b.lo), ps_iv_up(a.hi + b.hi) };
+    return r;
+}
+static inline ps_iv ps_iv_sub(ps_iv a, ps_iv b) {
+    ps_iv r = { ps_iv_dn(a.lo - b.hi), ps_iv_up(a.hi - b.lo) };
+    return r;
+}
+static inline ps_iv ps_iv_sq(ps_iv a) {
+    double a2 = a.lo * a.lo, b2 = a.hi * a.hi;
+    double hi = a2 > b2 ? a2 : b2;
+    double lo = (a.lo <= 0.0 && a.hi >= 0.0) ? 0.0 : (a2 < b2 ? a2 : b2);
+    ps_iv r = { ps_iv_dn(lo), ps_iv_up(hi) };
+    if (r.lo < 0.0) r.lo = 0.0;
+    return r;
+}
+static inline ps_iv ps_iv_mul(ps_iv a, ps_iv b) {
+    double p0 = a.lo * b.lo, p1 = a.lo * b.hi, p2 = a.hi * b.lo, p3 = a.hi * b.hi;
+    double lo = fmin(fmin(p0, p1), fmin(p2, p3));
+    double hi = fmax(fmax(p0, p1), fmax(p2, p3));
+    ps_iv r = { ps_iv_dn(lo), ps_iv_up(hi) };
+    return r;
+}
+static inline ps_iv ps_iv_sin_deg(ps_iv a) {
+    if (!isfinite(a.lo) || !isfinite(a.hi) || (a.hi - a.lo) >= 360.0) {
+        ps_iv r = { -1.0, 1.0 };
+        return r;
+    }
+    const double d2r = 0.017453292519943295769;
+    double s0 = sin(a.lo * d2r), s1 = sin(a.hi * d2r);
+    double lo = fmin(s0, s1) - 1e-12;
+    double hi = fmax(s0, s1) + 1e-12;
+    double k90 = ceil((a.lo - 90.0) / 360.0) * 360.0 + 90.0;
+    if (k90 <= a.hi) hi = 1.0;
+    double k270 = ceil((a.lo - 270.0) / 360.0) * 360.0 + 270.0;
+    if (k270 <= a.hi) lo = -1.0;
+    if (lo < -1.0) lo = -1.0;
+    if (hi > 1.0) hi = 1.0;
+    ps_iv r = { lo, hi };
+    return r;
+}
+static inline ps_iv ps_iv_cos_deg(ps_iv a) {
+    ps_iv sh = { ps_iv_dn(a.lo + 90.0), ps_iv_up(a.hi + 90.0) };
+    return ps_iv_sin_deg(sh);
+}
+
+/* Evaluates one SSA rerolled loop step on intervals.
+ * Returns false if unsupported op, division by 0-straddling interval, non-finite, or ambiguous cond.
+ * On true, *out_cond is 0 (certified false -> no-op) or 1 (certified true -> out_slots updated). */
+static bool eval_ssa_step_iv(const ps_rerolled_loop *L, const ps_iv *in_s,
+                             ps_iv *out_s, int *out_cond) {
+    if (L->n_nodes > 64 || L->cond_node < 0 || L->cond_node >= L->n_nodes) return false;
+    ps_iv v[64];
+    int cval = -1;
+    for (int i = 0; i < L->n_nodes; i++) {
+        const ssa_node *nd = &L->nodes[i];
+        ps_iv a = (nd->a >= 0 && nd->a < i) ? v[nd->a] : (ps_iv){ 0.0, 0.0 };
+        ps_iv b = (nd->b >= 0 && nd->b < i) ? v[nd->b] : (ps_iv){ 0.0, 0.0 };
+        ps_iv r = { 0.0, 0.0 };
+        switch (nd->op) {
+        case SSA_INPUT: r = in_s[nd->a]; break;
+        case SSA_CONST: r.lo = r.hi = nd->val; break;
+        case SSA_ADD:   r = ps_iv_add(a, b); break;
+        case SSA_SUB:   r = ps_iv_sub(a, b); break;
+        case SSA_MUL:   r = (nd->a == nd->b) ? ps_iv_sq(a) : ps_iv_mul(a, b); break;
+        case SSA_DIV:
+            if (b.lo <= 0.0 && b.hi >= 0.0) return false;
+            {
+                ps_iv inv = { ps_iv_dn(1.0 / b.hi), ps_iv_up(1.0 / b.lo) };
+                r = ps_iv_mul(a, inv);
+            }
+            break;
+        case SSA_NEG:   r.lo = -a.hi; r.hi = -a.lo; break;
+        case SSA_ABS:
+            if (a.lo >= 0.0) r = a;
+            else if (a.hi <= 0.0) { r.lo = -a.hi; r.hi = -a.lo; }
+            else { r.lo = 0.0; r.hi = fmax(-a.lo, a.hi); }
+            break;
+        case SSA_SQRT:
+            if (a.lo < 0.0) return false;
+            r.lo = ps_iv_dn(sqrt(a.lo));
+            if (r.lo < 0.0) r.lo = 0.0;
+            r.hi = ps_iv_up(sqrt(a.hi));
+            break;
+        case SSA_SIN:   r = ps_iv_sin_deg(a); break;
+        case SSA_COS:   r = ps_iv_cos_deg(a); break;
+        case SSA_FLOOR: r.lo = floor(a.lo); r.hi = floor(a.hi); break;
+        case SSA_CEIL:  r.lo = ceil(a.lo);  r.hi = ceil(a.hi);  break;
+        case SSA_TRUNC: r.lo = trunc(a.lo); r.hi = trunc(a.hi); break;
+        case SSA_ROUND: r.lo = floor(a.lo + 0.5); r.hi = floor(a.hi + 0.5); break;
+        case SSA_LT:
+            if (a.hi < b.lo) { r.lo = r.hi = 1.0; if (i == L->cond_node) cval = 1; }
+            else if (a.lo >= b.hi) { r.lo = r.hi = 0.0; if (i == L->cond_node) cval = 0; }
+            else { return false; }
+            break;
+        case SSA_LE:
+            if (a.hi <= b.lo) { r.lo = r.hi = 1.0; if (i == L->cond_node) cval = 1; }
+            else if (a.lo > b.hi) { r.lo = r.hi = 0.0; if (i == L->cond_node) cval = 0; }
+            else { return false; }
+            break;
+        case SSA_EQ:
+            if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) { r.lo = r.hi = 1.0; if (i == L->cond_node) cval = 1; }
+            else if (a.hi < b.lo || b.hi < a.lo) { r.lo = r.hi = 0.0; if (i == L->cond_node) cval = 0; }
+            else { return false; }
+            break;
+        case SSA_NE:
+            if (a.hi < b.lo || b.hi < a.lo) { r.lo = r.hi = 1.0; if (i == L->cond_node) cval = 1; }
+            else if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) { r.lo = r.hi = 0.0; if (i == L->cond_node) cval = 0; }
+            else { return false; }
+            break;
+        default:
+            return false;
+        }
+        if (!isfinite(r.lo) || !isfinite(r.hi)) return false;
+        v[i] = r;
+    }
+    if (cval < 0) {
+        ps_iv cv = v[L->cond_node];
+        if (cv.lo > 0.0) cval = 1;
+        else if (cv.lo == 0.0 && cv.hi == 0.0) cval = 0;
+        else return false;
+    }
+    *out_cond = cval;
+    if (cval == 0) {
+        if (out_s != in_s) memcpy(out_s, in_s, (size_t)L->stack_depth * sizeof(ps_iv));
+    } else {
+        for (int s = 0; s < L->stack_depth; s++) out_s[s] = v[L->out_nodes[s]];
+    }
+    return true;
+}
+
+static bool try_certify_invariant_box(const ps_rerolled_loop *L, ps_iv *s_iv, int64_t rem) {
+    if (!L->can_cycle_detect || L->n_state <= 0 || L->n_state > 4 || L->n_counters <= 0 || rem <= 4)
+        return false;
+    int depth = L->stack_depth;
+    ps_iv B[16], cur[16], nxt[16], hull[16];
+    memcpy(B, s_iv, (size_t)depth * sizeof(ps_iv));
+    for (int i = 0; i < L->n_state; i++) {
+        int st = L->state_slots[i];
+        double mid = 0.5 * (B[st].lo + B[st].hi);
+        double hw = 0.5 * (B[st].hi - B[st].lo) * 1.25 + 1e-7;
+        B[st].lo = ps_iv_dn(mid - hw);
+        B[st].hi = ps_iv_up(mid + hw);
+    }
+    /* Widen counter slots over their entire future range to guarantee cond/state independence */
+    for (int i = 0; i < L->n_counters; i++) {
+        int cs = L->counter_slots[i];
+        double delta = (double)rem * L->counter_steps[i];
+        if (delta >= 0.0) B[cs].hi = ps_iv_up(B[cs].hi + delta);
+        else              B[cs].lo = ps_iv_dn(B[cs].lo + delta);
+    }
+    memcpy(cur, B, (size_t)depth * sizeof(ps_iv));
+    memcpy(hull, B, (size_t)depth * sizeof(ps_iv));
+    for (int per = 1; per <= 4; per++) {
+        int cond = -1;
+        if (!eval_ssa_step_iv(L, cur, nxt, &cond) || cond != 1) return false;
+        bool inside = true;
+        for (int i = 0; i < L->n_state; i++) {
+            int st = L->state_slots[i];
+            if (nxt[st].lo < B[st].lo || nxt[st].hi > B[st].hi) inside = false;
+            if (nxt[st].lo < hull[st].lo) hull[st].lo = nxt[st].lo;
+            if (nxt[st].hi > hull[st].hi) hull[st].hi = nxt[st].hi;
+        }
+        if (inside) {
+            for (int i = 0; i < L->n_state; i++) {
+                int st = L->state_slots[i];
+                s_iv[st] = hull[st];
+            }
+            for (int i = 0; i < L->n_counters; i++) {
+                int cs = L->counter_slots[i];
+                double d = (double)rem * L->counter_steps[i];
+                s_iv[cs].lo += d;
+                s_iv[cs].hi += d;
+            }
+            return true;
+        }
+        /* Restore widened counter range for next period test */
+        for (int i = 0; i < L->n_counters; i++) {
+            int cs = L->counter_slots[i];
+            nxt[cs] = B[cs];
+        }
+        memcpy(cur, nxt, (size_t)depth * sizeof(ps_iv));
+    }
+    return false;
+}
+
+static bool try_certify_seq_invariant(const pgb_ps_func *fn, const ps_seq_loop *S,
+                                      ps_iv *s_iv, int64_t rem, bool inflate) {
+    if (!S->can_cycle_detect || S->n_state <= 0 || S->n_state > 4 || rem <= 2) return false;
+    int depth = S->stack_depth;
+    ps_iv B[16], cur[16], nxt[16], hull[16];
+    memcpy(B, s_iv, (size_t)depth * sizeof(ps_iv));
+    if (inflate) {
+        for (int i = 0; i < S->n_state; i++) {
+            int st = S->state_slots[i];
+            double mid = 0.5 * (B[st].lo + B[st].hi);
+            double hw = 0.5 * (B[st].hi - B[st].lo) * 1.25 + 1e-7;
+            B[st].lo = ps_iv_dn(mid - hw);
+            B[st].hi = ps_iv_up(mid + hw);
+        }
+    }
+    /* Compute max per-iter counter drift across all substeps and widen counters over [0..rem] */
+    for (int i = 0; i < S->n_counters; i++) {
+        int cs = S->counter_slots[i];
+        double dmin = 0.0, dmax = 0.0;
+        for (int j = 0; j < S->k; j++) {
+            const ps_rerolled_loop *sub = &fn->loops[S->loop_ids[j]];
+            for (int c = 0; c < sub->n_counters; c++) {
+                if (sub->counter_slots[c] == cs) {
+                    if (sub->counter_steps[c] > 0.0) dmax += sub->counter_steps[c];
+                    else dmin += sub->counter_steps[c];
+                }
+            }
+        }
+        B[cs].lo = ps_iv_dn(B[cs].lo + (double)rem * dmin);
+        B[cs].hi = ps_iv_up(B[cs].hi + (double)rem * dmax);
+    }
+    memcpy(cur, B, (size_t)depth * sizeof(ps_iv));
+    memcpy(hull, B, (size_t)depth * sizeof(ps_iv));
+    double step_counter_delta[16];
+    int first_conds[4] = { -1, -1, -1, -1 };
+    for (int per = 1; per <= 4; per++) {
+        memset(step_counter_delta, 0, sizeof(step_counter_delta));
+        for (int j = 0; j < S->k; j++) {
+            const ps_rerolled_loop *sub = &fn->loops[S->loop_ids[j]];
+            int cond = -1;
+            if (!eval_ssa_step_iv(sub, cur, nxt, &cond)) return false;
+            if (per == 1) first_conds[j] = cond;
+            else if (cond != first_conds[j]) return false;
+            if (cond == 1) {
+                for (int c = 0; c < sub->n_counters; c++) {
+                    step_counter_delta[sub->counter_slots[c]] += sub->counter_steps[c];
+                }
+            }
+            for (int i = 0; i < S->n_counters; i++) nxt[S->counter_slots[i]] = B[S->counter_slots[i]];
+            memcpy(cur, nxt, (size_t)depth * sizeof(ps_iv));
+        }
+        bool inside = true;
+        for (int i = 0; i < S->n_state; i++) {
+            int st = S->state_slots[i];
+            if (cur[st].lo < B[st].lo || cur[st].hi > B[st].hi) inside = false;
+            if (cur[st].lo < hull[st].lo) hull[st].lo = cur[st].lo;
+            if (cur[st].hi > hull[st].hi) hull[st].hi = cur[st].hi;
+        }
+        if (inside) {
+            for (int i = 0; i < S->n_state; i++) {
+                int st = S->state_slots[i];
+                s_iv[st] = hull[st];
+            }
+            for (int i = 0; i < S->n_counters; i++) {
+                int cs = S->counter_slots[i];
+                double d = (double)rem * step_counter_delta[cs];
+                s_iv[cs].lo += d;
+                s_iv[cs].hi += d;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop *L,
+                                    const ps_seq_loop *S_next, int lpc, int next_pc,
+                                    int64_t lit, int64_t seq_it,
+                                    int tx0, int ty0, int tx1, int ty1) {
+    const pgb_ps_func *fn = g->fn;
+    if (fn->epilogue_slot < 0 || fn->epilogue_pc != next_pc || L->stack_depth > 16) return false;
+    pgb_mat m = g->dev_to_dom;
+    double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
+    double cx[4] = { (double)tx0 + 0.5, (double)(tx1 - 1) + 0.5, (double)tx0 + 0.5, (double)(tx1 - 1) + 0.5 };
+    double cy[4] = { (double)ty0 + 0.5, (double)ty0 + 0.5, (double)(ty1 - 1) + 0.5, (double)(ty1 - 1) + 0.5 };
+    double u_lo = 1e300, u_hi = -1e300, v_lo = 1e300, v_hi = -1e300;
+    for (int k = 0; k < 4; k++) {
+        double u = m.a * cx[k] + m.c * cy[k] + m.e;
+        double v = m.b * cx[k] + m.d * cy[k] + m.f;
+        if (!(u >= d0 && u <= d1 && v >= d2 && v <= d3)) return false;
+        u = pgb_clampd(u, fn->domain[0], fn->domain[1]);
+        v = pgb_clampd(v, fn->domain[2], fn->domain[3]);
+        if (u < u_lo) u_lo = u;
+        if (u > u_hi) u_hi = u;
+        if (v < v_lo) v_lo = v;
+        if (v > v_hi) v_hi = v;
+    }
+
+    ps_iv s_iv[16], nxt[16];
+    s_iv[0].lo = ps_iv_dn(u_lo); s_iv[0].hi = ps_iv_up(u_hi);
+    s_iv[1].lo = ps_iv_dn(v_lo); s_iv[1].hi = ps_iv_up(v_hi);
+    for (int k = 0; k < lpc; k++) {
+        s_iv[2 + k].lo = s_iv[2 + k].hi = fn->code[k].val;
+    }
+
+    /* Phase 1: main rerolled loop L */
+    int64_t cap1 = lit < 256 ? lit : 256;
+    bool phase1_done = false;
+    for (int64_t it = 0; it < cap1; it++) {
+        if ((it == 24 || it == 64 || it == 144) && try_certify_invariant_box(L, s_iv, lit - it)) {
+            phase1_done = true;
+            break;
+        }
+        int cond = -1;
+        if (!eval_ssa_step_iv(L, s_iv, nxt, &cond)) return false;
+        if (cond == 0) { phase1_done = true; break; }
+        memcpy(s_iv, nxt, (size_t)L->stack_depth * sizeof(ps_iv));
+        if (it + 1 == lit) phase1_done = true;
+    }
+    if (!phase1_done) {
+        if (!try_certify_invariant_box(L, s_iv, lit - cap1)) return false;
+    }
+
+    /* Phase 2: optional sequential multi-step loop S_next (e.g. firmamento trig trap) */
+    if (S_next && seq_it > 0) {
+        bool phase2_done = false;
+        /* Fast check: if all substeps are certified no-ops or invariant box holds immediately */
+        if (try_certify_seq_invariant(fn, S_next, s_iv, seq_it, false) ||
+            try_certify_seq_invariant(fn, S_next, s_iv, seq_it, true)) {
+            phase2_done = true;
+        } else {
+            int64_t cap2 = seq_it < 48 ? seq_it : 48;
+            for (int64_t it = 0; it < cap2; it++) {
+                if (it == 16 && try_certify_seq_invariant(fn, S_next, s_iv, seq_it - it, true)) {
+                    phase2_done = true;
+                    break;
+                }
+                bool any_true = false;
+                for (int j = 0; j < S_next->k; j++) {
+                    const ps_rerolled_loop *sub = &fn->loops[S_next->loop_ids[j]];
+                    int cond = -1;
+                    if (!eval_ssa_step_iv(sub, s_iv, nxt, &cond)) return false;
+                    if (cond == 1) {
+                        any_true = true;
+                        memcpy(s_iv, nxt, (size_t)S_next->stack_depth * sizeof(ps_iv));
+                    }
+                }
+                if (!any_true) { phase2_done = true; break; }
+                if (it + 1 == seq_it) phase2_done = true;
+            }
+            if (!phase2_done) {
+                if (!try_certify_seq_invariant(fn, S_next, s_iv, seq_it - cap2, true)) return false;
+            }
+        }
+    }
+
+    /* Final certification: epilogue_slot MUST be an exact singleton */
+    ps_iv ep = s_iv[fn->epilogue_slot];
+    if (ep.lo != ep.hi) return false;
+
+    double stk[128];
+    for (int s = 0; s < L->stack_depth; s++) stk[s] = s_iv[s].lo;
+    uint8_t px4[4];
+    eval_epilogue_cached(fn, next_pc, stk, L->stack_depth, g->pal, px4);
+    uint32_t packed;
+    memcpy(&packed, px4, 4);
+    for (int y = ty0; y < ty1; y++) {
+        uint32_t *row32 = (uint32_t *)(g->out_rgba + ((size_t)y * (size_t)g->w + (size_t)tx0) * 4u);
+        int len = tx1 - tx0;
+        for (int i = 0; i < len; i++) row32[i] = packed;
+    }
+    return true;
+}
+
+static void render_tile_pixels(const ps_grid_ctx *g, const ps_rerolled_loop *L,
+                               const ps_seq_loop *S_next, int lpc, int next_pc,
+                               int64_t lit, int64_t seq_it,
+                               int tx0, int ty0, int tx1, int ty1) {
+    const pgb_ps_func *fn = g->fn;
+    pgb_mat m = g->dev_to_dom;
+    double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
+    for (int y = ty0; y < ty1; y++) {
+        uint8_t *row = g->out_rgba + (size_t)y * (size_t)g->w * 4u;
+        double py = (double)y + 0.5;
+        double bx = m.c * py + m.e + m.a * 0.5;
+        double by = m.d * py + m.f + m.b * 0.5;
+        int x = tx0;
+#if PGB_ARM64
+        if (L && L->jit2_fn && (!S_next || S_next->jit2_fn) && fn->n_in == 2 && L->stack_depth == 2 + lpc) {
+            for (; x + 1 < tx1; x += 2) {
+                double u0 = bx + m.a * x,       v0 = by + m.b * x;
+                double u1 = bx + m.a * (x + 1), v1 = by + m.b * (x + 1);
+                if (u0 >= d0 && u0 <= d1 && v0 >= d2 && v0 <= d3 &&
+                    u1 >= d0 && u1 <= d1 && v1 >= d2 && v1 <= d3) {
+                    double s2[32];
+                    s2[0] = pgb_clampd(u0, fn->domain[0], fn->domain[1]);
+                    s2[1] = pgb_clampd(u1, fn->domain[0], fn->domain[1]);
+                    s2[2] = pgb_clampd(v0, fn->domain[2], fn->domain[3]);
+                    s2[3] = pgb_clampd(v1, fn->domain[2], fn->domain[3]);
+                    for (int k = 0; k < lpc; k++) {
+                        s2[(2 + k) * 2 + 0] = fn->code[k].val;
+                        s2[(2 + k) * 2 + 1] = fn->code[k].val;
+                    }
+                    exec_jit2_cycle_fast(L, s2, lit);
+                    if (S_next) exec_seq_jit2_fast(fn, S_next, s2, seq_it);
+                    double stk0[128], stk1[128];
+                    for (int s = 0; s < L->stack_depth; s++) { stk0[s] = s2[s * 2]; stk1[s] = s2[s * 2 + 1]; }
+                    eval_epilogue_cached(fn, next_pc, stk0, L->stack_depth, g->pal, row + x * 4);
+                    eval_epilogue_cached(fn, next_pc, stk1, L->stack_depth, g->pal, row + (x + 1) * 4);
+                } else {
+                    for (int lane = 0; lane < 2; lane++) {
+                        double u = bx + m.a * (x + lane), v2 = by + m.b * (x + lane);
+                        if (u >= d0 && u <= d1 && v2 >= d2 && v2 <= d3) {
+                            double in[2] = { u, v2 }, rgb[4] = {0};
+                            pgb_ps_eval_scalar(fn, in, rgb);
+                            write_rgb_px(row + (x + lane) * 4, fn->n_out, rgb);
+                        } else {
+                            memset(row + (x + lane) * 4, 0, 4);
+                        }
+                    }
+                }
+            }
+        }
+#elif PGB_AVX2
+        if (L && !S_next && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->n_nodes <= 24) {
+            for (; x + 3 < tx1; x += 4) {
+                bool all_in = true;
+                double us[4], vs[4];
+                for (int k = 0; k < 4; k++) {
+                    us[k] = bx + m.a * (x + k);
+                    vs[k] = by + m.b * (x + k);
+                    if (!(us[k] >= d0 && us[k] <= d1 && vs[k] >= d2 && vs[k] <= d3)) all_in = false;
+                }
+                if (all_in) {
+                    double s4[16][4];
+                    for (int k = 0; k < 4; k++) {
+                        s4[0][k] = pgb_clampd(us[k], fn->domain[0], fn->domain[1]);
+                        s4[1][k] = pgb_clampd(vs[k], fn->domain[2], fn->domain[3]);
+                        for (int p = 0; p < lpc; p++) s4[2 + p][k] = fn->code[p].val;
+                    }
+                    exec_avx2_cycle_fast(L, s4, lit);
+                    for (int k = 0; k < 4; k++) {
+                        double stk[128];
+                        for (int s = 0; s < L->stack_depth; s++) stk[s] = s4[s][k];
+                        eval_epilogue_cached(fn, lpc + 1, stk, L->stack_depth, g->pal, row + (x + k) * 4);
+                    }
+                } else {
+                    for (int k = 0; k < 4; k++) {
+                        if (us[k] >= d0 && us[k] <= d1 && vs[k] >= d2 && vs[k] <= d3) {
+                            double in[2] = { us[k], vs[k] }, rgb[4] = {0};
+                            pgb_ps_eval_scalar(fn, in, rgb);
+                            write_rgb_px(row + (x + k) * 4, fn->n_out, rgb);
+                        } else {
+                            memset(row + (x + k) * 4, 0, 4);
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        for (; x < tx1; x++) {
+            double u = bx + m.a * (double)x;
+            double v2 = by + m.b * (double)x;
+            if (u >= d0 && u <= d1 && v2 >= d2 && v2 <= d3) {
+                double in[2] = { u, v2 }, rgb[4] = {0};
+                pgb_ps_eval_scalar(fn, in, rgb);
+                write_rgb_px(row + x * 4, fn->n_out, rgb);
+            } else {
+                memset(row + x * 4, 0, 4);
+            }
+        }
+    }
+}
+
+static void render_tile_adaptive(const ps_grid_ctx *g, const ps_rerolled_loop *L,
+                                 const ps_seq_loop *S_next, int lpc, int next_pc,
+                                 int64_t lit, int64_t seq_it,
+                                 int tx0, int ty0, int tx1, int ty1) {
+    int tw = tx1 - tx0, th = ty1 - ty0;
+    if (tw <= 0 || th <= 0) return;
+    if (tw >= 4 && th >= 4) {
+        if (eval_tile_interval_cert(g, L, S_next, lpc, next_pc, lit, seq_it, tx0, ty0, tx1, ty1))
+            return;
+        if (tw >= 8 || th >= 8) {
+            int mx = tx0 + tw / 2, my = ty0 + th / 2;
+            render_tile_adaptive(g, L, S_next, lpc, next_pc, lit, seq_it, tx0, ty0, mx,  my);
+            render_tile_adaptive(g, L, S_next, lpc, next_pc, lit, seq_it, mx,  ty0, tx1, my);
+            render_tile_adaptive(g, L, S_next, lpc, next_pc, lit, seq_it, tx0, my,  mx,  ty1);
+            render_tile_adaptive(g, L, S_next, lpc, next_pc, lit, seq_it, mx,  my,  tx1, ty1);
+            return;
+        }
+    }
+    render_tile_pixels(g, L, S_next, lpc, next_pc, lit, seq_it, tx0, ty0, tx1, ty1);
+}
+
 static void ps_grid_row_task(int tile_idx, int wid, void *v) {
     (void)wid;
     ps_grid_ctx *g = (ps_grid_ctx *)v;
-    int rows_per_task = 4;
+    const pgb_ps_func *fn = g->fn;
+    int rows_per_task = (fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0) ? 16 : 4;
     int y0 = tile_idx * rows_per_task;
     int y1 = y0 + rows_per_task;
     if (y1 > g->h) y1 = g->h;
-
-    const pgb_ps_func *fn = g->fn;
     pgb_mat m = g->dev_to_dom;
     double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
 
@@ -3529,8 +4349,8 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
         int kpc = fn->main_keyed_pc;
         const ps_keyed_loop *K = &fn->keyed_loops[fn->code[kpc].loop_idx];
         double pd = (double)K->p;
-        uint16_t px_x[3072], px_y[3072];
-        int32_t xs[3072], ys[3072];
+        uint16_t px_x[2784], px_y[2784];
+        int32_t xs[2784], ys[2784];
         int count = 0;
         for (int y = y0; y < y1; y++) {
             uint8_t *row = g->out_rgba + (size_t)y * (size_t)g->w * 4u;
@@ -3555,7 +4375,7 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
                     xs[count] = (int32_t)stk[0];
                     ys[count] = (int32_t)stk[1];
                     count++;
-                    if (count == 3072) {
+                    if (count == 2784) {
                         flush_keyed_strip(fn, K, kpc, g->out_rgba, g->w, px_x, px_y, xs, ys, count);
                         count = 0;
                     }
@@ -3575,6 +4395,26 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
     int lpc = fn->main_loop_pc;
     const ps_rerolled_loop *L = (lpc >= 0) ? &fn->loops[fn->code[lpc].loop_idx] : NULL;
     int64_t lit = (lpc >= 0) ? fn->code[lpc].j1 : 0;
+
+    if (L && fn->n_in == 2 && L->stack_depth == 2 + lpc && fn->epilogue_slot >= 0) {
+        const ps_seq_loop *S_next = NULL;
+        int64_t seq_it = 0;
+        int next_pc = lpc + 1;
+        if (lpc + 1 < fn->code_len && fn->code[lpc + 1].op == PS_REPEAT_SEQ) {
+            const ps_seq_loop *cand = &fn->seqs[fn->code[lpc + 1].loop_idx];
+            if (cand->stack_depth == L->stack_depth) {
+                S_next = cand;
+                seq_it = fn->code[lpc + 1].j1;
+                next_pc = lpc + 2;
+            }
+        }
+        for (int tx = 0; tx < g->w; tx += 16) {
+            int tx1 = tx + 16;
+            if (tx1 > g->w) tx1 = g->w;
+            render_tile_adaptive(g, L, S_next, lpc, next_pc, lit, seq_it, tx, y0, tx1, y1);
+        }
+        return;
+    }
 
     for (int y = y0; y < y1; y++) {
         uint8_t *row = g->out_rgba + (size_t)y * (size_t)g->w * 4u;
@@ -3697,7 +4537,8 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
     ctx.pal = (fn->epilogue_slot >= 0) ? (_Atomic uint32_t *)calloc(PS_PALETTE_MAX, sizeof(_Atomic uint32_t)) : NULL;
-    int ntasks = (h + 3) / 4;
+    int rows_per_task = (fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0) ? 16 : 4;
+    int ntasks = (h + rows_per_task - 1) / rows_per_task;
     pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
     free(ctx.pal);
 }
