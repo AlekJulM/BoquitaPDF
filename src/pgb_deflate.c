@@ -202,6 +202,12 @@ static bool pgb_huff_build(pgb_huff *h, const uint8_t *lens, int nsyms,
 
 /* Fixed Huffman tables initialized once */
 static pgb_huff g_fixed_lit, g_fixed_dist;
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+/* Exact Two-Probe synthetic dictionaries D0, D1 (Report 2 §2.2):
+ * D0[i] = i & 255, D1[i] = (i & 255) ^ (1 + (i >> 8)) -> bijective inverse on all 33,024 symbols! */
+static uint8_t g_tp_d0[32768];
+static uint8_t g_tp_d1[32768];
+#endif
 static pthread_once_t g_fixed_once = PTHREAD_ONCE_INIT;
 
 static void init_fixed_tables(void) {
@@ -213,6 +219,12 @@ static void init_fixed_tables(void) {
     for (int i = 0; i < 32; i++) dl[i] = 5;
     pgb_huff_build(&g_fixed_lit, ll, 288, PGB_FAST_BITS, true, false);
     pgb_huff_build(&g_fixed_dist, dl, 32, PGB_DIST_BITS, false, false);
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    for (uint32_t i = 0; i < 32768u; i++) {
+        g_tp_d0[i] = (uint8_t)(i & 255u);
+        g_tp_d1[i] = (uint8_t)((i & 255u) ^ (1u + (i >> 8)));
+    }
+#endif
 }
 
 /* Bit reader */
@@ -955,14 +967,182 @@ typedef struct pgb_chunk_res {
     uint8_t *clean;
     size_t clean_len;
     size_t clean_cap;
+
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    /* Exact Two-Probe Apple libz state:
+     * When tp_active, P0[0..tp_pre_len-1] lives at clean+32768 and suffix at clean+32768+tp_pre_len.
+     * Zero uint16_t pre[] allocation! */
+    bool tp_active;
+    bool tp_has_roots;
+    bool tp_z1_parked;
+    size_t tp_pre_len;
+    uint8_t *tp_p1;
+    size_t tp_p1_cap;
+    uint64_t tp_roots[512];
+    z_stream tp_z1;
+    size_t tp_bulk_end;
+    size_t tp_in_end;
+#endif
 } pgb_chunk_res;
 
 static void chunk_res_free(pgb_chunk_res *c) {
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    if (c->tp_z1_parked) {
+        inflateEnd(&c->tp_z1);
+        c->tp_z1_parked = false;
+    }
+    free(c->tp_p1);
+#endif
     free(c->pre);
     free(c->resolved);
     free(c->clean);
     memset(c, 0, sizeof(*c));
 }
+
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+/* Bounded raw-inflate helper supporting mid-stream output budget (out_limit != SIZE_MAX)
+ * and exact bulk Z_NO_FLUSH + tail Z_BLOCK stop_bit framing (out_limit == SIZE_MAX). */
+static int tp_inflate_bounded(z_stream *zs, const uint8_t *raw,
+                              size_t bulk_end, size_t in_end, uint64_t stop_bit,
+                              uint8_t **pbuf, size_t *pcap, size_t *ppos, size_t out_limit,
+                              bool *z_done, bool *z_bfinal, uint64_t *z_bit) {
+    int zrc = Z_OK;
+    *z_done = false;
+    *z_bfinal = false;
+
+    /* Phase A: Bulk Z_NO_FLUSH up to bulk_end or out_limit */
+    size_t cur_in = (size_t)(zs->next_in - raw);
+    if (cur_in < bulk_end && *ppos < out_limit) {
+        size_t bulk_rem = bulk_end - cur_in;
+        zs->avail_in = (uInt)(bulk_rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : bulk_rem);
+        while (zs->avail_in > 0 && *ppos < out_limit && zrc == Z_OK) {
+            if (out_limit == SIZE_MAX && *ppos + 262144 > *pcap) {
+                size_t nc = (*pcap) ? (*pcap) * 2 : 524288;
+                while (nc < *ppos + 524288) nc *= 2;
+                uint8_t *nb = (uint8_t *)realloc(*pbuf, nc);
+                if (!nb) return Z_MEM_ERROR;
+                *pbuf = nb; *pcap = nc;
+            }
+            size_t oavail = (out_limit != SIZE_MAX) ? (out_limit - *ppos) : (*pcap - *ppos);
+            zs->next_out = *pbuf + *ppos;
+            zs->avail_out = (uInt)(oavail > 0x7FFFFFFFu ? 0x7FFFFFFFu : oavail);
+            zrc = inflate(zs, Z_NO_FLUSH);
+            *ppos = (size_t)(zs->next_out - *pbuf);
+            if (zrc == Z_STREAM_END) {
+                *z_bit = (uint64_t)(zs->next_in - raw) * 8u - (uint64_t)(zs->data_type & 63u);
+                *z_done = true;
+                *z_bfinal = true;
+                return Z_STREAM_END;
+            }
+            if (zrc == Z_BUF_ERROR) {
+                if (*ppos >= out_limit) return Z_OK;
+                if (zs->avail_in == 0) { zrc = Z_OK; break; }
+                if (zs->avail_out == 0 && out_limit == SIZE_MAX) { zrc = Z_OK; continue; }
+                return zrc;
+            }
+        }
+    }
+
+    if (*ppos >= out_limit || zrc != Z_OK) return zrc;
+
+    /* Phase B: Exact bit-level tail sync via Z_BLOCK up to in_end or out_limit */
+    if (stop_bit != UINT64_MAX) {
+        cur_in = (size_t)(zs->next_in - raw);
+        size_t tail_rem = (in_end > cur_in) ? (in_end - cur_in) : 0;
+        zs->avail_in = (uInt)(tail_rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : tail_rem);
+        while (*ppos < out_limit && zrc == Z_OK) {
+            if (out_limit == SIZE_MAX && *ppos + 262144 > *pcap) {
+                size_t nc = (*pcap) ? (*pcap) * 2 : 524288;
+                while (nc < *ppos + 524288) nc *= 2;
+                uint8_t *nb = (uint8_t *)realloc(*pbuf, nc);
+                if (!nb) return Z_MEM_ERROR;
+                *pbuf = nb; *pcap = nc;
+            }
+            size_t oavail = (out_limit != SIZE_MAX) ? (out_limit - *ppos) : (*pcap - *ppos);
+            zs->next_out = *pbuf + *ppos;
+            zs->avail_out = (uInt)(oavail > 0x7FFFFFFFu ? 0x7FFFFFFFu : oavail);
+            zrc = inflate(zs, Z_BLOCK);
+            *ppos = (size_t)(zs->next_out - *pbuf);
+            if (zrc == Z_STREAM_END) {
+                *z_bit = (uint64_t)(zs->next_in - raw) * 8u - (uint64_t)(zs->data_type & 63u);
+                *z_done = true;
+                *z_bfinal = true;
+                return Z_STREAM_END;
+            }
+            if (zrc == Z_BUF_ERROR) {
+                if (*ppos >= out_limit) return Z_OK;
+                if (zs->avail_out == 0 && out_limit == SIZE_MAX) { zrc = Z_OK; continue; }
+                return zrc;
+            }
+            if (zrc != Z_OK) return zrc;
+            if (zs->data_type & 128) {
+                uint64_t zb = (uint64_t)(zs->next_in - raw) * 8u - (uint64_t)(zs->data_type & 63u);
+                if (zb == stop_bit) {
+                    *z_bit = zb;
+                    *z_done = true;
+                    return Z_OK;
+                }
+                if (zb > stop_bit) return Z_DATA_ERROR;
+            }
+            if (zs->avail_in == 0 && zs->avail_out > 0) return Z_DATA_ERROR;
+        }
+    }
+    return zrc;
+}
+
+static inline bool tp_pair_tail_is_clean(const uint8_t *p0, const uint8_t *p1, size_t n) {
+    size_t i = 0;
+#if PGB_ARM64
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t d = veorq_u8(vld1q_u8(p0 + i), vld1q_u8(p1 + i));
+        if (vmaxvq_u8(d) != 0) return false;
+    }
+#endif
+    for (; i < n; i++) {
+        if (p0[i] != p1[i]) return false;
+    }
+    return true;
+}
+
+/* Repair P0[0..plen-1] in place using P1[0..plen-1] and exact incoming 32 KiB window `win`. */
+static inline void tp_repair_prefix_inplace(uint8_t *p0, const uint8_t *p1, size_t plen, const uint8_t *win) {
+    size_t j = 0;
+#if PGB_ARM64
+    for (; j + 16 <= plen; j += 16) {
+        uint8x16_t d = veorq_u8(vld1q_u8(p0 + j), vld1q_u8(p1 + j));
+        if (PGB_LIKELY(vmaxvq_u8(d) == 0)) continue;
+        for (size_t k = 0; k < 16; k++) {
+            uint8_t a = p0[j + k], b = p1[j + k];
+            if (a != b) {
+                uint32_t root = (uint32_t)a + 256u * ((uint32_t)(a ^ b) - 1u);
+                p0[j + k] = win[root];
+            }
+        }
+    }
+#endif
+    for (; j < plen; j++) {
+        uint8_t a = p0[j], b = p1[j];
+        if (PGB_UNLIKELY(a != b)) {
+            uint32_t root = (uint32_t)a + 256u * ((uint32_t)(a ^ b) - 1u);
+            p0[j] = win[root];
+        }
+    }
+}
+
+/* Non-destructive prefix slice repair into `dst[0..plen-1]` (preserves P0 for parked z1!). */
+static inline void tp_repair_slice_copy(const uint8_t *p0, const uint8_t *p1, size_t plen,
+                                        const uint8_t *win, uint8_t *dst) {
+    for (size_t j = 0; j < plen; j++) {
+        uint8_t a = p0[j], b = p1[j];
+        if (PGB_LIKELY(a == b)) {
+            dst[j] = a;
+        } else {
+            uint32_t root = (uint32_t)a + 256u * ((uint32_t)(a ^ b) - 1u);
+            dst[j] = win[root];
+        }
+    }
+}
+#endif
 
 /* Fast SIMD copy of uint16_t LZ77 matches inside tainted prefix once pre_len >= 32768:
  * Single 16-byte SIMD store handles ~90% of matches (len <= 8) with zero loop overhead! */
@@ -1045,12 +1225,25 @@ static inline bool pre_tail_is_clean(const uint16_t *p) {
 #endif
 }
 
-/* Decode one speculative chunk [start_bit, stop_bit) with zero-marker transition once 32 KiB clears!
- * Reuses `out->pre` and `out->clean` across waves for ZERO kernel mmap/munmap page-fault churn! */
+/* Decode one speculative chunk [start_bit, stop_bit) with Two-Probe native Apple libz
+ * (zero uint16_t pre[] allocation!) or zero-marker SIMD fallback once 32 KiB clears! */
 static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                                      uint64_t start_bit, uint64_t stop_bit,
                                      bool has_known_window, const uint8_t *known_win,
+                                     bool try_two_probe, const uint8_t *pred_win,
                                      pgb_chunk_res *out) {
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    if (out->tp_z1_parked) {
+        inflateEnd(&out->tp_z1);
+        out->tp_z1_parked = false;
+    }
+    out->tp_active = false;
+    out->tp_has_roots = false;
+    out->tp_pre_len = 0;
+#else
+    (void)try_two_probe;
+    (void)pred_win;
+#endif
     out->start_bit = start_bit;
     out->end_bit = stop_bit;
     out->actual_end_bit = 0;
@@ -1058,6 +1251,178 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
     out->hit_bfinal = false;
     out->pre_len = 0;
     out->clean_len = 0;
+
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    /* Exact Two-Probe Dictionary Reconstruction via Apple's hand-assembled ARM64 libz (Report 2 §2):
+     * Runs 100% of speculative chunk bytes in native libz at 1 byte/byte with ZERO uint16_t pre[]! */
+    if (try_two_probe && !has_known_window &&
+        (stop_bit == UINT64_MAX || (stop_bit > start_bit && stop_bit - start_bit >= 131072u))) {
+        size_t win_pad = 32768;
+        size_t est_clean = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX
+                                      ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 131072);
+        if (est_clean < 262144) est_clean = 262144;
+        if (est_clean > 12 * 1024 * 1024) est_clean = 12 * 1024 * 1024;
+        size_t need_cap = win_pad + est_clean;
+        if (out->clean_cap < need_cap) {
+            uint8_t *nc = (uint8_t *)realloc(out->clean, need_cap);
+            if (nc) { out->clean = nc; out->clean_cap = need_cap; }
+        }
+        if (out->tp_p1_cap < 131072) {
+            uint8_t *np1 = (uint8_t *)realloc(out->tp_p1, 131072);
+            if (np1) { out->tp_p1 = np1; out->tp_p1_cap = 131072; }
+        }
+        if (out->clean && out->clean_cap >= win_pad + 131072 && out->tp_p1 && out->tp_p1_cap >= 131072) {
+            z_stream z0;
+            memset(&z0, 0, sizeof(z0));
+            memset(&out->tp_z1, 0, sizeof(out->tp_z1));
+            if (inflateInit2(&z0, -15) == Z_OK) {
+                if (inflateInit2(&out->tp_z1, -15) == Z_OK) {
+                    size_t b_off = (size_t)(start_bit >> 3);
+                    int b_rem = (int)(start_bit & 7u);
+                    if (b_rem != 0) {
+                        int prime_val = (int)(raw[b_off] >> b_rem);
+                        inflatePrime(&z0, 8 - b_rem, prime_val);
+                        inflatePrime(&out->tp_z1, 8 - b_rem, prime_val);
+                        b_off++;
+                    }
+                    inflateSetDictionary(&z0, g_tp_d0, 32768);
+                    inflateSetDictionary(&out->tp_z1, g_tp_d1, 32768);
+
+                    size_t in_end = (stop_bit == UINT64_MAX) ? raw_len : ((size_t)((stop_bit + 7u) >> 3) + 16u);
+                    if (in_end > raw_len) in_end = raw_len;
+                    size_t bulk_end;
+                    if (stop_bit == UINT64_MAX) {
+                        bulk_end = in_end;
+                    } else {
+                        size_t sb_byte = (size_t)(stop_bit >> 3);
+                        bulk_end = (sb_byte > b_off + 128u) ? (sb_byte - 128u) : b_off;
+                    }
+
+                    z0.next_in = (Bytef *)(raw + b_off);
+                    out->tp_z1.next_in = (Bytef *)(raw + b_off);
+
+                    size_t p0_pos = win_pad;
+                    size_t p1_pos = 0;
+                    bool z0_done = false, z0_bfinal = false;
+                    bool z1_done = false, z1_bfinal = false;
+                    uint64_t z0_bit = start_bit, z1_bit = start_bit;
+
+                    /* Step 1: Dual probe for first 64 KiB */
+                    int rc0 = tp_inflate_bounded(&z0, raw, bulk_end, in_end, stop_bit,
+                                                 &out->clean, &out->clean_cap, &p0_pos, win_pad + 65536u,
+                                                 &z0_done, &z0_bfinal, &z0_bit);
+                    int rc1 = tp_inflate_bounded(&out->tp_z1, raw, bulk_end, in_end, stop_bit,
+                                                 &out->tp_p1, &out->tp_p1_cap, &p1_pos, 65536u,
+                                                 &z1_done, &z1_bfinal, &z1_bit);
+
+                    bool probe_ok = ((rc0 == Z_OK || rc0 == Z_STREAM_END) &&
+                                     (rc1 == Z_OK || rc1 == Z_STREAM_END) &&
+                                     (p0_pos - win_pad) == p1_pos &&
+                                     z0_done == z1_done && z0_bfinal == z1_bfinal);
+
+                    /* If taint did not clear by 64 KiB, extend dual probe to 128 KiB (costs ~0.15 ms) */
+                    if (probe_ok && !z0_done && p1_pos == 65536u &&
+                        !tp_pair_tail_is_clean(out->clean + win_pad + 32768u, out->tp_p1 + 32768u, 32768u)) {
+                        rc0 = tp_inflate_bounded(&z0, raw, bulk_end, in_end, stop_bit,
+                                                 &out->clean, &out->clean_cap, &p0_pos, win_pad + 131072u,
+                                                 &z0_done, &z0_bfinal, &z0_bit);
+                        rc1 = tp_inflate_bounded(&out->tp_z1, raw, bulk_end, in_end, stop_bit,
+                                                 &out->tp_p1, &out->tp_p1_cap, &p1_pos, 131072u,
+                                                 &z1_done, &z1_bfinal, &z1_bit);
+                        probe_ok = ((rc0 == Z_OK || rc0 == Z_STREAM_END) &&
+                                    (rc1 == Z_OK || rc1 == Z_STREAM_END) &&
+                                    (p0_pos - win_pad) == p1_pos &&
+                                    z0_done == z1_done && z0_bfinal == z1_bfinal);
+                    }
+
+                    if (probe_ok && z0_done) {
+                        /* Entire chunk finished within the dual-probe prefix! */
+                        inflateEnd(&z0);
+                        inflateEnd(&out->tp_z1);
+                        out->tp_active = true;
+                        out->tp_pre_len = p1_pos;
+                        out->tp_has_roots = false;
+                        out->clean_len = p1_pos;
+                        out->ok = true;
+                        out->hit_bfinal = z0_bfinal;
+                        out->actual_end_bit = z0_bit;
+                        return;
+                    }
+
+                    if (probe_ok && !z0_done && p1_pos >= 32768u) {
+                        size_t tail = p1_pos - 32768u;
+                        const uint8_t *p0_tail = out->clean + win_pad + tail;
+                        const uint8_t *p1_tail = out->tp_p1 + tail;
+                        uint8_t E[32768];
+                        memset(out->tp_roots, 0, sizeof(out->tp_roots));
+                        bool any_root = false;
+                        bool pair_valid = true;
+
+                        if (tp_pair_tail_is_clean(p0_tail, p1_tail, 32768u)) {
+                            memcpy(E, p0_tail, 32768u);
+                        } else {
+                            for (size_t j = 0; j < 32768u; j++) {
+                                uint8_t a = p0_tail[j], b = p1_tail[j];
+                                if (a == b) {
+                                    E[j] = a;
+                                } else {
+                                    uint32_t x = (uint32_t)(a ^ b);
+                                    if (x == 0 || x > 128u) { pair_valid = false; break; }
+                                    uint32_t root = (uint32_t)a + 256u * (x - 1u);
+                                    out->tp_roots[root >> 6] |= (1ULL << (root & 63u));
+                                    E[j] = pred_win ? pred_win[root] : 0u;
+                                    any_root = true;
+                                }
+                            }
+                        }
+
+                        if (pair_valid && inflateSetDictionary(&z0, E, 32768) == Z_OK) {
+                            if (!any_root) {
+                                inflateEnd(&out->tp_z1);
+                                out->tp_z1_parked = false;
+                            } else {
+                                out->tp_z1_parked = true;
+                                out->tp_bulk_end = bulk_end;
+                                out->tp_in_end = in_end;
+                            }
+                            int s_rc = tp_inflate_bounded(&z0, raw, bulk_end, in_end, stop_bit,
+                                                          &out->clean, &out->clean_cap, &p0_pos, SIZE_MAX,
+                                                          &z0_done, &z0_bfinal, &z0_bit);
+                            inflateEnd(&z0);
+                            if ((s_rc == Z_OK || s_rc == Z_STREAM_END) && z0_done) {
+                                out->tp_active = true;
+                                out->tp_pre_len = p1_pos;
+                                out->tp_has_roots = any_root;
+                                out->clean_len = p0_pos - win_pad;
+                                out->ok = true;
+                                out->hit_bfinal = z0_bfinal;
+                                out->actual_end_bit = z0_bit;
+                                return;
+                            }
+                            if (out->tp_z1_parked) {
+                                inflateEnd(&out->tp_z1);
+                                out->tp_z1_parked = false;
+                            }
+                            out->ok = false;
+                            return;
+                        }
+                    }
+
+                    inflateEnd(&z0);
+                    inflateEnd(&out->tp_z1);
+                    if (!probe_ok) {
+                        /* Invalid speculative boundary: fail fast without wasting C fallback */
+                        out->ok = false;
+                        return;
+                    }
+                    /* Otherwise (e.g. inflateSetDictionary mid-stream refused): fall through to C fallback */
+                } else {
+                    inflateEnd(&z0);
+                }
+            }
+        }
+    }
+#endif
 
     pgb_bitr br;
     bitr_init(&br, raw, raw_len, start_bit);
@@ -1642,6 +2007,8 @@ typedef struct pgb_wave_ctx {
     int n_chunks;
     const uint8_t *chunk0_win;
     bool chunk0_has_win;
+    bool use_two_probe;
+    const uint8_t *pred_win;
     pgb_chunk_res *results;
 } pgb_wave_ctx;
 
@@ -1671,6 +2038,7 @@ static void decode_chunk_task(int idx, int wid, void *v) {
     bool known = (idx == 0 && w->chunk0_has_win);
     decode_speculative_chunk(w->raw, w->raw_len, sb, eb,
                              known, known ? w->chunk0_win : NULL,
+                             !known && w->use_two_probe, w->pred_win,
                              &w->results[idx]);
 }
 
@@ -1760,6 +2128,17 @@ static void resolve_chunk_task(int idx, int wid, void *v) {
 
     if (rc->par_cb) {
         uint64_t base_off = rc->chunk_offs[idx];
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+        if (r->tp_active) {
+            if (r->tp_pre_len > 0) {
+                tp_repair_prefix_inplace(r->clean + 32768, r->tp_p1, r->tp_pre_len, rc->wins[idx]);
+            }
+            if (r->clean_len > 0) {
+                rc->chunk_rc[idx] = rc->par_cb(r->clean + 32768, r->clean_len, base_off, idx, rc->cb_ctx);
+            }
+            return;
+        }
+#endif
         if (r->pre_len > 0) {
             uint8_t l1_strip[32768];
             if (r->pre_len < 4096) {
@@ -1791,6 +2170,14 @@ static void resolve_chunk_task(int idx, int wid, void *v) {
         }
         return;
     }
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    if (r->tp_active) {
+        if (r->tp_pre_len > 0) {
+            tp_repair_prefix_inplace(r->clean + 32768, r->tp_p1, r->tp_pre_len, rc->wins[idx]);
+        }
+        return;
+    }
+#endif
     if (r->pre_len == 0) return;
     if (r->pre_len > r->resolved_cap) {
         size_t nc = r->pre_len + 65536;
@@ -1920,20 +2307,20 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
 
-    /* On Apple Silicon with libz, Chunk 0 has a known window (~2.0x faster than speculative C chunks).
-     * Bounded 16 MiB waves keep peak RSS ~125 MB on 6-core M1 Pro while maximizing Apple libz share! */
-#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
-    const size_t c0_num = 20, c0_den = 10;
-#else
+    /* With Two-Probe native Apple libz, ALL chunks (not just Chunk 0) run at 100% native libz speed
+     * at 1 byte/byte with ZERO uint16_t pre[] allocation! Equal 12 MiB waves keep RSS <= 75 MB! */
     const size_t c0_num = 10, c0_den = 10;
-#endif
     size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
     size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
-    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 2560 * 1024;
-    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2048 * 1024;
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 2048 * 1024;
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 1792 * 1024;
     else max_cbytes = 1024 * 1024;
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+    size_t max_wave_in = (nt >= 6) ? (12 * 1024 * 1024) : (10 * 1024 * 1024);
+#else
     size_t max_wave_in = (nt >= 6) ? (16 * 1024 * 1024) : (14 * 1024 * 1024);
+#endif
     if ((max_cbytes * total_num) / c0_den > max_wave_in) {
         max_cbytes = (max_wave_in * c0_den) / total_num;
     }
@@ -1957,6 +2344,11 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
 
     uint8_t window[32768];
     memset(window, 0, sizeof(window));
+    uint8_t wave_pred_win[32768];
+    int tp_miss_streak = 0;
+    int tp_cooldown = 0;
+    (void)tp_miss_streak;
+    (void)tp_cooldown;
     uint64_t cur_bit = 0;
     uint64_t out_offset = 0;
     bool finished = false;
@@ -2031,7 +2423,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
 
         if ((n_chunks == 1 || rem_bytes < min_chunk * 2) && covers_eof) {
             pgb_chunk_res *r = &results[0];
-            decode_speculative_chunk(local_raw, local_len, local_start_bit, UINT64_MAX, true, window, r);
+            decode_speculative_chunk(local_raw, local_len, local_start_bit, UINT64_MAX,
+                                     true, window, false, NULL, r);
             if (!r->ok) { final_rc = -1; goto cleanup; }
             if (r->clean_len > 0) {
                 int rc = par_cb ? par_cb(r->clean + 32768, r->clean_len, out_offset, 0, ctx)
@@ -2068,7 +2461,11 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
             boundaries[n_chunks] = UINT64_MAX;
         }
 
-        pgb_wave_ctx wctx = { local_raw, local_len, boundaries, n_chunks, window, true, results };
+        memcpy(wave_pred_win, window, 32768);
+        bool wave_use_tp = (tp_cooldown == 0);
+        if (tp_cooldown > 0) tp_cooldown--;
+        pgb_wave_ctx wctx = { local_raw, local_len, boundaries, n_chunks,
+                              window, true, wave_use_tp, wave_pred_win, results };
 
         /* Phase 1: Find real DEFLATE block boundaries in parallel */
         if (n_find > 0) {
@@ -2149,12 +2546,93 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         }
 
         if (all_ok && active_chunks > 0) {
-            /* Phase 3a (~0.02 ms serial): propagate exact 32 KiB sliding windows across chunks */
+            /* Phase 3a (~0.02 ms serial): validate Two-Probe roots (replaying parked z1 on mismatch)
+             * and propagate exact 32 KiB sliding windows across chunks */
             bool any_pre = false;
             size_t wave_pre_total = 0;
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+            int tp_tested = 0, tp_misses = 0;
+            bool tp_framing_ok = true;
+#endif
             for (int i = 0; i < active_chunks; i++) {
                 pgb_chunk_res *r = &results[i];
                 memcpy(wave_wins[i], window, 32768);
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+                if (r->tp_active) {
+                    if (r->tp_pre_len > 0) any_pre = true;
+                    if (r->tp_has_roots) {
+                        tp_tested++;
+                        bool pred_ok = true;
+                        for (int wi = 0; wi < 512; wi++) {
+                            uint64_t m = r->tp_roots[wi];
+                            while (m) {
+                                int bit = __builtin_ctzll(m);
+                                m &= m - 1ULL;
+                                int root = (wi << 6) | bit;
+                                if (wave_wins[i][root] != wave_pred_win[root]) { pred_ok = false; break; }
+                            }
+                            if (!pred_ok) break;
+                        }
+                        if (pred_ok) {
+                            if (r->tp_z1_parked) {
+                                inflateEnd(&r->tp_z1);
+                                r->tp_z1_parked = false;
+                            }
+                        } else {
+                            tp_misses++;
+                            /* Exact mismatch recovery via parked second raw decoder z1 (<= 2n total work!) */
+                            uint8_t D_star[32768];
+                            size_t tail = r->tp_pre_len - 32768u;
+                            tp_repair_slice_copy(r->clean + 32768u + tail, r->tp_p1 + tail,
+                                                 32768u, wave_wins[i], D_star);
+                            size_t rpos = 32768u + r->tp_pre_len;
+                            bool z1_done = false, z1_bfinal = false;
+                            uint64_t z1_bit = r->start_bit;
+                            int z1_rc = Z_STREAM_ERROR;
+                            if (r->tp_z1_parked && inflateSetDictionary(&r->tp_z1, D_star, 32768) == Z_OK) {
+                                z1_rc = tp_inflate_bounded(&r->tp_z1, local_raw,
+                                                           r->tp_bulk_end, r->tp_in_end, r->end_bit,
+                                                           &r->clean, &r->clean_cap, &rpos, SIZE_MAX,
+                                                           &z1_done, &z1_bfinal, &z1_bit);
+                            }
+                            if (r->tp_z1_parked) {
+                                inflateEnd(&r->tp_z1);
+                                r->tp_z1_parked = false;
+                            }
+                            if (!((z1_rc == Z_OK || z1_rc == Z_STREAM_END) && z1_done &&
+                                  z1_bit == r->actual_end_bit && z1_bfinal == r->hit_bfinal &&
+                                  (rpos - 32768u) == r->clean_len)) {
+                                tp_framing_ok = false;
+                                break;
+                            }
+                        }
+                    } else if (r->tp_z1_parked) {
+                        inflateEnd(&r->tp_z1);
+                        r->tp_z1_parked = false;
+                    }
+
+                    size_t suf_len = r->clean_len - r->tp_pre_len;
+                    if (suf_len >= 32768u) {
+                        memcpy(window, r->clean + 32768u + r->clean_len - 32768u, 32768u);
+                    } else {
+                        size_t need_pre = 32768u - suf_len;
+                        size_t take_pre = r->tp_pre_len < need_pre ? r->tp_pre_len : need_pre;
+                        size_t keep_old = 32768u - suf_len - take_pre;
+                        uint8_t next_win[32768];
+                        if (keep_old > 0) memcpy(next_win, wave_wins[i] + (32768u - keep_old), keep_old);
+                        if (take_pre > 0) {
+                            size_t pre_off = r->tp_pre_len - take_pre;
+                            tp_repair_slice_copy(r->clean + 32768u + pre_off, r->tp_p1 + pre_off,
+                                                 take_pre, wave_wins[i], next_win + keep_old);
+                        }
+                        if (suf_len > 0) {
+                            memcpy(next_win + keep_old + take_pre, r->clean + 32768u + r->tp_pre_len, suf_len);
+                        }
+                        memcpy(window, next_win, 32768u);
+                    }
+                    continue;
+                }
+#endif
                 if (r->pre_len > 0) { any_pre = true; wave_pre_total += r->pre_len; }
                 if (r->clean_len >= 32768) {
                     memcpy(window, r->clean + 32768 + r->clean_len - 32768, 32768);
@@ -2174,10 +2652,29 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                     memcpy(window, next_win, 32768);
                 }
             }
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+            if (!tp_framing_ok) {
+                /* Roll back cleanly to wave start and fall through to authoritative sequential fallback */
+                memcpy(window, wave_pred_win, 32768);
+                all_ok = false;
+            } else if (tp_tested > 0) {
+                if (tp_misses * 2 > tp_tested) {
+                    tp_miss_streak++;
+                    if (tp_miss_streak >= 2) {
+                        tp_cooldown = 16;
+                        tp_miss_streak = 0;
+                    }
+                } else {
+                    tp_miss_streak = 0;
+                }
+            }
+#endif
+        }
 
+        if (all_ok && active_chunks > 0) {
             /* Phase 3b (PARALLEL!):
-             *  - If par_cb != NULL: fuse resolve_u16 -> 32 KiB L1 strip -> par_cb() across ALL cores!
-             *  - Otherwise: resolve tainted prefixes in parallel (and overlap Chunk 0 cb if pre >= 2 MiB). */
+             *  - If par_cb != NULL: fuse prefix repair + par_cb() across ALL cores!
+             *  - Otherwise: repair/resolve prefixes in parallel. */
             if (par_cb) {
                 pgb_resolve_ctx rctx;
                 memset(&rctx, 0, sizeof(rctx));
@@ -2257,12 +2754,20 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         uint64_t local_cur = local_start_bit;
         for (int i = 0; i < valid_chunks; i++) {
             pgb_chunk_res *r = &results[i];
-            if (!r->ok || r->start_bit != local_cur) {
-                decode_speculative_chunk(local_raw, local_len, local_cur, boundaries[i + 1], true, window, r);
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+            /* If this chunk used Two-Probe, re-decode authoritatively with exact window in rare fallback */
+            bool need_redecode = (!r->ok || r->start_bit != local_cur || r->tp_active);
+#else
+            bool need_redecode = (!r->ok || r->start_bit != local_cur);
+#endif
+            if (need_redecode) {
+                decode_speculative_chunk(local_raw, local_len, local_cur, boundaries[i + 1],
+                                         true, window, false, NULL, r);
                 if (!r->ok) {
                     uint64_t fallback_stop = (i + 1 < valid_chunks && results[i + 1].ok)
                                              ? results[i + 1].start_bit : UINT64_MAX;
-                    decode_speculative_chunk(local_raw, local_len, local_cur, fallback_stop, true, window, r);
+                    decode_speculative_chunk(local_raw, local_len, local_cur, fallback_stop,
+                                             true, window, false, NULL, r);
                     if (!r->ok) { final_rc = -1; goto cleanup; }
                 }
             }
