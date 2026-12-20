@@ -271,7 +271,30 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
         if (is_ident) {
             const uint8_t *srow = srgba + (size_t)y * (size_t)sw * 4u;
             if (PGB_LIKELY(bm == PGB_BM_NORMAL && alpha >= 0.999f && !crow && !mrow)) {
-                for (int x = c->x0; x < c->x1; x++) {
+                int x = c->x0;
+                for (; x + 2 <= c->x1; ) {
+                    uint64_t p2;
+                    memcpy(&p2, srow + x * 4, 8);
+                    if (p2 == 0ULL) { x += 2; continue; }
+                    for (int k = 0; k < 2; k++, x++) {
+                        uint8_t sa = srow[x * 4 + 3];
+                        if (sa == 0) continue;
+                        uint8_t *dp = drow + x * 4;
+                        if (sa == 255) {
+                            dp[0] = srow[x * 4 + 0];
+                            dp[1] = srow[x * 4 + 1];
+                            dp[2] = srow[x * 4 + 2];
+                            dp[3] = 255;
+                        } else {
+                            uint32_t inv = 255u - sa;
+                            uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(srow[x * 4 + 0] + ((t0 + (t0 >> 8)) >> 8));
+                            uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(srow[x * 4 + 1] + ((t1 + (t1 >> 8)) >> 8));
+                            uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(srow[x * 4 + 2] + ((t2 + (t2 >> 8)) >> 8));
+                            uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
+                        }
+                    }
+                }
+                for (; x < c->x1; x++) {
                     uint8_t sa = srow[x * 4 + 3];
                     if (sa == 0) continue;
                     uint8_t *dp = drow + x * 4;
@@ -882,6 +905,12 @@ static void band_scan_task(int band_idx, int wid, void *v) {
             uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
             const uint8_t *crow = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
             const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
+            bool fast_solid = (c->bm == PGB_BM_NORMAL && c->alpha >= 0.999f && !crow && !srow);
+            uint32_t solid_u32 = 0;
+            if (fast_solid) {
+                uint8_t spx[4] = { pgb_f2u8(c->r), pgb_f2u8(c->g), pgb_f2u8(c->b), 255 };
+                memcpy(&solid_u32, spx, 4);
+            }
             for (int lx = 0; lx < bw; lx++) {
                 wacc += (double)crow_b[lx];
                 double v = wacc + (double)arow_b[lx];
@@ -895,6 +924,10 @@ static void band_scan_task(int band_idx, int wid, void *v) {
                 }
                 if (ac <= 1e-5) continue;
                 int x = x0_b + lx;
+                if (fast_solid && ac >= 0.9999) {
+                    memcpy(drow + x * 4, &solid_u32, 4);
+                    continue;
+                }
                 float eff = (float)ac * c->alpha;
                 if (crow) eff *= crow[x] * (1.0f / 255.0f);
                 if (srow) eff *= srow[x] * (1.0f / 255.0f);
@@ -1035,8 +1068,8 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
     size_t cross_cap  = 0;
 
     size_t aet_len = 0;
-    enum { SUB_Y = 4 };
-    static const float sub_y[SUB_Y] = { 0.125f, 0.375f, 0.625f, 0.875f };
+    enum { SUB_Y = 2 };
+    static const float sub_y[SUB_Y] = { 0.25f, 0.75f };
 
     for (int r = 0; r < bh; r++) {
         int y = by0 + r;
@@ -1537,7 +1570,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     };
     int nt = nthreads > 0 ? nthreads : 1;
     pgb_parallel_fn task_fn = (ne >= 50000 && bw <= 65535) ? exact_scan_band_task : band_scan_task;
-    if (n_bands > 1 && nt > 1 && ne >= 512) {
+    if (n_bands > 1 && nt > 1 && (ne >= 512 || (ne >= 128 && (y_max - y_min) >= 64 && bw >= 64))) {
         pgb_parallel_for(n_bands, nt, task_fn, &bctx);
     } else {
         for (int bi = 0; bi < n_bands; bi++) task_fn(bi, 0, &bctx);

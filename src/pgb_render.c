@@ -2911,8 +2911,24 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
         page_to_dev = (pgb_mat){ 0.0, -sy, -sx, 0.0, y1 * sx, x1 * sy };
     }
 
-    pgb_surface surf = pgb_surface_create(w, h, bg_rgba);
-    if (!surf.rgba) { pgb_page_resolved_free(&pr); return -1; }
+    /* Render directly into caller's out_rgba (zero extra 45 MB allocation & memcpy at 4000px zoom!) */
+    pgb_surface surf = { w, h, out_rgba, NULL };
+    {
+        uint8_t br = (uint8_t)(bg_rgba >> 24);
+        uint8_t bg = (uint8_t)(bg_rgba >> 16);
+        uint8_t bb = (uint8_t)(bg_rgba >> 8);
+        uint8_t ba = (uint8_t)(bg_rgba);
+        size_t npx = (size_t)w * (size_t)h;
+        if (br == bg && bg == bb && bb == ba) {
+            memset(out_rgba, br, npx * 4u);
+        } else {
+            uint8_t px[4] = { br, bg, bb, ba };
+            uint32_t v;
+            memcpy(&v, px, 4);
+            uint32_t *p32 = (uint32_t *)out_rgba;
+            for (size_t i = 0; i < npx; i++) p32[i] = v;
+        }
+    }
 
     const pgb_obj *res = pr.resources ? pr.resources : pgb_dict_get(pr.page_dict, "Resources");
 
@@ -2953,9 +2969,7 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
     free(rc.stroke_batch);
     for (int i = 0; i <= rc.sp; i++) gs_cleanup(&rc.stk[i]);
     pgb_path_free(&rc.path);
-
-    memcpy(out_rgba, surf.rgba, (size_t)w * (size_t)h * 4u);
-    pgb_surface_free(&surf);
+    free(surf.clip);
     pgb_page_resolved_free(&pr);
     return 0;
 }
