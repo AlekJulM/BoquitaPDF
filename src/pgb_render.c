@@ -7,6 +7,7 @@
 
 typedef struct gs_state {
     pgb_mat ctm;
+    double ctm_scale;     /* cached pgb_mat_scale(ctm), updated only on init/cm */
     float fr, fg, fb;     /* fill RGB */
     float sr, sg, sb;     /* stroke RGB */
     float ca, CA;         /* fill alpha, stroke alpha */
@@ -1012,7 +1013,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
             memset(&sub, 0, sizeof(sub));
             sub.doc = doc; sub.surf = dst; sub.resources = res;
             sub.page_to_dev = full_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
-            sub.stk[0] = (gs_state){ full_ctm, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, false, NULL };
+            sub.stk[0] = (gs_state){ full_ctm, pgb_mat_scale(full_ctm), 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, false, NULL };
             pgb_path_init(&sub.path);
             exec_content_bytes(&sub, code, clen, true);
             flush_stroke_batch(&sub);
@@ -1067,7 +1068,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
             memset(&sub, 0, sizeof(sub));
             sub.doc = doc; sub.surf = &tex; sub.resources = res;
             sub.page_to_dev = form_to_tex; sub.nthreads = nthreads; sub.depth = depth + 1;
-            sub.stk[0] = (gs_state){ form_to_tex, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, false, NULL };
+            sub.stk[0] = (gs_state){ form_to_tex, pgb_mat_scale(form_to_tex), 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, false, NULL };
             pgb_path_init(&sub.path);
             exec_content_bytes(&sub, code, clen, true);
             flush_stroke_batch(&sub);
@@ -1170,7 +1171,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
         rc->surf_is_uniform = false;
         bool batched = false;
         if (!do_fill && !rc->clip_pending && g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
-            double scale = pgb_mat_scale(g->ctm);
+            double scale = g->ctm_scale;
             double wpx = g->lw * scale;
             if (wpx <= 0.0) wpx = 0.05;
             if (g->line_cap != 1 || wpx <= 1.5) {
@@ -1377,6 +1378,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         if (memcmp(os, "cm", 2) == 0 && nn >= 6) {
             pgb_mat m = { N[nn-6], N[nn-5], N[nn-4], N[nn-3], N[nn-2], N[nn-1] };
             g->ctm = pgb_mat_mul(m, g->ctm);
+            g->ctm_scale = pgb_mat_scale(g->ctm);
         } else if (memcmp(os, "re", 2) == 0 && nn >= 4) {
             pgb_path_rect(&rc->path, N[nn-4], N[nn-3], N[nn-2], N[nn-1]);
         } else if (memcmp(os, "rg", 2) == 0 && nn >= 3) {
@@ -1743,6 +1745,41 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 rc->n_nums = 0;
                 continue;
             }
+            if (oc == 'S' && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt)) {
+                gs_state *g = &rc->stk[rc->sp];
+                if (PGB_LIKELY(g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask && g->dash_len == 0 &&
+                               !rc->path.defer_flatten && rc->path.subs_len > 0 && rc->path.subs_len < 4096)) {
+                    double wpx = g->lw * g->ctm_scale;
+                    if (wpx <= 0.0) wpx = 0.05;
+                    if (g->line_cap != 1 || wpx <= 1.5) {
+                        uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(g->CA);
+                        if (ca > 0) {
+                            uint8_t cap_code = (wpx <= 1.5 && g->line_cap == 1) ? 0 : (uint8_t)g->line_cap;
+                            float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
+                            float me = (float)g->ctm.e, mf = (float)g->ctm.f;
+                            for (size_t si = 0; si < rc->path.subs_len; si++) {
+                                const pgb_subpath *sp = &rc->path.subs[si];
+                                if (sp->count < 2) continue;
+                                const pgb_pt *pts = rc->path.pts + sp->start;
+                                size_t nseg = sp->closed ? sp->count : (sp->count - 1);
+                                for (size_t k = 0; k < nseg; k++) {
+                                    size_t j = (k + 1 == sp->count) ? 0 : (k + 1);
+                                    float x0 = ma * pts[k].x + mc * pts[k].y + me;
+                                    float y0 = mb * pts[k].x + md * pts[k].y + mf;
+                                    float x1 = ma * pts[j].x + mc * pts[j].y + me;
+                                    float y1 = mb * pts[j].x + md * pts[j].y + mf;
+                                    push_stroke_seg(rc, x0, y0, x1, y1, wpx, cap_code, cr, cg, cb, ca);
+                                }
+                            }
+                            if (rc->stroke_len >= 65536) flush_stroke_batch(rc);
+                        }
+                        rc->surf_is_uniform = false;
+                        pgb_path_reset(&rc->path);
+                        rc->n_nums = 0;
+                        continue;
+                    }
+                }
+            }
             if (oc == 'f' && rc->stroke_len == 0 && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt)) {
                 gs_state *g = &rc->stk[rc->sp];
                 if (!g->fill_is_pat) {
@@ -1910,7 +1947,7 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
     rc.page_to_dev = page_to_dev;
     rc.nthreads = nthreads > 0 ? nthreads : pgb_num_cpus();
     rc.stk[0] = (gs_state){
-        page_to_dev, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0,
+        page_to_dev, pgb_mat_scale(page_to_dev), 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0,
         PGB_BM_NORMAL, false, {0}, NULL, false, NULL
     };
     pgb_path_init(&rc.path);

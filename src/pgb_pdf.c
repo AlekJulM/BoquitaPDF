@@ -426,7 +426,26 @@ static void apply_png_predictor(uint8_t *data, size_t len, int predictor, int co
         const uint8_t *up = r > 0 ? (data + (r - 1) * row_bytes) : NULL;
         if (f == 2) {
             if (up) {
-                for (size_t i = 0; i < row_bytes; i++) out[i] = (uint8_t)(in[i] + up[i]);
+                if (row_bytes == 9) {
+                    out[0] = (uint8_t)(in[0] + up[0]); out[1] = (uint8_t)(in[1] + up[1]); out[2] = (uint8_t)(in[2] + up[2]);
+                    out[3] = (uint8_t)(in[3] + up[3]); out[4] = (uint8_t)(in[4] + up[4]); out[5] = (uint8_t)(in[5] + up[5]);
+                    out[6] = (uint8_t)(in[6] + up[6]); out[7] = (uint8_t)(in[7] + up[7]); out[8] = (uint8_t)(in[8] + up[8]);
+                } else if (row_bytes == 7) {
+                    out[0] = (uint8_t)(in[0] + up[0]); out[1] = (uint8_t)(in[1] + up[1]); out[2] = (uint8_t)(in[2] + up[2]);
+                    out[3] = (uint8_t)(in[3] + up[3]); out[4] = (uint8_t)(in[4] + up[4]); out[5] = (uint8_t)(in[5] + up[5]);
+                    out[6] = (uint8_t)(in[6] + up[6]);
+                } else if (row_bytes == 6) {
+                    out[0] = (uint8_t)(in[0] + up[0]); out[1] = (uint8_t)(in[1] + up[1]); out[2] = (uint8_t)(in[2] + up[2]);
+                    out[3] = (uint8_t)(in[3] + up[3]); out[4] = (uint8_t)(in[4] + up[4]); out[5] = (uint8_t)(in[5] + up[5]);
+                } else {
+                    size_t i = 0;
+#if PGB_ARM64
+                    for (; i + 16 <= row_bytes; i += 16) {
+                        vst1q_u8(out + i, vaddq_u8(vld1q_u8(in + i), vld1q_u8(up + i)));
+                    }
+#endif
+                    for (; i < row_bytes; i++) out[i] = (uint8_t)(in[i] + up[i]);
+                }
             } else {
                 memmove(out, in, row_bytes);
             }
@@ -1258,12 +1277,12 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
     int fd = c->doc->fd;
     size_t flen = c->doc->file_size;
 
-    const size_t IO_WIN = 2 * 1024 * 1024;
+    const size_t IO_WIN = 512 * 1024;
     size_t io_cap = IO_WIN;
     uint8_t *io_buf = (uint8_t *)malloc(io_cap);
     size_t io_off = 0, io_len = 0;
 
-    size_t out_cap = 1024 * 1024;
+    size_t out_cap = 512 * 1024;
     uint8_t *out_buf = (uint8_t *)malloc(out_cap);
     if (!io_buf || !out_buf) { free(io_buf); free(out_buf); return; }
 
@@ -1500,20 +1519,41 @@ static void build_fast_page_index(pgb_doc *doc) {
         const uint8_t *p = doc->raw_xref;
         int w0 = doc->xref_w[0], w1 = doc->xref_w[1], st = doc->xref_stride;
         int cnt = doc->xref_size;
-        for (int i = 0; i < cnt; i++, p += st) {
-            uint8_t t = w0 ? (uint8_t)read_be_uint(p, w0) : 1;
-            if (t == 2) {
-                int snum = (int)read_be_uint(p + w0, w1);
-                if (snum > 0 && snum < max_obj) {
-                    if (!(seen[snum >> 3] & (1u << (snum & 7)))) {
-                        seen[snum >> 3] |= (uint8_t)(1u << (snum & 7));
-                        pgb_xref_entry se = pgb_xref_lookup(doc, snum);
-                        if (se.type == 1) {
-                            if (n_stms == stm_cap) {
-                                stm_cap *= 2;
-                                items = (objstm_item *)realloc(items, (size_t)stm_cap * sizeof(objstm_item));
+        if (w0 == 1 && (w1 == 4 || w1 == 3 || w1 == 2)) {
+            for (int i = 0; i < cnt; i++, p += st) {
+                if (p[0] != 2) continue;
+                int snum;
+                if (w1 == 4) snum = (int)(((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 8) | p[4]);
+                else if (w1 == 3) snum = (int)(((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]);
+                else snum = (int)(((uint32_t)p[1] << 8) | p[2]);
+                if (snum > 0 && snum < max_obj && !(seen[snum >> 3] & (1u << (snum & 7)))) {
+                    seen[snum >> 3] |= (uint8_t)(1u << (snum & 7));
+                    pgb_xref_entry se = pgb_xref_lookup(doc, snum);
+                    if (se.type == 1) {
+                        if (n_stms == stm_cap) {
+                            stm_cap *= 2;
+                            items = (objstm_item *)realloc(items, (size_t)stm_cap * sizeof(objstm_item));
+                        }
+                        items[n_stms++] = (objstm_item){ snum, (size_t)se.f1 };
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < cnt; i++, p += st) {
+                uint8_t t = w0 ? (uint8_t)read_be_uint(p, w0) : 1;
+                if (t == 2) {
+                    int snum = (int)read_be_uint(p + w0, w1);
+                    if (snum > 0 && snum < max_obj) {
+                        if (!(seen[snum >> 3] & (1u << (snum & 7)))) {
+                            seen[snum >> 3] |= (uint8_t)(1u << (snum & 7));
+                            pgb_xref_entry se = pgb_xref_lookup(doc, snum);
+                            if (se.type == 1) {
+                                if (n_stms == stm_cap) {
+                                    stm_cap *= 2;
+                                    items = (objstm_item *)realloc(items, (size_t)stm_cap * sizeof(objstm_item));
+                                }
+                                items[n_stms++] = (objstm_item){ snum, (size_t)se.f1 };
                             }
-                            items[n_stms++] = (objstm_item){ snum, (size_t)se.f1 };
                         }
                     }
                 }
@@ -1606,8 +1646,8 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
     int target_page_num = -1;
 
     while (cur_num > 0) {
-        /* If tree is deep (> 8 levels), switch immediately to parallel-indexed O(1)-hop RAM walk! */
-        if (depth == 8 && !doc->fast_index_built) {
+        /* If tree is deep (> 4 levels), switch immediately to parallel-indexed O(1)-hop RAM walk! */
+        if (depth == 4 && !doc->fast_index_built) {
             build_fast_page_index(doc);
         }
 
