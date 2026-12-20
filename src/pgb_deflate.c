@@ -1333,18 +1333,18 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
         size_t win_pad = 32768;
         size_t est_clean = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX
                                       ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 131072);
-        if (est_clean < 524288) est_clean = 524288;
-        if (est_clean > 12 * 1024 * 1024) est_clean = 12 * 1024 * 1024;
+        if (est_clean < 131072) est_clean = 131072;
+        if (est_clean > 4 * 1024 * 1024) est_clean = 4 * 1024 * 1024;
         size_t need_cap = win_pad + est_clean;
         if (out->clean_cap < need_cap) {
             uint8_t *nc = (uint8_t *)realloc(out->clean, need_cap);
             if (nc) { out->clean = nc; out->clean_cap = need_cap; }
         }
-        if (out->tp_p1_cap < 524288) {
-            uint8_t *np1 = (uint8_t *)realloc(out->tp_p1, 524288);
-            if (np1) { out->tp_p1 = np1; out->tp_p1_cap = 524288; }
+        if (out->tp_p1_cap < 131072) {
+            uint8_t *np1 = (uint8_t *)realloc(out->tp_p1, 131072);
+            if (np1) { out->tp_p1 = np1; out->tp_p1_cap = 131072; }
         }
-        if (out->clean && out->clean_cap >= win_pad + 524288 && out->tp_p1 && out->tp_p1_cap >= 524288) {
+        if (out->clean && out->clean_cap >= win_pad + 131072 && out->tp_p1 && out->tp_p1_cap >= 131072) {
             z_stream z0;
             memset(&z0, 0, sizeof(z0));
             memset(&out->tp_z1, 0, sizeof(out->tp_z1));
@@ -1380,16 +1380,12 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                     bool z1_done = false, z1_bfinal = false;
                     uint64_t z0_bit = start_bit, z1_bit = start_bit;
 
-                    /* Adaptive multi-step Z_NO_FLUSH Dual Probe (64K -> 512K):
-                     * As soon as the trailing 32 KiB window satisfies P0 == P1 (zero live taint!),
-                     * drop z1 immediately and stream the remaining 90%+ of the chunk in ONE
-                     * uninterrupted native Apple ARM64 libz Z_NO_FLUSH pass! */
-                    static const size_t k_probe_steps[6] = {
-                        65536u, 131072u, 196608u, 262144u, 393216u, 524288u
-                    };
+                    /* Fast 2-step Z_NO_FLUSH Dual Probe (64K -> 128K): catches clean convergence
+                     * without wasting 512 KiB on persistent-taint streams! */
+                    static const size_t k_probe_steps[2] = { 65536u, 131072u };
                     bool probe_ok = true;
                     bool clean_converged = false;
-                    for (int ps = 0; ps < 6; ps++) {
+                    for (int ps = 0; ps < 2; ps++) {
                         size_t lim = k_probe_steps[ps];
                         int rc0 = tp_inflate_bounded(&z0, raw, bulk_end, in_end, stop_bit,
                                                      &out->clean, &out->clean_cap, &p0_pos, win_pad + lim,
@@ -1541,11 +1537,17 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
     size_t next_clean_check = 32768;
     size_t clean_check_step = 32768;
     bool in_pre = !has_known_window;
-    if (in_pre && pre_cap < 131072) {
-        uint16_t *np = (uint16_t *)realloc(pre, 131072 * sizeof(uint16_t));
-        if (!np) return;
-        pre = np; pre_cap = 131072;
-        out->pre = pre; out->pre_cap = pre_cap;
+    if (in_pre) {
+        size_t est_pre = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX
+                                    ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 65536);
+        if (est_pre < 131072) est_pre = 131072;
+        if (est_pre > 4 * 1024 * 1024) est_pre = 4 * 1024 * 1024;
+        if (pre_cap < est_pre) {
+            uint16_t *np = (uint16_t *)realloc(pre, est_pre * sizeof(uint16_t));
+            if (!np) return;
+            pre = np; pre_cap = est_pre;
+            out->pre = pre; out->pre_cap = pre_cap;
+        }
     }
 
     size_t win_pad = 32768;
@@ -2446,10 +2448,10 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
     size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
-    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 2800 * 1024;
-    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2048 * 1024;
-    else max_cbytes = 1024 * 1024;
-    size_t max_wave_in = (nt >= 6) ? (16 * 1024 * 1024) : (14 * 1024 * 1024);
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 1280 * 1024;
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 1024 * 1024;
+    else max_cbytes = 768 * 1024;
+    size_t max_wave_in = (nt >= 6) ? (10 * 1024 * 1024) : (6 * 1024 * 1024);
     if ((max_cbytes * total_num) / c0_den > max_wave_in) {
         max_cbytes = (max_wave_in * c0_den) / total_num;
     }

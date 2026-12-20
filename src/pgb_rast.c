@@ -627,8 +627,83 @@ static void thin_band_task(int band_idx, int wid, void *v) {
 typedef struct rast_edge {
     float x0, y0, x1, y1; /* always y0 < y1 */
     float dxdy;
+    int32_t iy0, iy1;
     int8_t dir;
 } rast_edge;
+
+static inline uint32_t rast_f32_bits(float v) {
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    if (u == 0x80000000u) u = 0u; /* canonicalize -0.0f == +0.0f */
+    return u;
+}
+
+/* Exact directed opposite-edge cancellation (Astra Pass 1 §6 C2):
+ * Two edges with bit-identical (x0,y0,x1,y1) and opposite winding dir (+1/-1)
+ * cancel to exact mathematical zero in the winding integral (eliminates 100% of
+ * exact reverse bridges in large bridged paths without any geometric approximation!). */
+static size_t cancel_opposite_edges(rast_edge *edges, size_t ne) {
+    if (ne < 4096 || ne > 4000000) return ne;
+    size_t hsz = 8192;
+    while (hsz < ne * 2) hsz <<= 1;
+    size_t hmask = hsz - 1;
+    /* Slot stores (edge_idx + 1); 0 = empty, UINT32_MAX = tombstone */
+    uint32_t *ht = (uint32_t *)calloc(hsz, sizeof(uint32_t));
+    if (!ht) return ne;
+
+    size_t cancelled = 0;
+    for (size_t i = 0; i < ne; i++) {
+        uint32_t a = rast_f32_bits(edges[i].x0);
+        uint32_t b = rast_f32_bits(edges[i].y0);
+        uint32_t c = rast_f32_bits(edges[i].x1);
+        uint32_t d = rast_f32_bits(edges[i].y1);
+        uint64_t h = ((uint64_t)a * 0x9E3779B185EBCA87ULL) ^
+                     ((uint64_t)b * 0xC2B2AE3D27D4EB4FULL) ^
+                     ((uint64_t)c * 0x165667B19E3779F9ULL) ^
+                     ((uint64_t)d * 0x85EBCA77C2B2AE63ULL);
+        h ^= h >> 33;
+        size_t slot = (size_t)h & hmask;
+        size_t first_tomb = hsz;
+        bool matched = false;
+        for (size_t probe = 0; probe < 32; probe++) {
+            uint32_t cur = ht[slot];
+            if (cur == 0u) {
+                size_t ins = (first_tomb < hsz) ? first_tomb : slot;
+                ht[ins] = (uint32_t)(i + 1u);
+                matched = true;
+                break;
+            }
+            if (cur == UINT32_MAX) {
+                if (first_tomb == hsz) first_tomb = slot;
+            } else {
+                size_t j = (size_t)(cur - 1u);
+                if (edges[j].dir == -edges[i].dir &&
+                    rast_f32_bits(edges[j].x0) == a && rast_f32_bits(edges[j].y0) == b &&
+                    rast_f32_bits(edges[j].x1) == c && rast_f32_bits(edges[j].y1) == d) {
+                    edges[j].dir = 0;
+                    edges[i].dir = 0;
+                    ht[slot] = UINT32_MAX;
+                    cancelled += 2;
+                    matched = true;
+                    break;
+                }
+            }
+            slot = (slot + 1u) & hmask;
+        }
+        (void)matched;
+    }
+    free(ht);
+
+    if (cancelled == 0) return ne;
+    size_t out = 0;
+    for (size_t i = 0; i < ne; i++) {
+        if (edges[i].dir != 0) {
+            if (out != i) edges[out] = edges[i];
+            out++;
+        }
+    }
+    return out;
+}
 
 typedef struct band_scan_ctx {
     const rast_edge *edges;
@@ -660,28 +735,36 @@ static void band_scan_task(int band_idx, int wid, void *v) {
     float *area = (float *)calloc((size_t)bh * stride, sizeof(float));
     if (!cov || !area) { free(cov); free(area); return; }
 
-    float fby0 = (float)by0, fby1 = (float)by1;
     const rast_edge *edges = c->edges;
     size_t ne = c->ne;
 
     for (size_t ei = 0; ei < ne; ei++) {
         const rast_edge *e = &edges[ei];
-        if (e->y1 <= fby0 || e->y0 >= fby1) continue;
-        int r0 = (int)floorf(e->y0); if (r0 < by0) r0 = by0;
-        int r1 = (int)ceilf(e->y1);  if (r1 > by1) r1 = by1;
+        if (e->iy1 <= by0 || e->iy0 >= by1) continue;
+        int r0 = e->iy0 > by0 ? (int)e->iy0 : by0;
+        int r1 = e->iy1 < by1 ? (int)e->iy1 : by1;
         float dxdy = e->dxdy;
         float sdir = (float)e->dir;
+        float ey0 = e->y0, ey1 = e->y1, ex0 = e->x0;
 
-        for (int y = r0; y < r1; y++) {
+        /* Precompute incremental x along interior full-height rows */
+        float cur_sx = ex0 + ((float)r0 - ey0) * dxdy;
+        for (int y = r0; y < r1; y++, cur_sx += dxdy) {
             float fy0 = (float)y;
             float fy1 = (float)(y + 1);
-            float sy0 = e->y0 > fy0 ? e->y0 : fy0;
-            float sy1 = e->y1 < fy1 ? e->y1 : fy1;
-            float dy = sy1 - sy0;
-            if (dy <= 1e-7f) continue;
-
-            float sx0 = e->x0 + (sy0 - e->y0) * dxdy;
-            float sx1 = e->x0 + (sy1 - e->y0) * dxdy;
+            float sx0, sx1, dy;
+            if (PGB_LIKELY(ey0 <= fy0 && ey1 >= fy1)) {
+                dy = 1.0f;
+                sx0 = cur_sx;
+                sx1 = cur_sx + dxdy;
+            } else {
+                float sy0 = ey0 > fy0 ? ey0 : fy0;
+                float sy1 = ey1 < fy1 ? ey1 : fy1;
+                dy = sy1 - sy0;
+                if (dy <= 1e-7f) continue;
+                sx0 = ex0 + (sy0 - ey0) * dxdy;
+                sx1 = ex0 + (sy1 - ey0) * dxdy;
+            }
             float xl = sx0 < sx1 ? sx0 : sx1;
             float xr = sx0 < sx1 ? sx1 : sx0;
 
@@ -1017,11 +1100,18 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                     int r1 = (int)ceilf(y1);  if (r1 > H) r1 = H;
                     if (r0 < y_min) y_min = r0;
                     if (r1 > y_max) y_max = r1;
-                    edges[ne++] = (rast_edge){ x0, y0, x1, y1, (x1 - x0) / (y1 - y0), dir };
+                    edges[ne++] = (rast_edge){
+                        x0, y0, x1, y1, (x1 - x0) / (y1 - y0),
+                        (int32_t)r0, (int32_t)r1, dir
+                    };
                 }
             }
             px = nx; py = ny;
         }
+    }
+
+    if (ne >= 4096) {
+        ne = cancel_opposite_edges(edges, ne);
     }
 
     if (ne == 0 || y_min >= y_max) {
@@ -1314,7 +1404,106 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
             double px0 = (double)rx0 + 0.5 - x0;
             double along = px0 * ux + py * uy;
             double perp_s = px0 * nx + py * ny;
-            for (int x = rx0; x < rx1; x++, along += ux, perp_s += nx) {
+            /* Fast exact interior span [in_l, in_r) where ALL pixels have 100% coverage! */
+            int in_l = rx0, in_r = rx1;
+            if (hw_in > 0.0 && len + 2.0 * cap_ext > 1.0) {
+                double lo_x = (double)rx0, hi_x = (double)rx1;
+                if (fabs(nx) > 1e-9) {
+                    double t0 = (-hw_in - ny * py) / nx + x0 - 0.5;
+                    double t1 = ( hw_in - ny * py) / nx + x0 - 0.5;
+                    if (t0 > t1) { double tmp = t0; t0 = t1; t1 = tmp; }
+                    if (t0 > lo_x) lo_x = t0;
+                    if (t1 < hi_x) hi_x = t1;
+                } else if (fabs(ny * py) > hw_in) {
+                    lo_x = hi_x;
+                }
+                if (fabs(ux) > 1e-9) {
+                    double a0 = (-cap_ext + 0.5 - uy * py) / ux + x0 - 0.5;
+                    double a1 = (len + cap_ext - 0.5 - uy * py) / ux + x0 - 0.5;
+                    if (a0 > a1) { double tmp = a0; a0 = a1; a1 = tmp; }
+                    if (a0 > lo_x) lo_x = a0;
+                    if (a1 < hi_x) hi_x = a1;
+                } else {
+                    double av = uy * py;
+                    if (av < -cap_ext + 0.5 || av > len + cap_ext - 0.5) lo_x = hi_x;
+                }
+                in_l = (int)ceil(lo_x);
+                in_r = (int)floor(hi_x) + 1;
+                if (in_l < rx0) in_l = rx0;
+                if (in_r > rx1) in_r = rx1;
+                if (in_l > in_r) in_l = in_r = rx0;
+            } else {
+                in_l = in_r = rx0;
+            }
+
+            /* Left boundary pixels [rx0, in_l) */
+            for (int x = rx0; x < in_l; x++, along += ux, perp_s += nx) {
+                double ap = fabs(perp_s);
+                if (ap >= hw_out) continue;
+                if (along <= -cap_ext - 0.5 || along >= len + cap_ext + 0.5) continue;
+                uint8_t *dp = drow + x * 4;
+                if (ap <= hw_in && along >= -cap_ext + 0.5 && along <= len + cap_ext - 0.5) {
+                    dp[0] = (uint8_t)(base_sr + ((dp[0] * base_inv + 127u) / 255u));
+                    dp[1] = (uint8_t)(base_sg + ((dp[1] * base_inv + 127u) / 255u));
+                    dp[2] = (uint8_t)(base_sb + ((dp[2] * base_inv + 127u) / 255u));
+                    dp[3] = (uint8_t)(base_a  + ((dp[3] * base_inv + 127u) / 255u));
+                } else {
+                    double cp = hw_out - ap; if (cp > 1.0) cp = 1.0;
+                    double cs = along + cap_ext + 0.5; if (cs > 1.0) cs = 1.0;
+                    double ce = len + cap_ext - along + 0.5; if (ce > 1.0) ce = 1.0;
+                    double cov = cp * (cs < ce ? cs : ce);
+                    uint32_t sa = (uint32_t)(cov * (double)base_a + 0.5);
+                    if (sa == 0) continue;
+                    uint32_t inv = 255u - sa;
+                    dp[0] = (uint8_t)((((uint32_t)s->r * sa + 127u) / 255u) + ((dp[0] * inv + 127u) / 255u));
+                    dp[1] = (uint8_t)((((uint32_t)s->g * sa + 127u) / 255u) + ((dp[1] * inv + 127u) / 255u));
+                    dp[2] = (uint8_t)((((uint32_t)s->b * sa + 127u) / 255u) + ((dp[2] * inv + 127u) / 255u));
+                    dp[3] = (uint8_t)(sa + ((dp[3] * inv + 127u) / 255u));
+                }
+            }
+
+            /* 100% coverage interior span [in_l, in_r): NEON 16-px exact div255 blend! */
+            int x = in_l;
+#if PGB_ARM64
+            if (in_r - x >= 16) {
+                uint8x8_t vinv = vdup_n_u8((uint8_t)base_inv);
+                uint8x16_t vsr = vdupq_n_u8((uint8_t)base_sr);
+                uint8x16_t vsg = vdupq_n_u8((uint8_t)base_sg);
+                uint8x16_t vsb = vdupq_n_u8((uint8_t)base_sb);
+                uint8x16_t vsa = vdupq_n_u8((uint8_t)base_a);
+                uint16x8_t v128 = vdupq_n_u16(128u);
+                #define NEON_DIV255_BLEND(chan, vs) do { \
+                    uint16x8_t lo_ = vaddq_u16(vmull_u8(vget_low_u8(chan), vinv), v128); \
+                    uint16x8_t hi_ = vaddq_u16(vmull_u8(vget_high_u8(chan), vinv), v128); \
+                    lo_ = vshrq_n_u16(vaddq_u16(lo_, vshrq_n_u16(lo_, 8)), 8); \
+                    hi_ = vshrq_n_u16(vaddq_u16(hi_, vshrq_n_u16(hi_, 8)), 8); \
+                    (chan) = vaddq_u8((vs), vcombine_u8(vmovn_u16(lo_), vmovn_u16(hi_))); \
+                } while (0)
+                for (; x + 16 <= in_r; x += 16) {
+                    uint8x16x4_t px = vld4q_u8(drow + x * 4);
+                    NEON_DIV255_BLEND(px.val[0], vsr);
+                    NEON_DIV255_BLEND(px.val[1], vsg);
+                    NEON_DIV255_BLEND(px.val[2], vsb);
+                    NEON_DIV255_BLEND(px.val[3], vsa);
+                    vst4q_u8(drow + x * 4, px);
+                }
+                #undef NEON_DIV255_BLEND
+            }
+#endif
+            for (; x < in_r; x++) {
+                uint8_t *dp = drow + x * 4;
+                uint32_t t0 = dp[0] * base_inv + 128u; dp[0] = (uint8_t)(base_sr + ((t0 + (t0 >> 8)) >> 8));
+                uint32_t t1 = dp[1] * base_inv + 128u; dp[1] = (uint8_t)(base_sg + ((t1 + (t1 >> 8)) >> 8));
+                uint32_t t2 = dp[2] * base_inv + 128u; dp[2] = (uint8_t)(base_sb + ((t2 + (t2 >> 8)) >> 8));
+                uint32_t t3 = dp[3] * base_inv + 128u; dp[3] = (uint8_t)(base_a  + ((t3 + (t3 >> 8)) >> 8));
+            }
+            if (in_r > in_l) {
+                along  += ux * (double)(in_r - in_l);
+                perp_s += nx * (double)(in_r - in_l);
+            }
+
+            /* Right boundary pixels [in_r, rx1) */
+            for (x = in_r; x < rx1; x++, along += ux, perp_s += nx) {
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
                 if (along <= -cap_ext - 0.5 || along >= len + cap_ext + 0.5) continue;

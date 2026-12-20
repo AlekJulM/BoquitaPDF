@@ -4331,15 +4331,22 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
             }
             if (zmag + disk_r >= disk_R - 1e-11) return false; /* Ambiguous escape boundary -> subdivide */
 
-            if ((it == 12 || it == 24 || it == 48 || it == 96 || it == 192) && (lit - it) > 4) {
-                /* Test Period 1..4 invariant disk D = (disk_zx, disk_zy, rad) with F^per(D) subseteq D */
-                double rad = disk_r * 1.25 + 1e-8;
-                double dx = disk_zx, dy = disk_zy, dr = rad;
+            double nzx = disk_zx * disk_zx - disk_zy * disk_zy + disk_cx0;
+            double nzy = 2.0 * disk_zx * disk_zy + disk_cy0;
+            double nr  = (2.0 * zmag * disk_r + disk_r * disk_r + disk_rc) * (1.0 + 1e-11) + 1e-13;
+            if (!isfinite(nzx) || !isfinite(nzy) || !isfinite(nr) || nr > 1e6) return false;
+
+            if ((it == 8 || it == 16 || it == 32 || it == 64 || it == 128) && (lit - it) > 6) {
+                /* Center candidate disk at next iterate with step-delta margin to catch
+                 * attracting fixed points / period-2..6 cycles BEFORE spiral settles! */
+                double step_d = hypot(nzx - disk_zx, nzy - disk_zy);
+                double rad = nr * 1.35 + 2.2 * step_d + 1e-7;
+                double cx_d = nzx, cy_d = nzy;
+                double dx = cx_d, dy = cy_d, dr = rad;
                 double xlo = dx - dr, xhi = dx + dr, ylo = dy - dr, yhi = dy + dr;
-                bool ok_inv = true;
-                for (int per = 1; per <= 4; per++) {
+                for (int per = 1; per <= 6; per++) {
                     double dm = hypot(dx, dy);
-                    if (dm + dr >= disk_R - 1e-11) { ok_inv = false; break; }
+                    if (dm + dr >= disk_R - 1e-11) break;
                     double ndx = dx * dx - dy * dy + disk_cx0;
                     double ndy = 2.0 * dx * dy + disk_cy0;
                     double ndr = (2.0 * dm * dr + dr * dr + disk_rc) * (1.0 + 1e-11) + 1e-13;
@@ -4348,7 +4355,7 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
                     if (dx + dr > xhi) xhi = dx + dr;
                     if (dy - dr < ylo) ylo = dy - dr;
                     if (dy + dr > yhi) yhi = dy + dr;
-                    if (hypot(dx - disk_zx, dy - disk_zy) + dr <= rad) {
+                    if (hypot(dx - cx_d, dy - cy_d) + dr <= rad) {
                         double rem_d = (double)(lit - it) * cstep;
                         s_iv[cs].lo += rem_d;
                         s_iv[cs].hi += rem_d;
@@ -4363,13 +4370,8 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
                     }
                 }
                 if (phase1_done) break;
-                (void)ok_inv;
             }
 
-            double nzx = disk_zx * disk_zx - disk_zy * disk_zy + disk_cx0;
-            double nzy = 2.0 * disk_zx * disk_zy + disk_cy0;
-            double nr  = (2.0 * zmag * disk_r + disk_r * disk_r + disk_rc) * (1.0 + 1e-11) + 1e-13;
-            if (!isfinite(nzx) || !isfinite(nzy) || !isfinite(nr) || nr > 1e6) return false;
             disk_zx = nzx; disk_zy = nzy; disk_r = nr;
             s_iv[cs].lo += cstep;
             s_iv[cs].hi += cstep;
@@ -4616,10 +4618,11 @@ static void render_tile_adaptive(const ps_grid_ctx *g, const ps_rerolled_loop *L
                                  int tx0, int ty0, int tx1, int ty1) {
     int tw = tx1 - tx0, th = ty1 - ty0;
     if (tw <= 0 || th <= 0) return;
-    if (tw >= 4 && th >= 4) {
+    int min_tile = S_next ? 2 : 4;
+    if (tw >= min_tile && th >= min_tile) {
         if (eval_tile_interval_cert(g, L, S_next, lpc, next_pc, lit, seq_it, tx0, ty0, tx1, ty1))
             return;
-        if (tw >= 8 || th >= 8) {
+        if (tw >= min_tile * 2 || th >= min_tile * 2) {
             int mx = tx0 + tw / 2, my = ty0 + th / 2;
             render_tile_adaptive(g, L, S_next, lpc, next_pc, lit, seq_it, tx0, ty0, mx,  my);
             render_tile_adaptive(g, L, S_next, lpc, next_pc, lit, seq_it, mx,  ty0, tx1, my);

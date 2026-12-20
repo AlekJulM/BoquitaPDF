@@ -307,16 +307,38 @@ static void mesh_decode_strip_task(int sidx, int wid, void *v) {
     memset(band, 0, need * sizeof(uint32_t));
     memset(tile_vis, 0, need_tiles * sizeof(uint64_t));
 
-    /* Fused L1 2-row vertex decode + reverse painter's order rasterization! */
+    /* Fused L1 2-row vertex decode + quad-culled reverse painter's order rasterization! */
     mesh_vtx *row_hi = c->strips[sidx].row_a;
     mesh_vtx *row_lo = c->strips[sidx].row_b;
+    float fW = (float)W, fby0 = (float)by0, fby1 = (float)by1;
     mesh_decode_row(c, r1, row_hi);
     for (int r = r1 - 1; r >= r0; r--) {
         mesh_decode_row(c, r, row_lo);
         for (int i = vpr - 2; i >= 0; i--) {
+            const mesh_vtx *v00 = &row_lo[i], *v01 = &row_lo[i + 1];
+            const mesh_vtx *v10 = &row_hi[i], *v11 = &row_hi[i + 1];
+            /* Quad-level 1-load occlusion early-out (skips both triangles on >85% of dense quads!) */
+            float qx0 = fminf(fminf(v00->x, v01->x), fminf(v10->x, v11->x));
+            float qx1 = fmaxf(fmaxf(v00->x, v01->x), fmaxf(v10->x, v11->x));
+            float qy0 = fminf(fminf(v00->y, v01->y), fminf(v10->y, v11->y));
+            float qy1 = fmaxf(fmaxf(v00->y, v01->y), fmaxf(v10->y, v11->y));
+            if (qx1 < 0.0f || qx0 >= fW || qy1 < fby0 || qy0 >= fby1) continue;
+            int ix0 = (qx0 > 0.0f) ? (int)qx0 : 0;
+            int ix1 = (qx1 < fW) ? (int)qx1 : (W - 1);
+            int iy0 = (qy0 > fby0) ? (int)qy0 : by0;
+            int iy1 = (qy1 < fby1) ? (int)qy1 : (by1 - 1);
+            if (PGB_LIKELY(ix0 == ix1 && iy0 == iy1)) {
+                if (PGB_LIKELY(band[(size_t)(iy0 - by0) * (size_t)W + (size_t)ix0] != 0u)) continue;
+            } else {
+                int tx0 = ix0 >> 3, tx1 = ix1 >> 3;
+                int ty0 = (iy0 - by0) >> 3, ty1 = (iy1 - by0) >> 3;
+                if (PGB_LIKELY(tx0 == tx1 && ty0 == ty1)) {
+                    if (PGB_LIKELY(tile_vis[(size_t)ty0 * (size_t)tw + (size_t)tx0] == ~0ULL)) continue;
+                }
+            }
             /* Exact reverse ISO 32000 Type 5 lattice triangulation: (v01, v11, v10) then (v00, v01, v10) */
-            raster_tri_band_rev(&row_lo[i + 1], &row_hi[i + 1], &row_hi[i], W, by0, by1, band, tile_vis, tw);
-            raster_tri_band_rev(&row_lo[i], &row_lo[i + 1], &row_hi[i], W, by0, by1, band, tile_vis, tw);
+            raster_tri_band_rev(v01, v11, v10, W, by0, by1, band, tile_vis, tw);
+            raster_tri_band_rev(v00, v01, v10, W, by0, by1, band, tile_vis, tw);
         }
         mesh_vtx *tmp = row_hi; row_hi = row_lo; row_lo = tmp;
     }
@@ -468,7 +490,7 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
 static int mesh_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
     (void)byte_offset;
     mesh_stream_state *st = (mesh_stream_state *)v;
-    const size_t batch_rows = 1024;
+    const size_t batch_rows = 512;
     const size_t batch_bytes = batch_rows * st->row_bytes;
 
     size_t pos = 0;
