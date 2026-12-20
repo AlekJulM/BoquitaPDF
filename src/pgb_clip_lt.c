@@ -886,6 +886,10 @@ static void lt_rebuild_blocks_and_bbox(pgb_clip_lt *lt) {
         }
         lt->blks[b] = (lt_blk_info){ lt->live[s].th0, lt->live[e - 1].th1, rlo, rhi };
     }
+    if (x0 < 0.0) x0 = 0.0;
+    if (y0 < 0.0) y0 = 0.0;
+    if (x1 > (double)lt->w) x1 = (double)lt->w;
+    if (y1 > (double)lt->h) y1 = (double)lt->h;
     lt->live_x0 = x0; lt->live_y0 = y0; lt->live_x1 = x1; lt->live_y1 = y1;
 }
 
@@ -1102,7 +1106,6 @@ bool pgb_clip_lt_is_active(const pgb_clip_lt *lt) {
 static bool lt_path_centroid(const pgb_path *path, pgb_mat ctm, double *cx, double *cy,
                              double *bx0, double *by0, double *bx1, double *by1) {
     if (path->raw_overflow || path->raw_len < 2) return false;
-    double sx = 0.0, sy = 0.0;
     double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
     int n = 0;
     for (int i = 0; i < path->raw_len; i++) {
@@ -1113,13 +1116,15 @@ static bool lt_path_centroid(const pgb_path *path, pgb_mat ctm, double *cx, doub
         } else if (rs->kind == 2) {
             pgb_mat_apply(ctm, rs->x3, rs->y3, &px, &py);
         } else continue;
-        sx += px; sy += py; n++;
-        if (px < x0) x0 = px; if (px > x1) x1 = px;
-        if (py < y0) y0 = py; if (py > y1) y1 = py;
+        n++;
+        if (px < x0) x0 = px;
+        if (px > x1) x1 = px;
+        if (py < y0) y0 = py;
+        if (py > y1) y1 = py;
     }
     if (n == 0) return false;
-    *cx = sx / (double)n;
-    *cy = sy / (double)n;
+    *cx = 0.5 * (x0 + x1);
+    *cy = 0.5 * (y0 + y1);
     *bx0 = x0; *by0 = y0; *bx1 = x1; *by1 = y1;
     return true;
 }
