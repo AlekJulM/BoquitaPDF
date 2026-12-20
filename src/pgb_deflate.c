@@ -1772,7 +1772,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         uint8_t * const clean_end = clean + clean_cap;
                         bool eob_hit = false, err_hit = false;
 
-                        const uint32_t *ptab = hlit->pack3;
+                        const uint32_t *ptab = hl->pack3;
                         while (ip <= iend_fast && op <= oend_fast) {
                             bitbuf |= load_le64(ip) << bitsleft;
                             ip += (63 - bitsleft) >> 3;
@@ -1924,7 +1924,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         uint16_t *check_ptr = pre + next_clean_check;
                         bool eob_hit = false, err_hit = false;
 
-                        const uint32_t *ptab = hlit->pack3;
+                        const uint32_t *ptab = hl->pack3;
                         while (ip <= iend_fast && op <= oend_fast) {
                             bitbuf |= load_le64(ip) << bitsleft;
                             ip += (63 - bitsleft) >> 3;
