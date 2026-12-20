@@ -1,4 +1,4 @@
-name: Full 10-Monster Apple Silicon Arena Bench
+name: Full 12-Monster (15-Session) Apple Silicon Arena Bench
 
 on:
   workflow_dispatch:
@@ -32,18 +32,18 @@ jobs:
           cmake -S /tmp/pdf-arena/medir/adaptadores/kret-pdf-engine -B /tmp/kret-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/kret-bin
           cmake --build /tmp/kret-build --parallel
 
-      - name: Generate ALL 10 FULL-SIZE seeded monsters (~3 GB) + references
+      - name: Generate ALL 12 FULL-SIZE seeded monsters (~3 GB) + references
         run: |
           python3 -m venv /tmp/venv
-          /tmp/venv/bin/pip install -q numpy
+          /tmp/venv/bin/pip install -q numpy pymupdf
           SEED="${{ github.event.inputs.seed }}"
           if [ -z "$SEED" ]; then SEED=$((RANDOM * 1000 + RANDOM)); fi
-          echo "=== Generating full 10 monsters with seed $SEED ==="
+          echo "=== Generating full 12 monsters with seed $SEED ==="
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py todos --out /tmp/pdf-arena/out --semilla "$SEED"
           /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py
           ls -lh /tmp/pdf-arena/out
 
-      - name: Run full 13-session head-to-head benchmark — Pass 1 (cold cache)
+      - name: Run full 15-session benchmark — Pass 1 (cold cache)
         run: |
           /tmp/venv/bin/python3 tests/verify.py \
             --pgb ./build/boquitapdf \
@@ -52,9 +52,9 @@ jobs:
             --refs /tmp/pdf-arena/out/medidas \
             --out /tmp/bench_ppms \
             --infinito-pages 1000000 \
-            --kret-skip firmamento
+            --kret-skip firmamento,enigma,cebolla,ovillo
 
-      - name: Run full 13-session head-to-head benchmark — Pass 2 (warm cache)
+      - name: Run full 15-session benchmark — Pass 2 (warm cache)
         run: |
           /tmp/venv/bin/python3 tests/verify.py \
             --pgb ./build/boquitapdf \
@@ -63,4 +63,4 @@ jobs:
             --refs /tmp/pdf-arena/out/medidas \
             --out /tmp/bench_ppms_warm \
             --infinito-pages 1000000 \
-            --kret-skip firmamento
+            --kret-skip firmamento,enigma,cebolla,ovillo
