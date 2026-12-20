@@ -79,7 +79,8 @@ static inline uint16_t bitrev16(uint16_t x, int bits) {
 }
 
 typedef struct pgb_huff {
-    uint32_t table[2048 + 1024]; /* primary + subtables */
+    uint32_t table[2048 + 1024]; /* primary + subtables (1-symbol exact) */
+    uint32_t pack3[2048];        /* Astra Pass 2 §4.1: up to 3 literals/lookup (bits 0..5=len, 6..7=cnt, 8..31=lits) */
     int primary_bits;
 } pgb_huff;
 
@@ -195,6 +196,44 @@ static bool pgb_huff_build(pgb_huff *h, const uint8_t *lens, int nsyms,
             for (uint32_t idx = rc >> primary_bits; idx < sub_sz; idx += step) {
                 h->table[sub_off + idx] = sub_entry;
             }
+        }
+    }
+    /* Build 3-literal packed fast root table (8 KiB) for 11-bit litlen trees */
+    if (is_litlen && primary_bits == PGB_FAST_BITS) {
+        for (uint32_t idx = 0; idx < (uint32_t)primary_size; idx++) {
+            uint32_t e0 = h->table[idx];
+            if ((int32_t)e0 >= 0) {
+                h->pack3[idx] = 0u;
+                continue;
+            }
+            uint32_t l0 = e0 & 0xFFu;
+            uint32_t b0 = (e0 >> 8) & 0xFFu;
+            uint32_t cnt = 1u;
+            uint32_t tot_l = l0;
+            uint32_t out_b = b0 << 8;
+            if (tot_l < (uint32_t)PGB_FAST_BITS) {
+                uint32_t e1 = h->table[idx >> tot_l];
+                if ((int32_t)e1 < 0) {
+                    uint32_t l1 = e1 & 0xFFu;
+                    if (tot_l + l1 <= (uint32_t)PGB_FAST_BITS) {
+                        tot_l += l1;
+                        out_b |= ((e1 >> 8) & 0xFFu) << 16;
+                        cnt = 2u;
+                        if (tot_l < (uint32_t)PGB_FAST_BITS) {
+                            uint32_t e2 = h->table[idx >> tot_l];
+                            if ((int32_t)e2 < 0) {
+                                uint32_t l2 = e2 & 0xFFu;
+                                if (tot_l + l2 <= (uint32_t)PGB_FAST_BITS) {
+                                    tot_l += l2;
+                                    out_b |= ((e2 >> 8) & 0xFFu) << 24;
+                                    cnt = 3u;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            h->pack3[idx] = out_b | (cnt << 6) | tot_l;
         }
     }
     return true;
@@ -1007,161 +1046,6 @@ static void chunk_res_free(pgb_chunk_res *c) {
 }
 
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
-/* Exact RFC 1951 dynamic block literal-alphabet audit (Report 2 §2.5, ~0.4 us/block):
- * Sets bit `v` in V_mask[4] for every literal byte v in 0..255 with nonzero code length.
- * Conservatively sets all 256 bits for stored/fixed/malformed blocks (zero false acceptances!). */
-static void audit_deflate_block_literals(const uint8_t *raw, size_t raw_len,
-                                         uint64_t blk_bit, uint64_t V_mask[4]) {
-    if ((blk_bit >> 3) >= raw_len) {
-        V_mask[0] = V_mask[1] = V_mask[2] = V_mask[3] = ~0ULL;
-        return;
-    }
-    pgb_bitr br;
-    bitr_init(&br, raw, raw_len, blk_bit);
-    bitr_refill(&br);
-    if (br.bits < 17) {
-        V_mask[0] = V_mask[1] = V_mask[2] = V_mask[3] = ~0ULL;
-        return;
-    }
-    uint32_t btype = (uint32_t)((br.buf >> 1) & 3u);
-    br.buf >>= 3; br.bits -= 3;
-    if (btype != 2u) {
-        V_mask[0] = V_mask[1] = V_mask[2] = V_mask[3] = ~0ULL;
-        return;
-    }
-    int nlit  = (int)(br.buf & 31u) + 257; br.buf >>= 5;
-    int ndist = (int)(br.buf & 31u) + 1;   br.buf >>= 5;
-    int nclen = (int)(br.buf & 15u) + 4;   br.buf >>= 4;
-    br.bits -= 14;
-    if (nlit > 286 || ndist > 30) {
-        V_mask[0] = V_mask[1] = V_mask[2] = V_mask[3] = ~0ULL;
-        return;
-    }
-    uint8_t cl_lens[19] = { 0 };
-    for (int i = 0; i < nclen; i++) {
-        if (br.bits < 3) bitr_refill(&br);
-        if (br.bits < 3) { V_mask[0] = V_mask[1] = V_mask[2] = V_mask[3] = ~0ULL; return; }
-        cl_lens[k_cl_order[i]] = (uint8_t)(br.buf & 7u);
-        br.buf >>= 3; br.bits -= 3;
-    }
-    int cnt[8] = { 0 };
-    for (int i = 0; i < 19; i++) cnt[cl_lens[i]]++;
-    int next_code[8] = { 0 };
-    int code = 0;
-    for (int b = 1; b <= 7; b++) {
-        code = (code + cnt[b - 1]) << 1;
-        next_code[b] = code;
-    }
-    uint16_t cl_tab[128];
-    memset(cl_tab, 0, sizeof(cl_tab));
-    for (int sym = 0; sym < 19; sym++) {
-        int l = cl_lens[sym];
-        if (l == 0) continue;
-        int c = next_code[l]++;
-        int rev = 0;
-        for (int b = 0; b < l; b++) rev = (rev << 1) | ((c >> b) & 1);
-        int step = 1 << l;
-        uint16_t entry = (uint16_t)((sym << 4) | l);
-        for (int idx = rev; idx < 128; idx += step) cl_tab[idx] = entry;
-    }
-    int i = 0, prev = 0;
-    while (i < nlit) {
-        if (br.bits < 15) bitr_refill(&br);
-        uint16_t e = cl_tab[br.buf & 127u];
-        int l = e & 15;
-        if (l == 0 || br.bits < l) { V_mask[0] = V_mask[1] = V_mask[2] = V_mask[3] = ~0ULL; return; }
-        int sym = e >> 4;
-        br.buf >>= l; br.bits -= l;
-        if (sym < 16) {
-            if (sym > 0 && i < 256) V_mask[i >> 6] |= (1ULL << (i & 63));
-            prev = sym;
-            i++;
-        } else if (sym == 16) {
-            if (br.bits < 2) bitr_refill(&br);
-            int rep = 3 + (int)(br.buf & 3u); br.buf >>= 2; br.bits -= 2;
-            if (prev > 0) {
-                for (int r = 0; r < rep && i + r < 256; r++) {
-                    V_mask[(i + r) >> 6] |= (1ULL << ((i + r) & 63));
-                }
-            }
-            i += rep;
-        } else if (sym == 17) {
-            if (br.bits < 3) bitr_refill(&br);
-            int rep = 3 + (int)(br.buf & 7u); br.buf >>= 3; br.bits -= 3;
-            prev = 0;
-            i += rep;
-        } else {
-            if (br.bits < 7) bitr_refill(&br);
-            int rep = 11 + (int)(br.buf & 127u); br.buf >>= 7; br.bits -= 7;
-            prev = 0;
-            i += rep;
-        }
-    }
-}
-
-/* Z_BLOCK inflate runner with exact bit framing, optional output budget, block-start tracking,
- * and optional per-block literal alphabet auditing (runs full Apple libz inflate_fast inside every block!). */
-static int tp_inflate_zblock(z_stream *zs, const uint8_t *raw, size_t raw_len,
-                             size_t in_end, uint64_t stop_bit,
-                             uint8_t **pbuf, size_t *pcap, size_t *ppos, size_t out_limit,
-                             uint64_t *prev_blk_bit, uint64_t *cur_blk_bit, uint64_t *V_mask,
-                             bool *z_done, bool *z_bfinal, uint64_t *z_bit) {
-    int zrc = Z_OK;
-    *z_done = false;
-    *z_bfinal = false;
-
-    size_t cur_in = (size_t)(zs->next_in - raw);
-    size_t rem_in = (in_end > cur_in) ? (in_end - cur_in) : 0;
-    zs->avail_in = (uInt)(rem_in > 0x7FFFFFFFu ? 0x7FFFFFFFu : rem_in);
-
-    while (*ppos < out_limit && zrc == Z_OK) {
-        if (out_limit == SIZE_MAX && *ppos + 262144 > *pcap) {
-            size_t nc = (*pcap) ? (*pcap) * 2 : 524288;
-            while (nc < *ppos + 524288) nc *= 2;
-            uint8_t *nb = (uint8_t *)realloc(*pbuf, nc);
-            if (!nb) return Z_MEM_ERROR;
-            *pbuf = nb; *pcap = nc;
-        }
-        size_t oavail = (out_limit != SIZE_MAX) ? (out_limit - *ppos) : (*pcap - *ppos);
-        zs->next_out = *pbuf + *ppos;
-        zs->avail_out = (uInt)(oavail > 0x7FFFFFFFu ? 0x7FFFFFFFu : oavail);
-        zrc = inflate(zs, Z_BLOCK);
-        *ppos = (size_t)(zs->next_out - *pbuf);
-        if (zrc == Z_STREAM_END) {
-            *z_bit = (uint64_t)(zs->next_in - raw) * 8u - (uint64_t)(zs->data_type & 63u);
-            *z_done = true;
-            *z_bfinal = true;
-            return Z_STREAM_END;
-        }
-        if (zrc == Z_BUF_ERROR) {
-            if (*ppos >= out_limit) return Z_OK;
-            if (zs->avail_out == 0 && out_limit == SIZE_MAX) { zrc = Z_OK; continue; }
-            return zrc;
-        }
-        if (zrc != Z_OK) return zrc;
-        if (zs->data_type & 128) {
-            uint64_t zb = (uint64_t)(zs->next_in - raw) * 8u - (uint64_t)(zs->data_type & 63u);
-            if (stop_bit != UINT64_MAX) {
-                if (zb == stop_bit) {
-                    *z_bit = zb;
-                    *z_done = true;
-                    return Z_OK;
-                }
-                if (zb > stop_bit) return Z_DATA_ERROR;
-            }
-            if (prev_blk_bit && cur_blk_bit) {
-                *prev_blk_bit = *cur_blk_bit;
-                *cur_blk_bit = zb;
-            }
-            if (V_mask && !(zs->data_type & 64)) {
-                audit_deflate_block_literals(raw, raw_len, zb, V_mask);
-            }
-        }
-        if (zs->avail_in == 0 && zs->avail_out > 0) return Z_DATA_ERROR;
-    }
-    return zrc;
-}
-
 /* Fast NEON-accelerated in-place suffix byte remapping: skips ~98.5% of 16-byte vectors in 1 cycle! */
 static inline void tp_apply_phi_inplace(uint8_t *buf, size_t len, const uint8_t phi[256],
                                         uint8_t min_m, uint8_t max_m) {
@@ -1449,18 +1333,18 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
         size_t win_pad = 32768;
         size_t est_clean = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX
                                       ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 131072);
-        if (est_clean < 262144) est_clean = 262144;
+        if (est_clean < 524288) est_clean = 524288;
         if (est_clean > 12 * 1024 * 1024) est_clean = 12 * 1024 * 1024;
         size_t need_cap = win_pad + est_clean;
         if (out->clean_cap < need_cap) {
             uint8_t *nc = (uint8_t *)realloc(out->clean, need_cap);
             if (nc) { out->clean = nc; out->clean_cap = need_cap; }
         }
-        if (out->tp_p1_cap < 131072) {
-            uint8_t *np1 = (uint8_t *)realloc(out->tp_p1, 131072);
-            if (np1) { out->tp_p1 = np1; out->tp_p1_cap = 131072; }
+        if (out->tp_p1_cap < 524288) {
+            uint8_t *np1 = (uint8_t *)realloc(out->tp_p1, 524288);
+            if (np1) { out->tp_p1 = np1; out->tp_p1_cap = 524288; }
         }
-        if (out->clean && out->clean_cap >= win_pad + 131072 && out->tp_p1 && out->tp_p1_cap >= 131072) {
+        if (out->clean && out->clean_cap >= win_pad + 524288 && out->tp_p1 && out->tp_p1_cap >= 524288) {
             z_stream z0;
             memset(&z0, 0, sizeof(z0));
             memset(&out->tp_z1, 0, sizeof(out->tp_z1));
@@ -1495,24 +1379,38 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                     bool z0_done = false, z0_bfinal = false;
                     bool z1_done = false, z1_bfinal = false;
                     uint64_t z0_bit = start_bit, z1_bit = start_bit;
-                    uint64_t prev_blk_bit = start_bit, cur_blk_bit = start_bit;
 
-                    /* Step 1: Dual probe for first 64 KiB (z0 via Z_BLOCK to know exact cutoff block!) */
-                    int rc0 = tp_inflate_zblock(&z0, raw, raw_len, in_end, stop_bit,
-                                                &out->clean, &out->clean_cap, &p0_pos, win_pad + 65536u,
-                                                &prev_blk_bit, &cur_blk_bit, NULL,
-                                                &z0_done, &z0_bfinal, &z0_bit);
-                    int rc1 = tp_inflate_bounded(&out->tp_z1, raw, bulk_end, in_end, stop_bit,
-                                                 &out->tp_p1, &out->tp_p1_cap, &p1_pos, 65536u,
-                                                 &z1_done, &z1_bfinal, &z1_bit);
-
-                    bool probe_ok = ((rc0 == Z_OK || rc0 == Z_STREAM_END) &&
-                                     (rc1 == Z_OK || rc1 == Z_STREAM_END) &&
-                                     (p0_pos - win_pad) == p1_pos &&
-                                     z0_done == z1_done && z0_bfinal == z1_bfinal);
+                    /* Adaptive multi-step Z_NO_FLUSH Dual Probe (64K -> 512K):
+                     * As soon as the trailing 32 KiB window satisfies P0 == P1 (zero live taint!),
+                     * drop z1 immediately and stream the remaining 90%+ of the chunk in ONE
+                     * uninterrupted native Apple ARM64 libz Z_NO_FLUSH pass! */
+                    static const size_t k_probe_steps[6] = {
+                        65536u, 131072u, 196608u, 262144u, 393216u, 524288u
+                    };
+                    bool probe_ok = true;
+                    bool clean_converged = false;
+                    for (int ps = 0; ps < 6; ps++) {
+                        size_t lim = k_probe_steps[ps];
+                        int rc0 = tp_inflate_bounded(&z0, raw, bulk_end, in_end, stop_bit,
+                                                     &out->clean, &out->clean_cap, &p0_pos, win_pad + lim,
+                                                     &z0_done, &z0_bfinal, &z0_bit);
+                        int rc1 = tp_inflate_bounded(&out->tp_z1, raw, bulk_end, in_end, stop_bit,
+                                                     &out->tp_p1, &out->tp_p1_cap, &p1_pos, lim,
+                                                     &z1_done, &z1_bfinal, &z1_bit);
+                        probe_ok = ((rc0 == Z_OK || rc0 == Z_STREAM_END) &&
+                                    (rc1 == Z_OK || rc1 == Z_STREAM_END) &&
+                                    (p0_pos - win_pad) == p1_pos &&
+                                    z0_done == z1_done && z0_bfinal == z1_bfinal);
+                        if (!probe_ok || z0_done) break;
+                        if (p1_pos >= 32768u &&
+                            tp_pair_tail_is_clean(out->clean + win_pad + p1_pos - 32768u,
+                                                  out->tp_p1 + p1_pos - 32768u, 32768u)) {
+                            clean_converged = true;
+                            break;
+                        }
+                    }
 
                     if (probe_ok && z0_done) {
-                        /* Entire chunk finished within the dual-probe prefix! */
                         inflateEnd(&z0);
                         inflateEnd(&out->tp_z1);
                         out->tp_active = true;
@@ -1526,148 +1424,105 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         return;
                     }
 
+                    if (probe_ok && clean_converged) {
+                        inflateEnd(&out->tp_z1);
+                        out->tp_z1_parked = false;
+                        int s_rc = tp_inflate_bounded(&z0, raw, bulk_end, in_end, stop_bit,
+                                                      &out->clean, &out->clean_cap, &p0_pos, SIZE_MAX,
+                                                      &z0_done, &z0_bfinal, &z0_bit);
+                        inflateEnd(&z0);
+                        if ((s_rc == Z_OK || s_rc == Z_STREAM_END) && z0_done) {
+                            out->tp_active = true;
+                            out->tp_pre_len = p1_pos;
+                            out->tp_has_roots = false;
+                            out->tp_need_phi = false;
+                            out->clean_len = p0_pos - win_pad;
+                            out->ok = true;
+                            out->hit_bfinal = z0_bfinal;
+                            out->actual_end_bit = z0_bit;
+                            return;
+                        }
+                        out->ok = false;
+                        return;
+                    }
+
                     if (probe_ok && !z0_done && p1_pos >= 32768u) {
                         size_t tail = p1_pos - 32768u;
                         const uint8_t *p0_tail = out->clean + win_pad + tail;
                         const uint8_t *p1_tail = out->tp_p1 + tail;
                         uint8_t E[32768];
                         memset(out->tp_roots, 0, sizeof(out->tp_roots));
-                        memset(out->tp_vmask, 0, sizeof(out->tp_vmask));
-                        bool any_root = false;
+                        out->tp_vmask[0] = out->tp_vmask[1] = out->tp_vmask[2] = out->tp_vmask[3] = ~0ULL;
                         bool pair_valid = true;
-                        bool use_audit_zblock = false;
-
-                        if (tp_pair_tail_is_clean(p0_tail, p1_tail, 32768u)) {
-                            memcpy(E, p0_tail, 32768u);
-                        } else {
-                            /* Collect live roots and constant literals in the restart window */
-                            int n_roots = 0;
-                            for (size_t j = 0; j < 32768u; j++) {
-                                uint8_t a = p0_tail[j], b = p1_tail[j];
-                                if (a == b) {
-                                    out->tp_vmask[a >> 6] |= (1ULL << (a & 63));
-                                } else {
-                                    uint32_t x = (uint32_t)(a ^ b);
-                                    if (x == 0 || x > 128u) { pair_valid = false; break; }
-                                    uint32_t root = (uint32_t)a + 256u * (x - 1u);
-                                    uint64_t bit = 1ULL << (root & 63u);
-                                    if (!(out->tp_roots[root >> 6] & bit)) {
-                                        out->tp_roots[root >> 6] |= bit;
-                                        n_roots++;
-                                    }
-                                    any_root = true;
-                                }
-                            }
-                            if (pair_valid && any_root) {
-                                if (!out->tp_e) {
-                                    out->tp_e = (uint8_t *)malloc(32768u);
-                                    if (!out->tp_e) pair_valid = false;
-                                }
-                            }
-                            if (pair_valid && any_root) {
-                                /* Audit cutoff block (and preceding block if cut coincided with block end!) */
-                                audit_deflate_block_literals(raw, raw_len, cur_blk_bit, out->tp_vmask);
-                                if (prev_blk_bit != cur_blk_bit) {
-                                    audit_deflate_block_literals(raw, raw_len, prev_blk_bit, out->tp_vmask);
-                                }
-                                uint8_t free_codes[256];
-                                int n_free = 0;
-                                for (int c = 0; c < 256; c++) {
-                                    if (!((out->tp_vmask[c >> 6] >> (c & 63)) & 1ULL)) {
-                                        free_codes[n_free++] = (uint8_t)c;
-                                    }
-                                }
-                                if (n_free >= n_roots) {
-                                    /* Exact Separated Marker Mode (n_free >= n_roots): guaranteed zero root-root conflicts! */
-                                    use_audit_zblock = true;
-                                    int r_idx = 0;
-                                    for (int wi = 0; wi < 512; wi++) {
-                                        uint64_t m = out->tp_roots[wi];
-                                        while (m) {
-                                            int bit = __builtin_ctzll(m);
-                                            m &= m - 1ULL;
-                                            int root = (wi << 6) | bit;
-                                            out->tp_e[root] = free_codes[r_idx++];
-                                        }
-                                    }
-                                } else if (n_roots <= 4) {
-                                    /* Tiny root set with full alphabet -> try Predicted Identity */
-                                    out->tp_vmask[0] = out->tp_vmask[1] = out->tp_vmask[2] = out->tp_vmask[3] = ~0ULL;
-                                    for (int wi = 0; wi < 512; wi++) {
-                                        uint64_t m = out->tp_roots[wi];
-                                        while (m) {
-                                            int bit = __builtin_ctzll(m);
-                                            m &= m - 1ULL;
-                                            int root = (wi << 6) | bit;
-                                            out->tp_e[root] = pred_win ? pred_win[root] : 0u;
-                                        }
-                                    }
-                                } else {
-                                    /* Dense unseparable live roots (> n_free): fall through directly to SIMD u16
-                                     * without wasting a doomed z0 + z1 replay! */
-                                    pair_valid = false;
-                                }
-                                for (size_t j = 0; j < 32768u; j++) {
-                                    uint8_t a = p0_tail[j], b = p1_tail[j];
-                                    if (a == b) {
-                                        E[j] = a;
-                                    } else {
-                                        uint32_t root = (uint32_t)a + 256u * ((uint32_t)(a ^ b) - 1u);
-                                        E[j] = out->tp_e[root];
-                                    }
+                        int n_roots = 0;
+                        for (size_t j = 0; j < 32768u; j++) {
+                            uint8_t a = p0_tail[j], b = p1_tail[j];
+                            if (a != b) {
+                                uint32_t x = (uint32_t)(a ^ b);
+                                if (x == 0 || x > 128u) { pair_valid = false; break; }
+                                uint32_t root = (uint32_t)a + 256u * (x - 1u);
+                                uint64_t bit = 1ULL << (root & 63u);
+                                if (!(out->tp_roots[root >> 6] & bit)) {
+                                    out->tp_roots[root >> 6] |= bit;
+                                    n_roots++;
+                                    if (n_roots > 4) { pair_valid = false; break; }
                                 }
                             }
                         }
-
-                        if (pair_valid && inflateSetDictionary(&z0, E, 32768) == Z_OK) {
-                            if (!any_root) {
-                                inflateEnd(&out->tp_z1);
-                                out->tp_z1_parked = false;
-                            } else {
+                        if (pair_valid && n_roots > 0) {
+                            if (!out->tp_e) {
+                                out->tp_e = (uint8_t *)malloc(32768u);
+                                if (!out->tp_e) pair_valid = false;
+                            }
+                        }
+                        if (pair_valid && n_roots > 0) {
+                            for (int wi = 0; wi < 512; wi++) {
+                                uint64_t m = out->tp_roots[wi];
+                                while (m) {
+                                    int bit = __builtin_ctzll(m);
+                                    m &= m - 1ULL;
+                                    int root = (wi << 6) | bit;
+                                    out->tp_e[root] = pred_win ? pred_win[root] : 0u;
+                                }
+                            }
+                            for (size_t j = 0; j < 32768u; j++) {
+                                uint8_t a = p0_tail[j], b = p1_tail[j];
+                                if (a == b) E[j] = a;
+                                else E[j] = out->tp_e[(uint32_t)a + 256u * ((uint32_t)(a ^ b) - 1u)];
+                            }
+                            if (inflateSetDictionary(&z0, E, 32768) == Z_OK) {
                                 out->tp_z1_parked = true;
                                 out->tp_bulk_end = bulk_end;
                                 out->tp_in_end = in_end;
-                            }
-                            int s_rc;
-                            if (use_audit_zblock) {
-                                s_rc = tp_inflate_zblock(&z0, raw, raw_len, in_end, stop_bit,
-                                                         &out->clean, &out->clean_cap, &p0_pos, SIZE_MAX,
-                                                         NULL, NULL, out->tp_vmask,
-                                                         &z0_done, &z0_bfinal, &z0_bit);
-                            } else {
-                                s_rc = tp_inflate_bounded(&z0, raw, bulk_end, in_end, stop_bit,
-                                                          &out->clean, &out->clean_cap, &p0_pos, SIZE_MAX,
-                                                          &z0_done, &z0_bfinal, &z0_bit);
-                            }
-                            inflateEnd(&z0);
-                            if ((s_rc == Z_OK || s_rc == Z_STREAM_END) && z0_done) {
-                                out->tp_active = true;
-                                out->tp_pre_len = p1_pos;
-                                out->tp_has_roots = any_root;
-                                out->tp_need_phi = false;
-                                out->clean_len = p0_pos - win_pad;
-                                out->ok = true;
-                                out->hit_bfinal = z0_bfinal;
-                                out->actual_end_bit = z0_bit;
-                                return;
-                            }
-                            if (out->tp_z1_parked) {
+                                int s_rc = tp_inflate_bounded(&z0, raw, bulk_end, in_end, stop_bit,
+                                                              &out->clean, &out->clean_cap, &p0_pos, SIZE_MAX,
+                                                              &z0_done, &z0_bfinal, &z0_bit);
+                                inflateEnd(&z0);
+                                if ((s_rc == Z_OK || s_rc == Z_STREAM_END) && z0_done) {
+                                    out->tp_active = true;
+                                    out->tp_pre_len = p1_pos;
+                                    out->tp_has_roots = true;
+                                    out->tp_need_phi = false;
+                                    out->clean_len = p0_pos - win_pad;
+                                    out->ok = true;
+                                    out->hit_bfinal = z0_bfinal;
+                                    out->actual_end_bit = z0_bit;
+                                    return;
+                                }
                                 inflateEnd(&out->tp_z1);
                                 out->tp_z1_parked = false;
+                                out->ok = false;
+                                return;
                             }
-                            out->ok = false;
-                            return;
                         }
                     }
 
                     inflateEnd(&z0);
                     inflateEnd(&out->tp_z1);
                     if (!probe_ok) {
-                        /* Invalid speculative boundary: fail fast without wasting C fallback */
                         out->ok = false;
                         return;
                     }
-                    /* Otherwise (e.g. inflateSetDictionary mid-stream refused): fall through to C fallback */
                 } else {
                     inflateEnd(&z0);
                 }
@@ -1917,32 +1772,41 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         uint8_t * const clean_end = clean + clean_cap;
                         bool eob_hit = false, err_hit = false;
 
+                        const uint32_t *ptab = hlit->pack3;
                         while (ip <= iend_fast && op <= oend_fast) {
                             bitbuf |= load_le64(ip) << bitsleft;
                             ip += (63 - bitsleft) >> 3;
                             bitsleft |= 56;
 
-                            uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
-                            if (PGB_LIKELY((int32_t)e < 0)) {
-                                *op++ = (uint8_t)(e >> 8);
-                                int l1 = e & 0xFF; bitbuf >>= l1; bitsleft -= l1;
-                                e = ltab[bitbuf & PGB_FAST_MASK];
-                                if (PGB_LIKELY((int32_t)e < 0)) {
-                                    *op++ = (uint8_t)(e >> 8);
-                                    int l2 = e & 0xFF; bitbuf >>= l2; bitsleft -= l2;
-                                    e = ltab[bitbuf & PGB_FAST_MASK];
-                                    if (PGB_LIKELY((int32_t)e < 0)) {
-                                        *op++ = (uint8_t)(e >> 8);
-                                        int l3 = e & 0xFF; bitbuf >>= l3; bitsleft -= l3;
-                                        e = ltab[bitbuf & PGB_FAST_MASK];
-                                        if (PGB_LIKELY((int32_t)e < 0)) {
-                                            *op++ = (uint8_t)(e >> 8);
-                                            int l4 = e & 0xFF; bitbuf >>= l4; bitsleft -= l4;
-                                            continue;
-                                        }
+                            uint32_t p = ptab[bitbuf & PGB_FAST_MASK];
+                            uint32_t cnt = (p >> 6) & 3u;
+                            if (PGB_LIKELY(cnt != 0)) {
+                                op[0] = (uint8_t)(p >> 8);
+                                op[1] = (uint8_t)(p >> 16);
+                                op[2] = (uint8_t)(p >> 24);
+                                op += cnt;
+                                int l1 = (int)(p & 63u); bitbuf >>= l1; bitsleft -= l1;
+                                p = ptab[bitbuf & PGB_FAST_MASK];
+                                cnt = (p >> 6) & 3u;
+                                if (PGB_LIKELY(cnt != 0)) {
+                                    op[0] = (uint8_t)(p >> 8);
+                                    op[1] = (uint8_t)(p >> 16);
+                                    op[2] = (uint8_t)(p >> 24);
+                                    op += cnt;
+                                    int l2 = (int)(p & 63u); bitbuf >>= l2; bitsleft -= l2;
+                                    p = ptab[bitbuf & PGB_FAST_MASK];
+                                    cnt = (p >> 6) & 3u;
+                                    if (PGB_LIKELY(cnt != 0)) {
+                                        op[0] = (uint8_t)(p >> 8);
+                                        op[1] = (uint8_t)(p >> 16);
+                                        op[2] = (uint8_t)(p >> 24);
+                                        op += cnt;
+                                        int l3 = (int)(p & 63u); bitbuf >>= l3; bitsleft -= l3;
+                                        continue;
                                     }
                                 }
                             }
+                            uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
                             if (PGB_UNLIKELY(e & HUFF_SPEC_MASK)) {
                                 if (e & HUFF_SUB_FLAG) {
                                     bitbuf >>= PGB_FAST_BITS; bitsleft -= PGB_FAST_BITS;
@@ -2060,32 +1924,41 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         uint16_t *check_ptr = pre + next_clean_check;
                         bool eob_hit = false, err_hit = false;
 
+                        const uint32_t *ptab = hlit->pack3;
                         while (ip <= iend_fast && op <= oend_fast) {
                             bitbuf |= load_le64(ip) << bitsleft;
                             ip += (63 - bitsleft) >> 3;
                             bitsleft |= 56;
 
-                            uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
-                            if (PGB_LIKELY((int32_t)e < 0)) {
-                                *op++ = (uint16_t)((e >> 8) & 0xFFu);
-                                int l1 = e & 0xFF; bitbuf >>= l1; bitsleft -= l1;
-                                e = ltab[bitbuf & PGB_FAST_MASK];
-                                if (PGB_LIKELY((int32_t)e < 0)) {
-                                    *op++ = (uint16_t)((e >> 8) & 0xFFu);
-                                    int l2 = e & 0xFF; bitbuf >>= l2; bitsleft -= l2;
-                                    e = ltab[bitbuf & PGB_FAST_MASK];
-                                    if (PGB_LIKELY((int32_t)e < 0)) {
-                                        *op++ = (uint16_t)((e >> 8) & 0xFFu);
-                                        int l3 = e & 0xFF; bitbuf >>= l3; bitsleft -= l3;
-                                        e = ltab[bitbuf & PGB_FAST_MASK];
-                                        if (PGB_LIKELY((int32_t)e < 0)) {
-                                            *op++ = (uint16_t)((e >> 8) & 0xFFu);
-                                            int l4 = e & 0xFF; bitbuf >>= l4; bitsleft -= l4;
-                                            continue;
-                                        }
+                            uint32_t p = ptab[bitbuf & PGB_FAST_MASK];
+                            uint32_t cnt = (p >> 6) & 3u;
+                            if (PGB_LIKELY(cnt != 0)) {
+                                op[0] = (uint16_t)((p >> 8) & 0xFFu);
+                                op[1] = (uint16_t)((p >> 16) & 0xFFu);
+                                op[2] = (uint16_t)((p >> 24) & 0xFFu);
+                                op += cnt;
+                                int l1 = (int)(p & 63u); bitbuf >>= l1; bitsleft -= l1;
+                                p = ptab[bitbuf & PGB_FAST_MASK];
+                                cnt = (p >> 6) & 3u;
+                                if (PGB_LIKELY(cnt != 0)) {
+                                    op[0] = (uint16_t)((p >> 8) & 0xFFu);
+                                    op[1] = (uint16_t)((p >> 16) & 0xFFu);
+                                    op[2] = (uint16_t)((p >> 24) & 0xFFu);
+                                    op += cnt;
+                                    int l2 = (int)(p & 63u); bitbuf >>= l2; bitsleft -= l2;
+                                    p = ptab[bitbuf & PGB_FAST_MASK];
+                                    cnt = (p >> 6) & 3u;
+                                    if (PGB_LIKELY(cnt != 0)) {
+                                        op[0] = (uint16_t)((p >> 8) & 0xFFu);
+                                        op[1] = (uint16_t)((p >> 16) & 0xFFu);
+                                        op[2] = (uint16_t)((p >> 24) & 0xFFu);
+                                        op += cnt;
+                                        int l3 = (int)(p & 63u); bitbuf >>= l3; bitsleft -= l3;
+                                        continue;
                                     }
                                 }
                             }
+                            uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
                             if (PGB_UNLIKELY(e & HUFF_SPEC_MASK)) {
                                 if (e & HUFF_SUB_FLAG) {
                                     bitbuf >>= PGB_FAST_BITS; bitsleft -= PGB_FAST_BITS;

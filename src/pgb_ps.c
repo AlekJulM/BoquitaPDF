@@ -80,6 +80,15 @@ typedef struct ps_rerolled_loop {
     double sc_threshold;
     bool sc_strict;
 
+    /* General symbolic SSA certificate for 2-state complex quadratic recurrence:
+     * cond: x^2 + y^2 < R2 (or <= R2), step: (x, y) -> (x^2 - y^2 + cx, 2*x*y + cy)
+     * Enables exact zero-wrapping Euclidean disk enclosures in tile coarsening! */
+    bool is_quad_complex;
+    int qc_sx, qc_sy;
+    int qc_cx_slot, qc_cy_slot;
+    double qc_cx_const, qc_cy_const;
+    double qc_r2;
+
     void *jit_mem;
     size_t jit_size;
     ps_loop_jit2_fn jit2_fn;
@@ -2954,6 +2963,8 @@ static int certify_epilogue_single_slot(const pgb_ps_func *fn, int start_pc, int
     return __builtin_ctz(out_mask);
 }
 
+static void certify_quad_complex_disk(ps_rerolled_loop *L);
+
 pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
                             int n_in, int n_out,
                             const double *domain, const double *range) {
@@ -2974,6 +2985,10 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     }
     free(toks);
     reroll_seq_loops(&pb);
+
+    for (int i = 0; i < pb.n_loops; i++) {
+        certify_quad_complex_disk(&pb.loops[i]);
+    }
 
 #if PGB_ARM64
     for (int i = 0; i < pb.n_loops; i++) {
@@ -4113,6 +4128,140 @@ static bool try_certify_seq_invariant(const pgb_ps_func *fn, const ps_seq_loop *
     return false;
 }
 
+/* Symbolic polynomial ring R[X, Y, CX, CY] (degree <= 2) certificate for exact
+ * complex quadratic recurrence: x^2 + y^2 < R2 -> (x^2 - y^2 + cx, 2*x*y + cy).
+ * Immune to Pluma commutativity, associativity, and stack shuffling! */
+typedef struct qc_poly {
+    double c0, cx, cy, cu, cv, cxx, cxy, cyy;
+    bool valid;
+} qc_poly;
+
+static qc_poly qc_eval_poly(const ps_rerolled_loop *L, int sx, int sy, int su, int sv,
+                            qc_poly *out_nodes_p) {
+    qc_poly z = { 0, 0, 0, 0, 0, 0, 0, 0, false };
+    if (L->n_nodes > 64) return z;
+    for (int i = 0; i < L->n_nodes; i++) {
+        const ssa_node *nd = &L->nodes[i];
+        qc_poly r = z;
+        switch (nd->op) {
+        case SSA_INPUT:
+            r.valid = true;
+            if (nd->a == sx) r.cx = 1.0;
+            else if (nd->a == sy) r.cy = 1.0;
+            else if (nd->a == su) r.cu = 1.0;
+            else if (nd->a == sv) r.cv = 1.0;
+            else r.valid = false;
+            break;
+        case SSA_CONST:
+            r.valid = true; r.c0 = nd->val;
+            break;
+        case SSA_NEG:
+            if (nd->a >= 0 && nd->a < i && out_nodes_p[nd->a].valid) {
+                qc_poly a = out_nodes_p[nd->a];
+                r = (qc_poly){ -a.c0, -a.cx, -a.cy, -a.cu, -a.cv, -a.cxx, -a.cxy, -a.cyy, true };
+            }
+            break;
+        case SSA_ADD:
+        case SSA_SUB:
+            if (nd->a >= 0 && nd->a < i && nd->b >= 0 && nd->b < i &&
+                out_nodes_p[nd->a].valid && out_nodes_p[nd->b].valid) {
+                qc_poly a = out_nodes_p[nd->a], b = out_nodes_p[nd->b];
+                double s = (nd->op == SSA_ADD) ? 1.0 : -1.0;
+                r = (qc_poly){ a.c0 + s*b.c0, a.cx + s*b.cx, a.cy + s*b.cy, a.cu + s*b.cu,
+                               a.cv + s*b.cv, a.cxx + s*b.cxx, a.cxy + s*b.cxy, a.cyy + s*b.cyy, true };
+            }
+            break;
+        case SSA_MUL:
+            if (nd->a >= 0 && nd->a < i && nd->b >= 0 && nd->b < i &&
+                out_nodes_p[nd->a].valid && out_nodes_p[nd->b].valid) {
+                qc_poly a = out_nodes_p[nd->a], b = out_nodes_p[nd->b];
+                bool a_const = (a.cx == 0 && a.cy == 0 && a.cu == 0 && a.cv == 0 && a.cxx == 0 && a.cxy == 0 && a.cyy == 0);
+                bool b_const = (b.cx == 0 && b.cy == 0 && b.cu == 0 && b.cv == 0 && b.cxx == 0 && b.cxy == 0 && b.cyy == 0);
+                if (a_const) {
+                    double k = a.c0;
+                    r = (qc_poly){ k*b.c0, k*b.cx, k*b.cy, k*b.cu, k*b.cv, k*b.cxx, k*b.cxy, k*b.cyy, true };
+                } else if (b_const) {
+                    double k = b.c0;
+                    r = (qc_poly){ k*a.c0, k*a.cx, k*a.cy, k*a.cu, k*a.cv, k*a.cxx, k*a.cxy, k*a.cyy, true };
+                } else if (a.cu == 0 && a.cv == 0 && a.cxx == 0 && a.cxy == 0 && a.cyy == 0 &&
+                           b.cu == 0 && b.cv == 0 && b.cxx == 0 && b.cxy == 0 && b.cyy == 0) {
+                    /* Linear(X, Y) * Linear(X, Y) -> exact degree-2 polynomial in (X, Y) */
+                    r = (qc_poly){
+                        a.c0 * b.c0,
+                        a.c0 * b.cx + a.cx * b.c0,
+                        a.c0 * b.cy + a.cy * b.c0,
+                        0.0, 0.0,
+                        a.cx * b.cx,
+                        a.cx * b.cy + a.cy * b.cx,
+                        a.cy * b.cy,
+                        true
+                    };
+                }
+            }
+            break;
+        default:
+            break;
+        }
+        out_nodes_p[i] = r;
+    }
+    return (L->cond_node >= 0 && L->cond_node < L->n_nodes) ? out_nodes_p[L->cond_node] : z;
+}
+
+static void certify_quad_complex_disk(ps_rerolled_loop *L) {
+    L->is_quad_complex = false;
+    if (!L->can_cycle_detect || L->n_state != 2 || L->n_counters != 1 || L->stack_depth > 16 || L->n_nodes > 64)
+        return;
+    if (L->cond_node < 0 || L->cond_node >= L->n_nodes) return;
+    const ssa_node *cnd = &L->nodes[L->cond_node];
+    if (cnd->op != SSA_LT && cnd->op != SSA_LE) return;
+
+    int s0 = L->state_slots[0], s1 = L->state_slots[1];
+    /* Try both assignments (sx=s0, sy=s1) and (sx=s1, sy=s0) */
+    for (int ord = 0; ord < 2; ord++) {
+        int sx = ord == 0 ? s0 : s1;
+        int sy = ord == 0 ? s1 : s0;
+        qc_poly p[64];
+        qc_eval_poly(L, sx, sy, 0, 1, p);
+        if (cnd->a < 0 || cnd->b < 0 || !p[cnd->a].valid || !p[cnd->b].valid) continue;
+        qc_poly lhs = p[cnd->a], rhs = p[cnd->b];
+        /* Check lhs - rhs == k*(X^2 + Y^2 - R2) with k > 0, R2 > 0 */
+        double dxx = lhs.cxx - rhs.cxx, dyy = lhs.cyy - rhs.cyy, dxy = lhs.cxy - rhs.cxy;
+        double dx = lhs.cx - rhs.cx, dy = lhs.cy - rhs.cy, du = lhs.cu - rhs.cu, dv = lhs.cv - rhs.cv;
+        double d0 = lhs.c0 - rhs.c0;
+        if (dxx <= 0.0 || fabs(dxx - dyy) > 1e-12 || fabs(dxy) > 1e-12 ||
+            fabs(dx) > 1e-12 || fabs(dy) > 1e-12 || fabs(du) > 1e-12 || fabs(dv) > 1e-12) continue;
+        double r2 = -d0 / dxx;
+        if (r2 <= 0.0 || !isfinite(r2)) continue;
+
+        qc_poly ox = p[L->out_nodes[sx]];
+        qc_poly oy = p[L->out_nodes[sy]];
+        if (!ox.valid || !oy.valid) continue;
+        /* ox must be X^2 - Y^2 + (u or v or const); oy must be 2*X*Y + (v or u or const) */
+        if (fabs(ox.cxx - 1.0) > 1e-12 || fabs(ox.cyy + 1.0) > 1e-12 || fabs(ox.cxy) > 1e-12 ||
+            fabs(ox.cx) > 1e-12 || fabs(ox.cy) > 1e-12) continue;
+        if (fabs(oy.cxx) > 1e-12 || fabs(oy.cyy) > 1e-12 || fabs(oy.cxy - 2.0) > 1e-12 ||
+            fabs(oy.cx) > 1e-12 || fabs(oy.cy) > 1e-12) continue;
+
+        int cx_slot = -1, cy_slot = -1;
+        if (fabs(ox.cu - 1.0) <= 1e-12 && fabs(ox.cv) <= 1e-12) cx_slot = 0;
+        else if (fabs(ox.cv - 1.0) <= 1e-12 && fabs(ox.cu) <= 1e-12) cx_slot = 1;
+        else if (fabs(ox.cu) <= 1e-12 && fabs(ox.cv) <= 1e-12) cx_slot = -1;
+        else continue;
+
+        if (fabs(oy.cu - 1.0) <= 1e-12 && fabs(oy.cv) <= 1e-12) cy_slot = 0;
+        else if (fabs(oy.cv - 1.0) <= 1e-12 && fabs(oy.cu) <= 1e-12) cy_slot = 1;
+        else if (fabs(oy.cu) <= 1e-12 && fabs(oy.cv) <= 1e-12) cy_slot = -1;
+        else continue;
+
+        L->is_quad_complex = true;
+        L->qc_sx = sx; L->qc_sy = sy;
+        L->qc_cx_slot = cx_slot; L->qc_cy_slot = cy_slot;
+        L->qc_cx_const = ox.c0; L->qc_cy_const = oy.c0;
+        L->qc_r2 = r2;
+        return;
+    }
+}
+
 static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop *L,
                                     const ps_seq_loop *S_next, int lpc, int next_pc,
                                     int64_t lit, int64_t seq_it,
@@ -4144,52 +4293,201 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
     }
 
     /* Phase 1: main rerolled loop L */
-    int64_t cap1 = lit < 256 ? lit : 256;
     bool phase1_done = false;
-    for (int64_t it = 0; it < cap1; it++) {
-        if ((it == 24 || it == 64 || it == 144) && try_certify_invariant_box(L, s_iv, lit - it)) {
-            phase1_done = true;
-            break;
+    bool phase1_escaped = false;
+    bool phase1_inv_disk = false;
+    double disk_zx = 0.0, disk_zy = 0.0, disk_r = 0.0;
+    double disk_cx0 = 0.0, disk_cy0 = 0.0, disk_rc = 0.0;
+    double disk_R = 0.0;
+
+    if (L->is_quad_complex) {
+        /* Zero-wrapping Euclidean disk enclosure (Astra Pass 1 §4 C2):
+         * r' = 2*|z0|*r + r^2 + rc + eps contracts exponentially across the entire cardioid & bulbs! */
+        double c_xlo = (L->qc_cx_slot >= 0) ? (s_iv[L->qc_cx_slot].lo + L->qc_cx_const) : L->qc_cx_const;
+        double c_xhi = (L->qc_cx_slot >= 0) ? (s_iv[L->qc_cx_slot].hi + L->qc_cx_const) : L->qc_cx_const;
+        double c_ylo = (L->qc_cy_slot >= 0) ? (s_iv[L->qc_cy_slot].lo + L->qc_cy_const) : L->qc_cy_const;
+        double c_yhi = (L->qc_cy_slot >= 0) ? (s_iv[L->qc_cy_slot].hi + L->qc_cy_const) : L->qc_cy_const;
+        disk_cx0 = 0.5 * (c_xlo + c_xhi);
+        disk_cy0 = 0.5 * (c_ylo + c_yhi);
+        disk_rc  = hypot(0.5 * (c_xhi - c_xlo), 0.5 * (c_yhi - c_ylo)) * (1.0 + 1e-12) + 1e-13;
+        disk_zx  = 0.5 * (s_iv[L->qc_sx].lo + s_iv[L->qc_sx].hi);
+        disk_zy  = 0.5 * (s_iv[L->qc_sy].lo + s_iv[L->qc_sy].hi);
+        disk_r   = hypot(0.5 * (s_iv[L->qc_sx].hi - s_iv[L->qc_sx].lo),
+                         0.5 * (s_iv[L->qc_sy].hi - s_iv[L->qc_sy].lo)) * (1.0 + 1e-12) + 1e-14;
+        disk_R   = sqrt(L->qc_r2);
+        int cs = L->counter_slots[0];
+        double cstep = L->counter_steps[0];
+        int64_t cap1 = lit < 256 ? lit : 256;
+
+        for (int64_t it = 0; it < cap1; it++) {
+            double zmag = hypot(disk_zx, disk_zy);
+            if (zmag - disk_r > disk_R + 1e-11) {
+                /* Certified escaped for ALL pixels in tile! */
+                s_iv[L->qc_sx] = (ps_iv){ ps_iv_dn(disk_zx - disk_r), ps_iv_up(disk_zx + disk_r) };
+                s_iv[L->qc_sy] = (ps_iv){ ps_iv_dn(disk_zy - disk_r), ps_iv_up(disk_zy + disk_r) };
+                phase1_done = true;
+                phase1_escaped = true;
+                break;
+            }
+            if (zmag + disk_r >= disk_R - 1e-11) return false; /* Ambiguous escape boundary -> subdivide */
+
+            if ((it == 12 || it == 24 || it == 48 || it == 96 || it == 192) && (lit - it) > 4) {
+                /* Test Period 1..4 invariant disk D = (disk_zx, disk_zy, rad) with F^per(D) subseteq D */
+                double rad = disk_r * 1.25 + 1e-8;
+                double dx = disk_zx, dy = disk_zy, dr = rad;
+                double xlo = dx - dr, xhi = dx + dr, ylo = dy - dr, yhi = dy + dr;
+                bool ok_inv = true;
+                for (int per = 1; per <= 4; per++) {
+                    double dm = hypot(dx, dy);
+                    if (dm + dr >= disk_R - 1e-11) { ok_inv = false; break; }
+                    double ndx = dx * dx - dy * dy + disk_cx0;
+                    double ndy = 2.0 * dx * dy + disk_cy0;
+                    double ndr = (2.0 * dm * dr + dr * dr + disk_rc) * (1.0 + 1e-11) + 1e-13;
+                    dx = ndx; dy = ndy; dr = ndr;
+                    if (dx - dr < xlo) xlo = dx - dr;
+                    if (dx + dr > xhi) xhi = dx + dr;
+                    if (dy - dr < ylo) ylo = dy - dr;
+                    if (dy + dr > yhi) yhi = dy + dr;
+                    if (hypot(dx - disk_zx, dy - disk_zy) + dr <= rad) {
+                        double rem_d = (double)(lit - it) * cstep;
+                        s_iv[cs].lo += rem_d;
+                        s_iv[cs].hi += rem_d;
+                        s_iv[L->qc_sx] = (ps_iv){ ps_iv_dn(xlo), ps_iv_up(xhi) };
+                        s_iv[L->qc_sy] = (ps_iv){ ps_iv_dn(ylo), ps_iv_up(yhi) };
+                        disk_zx = 0.5 * (xlo + xhi);
+                        disk_zy = 0.5 * (ylo + yhi);
+                        disk_r  = hypot(0.5 * (xhi - xlo), 0.5 * (yhi - ylo));
+                        phase1_done = true;
+                        phase1_inv_disk = true;
+                        break;
+                    }
+                }
+                if (phase1_done) break;
+                (void)ok_inv;
+            }
+
+            double nzx = disk_zx * disk_zx - disk_zy * disk_zy + disk_cx0;
+            double nzy = 2.0 * disk_zx * disk_zy + disk_cy0;
+            double nr  = (2.0 * zmag * disk_r + disk_r * disk_r + disk_rc) * (1.0 + 1e-11) + 1e-13;
+            if (!isfinite(nzx) || !isfinite(nzy) || !isfinite(nr) || nr > 1e6) return false;
+            disk_zx = nzx; disk_zy = nzy; disk_r = nr;
+            s_iv[cs].lo += cstep;
+            s_iv[cs].hi += cstep;
+            if (it + 1 == lit) {
+                s_iv[L->qc_sx] = (ps_iv){ ps_iv_dn(disk_zx - disk_r), ps_iv_up(disk_zx + disk_r) };
+                s_iv[L->qc_sy] = (ps_iv){ ps_iv_dn(disk_zy - disk_r), ps_iv_up(disk_zy + disk_r) };
+                phase1_done = true;
+            }
         }
-        int cond = -1;
-        if (!eval_ssa_step_iv(L, s_iv, nxt, &cond)) return false;
-        if (cond == 0) { phase1_done = true; break; }
-        memcpy(s_iv, nxt, (size_t)L->stack_depth * sizeof(ps_iv));
-        if (it + 1 == lit) phase1_done = true;
-    }
-    if (!phase1_done) {
-        if (!try_certify_invariant_box(L, s_iv, lit - cap1)) return false;
+        if (!phase1_done) return false;
+    } else {
+        int64_t cap1 = lit < 256 ? lit : 256;
+        for (int64_t it = 0; it < cap1; it++) {
+            if ((it == 24 || it == 64 || it == 144) && try_certify_invariant_box(L, s_iv, lit - it)) {
+                phase1_done = true;
+                break;
+            }
+            int cond = -1;
+            if (!eval_ssa_step_iv(L, s_iv, nxt, &cond)) return false;
+            if (cond == 0) { phase1_done = true; phase1_escaped = true; break; }
+            memcpy(s_iv, nxt, (size_t)L->stack_depth * sizeof(ps_iv));
+            if (it + 1 == lit) phase1_done = true;
+        }
+        if (!phase1_done) {
+            if (!try_certify_invariant_box(L, s_iv, lit - cap1)) return false;
+        }
     }
 
     /* Phase 2: optional sequential multi-step loop S_next (e.g. firmamento trig trap) */
     if (S_next && seq_it > 0) {
         bool phase2_done = false;
-        /* Fast check: if all substeps are certified no-ops or invariant box holds immediately */
-        if (try_certify_seq_invariant(fn, S_next, s_iv, seq_it, false) ||
-            try_certify_seq_invariant(fn, S_next, s_iv, seq_it, true)) {
-            phase2_done = true;
-        } else {
-            int64_t cap2 = seq_it < 48 ? seq_it : 48;
-            for (int64_t it = 0; it < cap2; it++) {
-                if (it == 16 && try_certify_seq_invariant(fn, S_next, s_iv, seq_it - it, true)) {
-                    phase2_done = true;
-                    break;
+        /* Fast certified exterior check: if Phase 1 escaped on L and S_next's step 0 is the same
+         * escape condition while subsequent trap substeps don't modify epilogue_slot and keep |z|>=R! */
+        if (phase1_escaped && L->is_quad_complex && S_next->k >= 2) {
+            const ps_rerolled_loop *sub0 = &fn->loops[S_next->loop_ids[0]];
+            if (sub0->is_quad_complex && sub0->qc_sx == L->qc_sx && sub0->qc_sy == L->qc_sy &&
+                sub0->qc_r2 == L->qc_r2 && hypot(disk_zx, disk_zy) - disk_r > disk_R + 1e-11) {
+                bool traps_safe = true;
+                for (int j = 1; j < S_next->k; j++) {
+                    const ps_rerolled_loop *sub = &fn->loops[S_next->loop_ids[j]];
+                    /* Trap must not mutate epilogue_slot, and if it fires must keep |z| >= R */
+                    int en = sub->out_nodes[fn->epilogue_slot];
+                    if (en < 0 || en >= sub->n_nodes ||
+                        sub->nodes[en].op != SSA_INPUT || sub->nodes[en].a != fn->epilogue_slot) {
+                        traps_safe = false; break;
+                    }
+                    int cond = -1;
+                    if (eval_ssa_step_iv(sub, s_iv, nxt, &cond) && cond == 0) continue;
+                    /* Even if trap could fire on escaped z, check if its output still guarantees |z|^2 >= R2 */
+                    int oxn = sub->out_nodes[sub0->qc_sx];
+                    int oyn = sub->out_nodes[sub0->qc_sy];
+                    bool keeps_escaped = false;
+                    if (oxn >= 0 && oxn < sub->n_nodes && sub->nodes[oxn].op == SSA_CONST &&
+                        fabs(sub->nodes[oxn].val) > disk_R + 1e-6) keeps_escaped = true;
+                    if (oyn >= 0 && oyn < sub->n_nodes && sub->nodes[oyn].op == SSA_CONST &&
+                        fabs(sub->nodes[oyn].val) > disk_R + 1e-6) keeps_escaped = true;
+                    if (!keeps_escaped) { traps_safe = false; break; }
                 }
-                bool any_true = false;
-                for (int j = 0; j < S_next->k; j++) {
+                if (traps_safe) phase2_done = true;
+            }
+        }
+        /* Fast certified interior check: if Phase 1 proved an invariant disk & S_next's step 0 is the
+         * same complex quadratic step while ALL trap substeps evaluate to CERTIFIED FALSE on the hull! */
+        if (!phase2_done && phase1_inv_disk && L->is_quad_complex && S_next->k >= 2) {
+            const ps_rerolled_loop *sub0 = &fn->loops[S_next->loop_ids[0]];
+            if (sub0->is_quad_complex && sub0->qc_sx == L->qc_sx && sub0->qc_sy == L->qc_sy &&
+                sub0->qc_cx_slot == L->qc_cx_slot && sub0->qc_cy_slot == L->qc_cy_slot &&
+                sub0->qc_cx_const == L->qc_cx_const && sub0->qc_cy_const == L->qc_cy_const &&
+                sub0->qc_r2 == L->qc_r2) {
+                ps_iv test_iv[16];
+                memcpy(test_iv, s_iv, (size_t)S_next->stack_depth * sizeof(ps_iv));
+                /* Widen counter over entire future range [0..seq_it] */
+                int cs = sub0->counter_slots[0];
+                double d = (double)seq_it * sub0->counter_steps[0];
+                if (d >= 0.0) test_iv[cs].hi = ps_iv_up(test_iv[cs].hi + d);
+                else          test_iv[cs].lo = ps_iv_dn(test_iv[cs].lo + d);
+                bool all_traps_false = true;
+                for (int j = 1; j < S_next->k; j++) {
                     const ps_rerolled_loop *sub = &fn->loops[S_next->loop_ids[j]];
                     int cond = -1;
-                    if (!eval_ssa_step_iv(sub, s_iv, nxt, &cond)) return false;
-                    if (cond == 1) {
-                        any_true = true;
-                        memcpy(s_iv, nxt, (size_t)S_next->stack_depth * sizeof(ps_iv));
+                    if (!eval_ssa_step_iv(sub, test_iv, nxt, &cond) || cond != 0) {
+                        all_traps_false = false; break;
                     }
                 }
-                if (!any_true) { phase2_done = true; break; }
-                if (it + 1 == seq_it) phase2_done = true;
+                if (all_traps_false) {
+                    s_iv[cs].lo += d;
+                    s_iv[cs].hi += d;
+                    phase2_done = true;
+                }
             }
-            if (!phase2_done) {
-                if (!try_certify_seq_invariant(fn, S_next, s_iv, seq_it - cap2, true)) return false;
+        }
+        if (!phase2_done) {
+            if (try_certify_seq_invariant(fn, S_next, s_iv, seq_it, false) ||
+                try_certify_seq_invariant(fn, S_next, s_iv, seq_it, true)) {
+                phase2_done = true;
+            } else {
+                int64_t cap2 = seq_it < 48 ? seq_it : 48;
+                for (int64_t it = 0; it < cap2; it++) {
+                    if (it == 16 && try_certify_seq_invariant(fn, S_next, s_iv, seq_it - it, true)) {
+                        phase2_done = true;
+                        break;
+                    }
+                    bool any_true = false;
+                    for (int j = 0; j < S_next->k; j++) {
+                        const ps_rerolled_loop *sub = &fn->loops[S_next->loop_ids[j]];
+                        int cond = -1;
+                        if (!eval_ssa_step_iv(sub, s_iv, nxt, &cond)) return false;
+                        if (cond == 1) {
+                            any_true = true;
+                            memcpy(s_iv, nxt, (size_t)S_next->stack_depth * sizeof(ps_iv));
+                        }
+                    }
+                    if (!any_true) { phase2_done = true; break; }
+                    if (it + 1 == seq_it) phase2_done = true;
+                }
+                if (!phase2_done) {
+                    if (!try_certify_seq_invariant(fn, S_next, s_iv, seq_it - cap2, true)) return false;
+                }
             }
         }
     }
