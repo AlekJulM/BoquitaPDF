@@ -9,6 +9,7 @@ set(PGB_SOURCES
     src/pgb_pdf.c
     src/pgb_ps.c
     src/pgb_rast.c
+    src/pgb_clip_lt.c
     src/pgb_mesh.c
     src/pgb_pattern.c
     src/pgb_render.c

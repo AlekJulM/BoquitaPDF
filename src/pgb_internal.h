@@ -418,6 +418,12 @@ typedef struct pgb_subpath {
     bool closed;
 } pgb_subpath;
 
+/* Exact raw path segment (preserves unflattened cubics for analytical clip-lifetime engine) */
+typedef struct pgb_raw_seg {
+    uint8_t kind; /* 0=move, 1=line, 2=cubic, 3=close */
+    double x0, y0, x1, y1, x2, y2, x3, y3;
+} pgb_raw_seg;
+
 typedef struct pgb_path {
     pgb_pt *pts;
     size_t pts_len, pts_cap;
@@ -426,6 +432,11 @@ typedef struct pgb_path {
     double cur_x, cur_y;
     double start_x, start_y;
     bool has_cur;
+    pgb_raw_seg raw[64];
+    int raw_len;
+    bool raw_overflow;
+    bool defer_flatten;
+    bool has_deferred_cubics;
 } pgb_path;
 
 void pgb_path_init(pgb_path *p);
@@ -433,16 +444,29 @@ void pgb_path_free(pgb_path *p);
 void pgb_path_grow_pts(pgb_path *p, size_t need);
 void pgb_path_grow_subs(pgb_path *p);
 void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3);
+void pgb_path_ensure_flat(pgb_path *p);
 
 static inline void pgb_path_reset(pgb_path *p) {
     p->pts_len = 0; p->subs_len = 0; p->has_cur = false;
+    p->raw_len = 0; p->raw_overflow = false; p->has_deferred_cubics = false;
 }
 
 static inline void pgb_path_moveto(pgb_path *p, double x, double y) {
-    if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) pgb_path_grow_subs(p);
-    if (PGB_UNLIKELY(p->pts_len >= p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 1);
-    p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 1u, false };
-    p->pts[p->pts_len++] = (pgb_pt){ (float)x, (float)y };
+    if (PGB_UNLIKELY(!p->raw_overflow)) {
+        if (p->raw_len < 64) p->raw[p->raw_len++] = (pgb_raw_seg){ 0, x, y, 0, 0, 0, 0, 0, 0 };
+        else {
+            if (p->defer_flatten) { pgb_path_ensure_flat(p); p->defer_flatten = false; }
+            p->raw_overflow = true;
+        }
+    }
+    if (!p->defer_flatten) {
+        if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) pgb_path_grow_subs(p);
+        if (PGB_UNLIKELY(p->pts_len >= p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 1);
+        p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 1u, false };
+        p->pts[p->pts_len++] = (pgb_pt){ (float)x, (float)y };
+    } else {
+        p->has_deferred_cubics = true;
+    }
     p->cur_x = p->start_x = x;
     p->cur_y = p->start_y = y;
     p->has_cur = true;
@@ -450,34 +474,80 @@ static inline void pgb_path_moveto(pgb_path *p, double x, double y) {
 
 static inline void pgb_path_lineto(pgb_path *p, double x, double y) {
     if (PGB_UNLIKELY(!p->has_cur)) { pgb_path_moveto(p, x, y); return; }
-    if (PGB_UNLIKELY(p->pts_len >= p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 1);
-    p->pts[p->pts_len++] = (pgb_pt){ (float)x, (float)y };
-    p->subs[p->subs_len - 1].count++;
+    if (PGB_UNLIKELY(!p->raw_overflow)) {
+        if (p->raw_len < 64) p->raw[p->raw_len++] = (pgb_raw_seg){ 1, x, y, 0, 0, 0, 0, 0, 0 };
+        else {
+            if (p->defer_flatten) { pgb_path_ensure_flat(p); p->defer_flatten = false; }
+            p->raw_overflow = true;
+        }
+    }
+    if (!p->defer_flatten) {
+        if (PGB_UNLIKELY(p->pts_len >= p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 1);
+        p->pts[p->pts_len++] = (pgb_pt){ (float)x, (float)y };
+        p->subs[p->subs_len - 1].count++;
+    } else {
+        p->has_deferred_cubics = true;
+    }
     p->cur_x = x; p->cur_y = y;
 }
 
 static inline void pgb_path_close(pgb_path *p) {
-    if (PGB_UNLIKELY(p->subs_len == 0)) return;
-    p->subs[p->subs_len - 1].closed = true;
+    if (PGB_UNLIKELY(!p->has_cur)) return;
+    if (PGB_UNLIKELY(!p->raw_overflow)) {
+        if (p->raw_len < 64) p->raw[p->raw_len++] = (pgb_raw_seg){ 3, 0, 0, 0, 0, 0, 0, 0, 0 };
+        else {
+            if (p->defer_flatten) { pgb_path_ensure_flat(p); p->defer_flatten = false; }
+            p->raw_overflow = true;
+        }
+    }
+    if (!p->defer_flatten && p->subs_len > 0) {
+        p->subs[p->subs_len - 1].closed = true;
+    }
     p->cur_x = p->start_x;
     p->cur_y = p->start_y;
 }
 
 static inline void pgb_path_rect(pgb_path *p, double x, double y, double w, double h) {
-    if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) pgb_path_grow_subs(p);
-    if (PGB_UNLIKELY(p->pts_len + 4 > p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 4);
-    p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 4u, true };
-    pgb_pt *dst = p->pts + p->pts_len;
-    float fx = (float)x, fy = (float)y, fx2 = (float)(x + w), fy2 = (float)(y + h);
-    dst[0] = (pgb_pt){ fx, fy };
-    dst[1] = (pgb_pt){ fx2, fy };
-    dst[2] = (pgb_pt){ fx2, fy2 };
-    dst[3] = (pgb_pt){ fx, fy2 };
-    p->pts_len += 4;
+    if (PGB_UNLIKELY(!p->raw_overflow)) {
+        if (p->raw_len + 5 <= 64) {
+            p->raw[p->raw_len++] = (pgb_raw_seg){ 0, x, y, 0, 0, 0, 0, 0, 0 };
+            p->raw[p->raw_len++] = (pgb_raw_seg){ 1, x + w, y, 0, 0, 0, 0, 0, 0 };
+            p->raw[p->raw_len++] = (pgb_raw_seg){ 1, x + w, y + h, 0, 0, 0, 0, 0, 0 };
+            p->raw[p->raw_len++] = (pgb_raw_seg){ 1, x, y + h, 0, 0, 0, 0, 0, 0 };
+            p->raw[p->raw_len++] = (pgb_raw_seg){ 3, 0, 0, 0, 0, 0, 0, 0, 0 };
+        } else {
+            if (p->defer_flatten) { pgb_path_ensure_flat(p); p->defer_flatten = false; }
+            p->raw_overflow = true;
+        }
+    }
+    if (!p->defer_flatten) {
+        if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) pgb_path_grow_subs(p);
+        if (PGB_UNLIKELY(p->pts_len + 4 > p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 4);
+        p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 4u, true };
+        pgb_pt *dst = p->pts + p->pts_len;
+        float fx = (float)x, fy = (float)y, fx2 = (float)(x + w), fy2 = (float)(y + h);
+        dst[0] = (pgb_pt){ fx, fy };
+        dst[1] = (pgb_pt){ fx2, fy };
+        dst[2] = (pgb_pt){ fx2, fy2 };
+        dst[3] = (pgb_pt){ fx, fy2 };
+        p->pts_len += 4;
+    } else {
+        p->has_deferred_cubics = true;
+    }
     p->cur_x = p->start_x = x;
     p->cur_y = p->start_y = y;
     p->has_cur = true;
 }
+
+/* Streaming lifetime-telescoping clip-paint engine (pgb_clip_lt.c) */
+typedef struct pgb_clip_lt pgb_clip_lt;
+pgb_clip_lt *pgb_clip_lt_create(int w, int h, uint32_t bg_rgba, int nthreads);
+void pgb_clip_lt_free(pgb_clip_lt *lt);
+bool pgb_clip_lt_is_active(const pgb_clip_lt *lt);
+bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm);
+bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
+                       float r, float g, float b, float alpha, pgb_blend_mode bm);
+void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_mask);
 
 /* Rasterize filled path into surface (or into 8-bit clip mask if out_mask != NULL). */
 void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,

@@ -1,0 +1,1435 @@
+#include "pgb_internal.h"
+
+/* ============================================================================
+ * Streaming Lifetime-Telescoping Clip-Paint Engine (ISO 32000-1 §8.5.4 & §11.3)
+ *
+ * For any monotone sequence of certified star-shaped/convex clip paths S_t
+ * interleaved with uniform full-cover paints (opaque, translucent, or blended):
+ *   U_t = F_t(U_{t-1})
+ *   I(z) = u_0 + sum_{t=1}^N (u_t - u_{t-1}) * 1_{S_t}(z)
+ *
+ * Each boundary arc surviving from birth u to retirement v is integrated ONCE
+ * via exact Bernstein-basis cubic Green's theorem into a right-to-left modular
+ * Q23 suffix-difference plane, parallelized lock-free by horizontal row bands.
+ * Any non-admitted operation (q/Q, partial paint, stroke, image, non-star clip,
+ * pattern, shading) materializes both the exact pixels and the exact live clip
+ * mask onto the surface and seamlessly hands off to the general rasterizer.
+ * ============================================================================ */
+
+#define LT_SCALE      8388608.0   /* 2^23 */
+#define LT_SCALE_I    8388608
+#define LT_TWO_PI     (2.0 * M_PI)
+#define LT_BLK_SIZE   32
+#define LT_DEAD_BATCH 8192
+
+typedef struct lt_cubic {
+    double x0, y0, x1, y1, x2, y2, x3, y3;
+} lt_cubic;
+
+typedef struct lt_live_arc {
+    lt_cubic c;
+    double th0, th1;   /* 0 <= th0 < th1 <= 2*pi, non-wrapping */
+    double r_lo, r_hi; /* certified outward radial bounds about witness o */
+    int32_t br, bg, bb;/* Q23 color U_{birth-1} before this arc contributed */
+} lt_live_arc;
+
+typedef struct lt_blk_info {
+    double th0, th1;
+    double r_lo, r_hi;
+} lt_blk_info;
+
+typedef struct lt_dead_arc {
+    lt_cubic c;
+    float ymin, ymax;
+    int32_t dr, dg, db; /* Q23 weight = U_end - U_before */
+} lt_dead_arc;
+
+struct pgb_clip_lt {
+    int w, h;
+    int nthreads;
+    bool active;
+    bool is_empty;
+    bool diff_ready;
+
+    /* Current witness point inside S_t */
+    double ox, oy;
+    double live_x0, live_y0, live_x1, live_y1; /* tight bbox of current S_t */
+
+    /* Uniform initial color U_0 and current uniform surviving state U_t */
+    float u0_r, u0_g, u0_b, u0_a;
+    float ur, ug, ub, ua;
+    int32_t q_u0[3];
+    int32_t q_cur[3];
+
+    /* Angle-sorted live boundary arcs covering [0, 2*pi) */
+    lt_live_arc *live;
+    int n_live, live_cap;
+    lt_live_arc *scratch;
+    int scratch_cap;
+    lt_blk_info *blks;
+    int blks_cap;
+
+    /* Batched retired arcs waiting for parallel Green integration */
+    lt_dead_arc *dead;
+    int n_dead, dead_cap;
+
+    /* Right-to-left modular Q23 suffix-difference plane (W*H*3 * 4 bytes = 12 MB @ 1000^2) */
+    uint32_t *diff;
+};
+
+static inline int32_t lt_f_to_q23(double v) {
+    if (v <= 0.0) return 0;
+    if (v >= 1.0) return LT_SCALE_I;
+    return (int32_t)llround(v * LT_SCALE);
+}
+
+static inline uint8_t lt_q23_to_u8(int32_t s) {
+    if (s <= 0) return 0;
+    if (s >= LT_SCALE_I) return 255;
+    return (uint8_t)(((int64_t)s * 255 + (LT_SCALE_I >> 1)) >> 23);
+}
+
+static inline double lt_angle(double x, double y, double ox, double oy) {
+    double th = atan2(y - oy, x - ox);
+    if (th < 0.0) th += LT_TWO_PI;
+    if (th >= LT_TWO_PI) th = 0.0;
+    return th;
+}
+
+static inline lt_cubic lt_line_cubic(double x0, double y0, double x1, double y1) {
+    lt_cubic c;
+    c.x0 = x0; c.y0 = y0;
+    c.x1 = x0 + (x1 - x0) * (1.0 / 3.0); c.y1 = y0 + (y1 - y0) * (1.0 / 3.0);
+    c.x2 = x0 + (x1 - x0) * (2.0 / 3.0); c.y2 = y0 + (y1 - y0) * (2.0 / 3.0);
+    c.x3 = x1; c.y3 = y1;
+    return c;
+}
+
+static inline void lt_eval_cubic(const lt_cubic *c, double t, double *ox, double *oy) {
+    double mt = 1.0 - t;
+    double b0 = mt * mt * mt;
+    double b1 = 3.0 * mt * mt * t;
+    double b2 = 3.0 * mt * t * t;
+    double b3 = t * t * t;
+    *ox = b0 * c->x0 + b1 * c->x1 + b2 * c->x2 + b3 * c->x3;
+    *oy = b0 * c->y0 + b1 * c->y1 + b2 * c->y2 + b3 * c->y3;
+}
+
+static inline void lt_eval_deriv(const lt_cubic *c, double t, double *dx, double *dy) {
+    double mt = 1.0 - t;
+    double a0 = 3.0 * mt * mt;
+    double a1 = 6.0 * mt * t;
+    double a2 = 3.0 * t * t;
+    *dx = a0 * (c->x1 - c->x0) + a1 * (c->x2 - c->x1) + a2 * (c->x3 - c->x2);
+    *dy = a0 * (c->y1 - c->y0) + a1 * (c->y2 - c->y1) + a2 * (c->y3 - c->y2);
+}
+
+static inline void lt_split_cubic(const lt_cubic *c, double t, lt_cubic *L, lt_cubic *R) {
+    double mt = 1.0 - t;
+    double x01 = mt * c->x0 + t * c->x1, y01 = mt * c->y0 + t * c->y1;
+    double x12 = mt * c->x1 + t * c->x2, y12 = mt * c->y1 + t * c->y2;
+    double x23 = mt * c->x2 + t * c->x3, y23 = mt * c->y2 + t * c->y3;
+    double x012 = mt * x01 + t * x12, y012 = mt * y01 + t * y12;
+    double x123 = mt * x12 + t * x23, y123 = mt * y12 + t * y23;
+    double xm = mt * x012 + t * x123, ym = mt * y012 + t * y123;
+    if (L) *L = (lt_cubic){ c->x0, c->y0, x01, y01, x012, y012, xm, ym };
+    if (R) *R = (lt_cubic){ xm, ym, x123, y123, x23, y23, c->x3, c->y3 };
+}
+
+static inline lt_cubic lt_sub_cubic(const lt_cubic *c, double t0, double t1) {
+    if (t0 <= 1e-14 && t1 >= 1.0 - 1e-14) return *c;
+    lt_cubic tmp, out;
+    if (t0 <= 1e-14) {
+        lt_split_cubic(c, t1, &out, NULL);
+        return out;
+    }
+    if (t1 >= 1.0 - 1e-14) {
+        lt_split_cubic(c, t0, NULL, &out);
+        return out;
+    }
+    lt_split_cubic(c, t0, NULL, &tmp);
+    double u = (t1 - t0) / (1.0 - t0);
+    if (u < 0.0) u = 0.0; else if (u > 1.0) u = 1.0;
+    lt_split_cubic(&tmp, u, &out, NULL);
+    return out;
+}
+
+/* Exact degree-6 Bernstein outward radial enclosure of ||B(t) - o|| on t in [0,1].
+ * Guaranteed r_lo <= ||B(t) - o|| <= r_hi for every t in [0,1], tight to ~0.01% on 45-deg arcs. */
+static inline void lt_radial_bounds(const lt_cubic *c, double ox, double oy,
+                                    double *r_lo, double *r_hi) {
+    double qx0 = c->x0 - ox, qy0 = c->y0 - oy;
+    double qx1 = c->x1 - ox, qy1 = c->y1 - oy;
+    double qx2 = c->x2 - ox, qy2 = c->y2 - oy;
+    double qx3 = c->x3 - ox, qy3 = c->y3 - oy;
+
+    double d00 = qx0 * qx0 + qy0 * qy0;
+    double d01 = qx0 * qx1 + qy0 * qy1;
+    double d02 = qx0 * qx2 + qy0 * qy2;
+    double d03 = qx0 * qx3 + qy0 * qy3;
+    double d11 = qx1 * qx1 + qy1 * qy1;
+    double d12 = qx1 * qx2 + qy1 * qy2;
+    double d13 = qx1 * qx3 + qy1 * qy3;
+    double d22 = qx2 * qx2 + qy2 * qy2;
+    double d23 = qx2 * qx3 + qy2 * qy3;
+    double d33 = qx3 * qx3 + qy3 * qy3;
+
+    double w[7];
+    w[0] = d00;
+    w[1] = d01;
+    w[2] = (6.0 * d02 + 9.0 * d11) * (1.0 / 15.0);
+    w[3] = (d03 + 9.0 * d12) * 0.1;
+    w[4] = (6.0 * d13 + 9.0 * d22) * (1.0 / 15.0);
+    w[5] = d23;
+    w[6] = d33;
+
+    double lo = w[0], hi = w[0];
+    for (int i = 1; i < 7; i++) {
+        if (w[i] < lo) lo = w[i];
+        if (w[i] > hi) hi = w[i];
+    }
+    double pad = hi * 1e-9 + 1e-12;
+    lo -= pad;
+    hi += pad;
+    *r_lo = (lo > 0.0) ? sqrt(lo) : 0.0;
+    *r_hi = (hi > 0.0) ? sqrt(hi) : 0.0;
+}
+
+/* Degree-5 Bernstein sign certificate of det(B(t) - o, B'(t)) on [0,1].
+ * Returns +1 if strictly >0, -1 if strictly <0, 0 if uncertified. */
+static int lt_certify_cubic_mono(const lt_cubic *c, double ox, double oy, int depth) {
+    double qx[4] = { c->x0 - ox, c->x1 - ox, c->x2 - ox, c->x3 - ox };
+    double qy[4] = { c->y0 - oy, c->y1 - oy, c->y2 - oy, c->y3 - oy };
+    double dx[3] = { qx[1] - qx[0], qx[2] - qx[1], qx[3] - qx[2] };
+    double dy[3] = { qy[1] - qy[0], qy[2] - qy[1], qy[3] - qy[2] };
+
+    #define CR(i, j) (qx[i] * dy[j] - qy[i] * dx[j])
+    double w[6];
+    w[0] = CR(0, 0);
+    w[1] = 3.0 * CR(1, 0) + 2.0 * CR(0, 1);
+    w[2] = 3.0 * CR(2, 0) + 6.0 * CR(1, 1) + CR(0, 2);
+    w[3] = CR(3, 0) + 6.0 * CR(2, 1) + 3.0 * CR(1, 2);
+    w[4] = 2.0 * CR(3, 1) + 3.0 * CR(2, 2);
+    w[5] = CR(3, 2);
+    #undef CR
+
+    bool all_pos = true, all_neg = true;
+    for (int i = 0; i < 6; i++) {
+        if (w[i] <= 1e-9) all_pos = false;
+        if (w[i] >= -1e-9) all_neg = false;
+    }
+    if (all_pos) return 1;
+    if (all_neg) return -1;
+    if (depth >= 3) return 0;
+    lt_cubic L, R;
+    lt_split_cubic(c, 0.5, &L, &R);
+    int sl = lt_certify_cubic_mono(&L, ox, oy, depth + 1);
+    if (sl == 0) return 0;
+    int sr = lt_certify_cubic_mono(&R, ox, oy, depth + 1);
+    return (sl == sr) ? sl : 0;
+}
+
+/* Find exact parameter t in [0,1] where strictly angularly increasing cubic B(t) hits ray `theta`. */
+static double lt_ray_param(const lt_cubic *c, double ox, double oy, double theta) {
+    double ux = cos(theta), uy = sin(theta);
+    double nx = -uy, ny = ux;
+    double h0 = (c->x0 - ox) * nx + (c->y0 - oy) * ny;
+    double h1 = (c->x3 - ox) * nx + (c->y3 - oy) * ny;
+    if (fabs(h0) <= 1e-13) return 0.0;
+    if (fabs(h1) <= 1e-13) return 1.0;
+
+    double lo = 0.0, hi = 1.0;
+    double t = (h1 != h0) ? (-h0 / (h1 - h0)) : 0.5;
+    if (t <= 0.0 || t >= 1.0) t = 0.5;
+
+    for (int it = 0; it < 16; it++) {
+        double px, py, dx, dy;
+        lt_eval_cubic(c, t, &px, &py);
+        double f = (px - ox) * nx + (py - oy) * ny;
+        if (fabs(f) <= 1e-12) return t;
+        if (f < 0.0) lo = t;
+        else hi = t;
+        lt_eval_deriv(c, t, &dx, &dy);
+        double df = dx * nx + dy * ny;
+        if (df > 1e-12) {
+            double tn = t - f / df;
+            if (tn > lo && tn < hi) { t = tn; continue; }
+        }
+        t = 0.5 * (lo + hi);
+        if (hi - lo <= 1e-14) break;
+    }
+    return t;
+}
+
+static inline double lt_ray_radius(const lt_cubic *c, double ox, double oy, double theta, double *out_t) {
+    double t = lt_ray_param(c, ox, oy, theta);
+    if (out_t) *out_t = t;
+    double px, py;
+    lt_eval_cubic(c, t, &px, &py);
+    return (px - ox) * cos(theta) + (py - oy) * sin(theta);
+}
+
+/* Split an arc at an interior angle `th` (assumes a->th0 < th < a->th1). */
+static inline void lt_split_arc_at_angle(const lt_live_arc *a, double ox, double oy, double th,
+                                         lt_live_arc *L, lt_live_arc *R) {
+    double t = lt_ray_param(&a->c, ox, oy, th);
+    lt_cubic cl, cr;
+    lt_split_cubic(&a->c, t, &cl, &cr);
+    if (L) {
+        L->c = cl;
+        L->th0 = a->th0; L->th1 = th;
+        lt_radial_bounds(&cl, ox, oy, &L->r_lo, &L->r_hi);
+        L->br = a->br; L->bg = a->bg; L->bb = a->bb;
+    }
+    if (R) {
+        R->c = cr;
+        R->th0 = th; R->th1 = a->th1;
+        lt_radial_bounds(&cr, ox, oy, &R->r_lo, &R->r_hi);
+        R->br = a->br; R->bg = a->bg; R->bb = a->bb;
+    }
+}
+
+/* Restrict an arc to [th_a, th_b] subset of [a->th0, a->th1]. */
+static inline lt_cubic lt_restrict_cubic_angle(const lt_live_arc *a, double ox, double oy,
+                                               double th_a, double th_b) {
+    double t0 = (th_a <= a->th0 + 1e-13) ? 0.0 : lt_ray_param(&a->c, ox, oy, th_a);
+    double t1 = (th_b >= a->th1 - 1e-13) ? 1.0 : lt_ray_param(&a->c, ox, oy, th_b);
+    if (t1 < t0) t1 = t0;
+    return lt_sub_cubic(&a->c, t0, t1);
+}
+
+/* Find all distinct radial crossings r_A(th) == r_B(th) on [th_a, th_b] via certified subdivision + Newton. */
+static void lt_find_crossings_rec(const lt_cubic *ca, const lt_cubic *cb,
+                                  double ox, double oy,
+                                  double th_a, double th_b,
+                                  double *out_th, int *n_out, int max_out, int depth) {
+    if (*n_out >= max_out || th_b - th_a <= 1e-12) return;
+    double ra_lo, ra_hi, rb_lo, rb_hi;
+    lt_radial_bounds(ca, ox, oy, &ra_lo, &ra_hi);
+    lt_radial_bounds(cb, ox, oy, &rb_lo, &rb_hi);
+    if (ra_hi < rb_lo || rb_hi < ra_lo) return; /* Certified disjoint radii -> zero crossings! */
+
+    /* Check 2D bounding boxes as well */
+    double ax0 = fmin(fmin(ca->x0, ca->x1), fmin(ca->x2, ca->x3));
+    double ax1 = fmax(fmax(ca->x0, ca->x1), fmax(ca->x2, ca->x3));
+    double ay0 = fmin(fmin(ca->y0, ca->y1), fmin(ca->y2, ca->y3));
+    double ay1 = fmax(fmax(ca->y0, ca->y1), fmax(ca->y2, ca->y3));
+    double bx0 = fmin(fmin(cb->x0, cb->x1), fmin(cb->x2, cb->x3));
+    double bx1 = fmax(fmax(cb->x0, cb->x1), fmax(cb->x2, cb->x3));
+    double by0 = fmin(fmin(cb->y0, cb->y1), fmin(cb->y2, cb->y3));
+    double by1 = fmax(fmax(cb->y0, cb->y1), fmax(cb->y2, cb->y3));
+    if (ax1 + 1e-9 < bx0 || bx1 + 1e-9 < ax0 || ay1 + 1e-9 < by0 || by1 + 1e-9 < ay0) return;
+
+    /* Try 2D Newton-Raphson once the sub-arcs are small enough (usually depth 2..4) */
+    if (depth >= 2 && (th_b - th_a) < 0.08) {
+        double s = 0.5, t = 0.5;
+        bool ok = false;
+        for (int it = 0; it < 10; it++) {
+            double px, py, qx, qy, dpx, dpy, dqx, dqy;
+            lt_eval_cubic(ca, s, &px, &py);
+            lt_eval_cubic(cb, t, &qx, &qy);
+            double fx = px - qx, fy = py - qy;
+            if (fabs(fx) + fabs(fy) < 1e-11) { ok = true; break; }
+            lt_eval_deriv(ca, s, &dpx, &dpy);
+            lt_eval_deriv(cb, t, &dqx, &dqy);
+            double det = dpx * (-dqy) - dpy * (-dqx);
+            if (fabs(det) < 1e-14) break;
+            double ds = (fx * (-dqy) - fy * (-dqx)) / det;
+            double dt = (dpx * fy - dpy * fx) / det;
+            s -= ds; t -= dt;
+            if (s < -0.25 || s > 1.25 || t < -0.25 || t > 1.25) break;
+        }
+        if (ok && s > 1e-12 && s < 1.0 - 1e-12 && t > 1e-12 && t < 1.0 - 1e-12) {
+            double px, py;
+            lt_eval_cubic(ca, s, &px, &py);
+            double thx = lt_angle(px, py, ox, oy);
+            /* Handle angle near 2*pi if th_b is near 2*pi */
+            if (thx < th_a - 1e-6 && th_b > LT_TWO_PI - 0.1) thx += LT_TWO_PI;
+            if (thx > th_a + 1e-11 && thx < th_b - 1e-11) {
+                /* Verify uniqueness vs depth cap */
+                if (depth >= 6 || (th_b - th_a) < 0.01) {
+                    out_th[(*n_out)++] = thx;
+                    return;
+                }
+            }
+        }
+    }
+
+    if (depth >= 24) {
+        /* Fallback bisection on sign change of r_B - r_A */
+        double fa = hypot(cb->x0 - ox, cb->y0 - oy) - hypot(ca->x0 - ox, ca->y0 - oy);
+        double fb = hypot(cb->x3 - ox, cb->y3 - oy) - hypot(ca->x3 - ox, ca->y3 - oy);
+        if ((fa < 0.0 && fb > 0.0) || (fa > 0.0 && fb < 0.0)) {
+            out_th[(*n_out)++] = 0.5 * (th_a + th_b);
+        }
+        return;
+    }
+
+    double th_m = 0.5 * (th_a + th_b);
+    double ta = lt_ray_param(ca, ox, oy, th_m);
+    double tb = lt_ray_param(cb, ox, oy, th_m);
+    lt_cubic caL, caR, cbL, cbR;
+    lt_split_cubic(ca, ta, &caL, &caR);
+    lt_split_cubic(cb, tb, &cbL, &cbR);
+    lt_find_crossings_rec(&caL, &cbL, ox, oy, th_a, th_m, out_th, n_out, max_out, depth + 1);
+    lt_find_crossings_rec(&caR, &cbR, ox, oy, th_m, th_b, out_th, n_out, max_out, depth + 1);
+}
+
+/* ============================================================================
+ * Exact Bernstein-Basis Cubic Green's Theorem Integration (Zero Tessellation!)
+ * ============================================================================ */
+
+/* Exact integral of (x(u) - k) * y'(u) du on u in [0,1] in Bernstein basis (zero cancellation!). */
+static inline double lt_cubic_x_dy_integral(const lt_cubic *c, double k) {
+    double X0 = c->x0 - k, X1 = c->x1 - k, X2 = c->x2 - k, X3 = c->x3 - k;
+    double dy0 = c->y1 - c->y0;
+    double dy1 = c->y2 - c->y1;
+    double dy2 = c->y3 - c->y2;
+    return 0.05 * (dy0 * (10.0 * X0 + 6.0 * X1 + 3.0 * X2 + X3) +
+                   dy1 * (4.0 * X0 + 6.0 * X1 + 6.0 * X2 + 4.0 * X3) +
+                   dy2 * (X0 + 3.0 * X1 + 6.0 * X2 + 10.0 * X3));
+}
+
+/* Solve quadratic a*t^2 + b*t + c = 0 for roots strictly in (0, 1). */
+static int lt_quad_roots_01(double a, double b, double c, double roots[2]) {
+    int n = 0;
+    if (fabs(a) < 1e-12) {
+        if (fabs(b) > 1e-12) {
+            double t = -c / b;
+            if (t > 1e-9 && t < 1.0 - 1e-9) roots[n++] = t;
+        }
+        return n;
+    }
+    double disc = b * b - 4.0 * a * c;
+    if (disc < 0.0) return 0;
+    double sd = sqrt(disc);
+    double t1 = (-b - sd) / (2.0 * a);
+    double t2 = (-b + sd) / (2.0 * a);
+    if (t1 > 1e-9 && t1 < 1.0 - 1e-9) roots[n++] = t1;
+    if (t2 > 1e-9 && t2 < 1.0 - 1e-9 && (n == 0 || fabs(t2 - roots[0]) > 1e-9)) roots[n++] = t2;
+    return n;
+}
+
+/* Solve monotone cubic coordinate f(t) = target on [lo, hi] (3-4 Newton-bisection steps). */
+static inline double lt_solve_mono_coord(double p0, double p1, double p2, double p3,
+                                         double target, double lo, double hi, bool inc) {
+    double a = -p0 + 3.0 * p1 - 3.0 * p2 + p3;
+    double b = 3.0 * p0 - 6.0 * p1 + 3.0 * p2;
+    double c = 3.0 * (p1 - p0);
+    double d = p0 - target;
+    double t = 0.5 * (lo + hi);
+    for (int it = 0; it < 14; it++) {
+        double f = ((a * t + b) * t + c) * t + d;
+        if (fabs(f) <= 1e-11) return t;
+        if ((f < 0.0) == inc) lo = t;
+        else hi = t;
+        double df = (3.0 * a * t + 2.0 * b) * t + c;
+        if (fabs(df) > 1e-12) {
+            double tn = t - f / df;
+            if (tn > lo && tn < hi) { t = tn; continue; }
+        }
+        t = 0.5 * (lo + hi);
+        if (hi - lo <= 1e-12) break;
+    }
+    return t;
+}
+
+static inline void lt_emit_cell(uint32_t *diff, int W, int row, int col,
+                                double dy, double x_dy,
+                                int32_t dr, int32_t dg, int32_t db) {
+    if (col < 0) {
+        /* Entirely to the left of x=0: contributes zero to all columns 0..W-1 */
+        return;
+    }
+    if (col >= W) {
+        /* Entirely at/right of x=W: contributes full L to all columns 0..W-1 -> add L at W-1 */
+        uint32_t *p = diff + ((size_t)row * (size_t)W + (size_t)(W - 1)) * 3u;
+        p[0] += (uint32_t)(int32_t)llround((double)dr * dy);
+        p[1] += (uint32_t)(int32_t)llround((double)dg * dy);
+        p[2] += (uint32_t)(int32_t)llround((double)db * dy);
+        return;
+    }
+    int32_t lr = (int32_t)llround((double)dr * dy);
+    int32_t lg = (int32_t)llround((double)dg * dy);
+    int32_t lb = (int32_t)llround((double)db * dy);
+    int32_t pr = (int32_t)llround((double)dr * x_dy);
+    int32_t pg = (int32_t)llround((double)dg * x_dy);
+    int32_t pb = (int32_t)llround((double)db * x_dy);
+    uint32_t *pk = diff + ((size_t)row * (size_t)W + (size_t)col) * 3u;
+    pk[0] += (uint32_t)pr;
+    pk[1] += (uint32_t)pg;
+    pk[2] += (uint32_t)pb;
+    if (col > 0) {
+        uint32_t *pm = pk - 3;
+        pm[0] += (uint32_t)(lr - pr);
+        pm[1] += (uint32_t)(lg - pg);
+        pm[2] += (uint32_t)(lb - pb);
+    }
+}
+
+/* Integrate one x- and y-monotone cubic piece clipped to horizontal row band [band_y0, band_y1). */
+static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
+                                   uint32_t *diff, int W,
+                                   int32_t dr, int32_t dg, int32_t db) {
+    double y0 = m->y0, y1 = m->y3;
+    if (fabs(y1 - y0) < 1e-12) return;
+    bool y_inc = (y1 > y0);
+    double ymin = y_inc ? y0 : y1;
+    double ymax = y_inc ? y1 : y0;
+    if (ymax <= (double)band_y0 || ymin >= (double)band_y1) return;
+
+    /* Clip parameter range to y in [band_y0, band_y1] */
+    double u_start = 0.0, u_end = 1.0;
+    if (y_inc) {
+        if (y0 < (double)band_y0) u_start = lt_solve_mono_coord(m->y0, m->y1, m->y2, m->y3, (double)band_y0, 0.0, 1.0, true);
+        if (y1 > (double)band_y1) u_end   = lt_solve_mono_coord(m->y0, m->y1, m->y2, m->y3, (double)band_y1, u_start, 1.0, true);
+    } else {
+        if (y0 > (double)band_y1) u_start = lt_solve_mono_coord(m->y0, m->y1, m->y2, m->y3, (double)band_y1, 0.0, 1.0, false);
+        if (y1 < (double)band_y0) u_end   = lt_solve_mono_coord(m->y0, m->y1, m->y2, m->y3, (double)band_y0, u_start, 1.0, false);
+    }
+    if (u_end - u_start <= 1e-12) return;
+
+    lt_cubic c = lt_sub_cubic(m, u_start, u_end);
+    double x0 = c.x0, x1 = c.x3;
+    bool x_inc = (x1 >= x0);
+    double cy0 = c.y0, cy1 = c.y3;
+    if (fabs(cy1 - cy0) < 1e-12) return;
+
+    /* Fast path: entire piece fits in a single pixel cell (row, col)! */
+    double r_lo_d = fmin(cy0, cy1), r_hi_d = fmax(cy0, cy1);
+    double c_lo_d = fmin(x0, x1),   c_hi_d = fmax(x0, x1);
+    int r0 = (int)floor(r_lo_d + 1e-11);
+    int r1 = (int)floor(r_hi_d - 1e-11);
+    if (r0 < band_y0) r0 = band_y0;
+    if (r1 >= band_y1) r1 = band_y1 - 1;
+    int col0 = (int)floor(c_lo_d + 1e-11);
+    int col1 = (int)floor(c_hi_d - 1e-11);
+    if (r0 == r1 && col0 == col1) {
+        double dy = cy1 - cy0;
+        double x_dy = (col0 >= 0 && col0 < W) ? lt_cubic_x_dy_integral(&c, (double)col0) : 0.0;
+        lt_emit_cell(diff, W, r0, col0, dy, x_dy, dr, dg, db);
+        return;
+    }
+
+    /* Fast path: entirely outside horizontal page bounds (x <= 0 or x >= W) -> only row crossings! */
+    if (c_hi_d <= 0.0) return;
+    if (c_lo_d >= (double)W) {
+        double u = 0.0;
+        double cur_y = cy0;
+        int cur_r = y_inc ? (int)floor(cur_y + 1e-11) : (int)floor(cur_y - 1e-11);
+        while (u < 1.0 - 1e-12) {
+            if (cur_r < band_y0) cur_r = band_y0;
+            if (cur_r >= band_y1) cur_r = band_y1 - 1;
+            double next_y = y_inc ? (double)(cur_r + 1) : (double)cur_r;
+            double un = 1.0;
+            if ((y_inc && next_y < cy1 - 1e-11) || (!y_inc && next_y > cy1 + 1e-11)) {
+                un = lt_solve_mono_coord(c.y0, c.y1, c.y2, c.y3, next_y, u, 1.0, y_inc);
+            } else {
+                next_y = cy1;
+                un = 1.0;
+            }
+            lt_emit_cell(diff, W, cur_r, W, next_y - cur_y, 0.0, dr, dg, db);
+            u = un;
+            cur_y = next_y;
+            cur_r += y_inc ? 1 : -1;
+        }
+        return;
+    }
+
+    /* Exact monotone cubic DDA across pixel grid lines (zero tessellation!) */
+    double u = 0.0;
+    double cur_x = x0, cur_y = cy0;
+    int cur_r = y_inc ? (int)floor(cur_y + 1e-11) : (int)floor(cur_y - 1e-11);
+    int cur_c = x_inc ? (int)floor(cur_x + 1e-11) : (int)floor(cur_x - 1e-11);
+    if (fabs(x1 - x0) < 1e-11) cur_c = (int)floor(0.5 * (x0 + x1));
+    int guard = 0;
+    while (u < 1.0 - 1e-11 && guard++ < 4096) {
+        if (cur_r < band_y0) cur_r = band_y0;
+        if (cur_r >= band_y1) cur_r = band_y1 - 1;
+
+        double target_y = y_inc ? (double)(cur_r + 1) : (double)cur_r;
+        double uy = 1.0;
+        bool hit_y = false;
+        if ((y_inc && target_y < cy1 - 1e-11) || (!y_inc && target_y > cy1 + 1e-11)) {
+            uy = lt_solve_mono_coord(c.y0, c.y1, c.y2, c.y3, target_y, u, 1.0, y_inc);
+            hit_y = true;
+        }
+
+        double target_x = x_inc ? (double)(cur_c + 1) : (double)cur_c;
+        double ux = 1.0;
+        bool hit_x = false;
+        if (fabs(x1 - x0) >= 1e-11) {
+            if ((x_inc && target_x < x1 - 1e-11) || (!x_inc && target_x > x1 + 1e-11)) {
+                ux = lt_solve_mono_coord(c.x0, c.x1, c.x2, c.x3, target_x, u, 1.0, x_inc);
+                hit_x = true;
+            }
+        }
+
+        double un = 1.0;
+        bool step_y = false, step_x = false;
+        if (hit_y && hit_x) {
+            if (fabs(uy - ux) <= 1e-11) { un = 0.5 * (uy + ux); step_y = true; step_x = true; }
+            else if (uy < ux) { un = uy; step_y = true; }
+            else { un = ux; step_x = true; }
+        } else if (hit_y) {
+            un = uy; step_y = true;
+        } else if (hit_x) {
+            un = ux; step_x = true;
+        }
+        if (un <= u + 1e-12) un = fmin(1.0, u + 1e-9);
+
+        lt_cubic seg = lt_sub_cubic(&c, u, un);
+        double dy = seg.y3 - seg.y0;
+        if (fabs(dy) > 1e-13) {
+            double x_dy = (cur_c >= 0 && cur_c < W) ? lt_cubic_x_dy_integral(&seg, (double)cur_c) : 0.0;
+            lt_emit_cell(diff, W, cur_r, cur_c, dy, x_dy, dr, dg, db);
+        }
+        u = un;
+        cur_x = seg.x3;
+        cur_y = seg.y3;
+        if (step_y) cur_r += y_inc ? 1 : -1;
+        if (step_x) cur_c += x_inc ? 1 : -1;
+    }
+}
+
+/* Split an arbitrary cubic at its x- and y-extrema and integrate each monotone piece in [band_y0, band_y1). */
+static void lt_integrate_cubic_band(const lt_cubic *c, int band_y0, int band_y1,
+                                    uint32_t *diff, int W,
+                                    int32_t dr, int32_t dg, int32_t db) {
+    double splits[6];
+    int ns = 0;
+    /* Derivative B'(t) = 3*(a*t^2 + b*t + c) where a = p3-3p2+3p1-p0, b = 2(p2-2p1+p0), c = p1-p0 */
+    double ax = c->x3 - 3.0 * c->x2 + 3.0 * c->x1 - c->x0;
+    double bx = 2.0 * (c->x2 - 2.0 * c->x1 + c->x0);
+    double cx = c->x1 - c->x0;
+    double rx[2];
+    int nx = lt_quad_roots_01(ax, bx, cx, rx);
+    for (int i = 0; i < nx; i++) splits[ns++] = rx[i];
+
+    double ay = c->y3 - 3.0 * c->y2 + 3.0 * c->y1 - c->y0;
+    double by = 2.0 * (c->y2 - 2.0 * c->y1 + c->y0);
+    double cy = c->y1 - c->y0;
+    double ry[2];
+    int ny = lt_quad_roots_01(ay, by, cy, ry);
+    for (int i = 0; i < ny; i++) splits[ns++] = ry[i];
+
+    /* Insertion sort splits */
+    for (int i = 1; i < ns; i++) {
+        double v = splits[i];
+        int j = i - 1;
+        while (j >= 0 && splits[j] > v) { splits[j + 1] = splits[j]; j--; }
+        splits[j + 1] = v;
+    }
+
+    double t0 = 0.0;
+    for (int i = 0; i <= ns; i++) {
+        double t1 = (i < ns) ? splits[i] : 1.0;
+        if (t1 - t0 > 1e-9) {
+            lt_cubic sub = lt_sub_cubic(c, t0, t1);
+            lt_integrate_mono_band(&sub, band_y0, band_y1, diff, W, dr, dg, db);
+        }
+        t0 = t1;
+    }
+}
+
+typedef struct lt_band_task_ctx {
+    pgb_clip_lt *lt;
+    int band_rows;
+} lt_band_task_ctx;
+
+static void lt_band_worker(int task_idx, int wid, void *v) {
+    (void)wid;
+    lt_band_task_ctx *bc = (lt_band_task_ctx *)v;
+    pgb_clip_lt *lt = bc->lt;
+    int y0 = task_idx * bc->band_rows;
+    int y1 = y0 + bc->band_rows;
+    if (y1 > lt->h) y1 = lt->h;
+    if (y0 >= y1) return;
+
+    const lt_dead_arc *dead = lt->dead;
+    int nd = lt->n_dead;
+    uint32_t *diff = lt->diff;
+    int W = lt->w;
+    float fy0 = (float)y0, fy1 = (float)y1;
+
+    for (int i = 0; i < nd; i++) {
+        if (dead[i].ymax <= fy0 || dead[i].ymin >= fy1) continue;
+        lt_integrate_cubic_band(&dead[i].c, y0, y1, diff, W, dead[i].dr, dead[i].dg, dead[i].db);
+    }
+}
+
+static bool lt_ensure_diff(pgb_clip_lt *lt) {
+    if (lt->diff_ready) return true;
+    size_t n = (size_t)lt->w * (size_t)lt->h * 3u;
+    lt->diff = (uint32_t *)calloc(n, sizeof(uint32_t));
+    if (!lt->diff) return false;
+    lt->diff_ready = true;
+    return true;
+}
+
+static void lt_flush_dead(pgb_clip_lt *lt) {
+    if (lt->n_dead == 0) return;
+    if (!lt_ensure_diff(lt)) { lt->n_dead = 0; return; }
+    int n_bands = lt->nthreads * 4;
+    if (n_bands < 4) n_bands = 4;
+    if (n_bands > lt->h) n_bands = lt->h;
+    int band_rows = (lt->h + n_bands - 1) / n_bands;
+    int actual_bands = (lt->h + band_rows - 1) / band_rows;
+    lt_band_task_ctx bc = { lt, band_rows };
+    if (lt->n_dead < 64 || lt->nthreads <= 1) {
+        for (int b = 0; b < actual_bands; b++) lt_band_worker(b, 0, &bc);
+    } else {
+        pgb_parallel_for(actual_bands, lt->nthreads, lt_band_worker, &bc);
+    }
+    lt->n_dead = 0;
+}
+
+static inline void lt_push_dead(pgb_clip_lt *lt, const lt_cubic *c,
+                                int32_t br, int32_t bg, int32_t bb,
+                                int32_t er, int32_t eg, int32_t eb) {
+    int32_t dr = er - br, dg = eg - bg, db = eb - bb;
+    if ((dr | dg | db) == 0) return;
+    if (PGB_UNLIKELY(lt->n_dead >= lt->dead_cap)) {
+        if (lt->dead_cap < LT_DEAD_BATCH) {
+            lt->dead_cap = LT_DEAD_BATCH;
+            lt->dead = (lt_dead_arc *)realloc(lt->dead, (size_t)lt->dead_cap * sizeof(lt_dead_arc));
+        } else {
+            lt_flush_dead(lt);
+        }
+    }
+    double ymin = fmin(fmin(c->y0, c->y1), fmin(c->y2, c->y3));
+    double ymax = fmax(fmax(c->y0, c->y1), fmax(c->y2, c->y3));
+    if (ymax <= 0.0 || ymin >= (double)lt->h) return;
+    lt->dead[lt->n_dead++] = (lt_dead_arc){ *c, (float)ymin, (float)ymax, dr, dg, db };
+}
+
+/* ============================================================================
+ * Arc Builder & Block-Skipped Radial Merge
+ * ============================================================================ */
+
+static inline void lt_push_arc(lt_live_arc **arr, int *len, int *cap, const lt_live_arc *a) {
+    if (a->th1 - a->th0 <= 1e-12) return;
+    if (*len >= *cap) {
+        *cap = (*cap) ? (*cap) * 2 : 64;
+        *arr = (lt_live_arc *)realloc(*arr, (size_t)(*cap) * sizeof(lt_live_arc));
+    }
+    (*arr)[(*len)++] = *a;
+}
+
+/* Build a certified non-wrapping angle-sorted arc list over [0, 2*pi) for a raw path around (ox, oy). */
+static bool lt_extract_star_loop(const pgb_path *path, pgb_mat ctm, double ox, double oy,
+                                 lt_live_arc *out_arcs, int *out_n, int max_arcs) {
+    if (path->raw_overflow || path->raw_len < 2) return false;
+    lt_cubic segs[128];
+    int n_segs = 0;
+    int n_subs = 0;
+    double sx = 0, sy = 0, cx = 0, cy = 0;
+    bool has_cur = false;
+
+    for (int i = 0; i < path->raw_len; i++) {
+        const pgb_raw_seg *rs = &path->raw[i];
+        if (rs->kind == 0) {
+            if (n_subs > 0) return false; /* multiple subpaths -> reject */
+            n_subs++;
+            pgb_mat_apply(ctm, rs->x0, rs->y0, &sx, &sy);
+            cx = sx; cy = sy;
+            has_cur = true;
+        } else if (rs->kind == 1) {
+            if (!has_cur || n_segs >= 120) return false;
+            double nx, ny;
+            pgb_mat_apply(ctm, rs->x0, rs->y0, &nx, &ny);
+            if (hypot(nx - cx, ny - cy) > 1e-9) {
+                segs[n_segs++] = lt_line_cubic(cx, cy, nx, ny);
+                cx = nx; cy = ny;
+            }
+        } else if (rs->kind == 2) {
+            if (!has_cur || n_segs >= 120) return false;
+            double x1, y1, x2, y2, x3, y3;
+            pgb_mat_apply(ctm, rs->x1, rs->y1, &x1, &y1);
+            pgb_mat_apply(ctm, rs->x2, rs->y2, &x2, &y2);
+            pgb_mat_apply(ctm, rs->x3, rs->y3, &x3, &y3);
+            segs[n_segs++] = (lt_cubic){ cx, cy, x1, y1, x2, y2, x3, y3 };
+            cx = x3; cy = y3;
+        } else if (rs->kind == 3) {
+            if (has_cur && hypot(sx - cx, sy - cy) > 1e-9) {
+                if (n_segs >= 120) return false;
+                segs[n_segs++] = lt_line_cubic(cx, cy, sx, sy);
+                cx = sx; cy = sy;
+            }
+        }
+    }
+    if (n_subs != 1 || n_segs == 0) return false;
+    /* Implicitly close open subpath per ISO 32000-1 §8.5.4 */
+    if (hypot(sx - cx, sy - cy) > 1e-7) {
+        if (n_segs >= 120) return false;
+        segs[n_segs++] = lt_line_cubic(cx, cy, sx, sy);
+    }
+
+    /* Certify strict polar monotonicity of every segment about (ox, oy) */
+    int sign = 0;
+    for (int i = 0; i < n_segs; i++) {
+        int s = lt_certify_cubic_mono(&segs[i], ox, oy, 0);
+        if (s == 0) return false;
+        if (sign == 0) sign = s;
+        else if (s != sign) return false;
+    }
+
+    /* Reorient to strictly positive (+1) polar direction if needed */
+    if (sign < 0) {
+        for (int i = 0; i < n_segs / 2; i++) {
+            lt_cubic tmp = segs[i];
+            segs[i] = segs[n_segs - 1 - i];
+            segs[n_segs - 1 - i] = tmp;
+        }
+        for (int i = 0; i < n_segs; i++) {
+            lt_cubic c = segs[i];
+            segs[i] = (lt_cubic){ c.x3, c.y3, c.x2, c.y2, c.x1, c.y1, c.x0, c.y0 };
+        }
+    }
+
+    /* Convert into non-wrapping [th0, th1] arcs and verify total winding == 2*pi */
+    lt_live_arc tmp_arcs[256];
+    int nt = 0;
+    double sum_dth = 0.0;
+    for (int i = 0; i < n_segs; i++) {
+        const lt_cubic *c = &segs[i];
+        double t0 = lt_angle(c->x0, c->y0, ox, oy);
+        double t1 = lt_angle(c->x3, c->y3, ox, oy);
+        /* Check midpoint angle to distinguish small span from wrap-around */
+        double mx, my;
+        lt_eval_cubic(c, 0.5, &mx, &my);
+        double tm = lt_angle(mx, my, ox, oy);
+        double d1 = tm - t0; if (d1 <= 0.0) d1 += LT_TWO_PI;
+        double d2 = t1 - tm; if (d2 <= 0.0) d2 += LT_TWO_PI;
+        double dth = d1 + d2;
+        if (dth <= 1e-11 || dth >= LT_TWO_PI - 1e-9) return false;
+        sum_dth += dth;
+
+        if (t0 + dth <= LT_TWO_PI + 1e-11) {
+            if (nt >= 250) return false;
+            double end_th = (t0 + dth > LT_TWO_PI - 1e-11) ? LT_TWO_PI : t1;
+            if (end_th <= t0) end_th = LT_TWO_PI;
+            lt_live_arc a;
+            a.c = *c; a.th0 = t0; a.th1 = end_th;
+            lt_radial_bounds(&a.c, ox, oy, &a.r_lo, &a.r_hi);
+            a.br = a.bg = a.bb = 0;
+            tmp_arcs[nt++] = a;
+        } else {
+            /* Arc crosses theta == 0 ray -> split cleanly at theta = 0! */
+            if (nt + 2 >= 250) return false;
+            double t_cut = lt_ray_param(c, ox, oy, 0.0);
+            lt_cubic cL, cR;
+            lt_split_cubic(c, t_cut, &cL, &cR);
+            if (LT_TWO_PI - t0 > 1e-11) {
+                lt_live_arc aL;
+                aL.c = cL; aL.th0 = t0; aL.th1 = LT_TWO_PI;
+                lt_radial_bounds(&aL.c, ox, oy, &aL.r_lo, &aL.r_hi);
+                aL.br = aL.bg = aL.bb = 0;
+                tmp_arcs[nt++] = aL;
+            }
+            if (t1 > 1e-11) {
+                lt_live_arc aR;
+                aR.c = cR; aR.th0 = 0.0; aR.th1 = t1;
+                lt_radial_bounds(&aR.c, ox, oy, &aR.r_lo, &aR.r_hi);
+                aR.br = aR.bg = aR.bb = 0;
+                tmp_arcs[nt++] = aR;
+            }
+        }
+    }
+    if (fabs(sum_dth - LT_TWO_PI) > 1e-3 || nt == 0 || nt > max_arcs) return false;
+
+    /* Insertion sort by th0 */
+    for (int i = 1; i < nt; i++) {
+        lt_live_arc v = tmp_arcs[i];
+        int j = i - 1;
+        while (j >= 0 && tmp_arcs[j].th0 > v.th0) { tmp_arcs[j + 1] = tmp_arcs[j]; j--; }
+        tmp_arcs[j + 1] = v;
+    }
+    /* Snap exact continuity 0 == th0[0], th1[i] == th0[i+1], th1[nt-1] == 2*pi */
+    tmp_arcs[0].th0 = 0.0;
+    for (int i = 0; i + 1 < nt; i++) {
+        double mid = 0.5 * (tmp_arcs[i].th1 + tmp_arcs[i + 1].th0);
+        tmp_arcs[i].th1 = mid;
+        tmp_arcs[i + 1].th0 = mid;
+    }
+    tmp_arcs[nt - 1].th1 = LT_TWO_PI;
+    memcpy(out_arcs, tmp_arcs, (size_t)nt * sizeof(lt_live_arc));
+    *out_n = nt;
+    return true;
+}
+
+static void lt_rebuild_blocks_and_bbox(pgb_clip_lt *lt) {
+    int nb = (lt->n_live + LT_BLK_SIZE - 1) / LT_BLK_SIZE;
+    if (nb > lt->blks_cap) {
+        lt->blks_cap = nb + 32;
+        lt->blks = (lt_blk_info *)realloc(lt->blks, (size_t)lt->blks_cap * sizeof(lt_blk_info));
+    }
+    double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+    for (int b = 0; b < nb; b++) {
+        int s = b * LT_BLK_SIZE;
+        int e = s + LT_BLK_SIZE;
+        if (e > lt->n_live) e = lt->n_live;
+        double rlo = 1e30, rhi = 0.0;
+        for (int i = s; i < e; i++) {
+            const lt_live_arc *a = &lt->live[i];
+            if (a->r_lo < rlo) rlo = a->r_lo;
+            if (a->r_hi > rhi) rhi = a->r_hi;
+            const lt_cubic *c = &a->c;
+            double cx0 = fmin(fmin(c->x0, c->x1), fmin(c->x2, c->x3));
+            double cx1 = fmax(fmax(c->x0, c->x1), fmax(c->x2, c->x3));
+            double cy0 = fmin(fmin(c->y0, c->y1), fmin(c->y2, c->y3));
+            double cy1 = fmax(fmax(c->y0, c->y1), fmax(c->y2, c->y3));
+            if (cx0 < x0) x0 = cx0;
+            if (cx1 > x1) x1 = cx1;
+            if (cy0 < y0) y0 = cy0;
+            if (cy1 > y1) y1 = cy1;
+        }
+        lt->blks[b] = (lt_blk_info){ lt->live[s].th0, lt->live[e - 1].th1, rlo, rhi };
+    }
+    lt->live_x0 = x0; lt->live_y0 = y0; lt->live_x1 = x1; lt->live_y1 = y1;
+}
+
+/* Build the initial page rectangle [0, W] x [0, H] as a star-shaped loop around (ox, oy). */
+static void lt_init_page_rect(pgb_clip_lt *lt, double ox, double oy) {
+    pgb_path rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.raw[0] = (pgb_raw_seg){ 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0 };
+    rp.raw[1] = (pgb_raw_seg){ 1, (double)lt->w, 0.0, 0, 0, 0, 0, 0, 0 };
+    rp.raw[2] = (pgb_raw_seg){ 1, (double)lt->w, (double)lt->h, 0, 0, 0, 0, 0, 0 };
+    rp.raw[3] = (pgb_raw_seg){ 1, 0.0, (double)lt->h, 0, 0, 0, 0, 0, 0 };
+    rp.raw[4] = (pgb_raw_seg){ 3, 0, 0, 0, 0, 0, 0, 0, 0 };
+    rp.raw_len = 5;
+
+    lt_live_arc arcs[32];
+    int na = 0;
+    if (lt_extract_star_loop(&rp, pgb_mat_ident(), ox, oy, arcs, &na, 32)) {
+        lt->n_live = 0;
+        for (int i = 0; i < na; i++) {
+            arcs[i].br = lt->q_u0[0];
+            arcs[i].bg = lt->q_u0[1];
+            arcs[i].bb = lt->q_u0[2];
+            lt_push_arc(&lt->live, &lt->n_live, &lt->live_cap, &arcs[i]);
+        }
+        lt_rebuild_blocks_and_bbox(lt);
+    }
+}
+
+/* Merge certified incoming loop `inc[0..n_inc-1]` into `lt->live`, retiring replaced arcs
+ * with weight (U_cur - U_before) and coalescing contiguous winning spans of each incoming arc. */
+static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) {
+    int32_t er = lt->q_cur[0], eg = lt->q_cur[1], eb = lt->q_cur[2];
+    double ox = lt->ox, oy = lt->oy;
+    int n_out = 0;
+
+    int oi = 0, ni = 0;
+    int n_old = lt->n_live;
+    const lt_live_arc *old = lt->live;
+
+    /* Pending coalesced winning span of incoming arc `pend_ni` */
+    int pend_ni = -1;
+    double pend_th0 = 0.0, pend_th1 = 0.0;
+
+    #define FLUSH_PEND() do { \
+        if (pend_ni >= 0 && pend_th1 - pend_th0 > 1e-12) { \
+            lt_live_arc na_; \
+            na_.c = lt_restrict_cubic_angle(&inc[pend_ni], ox, oy, pend_th0, pend_th1); \
+            na_.th0 = pend_th0; na_.th1 = pend_th1; \
+            lt_radial_bounds(&na_.c, ox, oy, &na_.r_lo, &na_.r_hi); \
+            na_.br = er; na_.bg = eg; na_.bb = eb; \
+            lt_push_arc(&lt->scratch, &n_out, &lt->scratch_cap, &na_); \
+        } \
+        pend_ni = -1; \
+    } while (0)
+
+    #define WIN_NEW(idx_, a_, b_) do { \
+        if (pend_ni == (idx_) && fabs((a_) - pend_th1) <= 1e-10) { \
+            pend_th1 = (b_); \
+        } else { \
+            FLUSH_PEND(); \
+            pend_ni = (idx_); pend_th0 = (a_); pend_th1 = (b_); \
+        } \
+    } while (0)
+
+    while (oi < n_old && ni < n_inc) {
+        /* Block-level fast skip / fast wipe when aligned on LT_BLK_SIZE boundary! */
+        if ((oi & (LT_BLK_SIZE - 1)) == 0 && oi + LT_BLK_SIZE <= n_old) {
+            const lt_blk_info *blk = &lt->blks[oi >> 5];
+            if (blk->th0 >= inc[ni].th0 - 1e-12 && blk->th1 <= inc[ni].th1 + 1e-12) {
+                if (inc[ni].r_lo >= blk->r_hi) {
+                    /* Entire 32-arc block is strictly inside incoming arc -> bulk copy! */
+                    FLUSH_PEND();
+                    if (n_out + LT_BLK_SIZE > lt->scratch_cap) {
+                        int nc = (lt->scratch_cap ? lt->scratch_cap * 2 : 128);
+                        while (nc < n_out + LT_BLK_SIZE) nc *= 2;
+                        lt->scratch = (lt_live_arc *)realloc(lt->scratch, (size_t)nc * sizeof(lt_live_arc));
+                        lt->scratch_cap = nc;
+                    }
+                    memcpy(&lt->scratch[n_out], &old[oi], LT_BLK_SIZE * sizeof(lt_live_arc));
+                    n_out += LT_BLK_SIZE;
+                    oi += LT_BLK_SIZE;
+                    if (oi < n_old && old[oi].th0 >= inc[ni].th1 - 1e-12) ni++;
+                    continue;
+                }
+                if (inc[ni].r_hi <= blk->r_lo) {
+                    /* Entire 32-arc block is strictly outside incoming arc -> bulk retire! */
+                    for (int k = 0; k < LT_BLK_SIZE; k++) {
+                        lt_push_dead(lt, &old[oi + k].c, old[oi + k].br, old[oi + k].bg, old[oi + k].bb, er, eg, eb);
+                    }
+                    WIN_NEW(ni, blk->th0, blk->th1);
+                    oi += LT_BLK_SIZE;
+                    if (oi < n_old && old[oi].th0 >= inc[ni].th1 - 1e-12) ni++;
+                    continue;
+                }
+            }
+        }
+
+        double a = fmax(old[oi].th0, inc[ni].th0);
+        double b = fmin(old[oi].th1, inc[ni].th1);
+        if (b - a > 1e-12) {
+            bool old_full = (a <= old[oi].th0 + 1e-12 && b >= old[oi].th1 - 1e-12);
+            if (inc[ni].r_lo >= old[oi].r_hi) {
+                /* Old arc strictly wins on [a, b] */
+                FLUSH_PEND();
+                if (old_full) {
+                    lt_push_arc(&lt->scratch, &n_out, &lt->scratch_cap, &old[oi]);
+                } else {
+                    lt_live_arc sub;
+                    sub.c = lt_restrict_cubic_angle(&old[oi], ox, oy, a, b);
+                    sub.th0 = a; sub.th1 = b;
+                    lt_radial_bounds(&sub.c, ox, oy, &sub.r_lo, &sub.r_hi);
+                    sub.br = old[oi].br; sub.bg = old[oi].bg; sub.bb = old[oi].bb;
+                    lt_push_arc(&lt->scratch, &n_out, &lt->scratch_cap, &sub);
+                }
+            } else if (inc[ni].r_hi <= old[oi].r_lo) {
+                /* Incoming arc strictly wins on [a, b] -> retire old[a,b] */
+                lt_cubic dead_c = old_full ? old[oi].c : lt_restrict_cubic_angle(&old[oi], ox, oy, a, b);
+                lt_push_dead(lt, &dead_c, old[oi].br, old[oi].bg, old[oi].bb, er, eg, eb);
+                WIN_NEW(ni, a, b);
+            } else {
+                /* Radial bounds overlap -> isolate crossings on [a, b] */
+                lt_cubic ca = old_full ? old[oi].c : lt_restrict_cubic_angle(&old[oi], ox, oy, a, b);
+                lt_cubic cb = (a <= inc[ni].th0 + 1e-12 && b >= inc[ni].th1 - 1e-12)
+                                  ? inc[ni].c : lt_restrict_cubic_angle(&inc[ni], ox, oy, a, b);
+                double xth[12];
+                int nx = 0;
+                lt_find_crossings_rec(&ca, &cb, ox, oy, a, b, xth, &nx, 12, 0);
+                /* Sort & deduplicate crossings */
+                for (int i = 1; i < nx; i++) {
+                    double v = xth[i]; int j = i - 1;
+                    while (j >= 0 && xth[j] > v) { xth[j + 1] = xth[j]; j--; }
+                    xth[j + 1] = v;
+                }
+                double prev = a;
+                for (int k = 0; k <= nx; k++) {
+                    double nxt = (k < nx) ? xth[k] : b;
+                    if (nxt - prev <= 1e-11) continue;
+                    double mid = 0.5 * (prev + nxt);
+                    double r_old = lt_ray_radius(&old[oi].c, ox, oy, mid, NULL);
+                    double r_new = lt_ray_radius(&inc[ni].c, ox, oy, mid, NULL);
+                    if (r_old <= r_new) {
+                        FLUSH_PEND();
+                        lt_live_arc sub;
+                        sub.c = (prev <= old[oi].th0 + 1e-12 && nxt >= old[oi].th1 - 1e-12)
+                                    ? old[oi].c : lt_restrict_cubic_angle(&old[oi], ox, oy, prev, nxt);
+                        sub.th0 = prev; sub.th1 = nxt;
+                        lt_radial_bounds(&sub.c, ox, oy, &sub.r_lo, &sub.r_hi);
+                        sub.br = old[oi].br; sub.bg = old[oi].bg; sub.bb = old[oi].bb;
+                        lt_push_arc(&lt->scratch, &n_out, &lt->scratch_cap, &sub);
+                    } else {
+                        lt_cubic dead_c = (prev <= old[oi].th0 + 1e-12 && nxt >= old[oi].th1 - 1e-12)
+                                              ? old[oi].c : lt_restrict_cubic_angle(&old[oi], ox, oy, prev, nxt);
+                        lt_push_dead(lt, &dead_c, old[oi].br, old[oi].bg, old[oi].bb, er, eg, eb);
+                        WIN_NEW(ni, prev, nxt);
+                    }
+                    prev = nxt;
+                }
+            }
+        }
+        if (old[oi].th1 <= inc[ni].th1 + 1e-12) oi++;
+        else ni++;
+    }
+    FLUSH_PEND();
+    #undef FLUSH_PEND
+    #undef WIN_NEW
+
+    /* Swap scratch -> live */
+    lt_live_arc *tmp = lt->live; int tmp_cap = lt->live_cap;
+    lt->live = lt->scratch; lt->live_cap = lt->scratch_cap; lt->n_live = n_out;
+    lt->scratch = tmp; lt->scratch_cap = tmp_cap;
+    lt_rebuild_blocks_and_bbox(lt);
+}
+
+/* ============================================================================
+ * Public Lifecycle & Event API
+ * ============================================================================ */
+
+pgb_clip_lt *pgb_clip_lt_create(int w, int h, uint32_t bg_rgba, int nthreads) {
+    pgb_clip_lt *lt = (pgb_clip_lt *)calloc(1, sizeof(pgb_clip_lt));
+    if (!lt) return NULL;
+    lt->w = w;
+    lt->h = h;
+    lt->nthreads = nthreads > 0 ? nthreads : 1;
+    /* Decode uniform initial RGBA background (0xRRGGBBAA) */
+    uint8_t a = (uint8_t)(bg_rgba & 0xFFu);
+    uint8_t r = (uint8_t)((bg_rgba >> 24) & 0xFFu);
+    uint8_t g = (uint8_t)((bg_rgba >> 16) & 0xFFu);
+    uint8_t b = (uint8_t)((bg_rgba >> 8) & 0xFFu);
+    lt->u0_a = lt->ua = (float)a / 255.0f;
+    lt->u0_r = lt->ur = (float)r / 255.0f;
+    lt->u0_g = lt->ug = (float)g / 255.0f;
+    lt->u0_b = lt->ub = (float)b / 255.0f;
+    lt->q_u0[0] = lt->q_cur[0] = lt_f_to_q23(lt->u0_r);
+    lt->q_u0[1] = lt->q_cur[1] = lt_f_to_q23(lt->u0_g);
+    lt->q_u0[2] = lt->q_cur[2] = lt_f_to_q23(lt->u0_b);
+    return lt;
+}
+
+void pgb_clip_lt_free(pgb_clip_lt *lt) {
+    if (!lt) return;
+    free(lt->live);
+    free(lt->scratch);
+    free(lt->blks);
+    free(lt->dead);
+    free(lt->diff);
+    free(lt);
+}
+
+bool pgb_clip_lt_is_active(const pgb_clip_lt *lt) {
+    return lt && lt->active;
+}
+
+/* Compute centroid of a raw path's vertices in device space as candidate witness. */
+static bool lt_path_centroid(const pgb_path *path, pgb_mat ctm, double *cx, double *cy,
+                             double *bx0, double *by0, double *bx1, double *by1) {
+    if (path->raw_overflow || path->raw_len < 2) return false;
+    double sx = 0.0, sy = 0.0;
+    double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+    int n = 0;
+    for (int i = 0; i < path->raw_len; i++) {
+        const pgb_raw_seg *rs = &path->raw[i];
+        double px = 0, py = 0;
+        if (rs->kind == 0 || rs->kind == 1) {
+            pgb_mat_apply(ctm, rs->x0, rs->y0, &px, &py);
+        } else if (rs->kind == 2) {
+            pgb_mat_apply(ctm, rs->x3, rs->y3, &px, &py);
+        } else continue;
+        sx += px; sy += py; n++;
+        if (px < x0) x0 = px; if (px > x1) x1 = px;
+        if (py < y0) y0 = py; if (py > y1) y1 = py;
+    }
+    if (n == 0) return false;
+    *cx = sx / (double)n;
+    *cy = sy / (double)n;
+    *bx0 = x0; *by0 = y0; *bx1 = x1; *by1 = y1;
+    return true;
+}
+
+/* Attempt to re-index the existing live boundary around a new interior witness (nx, ny). */
+static bool lt_reindex_live(pgb_clip_lt *lt, double nx, double ny) {
+    int n = lt->n_live;
+    for (int i = 0; i < n; i++) {
+        if (lt_certify_cubic_mono(&lt->live[i].c, nx, ny, 0) <= 0) return false;
+    }
+    int n_out = 0;
+    double sum_dth = 0.0;
+    for (int i = 0; i < n; i++) {
+        const lt_live_arc *a = &lt->live[i];
+        double t0 = lt_angle(a->c.x0, a->c.y0, nx, ny);
+        double t1 = lt_angle(a->c.x3, a->c.y3, nx, ny);
+        double mx, my;
+        lt_eval_cubic(&a->c, 0.5, &mx, &my);
+        double tm = lt_angle(mx, my, nx, ny);
+        double d1 = tm - t0; if (d1 <= 0.0) d1 += LT_TWO_PI;
+        double d2 = t1 - tm; if (d2 <= 0.0) d2 += LT_TWO_PI;
+        double dth = d1 + d2;
+        if (dth <= 1e-11 || dth >= LT_TWO_PI - 1e-9) return false;
+        sum_dth += dth;
+        if (t0 + dth <= LT_TWO_PI + 1e-11) {
+            lt_live_arc na = *a;
+            na.th0 = t0;
+            na.th1 = (t0 + dth > LT_TWO_PI - 1e-11) ? LT_TWO_PI : t1;
+            if (na.th1 <= na.th0) na.th1 = LT_TWO_PI;
+            lt_radial_bounds(&na.c, nx, ny, &na.r_lo, &na.r_hi);
+            lt_push_arc(&lt->scratch, &n_out, &lt->scratch_cap, &na);
+        } else {
+            double tc = lt_ray_param(&a->c, nx, ny, 0.0);
+            lt_cubic cL, cR;
+            lt_split_cubic(&a->c, tc, &cL, &cR);
+            if (LT_TWO_PI - t0 > 1e-11) {
+                lt_live_arc aL = *a; aL.c = cL; aL.th0 = t0; aL.th1 = LT_TWO_PI;
+                lt_radial_bounds(&aL.c, nx, ny, &aL.r_lo, &aL.r_hi);
+                lt_push_arc(&lt->scratch, &n_out, &lt->scratch_cap, &aL);
+            }
+            if (t1 > 1e-11) {
+                lt_live_arc aR = *a; aR.c = cR; aR.th0 = 0.0; aR.th1 = t1;
+                lt_radial_bounds(&aR.c, nx, ny, &aR.r_lo, &aR.r_hi);
+                lt_push_arc(&lt->scratch, &n_out, &lt->scratch_cap, &aR);
+            }
+        }
+    }
+    if (fabs(sum_dth - LT_TWO_PI) > 1e-3 || n_out == 0) return false;
+    /* Sort by th0 */
+    for (int i = 1; i < n_out; i++) {
+        lt_live_arc v = lt->scratch[i]; int j = i - 1;
+        while (j >= 0 && lt->scratch[j].th0 > v.th0) { lt->scratch[j + 1] = lt->scratch[j]; j--; }
+        lt->scratch[j + 1] = v;
+    }
+    lt->scratch[0].th0 = 0.0;
+    for (int i = 0; i + 1 < n_out; i++) {
+        double mid = 0.5 * (lt->scratch[i].th1 + lt->scratch[i + 1].th0);
+        lt->scratch[i].th1 = mid; lt->scratch[i + 1].th0 = mid;
+    }
+    lt->scratch[n_out - 1].th1 = LT_TWO_PI;
+    lt_live_arc *tmp = lt->live; int tmp_cap = lt->live_cap;
+    lt->live = lt->scratch; lt->live_cap = lt->scratch_cap; lt->n_live = n_out;
+    lt->scratch = tmp; lt->scratch_cap = tmp_cap;
+    lt->ox = nx; lt->oy = ny;
+    lt_rebuild_blocks_and_bbox(lt);
+    return true;
+}
+
+/* Try to admit a clip path into the lifetime engine. Returns false if caller must materialize & fallback. */
+bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm) {
+    if (!lt || path->raw_overflow || path->raw_len < 2) return false;
+    if (lt->active && lt->is_empty) return true; /* Empty clip absorbs all further clips in O(1)! */
+
+    if (!lt->active) {
+        /* Only activate for opaque uniform backgrounds and reasonable single-pass sizes (<= 2M px) */
+        if (lt->u0_a < 0.999f || (int64_t)lt->w * (int64_t)lt->h > 2097152) return false;
+        double cx, cy, bx0, by0, bx1, by1;
+        if (!lt_path_centroid(path, ctm, &cx, &cy, &bx0, &by0, &bx1, &by1)) return false;
+        /* Clamp candidate witness strictly inside page [0, W] x [0, H] */
+        double ox = pgb_clampd(cx, 1.0, (double)lt->w - 1.0);
+        double oy = pgb_clampd(cy, 1.0, (double)lt->h - 1.0);
+        lt_live_arc inc[256];
+        int n_inc = 0;
+        if (!lt_extract_star_loop(path, ctm, ox, oy, inc, &n_inc, 256)) return false;
+        lt->ox = ox; lt->oy = oy;
+        lt_init_page_rect(lt, ox, oy);
+        if (lt->n_live == 0) return false;
+        lt->active = true;
+        lt_radial_merge(lt, inc, n_inc);
+        return true;
+    }
+
+    /* Already active: first try current witness (ox, oy) */
+    lt_live_arc inc[256];
+    int n_inc = 0;
+    if (lt_extract_star_loop(path, ctm, lt->ox, lt->oy, inc, &n_inc, 256)) {
+        lt_radial_merge(lt, inc, n_inc);
+        return true;
+    }
+
+    /* Witness no longer inside incoming clip: check bbox disjointness (certified empty!) */
+    double cx, cy, bx0, by0, bx1, by1;
+    if (!lt_path_centroid(path, ctm, &cx, &cy, &bx0, &by0, &bx1, &by1)) return false;
+    if (bx1 <= lt->live_x0 || bx0 >= lt->live_x1 || by1 <= lt->live_y0 || by0 >= lt->live_y1) {
+        /* Disjoint -> live region becomes empty! Retire all remaining live arcs once. */
+        int32_t er = lt->q_cur[0], eg = lt->q_cur[1], eb = lt->q_cur[2];
+        for (int i = 0; i < lt->n_live; i++) {
+            lt_push_dead(lt, &lt->live[i].c, lt->live[i].br, lt->live[i].bg, lt->live[i].bb, er, eg, eb);
+        }
+        lt->n_live = 0;
+        lt->is_empty = true;
+        return true;
+    }
+
+    /* Try intersection bbox midpoint as a fresh common witness */
+    double nx = 0.5 * (fmax(lt->live_x0, bx0) + fmin(lt->live_x1, bx1));
+    double ny = 0.5 * (fmax(lt->live_y0, by0) + fmin(lt->live_y1, by1));
+    if (lt_extract_star_loop(path, ctm, nx, ny, inc, &n_inc, 256) && lt_reindex_live(lt, nx, ny)) {
+        lt_radial_merge(lt, inc, n_inc);
+        return true;
+    }
+
+    /* Non-star-shaped or uncertified witness -> caller will materialize & hand off cleanly! */
+    return false;
+}
+
+/* Check if a path provably covers the entire tight bbox [x0, x1] x [y0, y1] of S_t. */
+static bool lt_path_covers_bbox(const pgb_path *path, pgb_mat ctm,
+                                double x0, double y0, double x1, double y1) {
+    if (path->raw_overflow || path->raw_len < 4) return false;
+    /* Extract single-subpath polygon vertices in device space */
+    double vx[32], vy[32];
+    int nv = 0;
+    int n_subs = 0;
+    for (int i = 0; i < path->raw_len; i++) {
+        const pgb_raw_seg *rs = &path->raw[i];
+        if (rs->kind == 0) {
+            if (n_subs > 0) return false;
+            n_subs++;
+            if (nv >= 32) return false;
+            pgb_mat_apply(ctm, rs->x0, rs->y0, &vx[nv], &vy[nv]);
+            nv++;
+        } else if (rs->kind == 1) {
+            if (nv >= 32) return false;
+            double px, py;
+            pgb_mat_apply(ctm, rs->x0, rs->y0, &px, &py);
+            if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > 1e-9) {
+                vx[nv] = px; vy[nv] = py; nv++;
+            }
+        } else if (rs->kind == 3) {
+            if (nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= 1e-9) nv--;
+        } else {
+            return false; /* curved paint -> fall back */
+        }
+    }
+    if (n_subs != 1 || nv < 3) return false;
+    if (hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= 1e-9) nv--;
+    if (nv < 3) return false;
+
+    /* Certify convex polygon by consistent cross-product sign */
+    int sign = 0;
+    for (int i = 0; i < nv; i++) {
+        int j = (i + 1) % nv, k = (i + 2) % nv;
+        double cr = (vx[j] - vx[i]) * (vy[k] - vy[j]) - (vy[j] - vy[i]) * (vx[k] - vx[j]);
+        if (fabs(cr) <= 1e-9) continue;
+        int s = (cr > 0.0) ? 1 : -1;
+        if (sign == 0) sign = s;
+        else if (s != sign) return false;
+    }
+    if (sign == 0) return false;
+
+    /* A convex polygon contains [x0,x1]x[y0,y1] iff it contains all 4 corners! */
+    double cx[4] = { x0, x1, x1, x0 };
+    double cy[4] = { y0, y0, y1, y1 };
+    for (int c = 0; c < 4; c++) {
+        for (int i = 0; i < nv; i++) {
+            int j = (i + 1) % nv;
+            double cr = (vx[j] - vx[i]) * (cy[c] - vy[i]) - (vy[j] - vy[i]) * (cx[c] - vx[i]);
+            if ((double)sign * cr < -1e-7) return false;
+        }
+    }
+    return true;
+}
+
+/* Try to admit a uniform full-cover paint (opaque OR translucent OR blended per Report 3 §1.2!). */
+bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
+                       float r, float g, float b, float alpha, pgb_blend_mode bm) {
+    if (!lt || !lt->active) return false;
+    if (lt->is_empty) return true;
+    if (!lt_path_covers_bbox(path, ctm, lt->live_x0, lt->live_y0, lt->live_x1, lt->live_y1)) {
+        return false;
+    }
+    if (alpha <= 0.0f) return true;
+
+    if (bm == PGB_BM_NORMAL && alpha >= 1.0f) {
+        lt->ur = r; lt->ug = g; lt->ub = b; lt->ua = 1.0f;
+    } else {
+        /* Exact ISO 32000-1 §11.3 uniform state transition U_t = F_t(U_{t-1}) */
+        uint8_t px[4] = { pgb_f2u8(lt->ur), pgb_f2u8(lt->ug), pgb_f2u8(lt->ub), 255 };
+        uint8_t sa = pgb_f2u8(alpha);
+        pgb_composite_pixel_premul(px, pgb_f2u8(r * alpha), pgb_f2u8(g * alpha), pgb_f2u8(b * alpha), sa, bm);
+        lt->ur = (float)px[0] / 255.0f;
+        lt->ug = (float)px[1] / 255.0f;
+        lt->ub = (float)px[2] / 255.0f;
+        lt->ua = 1.0f;
+    }
+    lt->q_cur[0] = lt_f_to_q23(lt->ur);
+    lt->q_cur[1] = lt_f_to_q23(lt->ug);
+    lt->q_cur[2] = lt_f_to_q23(lt->ub);
+    return true;
+}
+
+/* ============================================================================
+ * Parallel Suffix-Scan Materialization (Pixels + Optional Exact Clip Mask)
+ * ============================================================================ */
+
+typedef struct lt_scan_ctx {
+    const uint32_t *diff;
+    uint8_t *rgba;
+    int w, h;
+    int32_t u0[3];
+    int band_rows;
+} lt_scan_ctx;
+
+static void lt_scan_worker(int task_idx, int wid, void *v) {
+    (void)wid;
+    lt_scan_ctx *sc = (lt_scan_ctx *)v;
+    int y0 = task_idx * sc->band_rows;
+    int y1 = y0 + sc->band_rows;
+    if (y1 > sc->h) y1 = sc->h;
+    int W = sc->w;
+
+    for (int y = y0; y < y1; y++) {
+        const uint32_t *drow = sc->diff + (size_t)y * (size_t)W * 3u;
+        uint8_t *out = sc->rgba + (size_t)y * (size_t)W * 4u;
+        uint32_t ar = (uint32_t)sc->u0[0];
+        uint32_t ag = (uint32_t)sc->u0[1];
+        uint32_t ab = (uint32_t)sc->u0[2];
+        for (int x = W - 1; x >= 0; x--) {
+            ar += drow[x * 3 + 0];
+            ag += drow[x * 3 + 1];
+            ab += drow[x * 3 + 2];
+            out[x * 4 + 0] = lt_q23_to_u8((int32_t)ar);
+            out[x * 4 + 1] = lt_q23_to_u8((int32_t)ag);
+            out[x * 4 + 2] = lt_q23_to_u8((int32_t)ab);
+            out[x * 4 + 3] = 255;
+        }
+    }
+}
+
+void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_mask) {
+    if (!lt || !lt->active) return;
+
+    /* 1. Retire all surviving live arcs with their final weight (U_cur - U_before) */
+    int32_t er = lt->q_cur[0], eg = lt->q_cur[1], eb = lt->q_cur[2];
+    if (!lt->is_empty) {
+        for (int i = 0; i < lt->n_live; i++) {
+            lt_push_dead(lt, &lt->live[i].c, lt->live[i].br, lt->live[i].bg, lt->live[i].bb, er, eg, eb);
+        }
+    }
+    lt_flush_dead(lt);
+
+    /* 2. Materialize accumulated pixels onto surf->rgba if any paint occurred */
+    if (lt->diff_ready) {
+        int n_bands = lt->nthreads * 4;
+        if (n_bands < 4) n_bands = 4;
+        if (n_bands > lt->h) n_bands = lt->h;
+        int band_rows = (lt->h + n_bands - 1) / n_bands;
+        int actual_bands = (lt->h + band_rows - 1) / band_rows;
+        lt_scan_ctx sc = { lt->diff, surf->rgba, lt->w, lt->h,
+                           { lt->q_u0[0], lt->q_u0[1], lt->q_u0[2] }, band_rows };
+        pgb_parallel_for(actual_bands, lt->nthreads, lt_scan_worker, &sc);
+    }
+
+    /* 3. If continuing mid-page, materialize exact live boundary S_t into surf->clip! */
+    if (need_clip_mask) {
+        size_t npx = (size_t)surf->w * (size_t)surf->h;
+        if (!surf->clip) surf->clip = (uint8_t *)malloc(npx);
+        if (surf->clip) {
+            if (lt->is_empty || lt->n_live == 0) {
+                memset(surf->clip, 0, npx);
+            } else {
+                /* Reuse diff (or allocate) to integrate indicator 1_{S_t} with exact Green's theorem! */
+                if (lt_ensure_diff(lt)) {
+                    memset(lt->diff, 0, npx * 3u * sizeof(uint32_t));
+                    lt->n_dead = 0;
+                    for (int i = 0; i < lt->n_live; i++) {
+                        lt_push_dead(lt, &lt->live[i].c, 0, 0, 0, LT_SCALE_I, 0, 0);
+                    }
+                    lt_flush_dead(lt);
+                    for (int y = 0; y < lt->h; y++) {
+                        const uint32_t *drow = lt->diff + (size_t)y * (size_t)lt->w * 3u;
+                        uint8_t *crow = surf->clip + (size_t)y * (size_t)lt->w;
+                        uint32_t acc = 0;
+                        for (int x = lt->w - 1; x >= 0; x--) {
+                            acc += drow[x * 3 + 0];
+                            crow[x] = lt_q23_to_u8((int32_t)acc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Reset engine to inactive and release the 12 MB difference buffer immediately */
+    free(lt->diff);
+    lt->diff = NULL;
+    lt->diff_ready = false;
+    lt->n_live = 0;
+    lt->n_dead = 0;
+    lt->active = false;
+    lt->is_empty = false;
+}

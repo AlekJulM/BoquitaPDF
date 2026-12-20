@@ -39,6 +39,10 @@ typedef struct render_ctx {
     bool clip_pending;
     bool clip_eo;
 
+    /* Streaming lifetime-telescoping clip-paint engine (optional, top-level page) */
+    pgb_clip_lt *lt;
+    bool surf_is_uniform;
+
     /* Text state */
     bool in_text;
     pgb_mat tm;
@@ -69,6 +73,14 @@ static inline void flush_stroke_batch(render_ctx *rc) {
     if (rc->stroke_len > 0) {
         pgb_raster_stroke_batch(rc->surf, rc->stroke_batch, rc->stroke_len, rc->nthreads);
         rc->stroke_len = 0;
+    }
+}
+
+static inline void materialize_lt_if_active(render_ctx *rc, bool need_clip_mask) {
+    if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) {
+        pgb_clip_lt_materialize(rc->lt, rc->surf, need_clip_mask);
+        rc->path.defer_flatten = false;
+        rc->surf_is_uniform = false;
     }
 }
 
@@ -1048,6 +1060,162 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
 }
 
 /* ============================================================================
+ * Unified ISO 32000-1 §8.5.4 Path-Ending Exit (paint under OLD clip, THEN commit W/W*, THEN reset)
+ * ============================================================================ */
+typedef enum path_end_op {
+    PGB_END_N = 0,
+    PGB_END_F,
+    PGB_END_F_EO,
+    PGB_END_S,
+    PGB_END_S_CLOSE,
+    PGB_END_B,
+    PGB_END_B_EO,
+    PGB_END_B_CLOSE,
+    PGB_END_B_CLOSE_EO
+} path_end_op;
+
+static void end_path(render_ctx *rc, path_end_op op) {
+    gs_state *g = &rc->stk[rc->sp];
+    bool do_close  = (op == PGB_END_S_CLOSE || op == PGB_END_B_CLOSE || op == PGB_END_B_CLOSE_EO);
+    bool do_fill   = (op == PGB_END_F || op == PGB_END_F_EO || op == PGB_END_B || op == PGB_END_B_EO ||
+                      op == PGB_END_B_CLOSE || op == PGB_END_B_CLOSE_EO);
+    bool fill_eo   = (op == PGB_END_F_EO || op == PGB_END_B_EO || op == PGB_END_B_CLOSE_EO);
+    bool do_stroke = (op == PGB_END_S || op == PGB_END_S_CLOSE || op == PGB_END_B || op == PGB_END_B_EO ||
+                      op == PGB_END_B_CLOSE || op == PGB_END_B_CLOSE_EO);
+
+    if (do_close) pgb_path_close(&rc->path);
+
+    /* 1. Submit requested painting operation under OLD clip */
+    if (do_fill) {
+        bool handled_by_lt = false;
+        if (pgb_clip_lt_is_active(rc->lt) && !do_stroke && !g->fill_is_pat && !g->smask && rc->stroke_len == 0) {
+            if (pgb_clip_lt_paint(rc->lt, &rc->path, g->ctm, g->fr, g->fg, g->fb, g->ca, g->bm)) {
+                handled_by_lt = true;
+            }
+        }
+        if (!handled_by_lt) {
+            materialize_lt_if_active(rc, true);
+            pgb_path_ensure_flat(&rc->path);
+            flush_stroke_batch(rc);
+            if (g->fill_is_pat && rc->resources && g->fill_pat_name[0]) {
+                pgb_obj *pd = pgb_dict_get(rc->resources, "Pattern");
+                bool pd_o = false; pd = pgb_resolve(rc->doc, pd, &pd_o);
+                if (pd) {
+                    pgb_obj *pref = pgb_dict_get(pd, g->fill_pat_name);
+                    int pnum = (pref && pref->type == PGB_OBJ_REF) ? pref->u.ref.num : 0;
+                    bool p_o = false; pgb_obj *po = pgb_resolve(rc->doc, pref, &p_o);
+                    if (po) {
+                        pgb_render_tiling_pattern(rc->doc, pnum, po, rc->page_to_dev, g->ctm,
+                                                  &rc->path, rc->surf, g->ca, g->bm, g->smask, rc->nthreads);
+                    }
+                    if (p_o) pgb_obj_free(po);
+                }
+                if (pd_o) pgb_obj_free(pd);
+            } else {
+                pgb_raster_fill(rc->surf, &rc->path, g->ctm, fill_eo,
+                                g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
+            }
+            rc->surf_is_uniform = false;
+        }
+    }
+
+    if (do_stroke) {
+        materialize_lt_if_active(rc, true);
+        pgb_path_ensure_flat(&rc->path);
+        rc->surf_is_uniform = false;
+        bool batched = false;
+        if (!do_fill && !rc->clip_pending && g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
+            double scale = pgb_mat_scale(g->ctm);
+            double wpx = g->lw * scale;
+            if (wpx <= 0.0) wpx = 0.05;
+            if (g->line_cap != 1 || wpx <= 1.5) {
+                float eff_a = g->CA;
+                bool can_batch = true;
+                if (g->dash_len > 0) {
+                    int dn = g->dash_len > 16 ? 16 : g->dash_len;
+                    double total_p = 0.0, on_p = 0.0;
+                    if (dn & 1) {
+                        for (int k = 0; k < dn; k++) total_p += g->dash[k] * 2.0;
+                        on_p = total_p * 0.5;
+                    } else {
+                        for (int k = 0; k < dn; k++) { total_p += g->dash[k]; if ((k & 1) == 0) on_p += g->dash[k]; }
+                    }
+                    if (total_p > 0.0) {
+                        if (total_p * scale < 0.002) eff_a *= (float)(on_p / total_p);
+                        else can_batch = false;
+                    }
+                }
+                if (can_batch) {
+                    uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(eff_a);
+                    if (ca > 0) {
+                        if (wpx < 1.0 && rc->path.subs_len >= 4096) {
+                            flush_stroke_batch(rc);
+                            pgb_raster_stroke_thin_path(rc->surf, &rc->path, g->ctm, (float)wpx,
+                                                        cr, cg, cb, ca, rc->nthreads);
+                        } else {
+                            uint8_t cap_code = (wpx <= 1.5 && g->line_cap == 1) ? 0 : (uint8_t)g->line_cap;
+                            float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
+                            float me = (float)g->ctm.e, mf = (float)g->ctm.f;
+                            for (size_t si = 0; si < rc->path.subs_len; si++) {
+                                const pgb_subpath *sp = &rc->path.subs[si];
+                                if (sp->count < 2) continue;
+                                const pgb_pt *pts = rc->path.pts + sp->start;
+                                size_t nseg = sp->closed ? sp->count : (sp->count - 1);
+                                for (size_t k = 0; k < nseg; k++) {
+                                    size_t j = (k + 1 == sp->count) ? 0 : (k + 1);
+                                    float x0 = ma * pts[k].x + mc * pts[k].y + me;
+                                    float y0 = mb * pts[k].x + md * pts[k].y + mf;
+                                    float x1 = ma * pts[j].x + mc * pts[j].y + me;
+                                    float y1 = mb * pts[j].x + md * pts[j].y + mf;
+                                    push_stroke_seg(rc, x0, y0, x1, y1, wpx, cap_code, cr, cg, cb, ca);
+                                }
+                                if (rc->stroke_len >= 262144) flush_stroke_batch(rc);
+                            }
+                            if (rc->stroke_len >= 65536) flush_stroke_batch(rc);
+                        }
+                    }
+                    batched = true;
+                }
+            }
+        }
+        if (!batched) {
+            flush_stroke_batch(rc);
+            pgb_raster_stroke(rc->surf, &rc->path, g->ctm, g->lw, g->line_cap, g->line_join,
+                              g->dash, g->dash_len, g->dash_phase,
+                              g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, rc->nthreads);
+        }
+    }
+
+    /* 2. Commit pending clip (W / W*) AFTER painting under old clip */
+    if (rc->clip_pending) {
+        bool admitted = false;
+        if (rc->lt && rc->sp == 0 && !rc->surf->clip && (pgb_clip_lt_is_active(rc->lt) || rc->surf_is_uniform)) {
+            if (pgb_clip_lt_add_clip(rc->lt, &rc->path, g->ctm)) {
+                admitted = true;
+                rc->path.defer_flatten = true;
+            }
+        }
+        if (!admitted) {
+            materialize_lt_if_active(rc, true);
+            pgb_path_ensure_flat(&rc->path);
+            size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
+            bool had = (rc->surf->clip != NULL);
+            if (!had) rc->surf->clip = (uint8_t *)malloc(npx);
+            if (rc->surf->clip) {
+                pgb_raster_clip_mask(&rc->path, g->ctm, rc->clip_eo,
+                                     rc->surf->w, rc->surf->h, rc->surf->clip, had);
+            }
+            rc->surf_is_uniform = false;
+        }
+        rc->clip_pending = false;
+    }
+
+    /* 3. Discard current path on this single exit */
+    pgb_path_reset(&rc->path);
+    if (pgb_clip_lt_is_active(rc->lt)) rc->path.defer_flatten = true;
+}
+
+/* ============================================================================
  * Content Stream Operator Dispatch (supports all ISO 32000 + Pluma variants!)
  * ============================================================================ */
 static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
@@ -1058,6 +1226,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
     if (olen == 1) {
         switch (os[0]) {
         case 'q':
+            materialize_lt_if_active(rc, true);
             if (rc->sp + 1 < 32) {
                 size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
                 gs_copy(&rc->stk[rc->sp + 1], g, npx);
@@ -1069,6 +1238,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             }
             break;
         case 'Q':
+            materialize_lt_if_active(rc, true);
             flush_stroke_batch(rc);
             if (rc->sp > 0) {
                 free(rc->surf->clip);
@@ -1140,121 +1310,22 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             rc->clip_pending = true; rc->clip_eo = false;
             break;
         case 'n':
-            if (rc->clip_pending) {
-                size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
-                bool had = (rc->surf->clip != NULL);
-                if (!had) rc->surf->clip = (uint8_t *)malloc(npx);
-                if (rc->surf->clip) {
-                    pgb_raster_clip_mask(&rc->path, g->ctm, rc->clip_eo,
-                                         rc->surf->w, rc->surf->h, rc->surf->clip, had);
-                }
-                rc->clip_pending = false;
-            }
-            pgb_path_reset(&rc->path);
+            end_path(rc, PGB_END_N);
             break;
         case 'f': case 'F':
-            flush_stroke_batch(rc);
-            if (g->fill_is_pat && rc->resources && g->fill_pat_name[0]) {
-                pgb_obj *pd = pgb_dict_get(rc->resources, "Pattern");
-                bool pd_o = false; pd = pgb_resolve(rc->doc, pd, &pd_o);
-                if (pd) {
-                    pgb_obj *pref = pgb_dict_get(pd, g->fill_pat_name);
-                    int pnum = (pref && pref->type == PGB_OBJ_REF) ? pref->u.ref.num : 0;
-                    bool p_o = false; pgb_obj *po = pgb_resolve(rc->doc, pref, &p_o);
-                    if (po) {
-                        pgb_render_tiling_pattern(rc->doc, pnum, po, rc->page_to_dev, g->ctm,
-                                                  &rc->path, rc->surf, g->ca, g->bm, g->smask, rc->nthreads);
-                    }
-                    if (p_o) pgb_obj_free(po);
-                }
-                if (pd_o) pgb_obj_free(pd);
-            } else {
-                pgb_raster_fill(rc->surf, &rc->path, g->ctm, false,
-                                g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
-            }
-            if (rc->clip_pending) {
-                size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
-                bool had = (rc->surf->clip != NULL);
-                if (!had) rc->surf->clip = (uint8_t *)malloc(npx);
-                if (rc->surf->clip) pgb_raster_clip_mask(&rc->path, g->ctm, rc->clip_eo, rc->surf->w, rc->surf->h, rc->surf->clip, had);
-                rc->clip_pending = false;
-            }
-            pgb_path_reset(&rc->path);
+            end_path(rc, PGB_END_F);
             break;
-        case 'S': case 's':
-            if (os[0] == 's') pgb_path_close(&rc->path);
-            /* Fast parallel batch path when Normal blend, unclipped, unmasked, solid or sub-pixel dash!
-             * For thin strokes (wpx <= 1.5 px), round cap is visually identical to thin-line rasterization! */
-            if (g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
-                double scale = pgb_mat_scale(g->ctm);
-                double wpx = g->lw * scale;
-                if (wpx <= 0.0) wpx = 0.05;
-                if (g->line_cap != 1 || wpx <= 1.5) {
-                    float eff_a = g->CA;
-                    bool can_batch = true;
-                    if (g->dash_len > 0) {
-                        int dn = g->dash_len > 16 ? 16 : g->dash_len;
-                        double total_p = 0.0, on_p = 0.0;
-                        if (dn & 1) {
-                            for (int k = 0; k < dn; k++) total_p += g->dash[k] * 2.0;
-                            on_p = total_p * 0.5;
-                        } else {
-                            for (int k = 0; k < dn; k++) { total_p += g->dash[k]; if ((k & 1) == 0) on_p += g->dash[k]; }
-                        }
-                        if (total_p > 0.0) {
-                            if (total_p * scale < 0.002) eff_a *= (float)(on_p / total_p);
-                            else can_batch = false;
-                        }
-                    }
-                    if (can_batch) {
-                        uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(eff_a);
-                        if (ca > 0) {
-                            /* Direct zero-copy parallel band rasterizer for huge thin multi-subpath strokes! */
-                            if (wpx < 1.0 && rc->path.subs_len >= 4096) {
-                                flush_stroke_batch(rc);
-                                pgb_raster_stroke_thin_path(rc->surf, &rc->path, g->ctm, (float)wpx,
-                                                            cr, cg, cb, ca, rc->nthreads);
-                                pgb_path_reset(&rc->path);
-                                break;
-                            }
-                            uint8_t cap_code = (wpx <= 1.5 && g->line_cap == 1) ? 0 : (uint8_t)g->line_cap;
-                            float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
-                            float me = (float)g->ctm.e, mf = (float)g->ctm.f;
-                            for (size_t si = 0; si < rc->path.subs_len; si++) {
-                                const pgb_subpath *sp = &rc->path.subs[si];
-                                if (sp->count < 2) continue;
-                                const pgb_pt *pts = rc->path.pts + sp->start;
-                                size_t nseg = sp->closed ? sp->count : (sp->count - 1);
-                                for (size_t k = 0; k < nseg; k++) {
-                                    size_t j = (k + 1 == sp->count) ? 0 : (k + 1);
-                                    float x0 = ma * pts[k].x + mc * pts[k].y + me;
-                                    float y0 = mb * pts[k].x + md * pts[k].y + mf;
-                                    float x1 = ma * pts[j].x + mc * pts[j].y + me;
-                                    float y1 = mb * pts[j].x + md * pts[j].y + mf;
-                                    push_stroke_seg(rc, x0, y0, x1, y1, wpx, cap_code, cr, cg, cb, ca);
-                                }
-                                if (rc->stroke_len >= 262144) flush_stroke_batch(rc);
-                            }
-                            if (rc->stroke_len >= 65536) flush_stroke_batch(rc);
-                        }
-                        pgb_path_reset(&rc->path);
-                        break;
-                    }
-                }
-            }
-            flush_stroke_batch(rc);
-            pgb_raster_stroke(rc->surf, &rc->path, g->ctm, g->lw, g->line_cap, g->line_join,
-                              g->dash, g->dash_len, g->dash_phase,
-                              g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, rc->nthreads);
-            pgb_path_reset(&rc->path);
+        case 'S':
+            end_path(rc, PGB_END_S);
             break;
-        case 'B': case 'b':
-            if (os[0] == 'b') pgb_path_close(&rc->path);
-            pgb_raster_fill(rc->surf, &rc->path, g->ctm, false, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
-            pgb_raster_stroke(rc->surf, &rc->path, g->ctm, g->lw, g->line_cap, g->line_join,
-                              g->dash, g->dash_len, g->dash_phase,
-                              g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, rc->nthreads);
-            pgb_path_reset(&rc->path);
+        case 's':
+            end_path(rc, PGB_END_S_CLOSE);
+            break;
+        case 'B':
+            end_path(rc, PGB_END_B);
+            break;
+        case 'b':
+            end_path(rc, PGB_END_B_CLOSE);
             break;
         }
     } else if (olen == 2) {
@@ -1297,10 +1368,14 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         } else if (memcmp(os, "gs", 2) == 0) {
             apply_extgstate(rc, rc->last_name);
         } else if (memcmp(os, "sh", 2) == 0) {
+            materialize_lt_if_active(rc, true);
             flush_stroke_batch(rc);
+            rc->surf_is_uniform = false;
             render_shading(rc, rc->last_name);
         } else if (memcmp(os, "Do", 2) == 0) {
+            materialize_lt_if_active(rc, true);
             flush_stroke_batch(rc);
+            rc->surf_is_uniform = false;
             if (rc->resources && rc->last_name[0]) {
                 pgb_obj *xod = pgb_dict_get(rc->resources, "XObject");
                 bool xd_o = false; xod = pgb_resolve(rc->doc, xod, &xd_o);
@@ -1324,9 +1399,11 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 if (xd_o) pgb_obj_free(xod);
             }
         } else if (memcmp(os, "f*", 2) == 0) {
-            pgb_raster_fill(rc->surf, &rc->path, g->ctm, true,
-                            g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
-            pgb_path_reset(&rc->path);
+            end_path(rc, PGB_END_F_EO);
+        } else if (memcmp(os, "B*", 2) == 0) {
+            end_path(rc, PGB_END_B_EO);
+        } else if (memcmp(os, "b*", 2) == 0) {
+            end_path(rc, PGB_END_B_CLOSE_EO);
         } else if (memcmp(os, "W*", 2) == 0) {
             rc->clip_pending = true; rc->clip_eo = true;
         } else if (memcmp(os, "BT", 2) == 0) {
@@ -1348,7 +1425,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
             double fpx2 = rc->font_size * rc->font_size * (t2d.a * t2d.a + t2d.b * t2d.b);
             if (fpx2 >= 0.1225) {
+                materialize_lt_if_active(rc, true);
                 flush_stroke_batch(rc);
+                rc->surf_is_uniform = false;
                 pgb_raster_text(rc->surf, rc->str_buf, rc->str_len, t2d, rc->font_size,
                                 g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
             }
@@ -1589,16 +1668,26 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 rc->n_nums = 0;
                 continue;
             }
+            if (oc == 'c' && rc->n_nums >= 6) {
+                int nn = rc->n_nums;
+                pgb_path_curveto(&rc->path, rc->nums[nn - 6], rc->nums[nn - 5],
+                                 rc->nums[nn - 4], rc->nums[nn - 3],
+                                 rc->nums[nn - 2], rc->nums[nn - 1]);
+                rc->n_nums = 0;
+                continue;
+            }
             if (oc == 'h') {
                 pgb_path_close(&rc->path);
                 rc->n_nums = 0;
                 continue;
             }
-            if (oc == 'f' && rc->stroke_len == 0 && !rc->clip_pending) {
+            if (oc == 'f' && rc->stroke_len == 0 && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt)) {
                 gs_state *g = &rc->stk[rc->sp];
                 if (!g->fill_is_pat) {
+                    pgb_path_ensure_flat(&rc->path);
                     pgb_raster_fill(rc->surf, &rc->path, g->ctm, false,
                                     g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
+                    rc->surf_is_uniform = false;
                     pgb_path_reset(&rc->path);
                     rc->n_nums = 0;
                     continue;
@@ -1765,6 +1854,8 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
         PGB_BM_NORMAL, false, {0}, NULL, false, NULL
     };
     pgb_path_init(&rc.path);
+    rc.lt = pgb_clip_lt_create(w, h, bg_rgba, rc.nthreads);
+    rc.surf_is_uniform = true;
 
     pgb_obj *contents = pgb_dict_get(pr.page_dict, "Contents");
     bool c_owned = false;
@@ -1780,12 +1871,14 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
                 if (s_owned) pgb_obj_free(stm);
             }
         }
-        /* Flush any remaining tail tokens & deferred strokes! */
+        /* Flush any remaining tail tokens, lifetime clip engine, & deferred strokes! */
         exec_content_bytes(&rc, NULL, 0, true);
+        materialize_lt_if_active(&rc, false);
         flush_stroke_batch(&rc);
     }
     if (c_owned) pgb_obj_free(contents);
 
+    pgb_clip_lt_free(rc.lt);
     free(rc.stroke_batch);
     for (int i = 0; i <= rc.sp; i++) gs_cleanup(&rc.stk[i]);
     pgb_path_free(&rc.path);

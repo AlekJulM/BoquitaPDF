@@ -425,11 +425,57 @@ static void flatten_cubic(pgb_path *p,
 
 void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3) {
     if (!p->has_cur) pgb_path_moveto(p, x1, y1);
+    if (PGB_UNLIKELY(!p->raw_overflow)) {
+        if (p->raw_len < 64) {
+            p->raw[p->raw_len++] = (pgb_raw_seg){ 2, p->cur_x, p->cur_y, x1, y1, x2, y2, x3, y3 };
+        } else {
+            if (p->defer_flatten && p->has_deferred_cubics) {
+                pgb_path_ensure_flat(p);
+            }
+            p->raw_overflow = true;
+            p->defer_flatten = false;
+        }
+    }
+    if (p->defer_flatten) {
+        p->has_deferred_cubics = true;
+        p->cur_x = x3;
+        p->cur_y = y3;
+        return;
+    }
     /* Tolerance relative to curve span so flattening is crisp at any coordinate scale */
     double span = fabs(x3 - p->cur_x) + fabs(y3 - p->cur_y) + fabs(x1 - p->cur_x) + fabs(y1 - p->cur_y);
     double tol = span * 0.002;
     if (tol < 1e-4) tol = 1e-4;
     flatten_cubic(p, p->cur_x, p->cur_y, x1, y1, x2, y2, x3, y3, tol * tol, 0);
+}
+
+void pgb_path_ensure_flat(pgb_path *p) {
+    if (!p->has_deferred_cubics) return;
+    bool prev_defer = p->defer_flatten;
+    bool prev_ovf = p->raw_overflow;
+    int rlen = p->raw_len;
+    p->defer_flatten = false;
+    p->raw_overflow = true; /* don't re-append into raw[] while flattening! */
+    p->pts_len = 0;
+    p->subs_len = 0;
+    p->has_cur = false;
+    for (int i = 0; i < rlen; i++) {
+        const pgb_raw_seg *rs = &p->raw[i];
+        if (rs->kind == 0) pgb_path_moveto(p, rs->x0, rs->y0);
+        else if (rs->kind == 1) pgb_path_lineto(p, rs->x0, rs->y0);
+        else if (rs->kind == 2) {
+            double span = fabs(rs->x3 - p->cur_x) + fabs(rs->y3 - p->cur_y) +
+                          fabs(rs->x1 - p->cur_x) + fabs(rs->y1 - p->cur_y);
+            double tol = span * 0.002;
+            if (tol < 1e-4) tol = 1e-4;
+            flatten_cubic(p, p->cur_x, p->cur_y, rs->x1, rs->y1, rs->x2, rs->y2, rs->x3, rs->y3, tol * tol, 0);
+        } else if (rs->kind == 3) {
+            pgb_path_close(p);
+        }
+    }
+    p->defer_flatten = prev_defer;
+    p->raw_overflow = prev_ovf;
+    p->has_deferred_cubics = false;
 }
 
 /* ============================================================================
