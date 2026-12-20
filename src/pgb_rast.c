@@ -446,7 +446,10 @@ void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, d
     double span = fabs(x3 - p->cur_x) + fabs(y3 - p->cur_y) + fabs(x1 - p->cur_x) + fabs(y1 - p->cur_y);
     double tol = span * 0.002;
     if (tol < 1e-4) tol = 1e-4;
+    bool prev_ovf = p->raw_overflow;
+    p->raw_overflow = true; /* do not pollute raw[] with flattened polyline segments */
     flatten_cubic(p, p->cur_x, p->cur_y, x1, y1, x2, y2, x3, y3, tol * tol, 0);
+    p->raw_overflow = prev_ovf;
 }
 
 void pgb_path_ensure_flat(pgb_path *p) {
