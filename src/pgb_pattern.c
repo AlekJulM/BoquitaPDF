@@ -454,36 +454,10 @@ static void compute_avg_rgb(pat_dag *dag, int idx) {
     pn->avg_rgb[2] = (float)pgb_clampd(sb * inv, 0.0, 1.0);
 }
 
-static inline float mod_cell_fast_f(float x, float origin, float step, float inv_step) {
-    float d = x - origin;
-    float q = floorf(d * inv_step);
+static inline double mod_cell_fast_d(double x, double origin, double step, double inv_step) {
+    double d = x - origin;
+    double q = floor(d * inv_step);
     return d - q * step + origin;
-}
-
-static inline int eval_cell_cmds_f(const pat_node *pn, float u, float v, float out_rgb[3]) {
-    for (int i = pn->n_cmds - 1; i >= 0; i--) {
-        const pat_cmd *c = &pn->cmds[i];
-        float x0 = (float)c->x0, y0 = (float)c->y0, x1 = (float)c->x1, y1 = (float)c->y1;
-        if (c->kind == PAT_CMD_STROKE_RECT) {
-            float hw = 0.5f * (float)c->lw;
-            if (u >= x0 - hw && u <= x1 + hw && v >= y0 - hw && v <= y1 + hw) {
-                if (!(u > x0 + hw && u < x1 - hw && v > y0 + hw && v < y1 - hw)) {
-                    out_rgb[0] = c->r; out_rgb[1] = c->g; out_rgb[2] = c->b;
-                    return -2;
-                }
-            }
-        } else {
-            if (u >= x0 && u < x1 && v >= y0 && v < y1) {
-                if (c->kind == PAT_CMD_FILL_RECT) {
-                    out_rgb[0] = c->r; out_rgb[1] = c->g; out_rgb[2] = c->b;
-                    return -2;
-                }
-                return c->sub_pat_idx;
-            }
-        }
-    }
-    out_rgb[0] = 1.0f; out_rgb[1] = 1.0f; out_rgb[2] = 1.0f;
-    return -2;
 }
 
 typedef struct pat_render_ctx {
@@ -499,44 +473,24 @@ typedef struct pat_render_ctx {
 } pat_render_ctx;
 
 static inline void sample_pattern_pt(const pat_dag *dag, int pat_idx,
-                                     double x_d, double y_d, double px_size_d, float out_rgb[3]) {
+                                     double x, double y, double px_size, float out_rgb[3]) {
     const pat_node *pats = dag->pats;
-    /* First level uses double for exact modulo after 10^20x scale-skip; inner levels run in fast float! */
-    const pat_node *pn0 = &pats[pat_idx];
-    if (px_size_d > pn0->cutoff_px) {
-        out_rgb[0] = pn0->avg_rgb[0]; out_rgb[1] = pn0->avg_rgb[1]; out_rgb[2] = pn0->avg_rgb[2];
-        return;
-    }
-    double du = x_d - pn0->bbox[0];
-    double dv = y_d - pn0->bbox[1];
-    float u = (float)(du - floor(du * pn0->inv_xstep) * pn0->xstep + pn0->bbox[0]);
-    float v = (float)(dv - floor(dv * pn0->inv_ystep) * pn0->ystep + pn0->bbox[1]);
-    int hit = eval_cell_cmds_f(pn0, u, v, out_rgb);
-    if (hit == -2) return;
-    if (hit < 0) { out_rgb[0] = out_rgb[1] = out_rgb[2] = 1.0f; return; }
-
-    const pat_node *sub = &pats[hit];
-    float x = (float)sub->inv_matrix.a * u + (float)sub->inv_matrix.c * v + (float)sub->inv_matrix.e;
-    float y = (float)sub->inv_matrix.b * u + (float)sub->inv_matrix.d * v + (float)sub->inv_matrix.f;
-    float px_size = (float)(px_size_d * sub->inv_scale);
-    pat_idx = hit;
-
-    for (int depth = 1; pat_idx >= 0 && depth < 128; depth++) {
+    for (int depth = 0; pat_idx >= 0 && depth < 128; depth++) {
         const pat_node *pn = &pats[pat_idx];
-        if (px_size > (float)pn->cutoff_px) {
+        if (px_size > pn->cutoff_px) {
             out_rgb[0] = pn->avg_rgb[0]; out_rgb[1] = pn->avg_rgb[1]; out_rgb[2] = pn->avg_rgb[2];
             return;
         }
-        u = mod_cell_fast_f(x, (float)pn->bbox[0], (float)pn->xstep, (float)pn->inv_xstep);
-        v = mod_cell_fast_f(y, (float)pn->bbox[1], (float)pn->ystep, (float)pn->inv_ystep);
-        hit = eval_cell_cmds_f(pn, u, v, out_rgb);
+        double u = mod_cell_fast_d(x, pn->bbox[0], pn->xstep, pn->inv_xstep);
+        double v = mod_cell_fast_d(y, pn->bbox[1], pn->ystep, pn->inv_ystep);
+        int hit = eval_cell_cmds(pn, u, v, out_rgb);
         if (hit == -2) return;
         if (hit < 0) { out_rgb[0] = out_rgb[1] = out_rgb[2] = 1.0f; return; }
 
-        sub = &pats[hit];
-        float nx = (float)sub->inv_matrix.a * u + (float)sub->inv_matrix.c * v + (float)sub->inv_matrix.e;
-        float ny = (float)sub->inv_matrix.b * u + (float)sub->inv_matrix.d * v + (float)sub->inv_matrix.f;
-        px_size *= (float)sub->inv_scale;
+        const pat_node *sub = &pats[hit];
+        double nx = sub->inv_matrix.a * u + sub->inv_matrix.c * v + sub->inv_matrix.e;
+        double ny = sub->inv_matrix.b * u + sub->inv_matrix.d * v + sub->inv_matrix.f;
+        px_size *= sub->inv_scale;
         x = nx; y = ny;
         pat_idx = hit;
     }
@@ -713,33 +667,64 @@ static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, 
         return;
     }
 
-    /* 1x1 boundary pixel: exact 2x2 supersampling starting from already-descended (cur_pat, d2p)! */
-    static const double k2[2] = { 0.25, 0.75 };
-    float sr = 0.0f, sg = 0.0f, sb = 0.0f;
-    for (int sy_i = 0; sy_i < 2; sy_i++) {
-        double py = (double)y0 + k2[sy_i];
+    /* 1x1 boundary pixel: exact 4x4 regular quadrature in double precision from already-descended (cur_pat, d2p)! */
+    static const double k4[4] = { 0.125, 0.375, 0.625, 0.875 };
+    double sr = 0.0, sg = 0.0, sb = 0.0;
+    for (int sy_i = 0; sy_i < 4; sy_i++) {
+        double py = (double)y0 + k4[sy_i];
         double cy = d2p.c * py + d2p.e, cv = d2p.d * py + d2p.f;
-        for (int sx_i = 0; sx_i < 2; sx_i++) {
-            double px = (double)x0 + k2[sx_i];
+        for (int sx_i = 0; sx_i < 4; sx_i++) {
+            double px = (double)x0 + k4[sx_i];
             float rgb[3] = { 0.0f, 0.0f, 0.0f };
             sample_pattern_pt(dag, cur_pat, d2p.a * px + cy, d2p.b * px + cv, px_sz, rgb);
-            sr += rgb[0]; sg += rgb[1]; sb += rgb[2];
+            sr += (double)rgb[0]; sg += (double)rgb[1]; sb += (double)rgb[2];
         }
     }
-    pat_fill_tile_solid(c, x0, y0, x1, y1, sr * 0.25f, sg * 0.25f, sb * 0.25f);
+    pat_fill_tile_solid(c, x0, y0, x1, y1,
+                        (float)(sr * 0.0625), (float)(sg * 0.0625), (float)(sb * 0.0625));
 }
 
 static void pat_quad_strip_task(int strip_idx, int wid, void *v) {
     (void)wid;
     const pat_quad_ctx *c = (const pat_quad_ctx *)v;
-    int y0 = strip_idx * 16;
-    int y1 = y0 + 16;
+    int sh = (c->dst->h <= 256) ? 8 : 16;
+    int y0 = strip_idx * sh;
+    int y1 = y0 + sh;
     if (y1 > c->dst->h) y1 = c->dst->h;
     int W = c->dst->w;
     for (int x0 = 0; x0 < W; x0 += 16) {
         int x1 = x0 + 16;
         if (x1 > W) x1 = W;
         pat_eval_tile_quad(c, c->start_pat, c->dev_to_start, c->start_px_size, x0, y0, x1, y1, 0);
+    }
+}
+
+typedef struct pat_tile_rep_ctx {
+    const uint8_t *cell;
+    int nx, ny;
+    uint8_t *dst;
+    int W, H;
+    int band_h;
+} pat_tile_rep_ctx;
+
+static void pat_tile_rep_task(int bidx, int wid, void *v) {
+    (void)wid;
+    const pat_tile_rep_ctx *c = (const pat_tile_rep_ctx *)v;
+    int y0 = bidx * c->band_h;
+    int y1 = y0 + c->band_h;
+    if (y1 > c->H) y1 = c->H;
+    size_t row_bytes = (size_t)c->nx * 4u;
+    size_t dst_stride = (size_t)c->W * 4u;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *srow = c->cell + (size_t)(y % c->ny) * row_bytes;
+        uint8_t *drow = c->dst + (size_t)y * dst_stride;
+        int x = 0;
+        for (; x + c->nx <= c->W; x += c->nx) {
+            memcpy(drow + (size_t)x * 4u, srow, row_bytes);
+        }
+        if (x < c->W) {
+            memcpy(drow + (size_t)x * 4u, srow, (size_t)(c->W - x) * 4u);
+        }
     }
 }
 
@@ -865,10 +850,59 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
         }
     }
 
-    int ntasks = (dst->h + 15) / 16;
     bool fast_opaque = (bm == PGB_BM_NORMAL && alpha >= 0.999 && !dst->clip && !smask && !fill_mask);
-    pat_quad_ctx qctx = { &dag, cur_pat, cur_d2p, cur_px, dst, (float)alpha, bm, smask, fill_mask, fast_opaque };
-    pgb_parallel_for(ntasks, nthreads, pat_quad_strip_task, &qctx);
+
+    /* Astra Pass 2 §1.5: Exact Finite Lattice Quotient Z^2 / Lambda!
+     * When the root cell step vectors (xstep,0) and (0,ystep) map to exact integer axis-aligned
+     * device pixel steps (nx, ny) with no clip/mask/blend, evaluate ONE nx*ny residue cell in
+     * parallel with full double-precision 4x4 quadrature and replicate across the surface! */
+    bool used_quotient = false;
+    if (fast_opaque) {
+        pgb_mat cur_p2d;
+        const pat_node *pn_cur = &dag.pats[cur_pat];
+        if (pn_cur->xstep > 0.0 && pn_cur->ystep > 0.0 && pgb_mat_invert(cur_d2p, &cur_p2d)) {
+            double vxx = cur_p2d.a * pn_cur->xstep, vxy = cur_p2d.b * pn_cur->xstep;
+            double vyx = cur_p2d.c * pn_cur->ystep, vyy = cur_p2d.d * pn_cur->ystep;
+            if (fabs(vxy) < 1e-6 && fabs(vyx) < 1e-6) {
+                double ax = fabs(vxx), ay = fabs(vyy);
+                int nx = (int)llround(ax), ny = (int)llround(ay);
+                if (nx >= 4 && ny >= 4 && nx <= 512 && ny <= 512 &&
+                    (size_t)nx * (size_t)ny <= 65536u &&
+                    (nx < dst->w || ny < dst->h) &&
+                    fabs(ax - (double)nx) < 1e-5 && fabs(ay - (double)ny) < 1e-5) {
+                    uint8_t *cell_rgba = (uint8_t *)malloc((size_t)nx * (size_t)ny * 4u);
+                    if (cell_rgba) {
+                        pgb_surface cell_surf = { nx, ny, cell_rgba, NULL };
+                        pat_quad_ctx cctx = { &dag, cur_pat, cur_d2p, cur_px, &cell_surf,
+                                              1.0f, PGB_BM_NORMAL, NULL, NULL, true };
+                        int ctasks = (ny + 7) / 8;
+                        if (ctasks > 1 && nthreads > 1) {
+                            pgb_parallel_for(ctasks, nthreads, pat_quad_strip_task, &cctx);
+                        } else {
+                            for (int i = 0; i < ctasks; i++) pat_quad_strip_task(i, 0, &cctx);
+                        }
+                        int rep_bh = 64;
+                        int rep_tasks = (dst->h + rep_bh - 1) / rep_bh;
+                        pat_tile_rep_ctx rctx = { cell_rgba, nx, ny, dst->rgba, dst->w, dst->h, rep_bh };
+                        if (rep_tasks > 1 && nthreads > 1) {
+                            pgb_parallel_for(rep_tasks, nthreads, pat_tile_rep_task, &rctx);
+                        } else {
+                            for (int i = 0; i < rep_tasks; i++) pat_tile_rep_task(i, 0, &rctx);
+                        }
+                        free(cell_rgba);
+                        used_quotient = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!used_quotient) {
+        int sh = (dst->h <= 256) ? 8 : 16;
+        int ntasks = (dst->h + sh - 1) / sh;
+        pat_quad_ctx qctx = { &dag, cur_pat, cur_d2p, cur_px, dst, (float)alpha, bm, smask, fill_mask, fast_opaque };
+        pgb_parallel_for(ntasks, nthreads, pat_quad_strip_task, &qctx);
+    }
 
     free(fill_mask);
     for (int i = 0; i < dag.n_pats; i++) free(dag.pats[i].cmds);

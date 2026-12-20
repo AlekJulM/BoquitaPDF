@@ -69,9 +69,11 @@ static inline uint8_t pgb_f2u8(double v) {
 
 /* ========================== Thread Pool ========================== */
 int pgb_num_cpus(void);
+int pgb_num_all_cpus(void);
 
 typedef void (*pgb_parallel_fn)(int task_idx, int worker_id, void *ctx);
 void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx);
+void pgb_parallel_for_all_cpus(int count, pgb_parallel_fn fn, void *ctx);
 
 /* ========================== 2D Affine Matrix ========================== */
 /* [a b 0; c d 0; e f 1] -> x' = a*x + c*y + e, y' = b*x + d*y + f */
@@ -568,7 +570,7 @@ typedef struct pgb_clip_lt pgb_clip_lt;
 pgb_clip_lt *pgb_clip_lt_create(int w, int h, uint32_t bg_rgba, int nthreads);
 void pgb_clip_lt_free(pgb_clip_lt *lt);
 bool pgb_clip_lt_is_active(const pgb_clip_lt *lt);
-bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm);
+bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bool overlay);
 bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
                        float r, float g, float b, float alpha, pgb_blend_mode bm);
 void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_mask);

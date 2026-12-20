@@ -14,7 +14,7 @@
  *     pipeline and zero-marker fast loop once the 32 KiB window clears.
  * ============================================================================ */
 
-#define PGB_FAST_BITS 11
+#define PGB_FAST_BITS 12
 #define PGB_FAST_MASK ((1u << PGB_FAST_BITS) - 1u)
 #define PGB_DIST_BITS 9
 #define PGB_DIST_MASK ((1u << PGB_DIST_BITS) - 1u)
@@ -79,8 +79,8 @@ static inline uint16_t bitrev16(uint16_t x, int bits) {
 }
 
 typedef struct pgb_huff {
-    uint32_t table[2048 + 1024]; /* primary + subtables (1-symbol exact) */
-    uint32_t pack3[2048];        /* Astra Pass 2 §4.1: up to 3 literals/lookup (bits 0..5=len, 6..7=cnt, 8..31=lits) */
+    uint32_t table[4096 + 2048]; /* primary + subtables (1-symbol exact) */
+    uint32_t fast[4096];         /* unified 12-bit root: bit31=1 -> 1-2 literals (bit30=cnt-1, b0@14, b1@22, len@0..7); bit31=0 -> exact match/EOB/sub */
     int primary_bits;
 } pgb_huff;
 
@@ -126,7 +126,7 @@ static bool pgb_huff_build(pgb_huff *h, const uint8_t *lens, int nsyms,
     for (int i = 0; i < primary_size; i++) h->table[i] = HUFF_BAD_FLAG;
 
     /* Track max bit length per primary prefix for subtables */
-    uint8_t sub_max[2048];
+    uint8_t sub_max[4096];
     if (max_len > primary_bits) {
         memset(sub_max, 0, (size_t)primary_size);
         uint16_t nc2[16];
@@ -198,42 +198,28 @@ static bool pgb_huff_build(pgb_huff *h, const uint8_t *lens, int nsyms,
             }
         }
     }
-    /* Build 3-literal packed fast root table (8 KiB) for 11-bit litlen trees */
+    /* Build unified 12-bit fast root table (16 KiB): 1 lookup resolves 1-2 literals OR match/EOB/sub! */
     if (is_litlen && primary_bits == PGB_FAST_BITS) {
         for (uint32_t idx = 0; idx < (uint32_t)primary_size; idx++) {
             uint32_t e0 = h->table[idx];
             if ((int32_t)e0 >= 0) {
-                h->pack3[idx] = 0u;
+                h->fast[idx] = e0;
                 continue;
             }
             uint32_t l0 = e0 & 0xFFu;
             uint32_t b0 = (e0 >> 8) & 0xFFu;
-            uint32_t cnt = 1u;
-            uint32_t tot_l = l0;
-            uint32_t out_b = b0 << 8;
-            if (tot_l < (uint32_t)PGB_FAST_BITS) {
-                uint32_t e1 = h->table[idx >> tot_l];
+            uint32_t entry = HUFF_LIT_FLAG | (b0 << 14) | l0;
+            if (l0 < (uint32_t)PGB_FAST_BITS) {
+                uint32_t e1 = h->table[idx >> l0];
                 if ((int32_t)e1 < 0) {
                     uint32_t l1 = e1 & 0xFFu;
-                    if (tot_l + l1 <= (uint32_t)PGB_FAST_BITS) {
-                        tot_l += l1;
-                        out_b |= ((e1 >> 8) & 0xFFu) << 16;
-                        cnt = 2u;
-                        if (tot_l < (uint32_t)PGB_FAST_BITS) {
-                            uint32_t e2 = h->table[idx >> tot_l];
-                            if ((int32_t)e2 < 0) {
-                                uint32_t l2 = e2 & 0xFFu;
-                                if (tot_l + l2 <= (uint32_t)PGB_FAST_BITS) {
-                                    tot_l += l2;
-                                    out_b |= ((e2 >> 8) & 0xFFu) << 24;
-                                    cnt = 3u;
-                                }
-                            }
-                        }
+                    if (l0 + l1 <= (uint32_t)PGB_FAST_BITS) {
+                        uint32_t b1 = (e1 >> 8) & 0xFFu;
+                        entry = HUFF_LIT_FLAG | (1u << 30) | (b1 << 22) | (b0 << 14) | (l0 + l1);
                     }
                 }
             }
-            h->pack3[idx] = out_b | (cnt << 6) | tot_l;
+            h->fast[idx] = entry;
         }
     }
     return true;
@@ -1340,7 +1326,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
         size_t est_clean = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX
                                       ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 131072);
         if (est_clean < 262144) est_clean = 262144;
-        if (est_clean > 7 * 1024 * 1024) est_clean = 7 * 1024 * 1024;
+        if (est_clean > 3 * 1024 * 1024) est_clean = 3 * 1024 * 1024;
         size_t need_cap = win_pad + est_clean;
         if (out->clean_cap < need_cap) {
             uint8_t *nc = (uint8_t *)realloc(out->clean, need_cap);
@@ -1547,7 +1533,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
         size_t est_pre = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX
                                     ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 65536);
         if (est_pre < 131072) est_pre = 131072;
-        if (est_pre > 4 * 1024 * 1024) est_pre = 4 * 1024 * 1024;
+        if (est_pre > 2 * 1024 * 1024) est_pre = 2 * 1024 * 1024;
         if (pre_cap < est_pre) {
             uint16_t *np = (uint16_t *)realloc(pre, est_pre * sizeof(uint16_t));
             if (!np) return;
@@ -1564,7 +1550,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
     } else {
         est_clean = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 65536);
         if (est_clean < 262144) est_clean = 262144;
-        if (est_clean > 12 * 1024 * 1024) est_clean = 12 * 1024 * 1024;
+        if (est_clean > 4 * 1024 * 1024) est_clean = 4 * 1024 * 1024;
     }
     size_t need_cap = win_pad + est_clean;
     uint8_t *clean = out->clean;
@@ -1783,41 +1769,34 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         uint8_t * const clean_end = clean + clean_cap;
                         bool eob_hit = false, err_hit = false;
 
-                        const uint32_t *ptab = hl->pack3;
+                        const uint32_t *ftab = hl->fast;
                         while (ip <= iend_fast && op <= oend_fast) {
                             bitbuf |= load_le64(ip) << bitsleft;
                             ip += (63 - bitsleft) >> 3;
                             bitsleft |= 56;
 
-                            uint32_t p = ptab[bitbuf & PGB_FAST_MASK];
-                            uint32_t cnt = (p >> 6) & 3u;
-                            if (PGB_LIKELY(cnt != 0)) {
-                                op[0] = (uint8_t)(p >> 8);
-                                op[1] = (uint8_t)(p >> 16);
-                                op[2] = (uint8_t)(p >> 24);
-                                op += cnt;
-                                int l1 = (int)(p & 63u); bitbuf >>= l1; bitsleft -= l1;
-                                p = ptab[bitbuf & PGB_FAST_MASK];
-                                cnt = (p >> 6) & 3u;
-                                if (PGB_LIKELY(cnt != 0)) {
-                                    op[0] = (uint8_t)(p >> 8);
-                                    op[1] = (uint8_t)(p >> 16);
-                                    op[2] = (uint8_t)(p >> 24);
-                                    op += cnt;
-                                    int l2 = (int)(p & 63u); bitbuf >>= l2; bitsleft -= l2;
-                                    p = ptab[bitbuf & PGB_FAST_MASK];
-                                    cnt = (p >> 6) & 3u;
-                                    if (PGB_LIKELY(cnt != 0)) {
-                                        op[0] = (uint8_t)(p >> 8);
-                                        op[1] = (uint8_t)(p >> 16);
-                                        op[2] = (uint8_t)(p >> 24);
-                                        op += cnt;
-                                        int l3 = (int)(p & 63u); bitbuf >>= l3; bitsleft -= l3;
+                            uint32_t e = ftab[bitbuf & PGB_FAST_MASK];
+                            if (PGB_LIKELY((int32_t)e < 0)) {
+                                op[0] = (uint8_t)(e >> 14);
+                                op[1] = (uint8_t)(e >> 22);
+                                op += 1u + ((e >> 30) & 1u);
+                                int l1 = (int)(e & 0xFFu); bitbuf >>= l1; bitsleft -= l1;
+                                e = ftab[bitbuf & PGB_FAST_MASK];
+                                if (PGB_LIKELY((int32_t)e < 0)) {
+                                    op[0] = (uint8_t)(e >> 14);
+                                    op[1] = (uint8_t)(e >> 22);
+                                    op += 1u + ((e >> 30) & 1u);
+                                    int l2 = (int)(e & 0xFFu); bitbuf >>= l2; bitsleft -= l2;
+                                    e = ftab[bitbuf & PGB_FAST_MASK];
+                                    if (PGB_LIKELY((int32_t)e < 0)) {
+                                        op[0] = (uint8_t)(e >> 14);
+                                        op[1] = (uint8_t)(e >> 22);
+                                        op += 1u + ((e >> 30) & 1u);
+                                        int l3 = (int)(e & 0xFFu); bitbuf >>= l3; bitsleft -= l3;
                                         continue;
                                     }
                                 }
                             }
-                            uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
                             if (PGB_UNLIKELY(e & HUFF_SPEC_MASK)) {
                                 if (e & HUFF_SUB_FLAG) {
                                     bitbuf >>= PGB_FAST_BITS; bitsleft -= PGB_FAST_BITS;
@@ -1937,41 +1916,34 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         uint16_t *check_ptr = pre + next_clean_check;
                         bool eob_hit = false, err_hit = false;
 
-                        const uint32_t *ptab = hl->pack3;
+                        const uint32_t *ftab = hl->fast;
                         while (ip <= iend_fast && op <= oend_fast) {
                             bitbuf |= load_le64(ip) << bitsleft;
                             ip += (63 - bitsleft) >> 3;
                             bitsleft |= 56;
 
-                            uint32_t p = ptab[bitbuf & PGB_FAST_MASK];
-                            uint32_t cnt = (p >> 6) & 3u;
-                            if (PGB_LIKELY(cnt != 0)) {
-                                op[0] = (uint16_t)((p >> 8) & 0xFFu);
-                                op[1] = (uint16_t)((p >> 16) & 0xFFu);
-                                op[2] = (uint16_t)((p >> 24) & 0xFFu);
-                                op += cnt;
-                                int l1 = (int)(p & 63u); bitbuf >>= l1; bitsleft -= l1;
-                                p = ptab[bitbuf & PGB_FAST_MASK];
-                                cnt = (p >> 6) & 3u;
-                                if (PGB_LIKELY(cnt != 0)) {
-                                    op[0] = (uint16_t)((p >> 8) & 0xFFu);
-                                    op[1] = (uint16_t)((p >> 16) & 0xFFu);
-                                    op[2] = (uint16_t)((p >> 24) & 0xFFu);
-                                    op += cnt;
-                                    int l2 = (int)(p & 63u); bitbuf >>= l2; bitsleft -= l2;
-                                    p = ptab[bitbuf & PGB_FAST_MASK];
-                                    cnt = (p >> 6) & 3u;
-                                    if (PGB_LIKELY(cnt != 0)) {
-                                        op[0] = (uint16_t)((p >> 8) & 0xFFu);
-                                        op[1] = (uint16_t)((p >> 16) & 0xFFu);
-                                        op[2] = (uint16_t)((p >> 24) & 0xFFu);
-                                        op += cnt;
-                                        int l3 = (int)(p & 63u); bitbuf >>= l3; bitsleft -= l3;
+                            uint32_t e = ftab[bitbuf & PGB_FAST_MASK];
+                            if (PGB_LIKELY((int32_t)e < 0)) {
+                                op[0] = (uint16_t)((e >> 14) & 0xFFu);
+                                op[1] = (uint16_t)((e >> 22) & 0xFFu);
+                                op += 1u + ((e >> 30) & 1u);
+                                int l1 = (int)(e & 0xFFu); bitbuf >>= l1; bitsleft -= l1;
+                                e = ftab[bitbuf & PGB_FAST_MASK];
+                                if (PGB_LIKELY((int32_t)e < 0)) {
+                                    op[0] = (uint16_t)((e >> 14) & 0xFFu);
+                                    op[1] = (uint16_t)((e >> 22) & 0xFFu);
+                                    op += 1u + ((e >> 30) & 1u);
+                                    int l2 = (int)(e & 0xFFu); bitbuf >>= l2; bitsleft -= l2;
+                                    e = ftab[bitbuf & PGB_FAST_MASK];
+                                    if (PGB_LIKELY((int32_t)e < 0)) {
+                                        op[0] = (uint16_t)((e >> 14) & 0xFFu);
+                                        op[1] = (uint16_t)((e >> 22) & 0xFFu);
+                                        op += 1u + ((e >> 30) & 1u);
+                                        int l3 = (int)(e & 0xFFu); bitbuf >>= l3; bitsleft -= l3;
                                         continue;
                                     }
                                 }
                             }
-                            uint32_t e = ltab[bitbuf & PGB_FAST_MASK];
                             if (PGB_UNLIKELY(e & HUFF_SPEC_MASK)) {
                                 if (e & HUFF_SUB_FLAG) {
                                     bitbuf >>= PGB_FAST_BITS; bitsleft -= PGB_FAST_BITS;
@@ -2459,15 +2431,15 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
     size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
-    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 2560 * 1024;
-    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 1536 * 1024;
-    else max_cbytes = 768 * 1024;
-    size_t max_wave_in = (nt >= 6) ? (12 * 1024 * 1024) : (8 * 1024 * 1024);
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 768 * 1024;
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 640 * 1024;
+    else max_cbytes = 512 * 1024;
+    size_t max_wave_in = (nt >= 6) ? (5 * 1024 * 1024) : (4 * 1024 * 1024);
     if ((max_cbytes * total_num) / c0_den > max_wave_in) {
         max_cbytes = (max_wave_in * c0_den) / total_num;
     }
     if (cbytes > max_cbytes) cbytes = max_cbytes;
-    const size_t min_chunk = 512 * 1024;
+    const size_t min_chunk = 384 * 1024;
     if (cbytes < min_chunk) cbytes = min_chunk;
     size_t c0_bytes = (cbytes * c0_num) / c0_den;
 
@@ -2843,6 +2815,14 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 if (tp_miss_streak >= 2) {
                     tp_cooldown = 1000000;
                     tp_miss_streak = 0;
+                    /* Immediately reclaim Two-Probe scratch & oversized unused clean buffers on chunks 1..N-1! */
+                    for (int j = 1; j < max_wave; j++) {
+                        free(results[j].tp_p1); results[j].tp_p1 = NULL; results[j].tp_p1_cap = 0;
+                        free(results[j].tp_e);  results[j].tp_e  = NULL;
+                        if (results[j].clean_len == 0 && results[j].clean_cap > 131072) {
+                            free(results[j].clean); results[j].clean = NULL; results[j].clean_cap = 0;
+                        }
+                    }
                     c0_num = 22;
                     total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
                     size_t nc = (max_wave_in * c0_den) / total_num;

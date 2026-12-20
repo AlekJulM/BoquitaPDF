@@ -26,6 +26,18 @@ int pgb_num_cpus(void) {
     return (int)n;
 }
 
+int pgb_num_all_cpus(void) {
+    const char *env = getenv("PGB_THREADS");
+    if (env && *env) {
+        int v = atoi(env);
+        if (v >= 1 && v <= 128) return v;
+    }
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    if (n > 64) n = 64;
+    return (int)n;
+}
+
 #if PGB_APPLE
 static _Thread_local int tls_in_gcd = 0;
 
@@ -53,6 +65,20 @@ void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx)
     if (nt > count) nt = count;
     pgb_gcd_ctx g = { fn, ctx, count, nt };
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_apply_f((size_t)count, q, &g, pgb_gcd_trampoline);
+}
+
+void pgb_parallel_for_all_cpus(int count, pgb_parallel_fn fn, void *ctx) {
+    if (count <= 0) return;
+    int nt = pgb_num_all_cpus();
+    if (nt <= 1 || count == 1 || tls_in_gcd > 0) {
+        for (int i = 0; i < count; i++) fn(i, 0, ctx);
+        return;
+    }
+    if (nt > count) nt = count;
+    pgb_gcd_ctx g = { fn, ctx, count, nt };
+    /* QOS_CLASS_DEFAULT lets macOS GCD schedule fine-grained tasks across ALL P+E cores! */
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     dispatch_apply_f((size_t)count, q, &g, pgb_gcd_trampoline);
 }
 #else
@@ -228,5 +254,9 @@ void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx)
         pthread_mutex_unlock(&g_pool.mu);
     }
     tls_in_pool = 0;
+}
+
+void pgb_parallel_for_all_cpus(int count, pgb_parallel_fn fn, void *ctx) {
+    pgb_parallel_for(count, pgb_num_all_cpus(), fn, ctx);
 }
 #endif

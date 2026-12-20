@@ -171,7 +171,38 @@ static void mesh_decode_row(const mesh_batch_ctx *c, int r, mesh_vtx *out) {
     int vpr = c->vpr;
     if (c->fast_rgb) {
         float a = c->fa, b = c->fb, mc = c->fmc, md = c->fmd, e = c->fe, f = c->ff;
-        for (int i = 0; i < vpr; i++, p += 7) {
+        int i = 0;
+#if PGB_ARM64
+        float32x4_t va = vdupq_n_f32(a), vb = vdupq_n_f32(b);
+        float32x4_t vmc = vdupq_n_f32(mc), vmd = vdupq_n_f32(md);
+        float32x4_t ve = vdupq_n_f32(e), vf = vdupq_n_f32(f);
+        for (; i + 4 <= vpr; i += 4, p += 28) {
+            uint32_t ux_arr[4] = {
+                ((uint32_t)p[0] << 8) | p[1],
+                ((uint32_t)p[7] << 8) | p[8],
+                ((uint32_t)p[14] << 8) | p[15],
+                ((uint32_t)p[21] << 8) | p[22]
+            };
+            uint32_t uy_arr[4] = {
+                ((uint32_t)p[2] << 8) | p[3],
+                ((uint32_t)p[9] << 8) | p[10],
+                ((uint32_t)p[16] << 8) | p[17],
+                ((uint32_t)p[23] << 8) | p[24]
+            };
+            float32x4_t vux = vcvtq_f32_u32(vld1q_u32(ux_arr));
+            float32x4_t vuy = vcvtq_f32_u32(vld1q_u32(uy_arr));
+            float32x4_t vx = vfmaq_f32(vfmaq_f32(ve, va, vux), vmc, vuy);
+            float32x4_t vy = vfmaq_f32(vfmaq_f32(vf, vb, vux), vmd, vuy);
+            float ox[4], oy[4];
+            vst1q_f32(ox, vx);
+            vst1q_f32(oy, vy);
+            out[i + 0] = (mesh_vtx){ ox[0], oy[0], p[4],  p[5],  p[6],  255 };
+            out[i + 1] = (mesh_vtx){ ox[1], oy[1], p[11], p[12], p[13], 255 };
+            out[i + 2] = (mesh_vtx){ ox[2], oy[2], p[18], p[19], p[20], 255 };
+            out[i + 3] = (mesh_vtx){ ox[3], oy[3], p[25], p[26], p[27], 255 };
+        }
+#endif
+        for (; i < vpr; i++, p += 7) {
             float ux = (float)(((uint32_t)p[0] << 8) | p[1]);
             float uy = (float)(((uint32_t)p[2] << 8) | p[3]);
             out[i].x = a * ux + mc * uy + e;
@@ -490,7 +521,7 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
 static int mesh_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
     (void)byte_offset;
     mesh_stream_state *st = (mesh_stream_state *)v;
-    const size_t batch_rows = 1536;
+    const size_t batch_rows = 512;
     const size_t batch_bytes = batch_rows * st->row_bytes;
 
     size_t pos = 0;

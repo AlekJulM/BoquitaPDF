@@ -31,7 +31,7 @@ typedef struct lt_live_arc {
     lt_cubic c;
     double th0, th1;     /* 0 <= th0 < th1 <= 2*pi, non-wrapping */
     double r2_lo, r2_hi; /* certified squared radial bounds about witness o */
-    int32_t br, bg, bb;  /* Q23 color U_{birth-1} before this arc contributed */
+    int32_t br, bg, bb, ba; /* Q23 premultiplied RGBA U_{birth-1} before this arc contributed */
 } lt_live_arc;
 
 typedef struct lt_chunk {
@@ -45,7 +45,7 @@ typedef struct lt_chunk {
 typedef struct lt_dead_arc {
     lt_cubic c;
     float ymin, ymax;
-    int32_t dr, dg, db; /* Q23 weight = U_end - U_before */
+    int32_t dr, dg, db, da; /* Q23 weight = U_end - U_before */
 } lt_dead_arc;
 
 struct pgb_clip_lt {
@@ -54,17 +54,21 @@ struct pgb_clip_lt {
     bool active;
     bool is_empty;
     bool diff_ready;
+    bool overlay_mode;
 
     /* Current witness point inside S_t */
     double ox, oy;
     double live_x0, live_y0, live_x1, live_y1; /* tight bbox of current S_t */
     double global_r2_lo, global_r2_hi;
 
+    /* Saved initial page background */
+    float bg_r, bg_g, bg_b, bg_a;
+
     /* Uniform initial color U_0 and current uniform surviving state U_t */
     float u0_r, u0_g, u0_b, u0_a;
     float ur, ug, ub, ua;
-    int32_t q_u0[3];
-    int32_t q_cur[3];
+    int32_t q_u0[4];
+    int32_t q_cur[4];
 
     /* Chunked angle-sorted live boundary arcs covering [0, 2*pi) */
     lt_chunk *chunks;
@@ -76,7 +80,10 @@ struct pgb_clip_lt {
     lt_dead_arc *dead;
     int n_dead, dead_cap;
 
-    /* Right-to-left modular Q23 suffix-difference plane (W*H*3 * 4 bytes = 12 MB @ 1000^2) */
+    /* Dirty row range [dirty_y0, dirty_y1) written to diff in current session */
+    int dirty_y0, dirty_y1;
+
+    /* Right-to-left modular Q23 suffix-difference plane (W*H*4 * 4 bytes = 16 MB @ 1000^2) */
     uint32_t *diff;
 };
 
@@ -484,41 +491,46 @@ static inline double lt_solve_mono_coord(double p0, double p1, double p2, double
 
 static inline void lt_emit_cell(uint32_t *diff, int W, int row, int col,
                                 double dy, double x_dy,
-                                int32_t dr, int32_t dg, int32_t db) {
+                                int32_t dr, int32_t dg, int32_t db, int32_t da) {
     if (col < 0) {
         /* Entirely to the left of x=0: contributes zero to all columns 0..W-1 */
         return;
     }
     if (col >= W) {
         /* Entirely at/right of x=W: contributes full L to all columns 0..W-1 -> add L at W-1 */
-        uint32_t *p = diff + ((size_t)row * (size_t)W + (size_t)(W - 1)) * 3u;
+        uint32_t *p = diff + ((size_t)row * (size_t)W + (size_t)(W - 1)) * 4u;
         p[0] += (uint32_t)(int32_t)llround((double)dr * dy);
         p[1] += (uint32_t)(int32_t)llround((double)dg * dy);
         p[2] += (uint32_t)(int32_t)llround((double)db * dy);
+        if (da) p[3] += (uint32_t)(int32_t)llround((double)da * dy);
         return;
     }
     int32_t lr = (int32_t)llround((double)dr * dy);
     int32_t lg = (int32_t)llround((double)dg * dy);
     int32_t lb = (int32_t)llround((double)db * dy);
+    int32_t la = da ? (int32_t)llround((double)da * dy) : 0;
     int32_t pr = (int32_t)llround((double)dr * x_dy);
     int32_t pg = (int32_t)llround((double)dg * x_dy);
     int32_t pb = (int32_t)llround((double)db * x_dy);
-    uint32_t *pk = diff + ((size_t)row * (size_t)W + (size_t)col) * 3u;
+    int32_t pa = da ? (int32_t)llround((double)da * x_dy) : 0;
+    uint32_t *pk = diff + ((size_t)row * (size_t)W + (size_t)col) * 4u;
     pk[0] += (uint32_t)pr;
     pk[1] += (uint32_t)pg;
     pk[2] += (uint32_t)pb;
+    if (da) pk[3] += (uint32_t)pa;
     if (col > 0) {
-        uint32_t *pm = pk - 3;
+        uint32_t *pm = pk - 4;
         pm[0] += (uint32_t)(lr - pr);
         pm[1] += (uint32_t)(lg - pg);
         pm[2] += (uint32_t)(lb - pb);
+        if (da) pm[3] += (uint32_t)(la - pa);
     }
 }
 
 /* Integrate one x- and y-monotone cubic piece clipped to horizontal row band [band_y0, band_y1). */
 static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
                                    uint32_t *diff, int W,
-                                   int32_t dr, int32_t dg, int32_t db) {
+                                   int32_t dr, int32_t dg, int32_t db, int32_t da) {
     double y0 = m->y0, y1 = m->y3;
     if (fabs(y1 - y0) < 1e-12) return;
     bool y_inc = (y1 > y0);
@@ -555,7 +567,7 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
     if (r0 == r1 && col0 == col1) {
         double dy = cy1 - cy0;
         double x_dy = (col0 >= 0 && col0 < W) ? lt_cubic_x_dy_integral(&c, (double)col0) : 0.0;
-        lt_emit_cell(diff, W, r0, col0, dy, x_dy, dr, dg, db);
+        lt_emit_cell(diff, W, r0, col0, dy, x_dy, dr, dg, db, da);
         return;
     }
 
@@ -576,7 +588,7 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
                 next_y = cy1;
                 un = 1.0;
             }
-            lt_emit_cell(diff, W, cur_r, W, next_y - cur_y, 0.0, dr, dg, db);
+            lt_emit_cell(diff, W, cur_r, W, next_y - cur_y, 0.0, dr, dg, db, da);
             u = un;
             cur_y = next_y;
             cur_r += y_inc ? 1 : -1;
@@ -630,7 +642,7 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
         double dy = seg.y3 - seg.y0;
         if (fabs(dy) > 1e-13) {
             double x_dy = (cur_c >= 0 && cur_c < W) ? lt_cubic_x_dy_integral(&seg, (double)cur_c) : 0.0;
-            lt_emit_cell(diff, W, cur_r, cur_c, dy, x_dy, dr, dg, db);
+            lt_emit_cell(diff, W, cur_r, cur_c, dy, x_dy, dr, dg, db, da);
         }
         u = un;
         cur_x = seg.x3;
@@ -643,14 +655,14 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
 /* Split an arbitrary cubic at its x- and y-extrema and integrate each monotone piece in [band_y0, band_y1). */
 static void lt_integrate_cubic_band(const lt_cubic *c, int band_y0, int band_y1,
                                     uint32_t *diff, int W,
-                                    int32_t dr, int32_t dg, int32_t db) {
+                                    int32_t dr, int32_t dg, int32_t db, int32_t da) {
     /* Fast path: control polygon already x- and y-monotone -> zero quadratic roots / zero sqrt()! */
     bool x_mono = (c->x0 <= c->x1 && c->x1 <= c->x2 && c->x2 <= c->x3) ||
                   (c->x0 >= c->x1 && c->x1 >= c->x2 && c->x2 >= c->x3);
     bool y_mono = (c->y0 <= c->y1 && c->y1 <= c->y2 && c->y2 <= c->y3) ||
                   (c->y0 >= c->y1 && c->y1 >= c->y2 && c->y2 >= c->y3);
     if (x_mono && y_mono) {
-        lt_integrate_mono_band(c, band_y0, band_y1, diff, W, dr, dg, db);
+        lt_integrate_mono_band(c, band_y0, band_y1, diff, W, dr, dg, db, da);
         return;
     }
 
@@ -685,7 +697,7 @@ static void lt_integrate_cubic_band(const lt_cubic *c, int band_y0, int band_y1,
         double t1 = (i < ns) ? splits[i] : 1.0;
         if (t1 - t0 > 1e-9) {
             lt_cubic sub = lt_sub_cubic(c, t0, t1);
-            lt_integrate_mono_band(&sub, band_y0, band_y1, diff, W, dr, dg, db);
+            lt_integrate_mono_band(&sub, band_y0, band_y1, diff, W, dr, dg, db, da);
         }
         t0 = t1;
     }
@@ -693,6 +705,8 @@ static void lt_integrate_cubic_band(const lt_cubic *c, int band_y0, int band_y1,
 
 typedef struct lt_band_task_ctx {
     pgb_clip_lt *lt;
+    int base_y;
+    int end_y;
     int band_rows;
 } lt_band_task_ctx;
 
@@ -700,9 +714,9 @@ static void lt_band_worker(int task_idx, int wid, void *v) {
     (void)wid;
     lt_band_task_ctx *bc = (lt_band_task_ctx *)v;
     pgb_clip_lt *lt = bc->lt;
-    int y0 = task_idx * bc->band_rows;
+    int y0 = bc->base_y + task_idx * bc->band_rows;
     int y1 = y0 + bc->band_rows;
-    if (y1 > lt->h) y1 = lt->h;
+    if (y1 > bc->end_y) y1 = bc->end_y;
     if (y0 >= y1) return;
 
     const lt_dead_arc *dead = lt->dead;
@@ -713,13 +727,14 @@ static void lt_band_worker(int task_idx, int wid, void *v) {
 
     for (int i = 0; i < nd; i++) {
         if (dead[i].ymax <= fy0 || dead[i].ymin >= fy1) continue;
-        lt_integrate_cubic_band(&dead[i].c, y0, y1, diff, W, dead[i].dr, dead[i].dg, dead[i].db);
+        lt_integrate_cubic_band(&dead[i].c, y0, y1, diff, W,
+                                dead[i].dr, dead[i].dg, dead[i].db, dead[i].da);
     }
 }
 
 static bool lt_ensure_diff(pgb_clip_lt *lt) {
     if (lt->diff_ready) return true;
-    size_t n = (size_t)lt->w * (size_t)lt->h * 3u;
+    size_t n = (size_t)lt->w * (size_t)lt->h * 4u;
     lt->diff = (uint32_t *)calloc(n, sizeof(uint32_t));
     if (!lt->diff) return false;
     lt->diff_ready = true;
@@ -728,13 +743,15 @@ static bool lt_ensure_diff(pgb_clip_lt *lt) {
 
 static void lt_flush_dead(pgb_clip_lt *lt) {
     if (lt->n_dead == 0) return;
+    if (lt->dirty_y0 >= lt->dirty_y1) { lt->n_dead = 0; return; }
     if (!lt_ensure_diff(lt)) { lt->n_dead = 0; return; }
+    int span = lt->dirty_y1 - lt->dirty_y0;
     int n_bands = lt->nthreads * 4;
     if (n_bands < 4) n_bands = 4;
-    if (n_bands > lt->h) n_bands = lt->h;
-    int band_rows = (lt->h + n_bands - 1) / n_bands;
-    int actual_bands = (lt->h + band_rows - 1) / band_rows;
-    lt_band_task_ctx bc = { lt, band_rows };
+    if (n_bands > span) n_bands = span;
+    int band_rows = (span + n_bands - 1) / n_bands;
+    int actual_bands = (span + band_rows - 1) / band_rows;
+    lt_band_task_ctx bc = { lt, lt->dirty_y0, lt->dirty_y1, band_rows };
     if (lt->n_dead < 64 || lt->nthreads <= 1) {
         for (int b = 0; b < actual_bands; b++) lt_band_worker(b, 0, &bc);
     } else {
@@ -744,10 +761,10 @@ static void lt_flush_dead(pgb_clip_lt *lt) {
 }
 
 static inline void lt_push_dead(pgb_clip_lt *lt, const lt_cubic *c,
-                                int32_t br, int32_t bg, int32_t bb,
-                                int32_t er, int32_t eg, int32_t eb) {
-    int32_t dr = er - br, dg = eg - bg, db = eb - bb;
-    if ((dr | dg | db) == 0) return;
+                                int32_t br, int32_t bg, int32_t bb, int32_t ba,
+                                int32_t er, int32_t eg, int32_t eb, int32_t ea) {
+    int32_t dr = er - br, dg = eg - bg, db = eb - bb, da = ea - ba;
+    if ((dr | dg | db | da) == 0) return;
     if (PGB_UNLIKELY(lt->n_dead >= lt->dead_cap)) {
         if (lt->dead_cap < LT_DEAD_BATCH) {
             lt->dead_cap = LT_DEAD_BATCH;
@@ -759,7 +776,13 @@ static inline void lt_push_dead(pgb_clip_lt *lt, const lt_cubic *c,
     double ymin = fmin(fmin(c->y0, c->y1), fmin(c->y2, c->y3));
     double ymax = fmax(fmax(c->y0, c->y1), fmax(c->y2, c->y3));
     if (ymax <= 0.0 || ymin >= (double)lt->h) return;
-    lt->dead[lt->n_dead++] = (lt_dead_arc){ *c, (float)ymin, (float)ymax, dr, dg, db };
+    int r0 = (int)floor(ymin) - 1;
+    int r1 = (int)ceil(ymax) + 1;
+    if (r0 < 0) r0 = 0;
+    if (r1 > lt->h) r1 = lt->h;
+    if (r0 < lt->dirty_y0) lt->dirty_y0 = r0;
+    if (r1 > lt->dirty_y1) lt->dirty_y1 = r1;
+    lt->dead[lt->n_dead++] = (lt_dead_arc){ *c, (float)ymin, (float)ymax, dr, dg, db, da };
 }
 
 /* ============================================================================
@@ -881,7 +904,7 @@ static bool lt_extract_star_loop(const pgb_path *path, pgb_mat ctm, double ox, d
             lt_live_arc a;
             a.c = *c; a.th0 = t0; a.th1 = end_th;
             lt_radial_bounds_sq(&a.c, ox, oy, &a.r2_lo, &a.r2_hi);
-            a.br = a.bg = a.bb = 0;
+            a.br = a.bg = a.bb = a.ba = 0;
             tmp_arcs[nt++] = a;
         } else {
             if (nt + 2 >= 250) return false;
@@ -892,14 +915,14 @@ static bool lt_extract_star_loop(const pgb_path *path, pgb_mat ctm, double ox, d
                 lt_live_arc aL;
                 aL.c = cL; aL.th0 = t0; aL.th1 = LT_TWO_PI;
                 lt_radial_bounds_sq(&aL.c, ox, oy, &aL.r2_lo, &aL.r2_hi);
-                aL.br = aL.bg = aL.bb = 0;
+                aL.br = aL.bg = aL.bb = aL.ba = 0;
                 tmp_arcs[nt++] = aL;
             }
             if (t1 > 1e-11) {
                 lt_live_arc aR;
                 aR.c = cR; aR.th0 = 0.0; aR.th1 = t1;
                 lt_radial_bounds_sq(&aR.c, ox, oy, &aR.r2_lo, &aR.r2_hi);
-                aR.br = aR.bg = aR.bb = 0;
+                aR.br = aR.bg = aR.bb = aR.ba = 0;
                 tmp_arcs[nt++] = aR;
             }
         }
@@ -1021,6 +1044,7 @@ static void lt_init_page_rect(pgb_clip_lt *lt, double ox, double oy) {
             arcs[i].br = lt->q_u0[0];
             arcs[i].bg = lt->q_u0[1];
             arcs[i].bb = lt->q_u0[2];
+            arcs[i].ba = lt->q_u0[3];
         }
         lt_load_arcs_into_chunks(lt, arcs, na);
     }
@@ -1029,7 +1053,7 @@ static void lt_init_page_rect(pgb_clip_lt *lt, double ox, double oy) {
 typedef struct lt_chunk_merge_ctx {
     pgb_clip_lt *lt;
     const lt_live_arc *inc_arc;
-    int32_t er, eg, eb;
+    int32_t er, eg, eb, ea;
     int n_out;
     bool has_pend;
     double pend_th0, pend_th1;
@@ -1042,7 +1066,7 @@ static inline void lt_cm_flush_pend(lt_chunk_merge_ctx *cm) {
         na.c = lt_restrict_cubic_angle(cm->inc_arc, lt->ox, lt->oy, cm->pend_th0, cm->pend_th1);
         na.th0 = cm->pend_th0; na.th1 = cm->pend_th1;
         lt_radial_bounds_sq(&na.c, lt->ox, lt->oy, &na.r2_lo, &na.r2_hi);
-        na.br = cm->er; na.bg = cm->eg; na.bb = cm->eb;
+        na.br = cm->er; na.bg = cm->eg; na.bb = cm->eb; na.ba = cm->ea;
         lt_push_arc(&lt->scratch, &cm->n_out, &lt->scratch_cap, &na);
     }
     cm->has_pend = false;
@@ -1064,7 +1088,7 @@ static inline void lt_cm_win_new(lt_chunk_merge_ctx *cm, double a, double b) {
 static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) {
     if (lt->n_chunks <= 0 || n_inc <= 0) return;
     double ox = lt->ox, oy = lt->oy;
-    int32_t er = lt->q_cur[0], eg = lt->q_cur[1], eb = lt->q_cur[2];
+    int32_t er = lt->q_cur[0], eg = lt->q_cur[1], eb = lt->q_cur[2], ea = lt->q_cur[3];
     bool any_changed = false;
 
     for (int ni = 0; ni < n_inc; ni++) {
@@ -1109,17 +1133,19 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
             /* Fast path: incoming arc completely replaces entire chunk! */
             if (ch_a <= ch->th0 + 1e-12 && ch_b >= ch->th1 - 1e-12 && sub_r2_hi <= ch->r2_lo) {
                 for (int k = 0; k < ch->n; k++) {
-                    lt_push_dead(lt, &ch->arcs[k].c, ch->arcs[k].br, ch->arcs[k].bg, ch->arcs[k].bb, er, eg, eb);
+                    lt_push_dead(lt, &ch->arcs[k].c,
+                                 ch->arcs[k].br, ch->arcs[k].bg, ch->arcs[k].bb, ch->arcs[k].ba,
+                                 er, eg, eb, ea);
                 }
                 ch->n = 1;
-                ch->arcs[0] = (lt_live_arc){ ch_sub_c, ch->th0, ch->th1, sub_r2_lo, sub_r2_hi, er, eg, eb };
+                ch->arcs[0] = (lt_live_arc){ ch_sub_c, ch->th0, ch->th1, sub_r2_lo, sub_r2_hi, er, eg, eb, ea };
                 lt_chunk_recompute(ch);
                 any_changed = true;
                 continue;
             }
 
             /* Process arcs inside this active chunk */
-            lt_chunk_merge_ctx cm = { lt, ia, er, eg, eb, 0, false, 0.0, 0.0 };
+            lt_chunk_merge_ctx cm = { lt, ia, er, eg, eb, ea, 0, false, 0.0, 0.0 };
             bool chunk_dirty = false;
 
             for (int k = 0; k < ch->n; k++) {
@@ -1175,11 +1201,11 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
                         wl.c = lt_restrict_cubic_angle(oa, ox, oy, oa->th0, a);
                         wl.th0 = oa->th0; wl.th1 = a;
                         lt_radial_bounds_sq(&wl.c, ox, oy, &wl.r2_lo, &wl.r2_hi);
-                        wl.br = oa->br; wl.bg = oa->bg; wl.bb = oa->bb;
+                        wl.br = oa->br; wl.bg = oa->bg; wl.bb = oa->bb; wl.ba = oa->ba;
                         lt_push_arc(&lt->scratch, &cm.n_out, &lt->scratch_cap, &wl);
                     }
                     lt_cubic dead_c = old_full ? oa->c : lt_restrict_cubic_angle(oa, ox, oy, a, b);
-                    lt_push_dead(lt, &dead_c, oa->br, oa->bg, oa->bb, er, eg, eb);
+                    lt_push_dead(lt, &dead_c, oa->br, oa->bg, oa->bb, oa->ba, er, eg, eb, ea);
                     lt_cm_win_new(&cm, a, b);
                     if (has_right_wing) {
                         lt_cm_flush_pend(&cm);
@@ -1187,7 +1213,7 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
                         wr.c = lt_restrict_cubic_angle(oa, ox, oy, b, oa->th1);
                         wr.th0 = b; wr.th1 = oa->th1;
                         lt_radial_bounds_sq(&wr.c, ox, oy, &wr.r2_lo, &wr.r2_hi);
-                        wr.br = oa->br; wr.bg = oa->bg; wr.bb = oa->bb;
+                        wr.br = oa->br; wr.bg = oa->bg; wr.bb = oa->bb; wr.ba = oa->ba;
                         lt_push_arc(&lt->scratch, &cm.n_out, &lt->scratch_cap, &wr);
                     }
                     continue;
@@ -1218,10 +1244,10 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
                             wl.c = lt_restrict_cubic_angle(oa, ox, oy, oa->th0, a);
                             wl.th0 = oa->th0; wl.th1 = a;
                             lt_radial_bounds_sq(&wl.c, ox, oy, &wl.r2_lo, &wl.r2_hi);
-                            wl.br = oa->br; wl.bg = oa->bg; wl.bb = oa->bb;
+                            wl.br = oa->br; wl.bg = oa->bg; wl.bb = oa->bb; wl.ba = oa->ba;
                             lt_push_arc(&lt->scratch, &cm.n_out, &lt->scratch_cap, &wl);
                         }
-                        lt_push_dead(lt, &ca, oa->br, oa->bg, oa->bb, er, eg, eb);
+                        lt_push_dead(lt, &ca, oa->br, oa->bg, oa->bb, oa->ba, er, eg, eb, ea);
                         lt_cm_win_new(&cm, a, b);
                         if (has_right_wing) {
                             lt_cm_flush_pend(&cm);
@@ -1229,7 +1255,7 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
                             wr.c = lt_restrict_cubic_angle(oa, ox, oy, b, oa->th1);
                             wr.th0 = b; wr.th1 = oa->th1;
                             lt_radial_bounds_sq(&wr.c, ox, oy, &wr.r2_lo, &wr.r2_hi);
-                            wr.br = oa->br; wr.bg = oa->bg; wr.bb = oa->bb;
+                            wr.br = oa->br; wr.bg = oa->bg; wr.bb = oa->bb; wr.ba = oa->ba;
                             lt_push_arc(&lt->scratch, &cm.n_out, &lt->scratch_cap, &wr);
                         }
                     }
@@ -1259,7 +1285,7 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
                     wl.c = lt_restrict_cubic_angle(oa, ox, oy, oa->th0, a);
                     wl.th0 = oa->th0; wl.th1 = a;
                     lt_radial_bounds_sq(&wl.c, ox, oy, &wl.r2_lo, &wl.r2_hi);
-                    wl.br = oa->br; wl.bg = oa->bg; wl.bb = oa->bb;
+                    wl.br = oa->br; wl.bg = oa->bg; wl.bb = oa->bb; wl.ba = oa->ba;
                     lt_push_arc(&lt->scratch, &cm.n_out, &lt->scratch_cap, &wl);
                 }
                 double prev = a;
@@ -1276,12 +1302,12 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
                                     ? oa->c : lt_restrict_cubic_angle(oa, ox, oy, prev, nxt);
                         sub.th0 = prev; sub.th1 = nxt;
                         lt_radial_bounds_sq(&sub.c, ox, oy, &sub.r2_lo, &sub.r2_hi);
-                        sub.br = oa->br; sub.bg = oa->bg; sub.bb = oa->bb;
+                        sub.br = oa->br; sub.bg = oa->bg; sub.bb = oa->bb; sub.ba = oa->ba;
                         lt_push_arc(&lt->scratch, &cm.n_out, &lt->scratch_cap, &sub);
                     } else {
                         lt_cubic dead_c = (prev <= oa->th0 + 1e-12 && nxt >= oa->th1 - 1e-12)
                                               ? oa->c : lt_restrict_cubic_angle(oa, ox, oy, prev, nxt);
-                        lt_push_dead(lt, &dead_c, oa->br, oa->bg, oa->bb, er, eg, eb);
+                        lt_push_dead(lt, &dead_c, oa->br, oa->bg, oa->bb, oa->ba, er, eg, eb, ea);
                         lt_cm_win_new(&cm, prev, nxt);
                     }
                     prev = nxt;
@@ -1292,7 +1318,7 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
                     wr.c = lt_restrict_cubic_angle(oa, ox, oy, b, oa->th1);
                     wr.th0 = b; wr.th1 = oa->th1;
                     lt_radial_bounds_sq(&wr.c, ox, oy, &wr.r2_lo, &wr.r2_hi);
-                    wr.br = oa->br; wr.bg = oa->bg; wr.bb = oa->bb;
+                    wr.br = oa->br; wr.bg = oa->bg; wr.bb = oa->bb; wr.ba = oa->ba;
                     lt_push_arc(&lt->scratch, &cm.n_out, &lt->scratch_cap, &wr);
                 }
             }
@@ -1364,13 +1390,16 @@ pgb_clip_lt *pgb_clip_lt_create(int w, int h, uint32_t bg_rgba, int nthreads) {
     uint8_t r = (uint8_t)((bg_rgba >> 24) & 0xFFu);
     uint8_t g = (uint8_t)((bg_rgba >> 16) & 0xFFu);
     uint8_t b = (uint8_t)((bg_rgba >> 8) & 0xFFu);
-    lt->u0_a = lt->ua = (float)a / 255.0f;
-    lt->u0_r = lt->ur = (float)r / 255.0f;
-    lt->u0_g = lt->ug = (float)g / 255.0f;
-    lt->u0_b = lt->ub = (float)b / 255.0f;
+    lt->bg_a = lt->u0_a = lt->ua = (float)a / 255.0f;
+    lt->bg_r = lt->u0_r = lt->ur = (float)r / 255.0f;
+    lt->bg_g = lt->u0_g = lt->ug = (float)g / 255.0f;
+    lt->bg_b = lt->u0_b = lt->ub = (float)b / 255.0f;
     lt->q_u0[0] = lt->q_cur[0] = lt_f_to_q23(lt->u0_r);
     lt->q_u0[1] = lt->q_cur[1] = lt_f_to_q23(lt->u0_g);
     lt->q_u0[2] = lt->q_cur[2] = lt_f_to_q23(lt->u0_b);
+    lt->q_u0[3] = lt->q_cur[3] = lt_f_to_q23(lt->u0_a);
+    lt->dirty_y0 = h;
+    lt->dirty_y1 = 0;
     return lt;
 }
 
@@ -1487,12 +1516,13 @@ static bool lt_reindex_live(pgb_clip_lt *lt, double nx, double ny) {
 }
 
 /* Try to admit a clip path into the lifetime engine. Returns false if caller must materialize & fallback. */
-bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm) {
+bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bool overlay) {
     if (!lt || path->raw_overflow || path->raw_len < 2) return false;
     if (lt->active && lt->is_empty) return true;
 
     if (!lt->active) {
-        if (lt->u0_a < 0.999f || (int64_t)lt->w * (int64_t)lt->h > 2097152) return false;
+        if ((int64_t)lt->w * (int64_t)lt->h > 2097152) return false;
+        if (!overlay && lt->bg_a < 0.999f) overlay = true;
         double cx, cy, bx0, by0, bx1, by1;
         if (!lt_path_centroid(path, ctm, &cx, &cy, &bx0, &by0, &bx1, &by1)) return false;
         double ox = pgb_clampd(cx, 1.0, (double)lt->w - 1.0);
@@ -1500,6 +1530,24 @@ bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm) {
         lt_live_arc inc[256];
         int n_inc = 0;
         if (!lt_extract_star_loop(path, ctm, ox, oy, inc, &n_inc, 256)) return false;
+        lt->overlay_mode = overlay;
+        if (overlay) {
+            lt->u0_r = lt->u0_g = lt->u0_b = lt->u0_a = 0.0f;
+            lt->ur = lt->ug = lt->ub = lt->ua = 0.0f;
+            lt->q_u0[0] = lt->q_u0[1] = lt->q_u0[2] = lt->q_u0[3] = 0;
+            lt->q_cur[0] = lt->q_cur[1] = lt->q_cur[2] = lt->q_cur[3] = 0;
+        } else {
+            lt->u0_r = lt->ur = lt->bg_r;
+            lt->u0_g = lt->ug = lt->bg_g;
+            lt->u0_b = lt->ub = lt->bg_b;
+            lt->u0_a = lt->ua = lt->bg_a;
+            lt->q_u0[0] = lt->q_cur[0] = lt_f_to_q23(lt->u0_r);
+            lt->q_u0[1] = lt->q_cur[1] = lt_f_to_q23(lt->u0_g);
+            lt->q_u0[2] = lt->q_cur[2] = lt_f_to_q23(lt->u0_b);
+            lt->q_u0[3] = lt->q_cur[3] = LT_SCALE_I;
+        }
+        lt->dirty_y0 = lt->h;
+        lt->dirty_y1 = 0;
         lt->ox = ox; lt->oy = oy;
         lt_init_page_rect(lt, ox, oy);
         if (lt->n_chunks == 0) return false;
@@ -1525,11 +1573,13 @@ bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm) {
     double cx, cy, bx0, by0, bx1, by1;
     if (!lt_path_centroid(path, ctm, &cx, &cy, &bx0, &by0, &bx1, &by1)) return false;
     if (bx1 <= lt->live_x0 || bx0 >= lt->live_x1 || by1 <= lt->live_y0 || by0 >= lt->live_y1) {
-        int32_t er = lt->q_cur[0], eg = lt->q_cur[1], eb = lt->q_cur[2];
+        int32_t er = lt->q_cur[0], eg = lt->q_cur[1], eb = lt->q_cur[2], ea = lt->q_cur[3];
         for (int ci = 0; ci < lt->n_chunks; ci++) {
             const lt_chunk *ch = &lt->chunks[ci];
             for (int i = 0; i < ch->n; i++) {
-                lt_push_dead(lt, &ch->arcs[i].c, ch->arcs[i].br, ch->arcs[i].bg, ch->arcs[i].bb, er, eg, eb);
+                lt_push_dead(lt, &ch->arcs[i].c,
+                             ch->arcs[i].br, ch->arcs[i].bg, ch->arcs[i].bb, ch->arcs[i].ba,
+                             er, eg, eb, ea);
             }
         }
         lt->n_chunks = 0;
@@ -1605,7 +1655,7 @@ static bool lt_path_covers_bbox(const pgb_path *path, pgb_mat ctm,
     return true;
 }
 
-/* Try to admit a uniform full-cover paint (opaque OR translucent OR blended per Report 3 §1.2!). */
+/* Try to admit a uniform full-cover paint (opaque, translucent, or blended over opaque). */
 bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
                        float r, float g, float b, float alpha, pgb_blend_mode bm) {
     if (!lt || !lt->active) return false;
@@ -1615,7 +1665,31 @@ bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
     }
     if (alpha <= 0.0f) return true;
 
-    if (bm == PGB_BM_NORMAL && alpha >= 1.0f) {
+    if (lt->overlay_mode) {
+        if (bm == PGB_BM_NORMAL) {
+            if (alpha >= 1.0f) {
+                lt->ur = r; lt->ug = g; lt->ub = b; lt->ua = 1.0f;
+            } else {
+                /* Exact associative premultiplied Source-Over over unknown arbitrary backdrop! */
+                float inv = 1.0f - alpha;
+                lt->ur = r * alpha + lt->ur * inv;
+                lt->ug = g * alpha + lt->ug * inv;
+                lt->ub = b * alpha + lt->ub * inv;
+                lt->ua = alpha + lt->ua * inv;
+            }
+        } else if (lt->ua >= 0.999f) {
+            /* Backdrop already 100% occluded inside S_t -> exact blend against current opaque overlay! */
+            uint8_t px[4] = { pgb_f2u8(lt->ur), pgb_f2u8(lt->ug), pgb_f2u8(lt->ub), 255 };
+            uint8_t sa = pgb_f2u8(alpha);
+            pgb_composite_pixel_premul(px, pgb_f2u8(r * alpha), pgb_f2u8(g * alpha), pgb_f2u8(b * alpha), sa, bm);
+            lt->ur = (float)px[0] / 255.0f;
+            lt->ug = (float)px[1] / 255.0f;
+            lt->ub = (float)px[2] / 255.0f;
+            lt->ua = 1.0f;
+        } else {
+            return false;
+        }
+    } else if (bm == PGB_BM_NORMAL && alpha >= 1.0f) {
         lt->ur = r; lt->ug = g; lt->ub = b; lt->ua = 1.0f;
     } else {
         /* Exact ISO 32000-1 §11.3 uniform state transition U_t = F_t(U_{t-1}) */
@@ -1630,6 +1704,7 @@ bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
     lt->q_cur[0] = lt_f_to_q23(lt->ur);
     lt->q_cur[1] = lt_f_to_q23(lt->ug);
     lt->q_cur[2] = lt_f_to_q23(lt->ub);
+    lt->q_cur[3] = lt_f_to_q23(lt->ua);
     return true;
 }
 
@@ -1638,35 +1713,79 @@ bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
  * ============================================================================ */
 
 typedef struct lt_scan_ctx {
-    const uint32_t *diff;
+    uint32_t *diff;
     uint8_t *rgba;
     int w, h;
-    int32_t u0[3];
+    int base_y, end_y;
+    int32_t u0[4];
+    bool overlay;
     int band_rows;
 } lt_scan_ctx;
+
+static inline uint8_t lt_q23_blend_u8(int32_t premul_q23, uint8_t dst_u8, int32_t inv_q23) {
+    int64_t v = ((int64_t)premul_q23 * 255 + (int64_t)dst_u8 * (int64_t)inv_q23 + (LT_SCALE_I >> 1)) >> 23;
+    if (v <= 0) return 0;
+    if (v >= 255) return 255;
+    return (uint8_t)v;
+}
 
 static void lt_scan_worker(int task_idx, int wid, void *v) {
     (void)wid;
     lt_scan_ctx *sc = (lt_scan_ctx *)v;
-    int y0 = task_idx * sc->band_rows;
+    int y0 = sc->base_y + task_idx * sc->band_rows;
     int y1 = y0 + sc->band_rows;
-    if (y1 > sc->h) y1 = sc->h;
+    if (y1 > sc->end_y) y1 = sc->end_y;
     int W = sc->w;
+    size_t row_bytes = (size_t)W * 4u * sizeof(uint32_t);
 
-    for (int y = y0; y < y1; y++) {
-        const uint32_t *drow = sc->diff + (size_t)y * (size_t)W * 3u;
-        uint8_t *out = sc->rgba + (size_t)y * (size_t)W * 4u;
-        uint32_t ar = (uint32_t)sc->u0[0];
-        uint32_t ag = (uint32_t)sc->u0[1];
-        uint32_t ab = (uint32_t)sc->u0[2];
-        for (int x = W - 1; x >= 0; x--) {
-            ar += drow[x * 3 + 0];
-            ag += drow[x * 3 + 1];
-            ab += drow[x * 3 + 2];
-            out[x * 4 + 0] = lt_q23_to_u8((int32_t)ar);
-            out[x * 4 + 1] = lt_q23_to_u8((int32_t)ag);
-            out[x * 4 + 2] = lt_q23_to_u8((int32_t)ab);
-            out[x * 4 + 3] = 255;
+    if (!sc->overlay) {
+        for (int y = y0; y < y1; y++) {
+            uint32_t *drow = sc->diff + (size_t)y * (size_t)W * 4u;
+            uint8_t *out = sc->rgba + (size_t)y * (size_t)W * 4u;
+            uint32_t ar = (uint32_t)sc->u0[0];
+            uint32_t ag = (uint32_t)sc->u0[1];
+            uint32_t ab = (uint32_t)sc->u0[2];
+            for (int x = W - 1; x >= 0; x--) {
+                ar += drow[x * 4 + 0];
+                ag += drow[x * 4 + 1];
+                ab += drow[x * 4 + 2];
+                out[x * 4 + 0] = lt_q23_to_u8((int32_t)ar);
+                out[x * 4 + 1] = lt_q23_to_u8((int32_t)ag);
+                out[x * 4 + 2] = lt_q23_to_u8((int32_t)ab);
+                out[x * 4 + 3] = 255;
+            }
+            memset(drow, 0, row_bytes);
+        }
+    } else {
+        for (int y = y0; y < y1; y++) {
+            uint32_t *drow = sc->diff + (size_t)y * (size_t)W * 4u;
+            uint8_t *out = sc->rgba + (size_t)y * (size_t)W * 4u;
+            uint32_t ar = (uint32_t)sc->u0[0];
+            uint32_t ag = (uint32_t)sc->u0[1];
+            uint32_t ab = (uint32_t)sc->u0[2];
+            uint32_t aa = (uint32_t)sc->u0[3];
+            for (int x = W - 1; x >= 0; x--) {
+                ar += drow[x * 4 + 0];
+                ag += drow[x * 4 + 1];
+                ab += drow[x * 4 + 2];
+                aa += drow[x * 4 + 3];
+                int32_t sa = (int32_t)aa;
+                if (sa <= 0) continue;
+                uint8_t *dp = out + x * 4;
+                if (sa >= LT_SCALE_I) {
+                    dp[0] = lt_q23_to_u8((int32_t)ar);
+                    dp[1] = lt_q23_to_u8((int32_t)ag);
+                    dp[2] = lt_q23_to_u8((int32_t)ab);
+                    dp[3] = 255;
+                } else {
+                    int32_t inv_q = LT_SCALE_I - sa;
+                    dp[0] = lt_q23_blend_u8((int32_t)ar, dp[0], inv_q);
+                    dp[1] = lt_q23_blend_u8((int32_t)ag, dp[1], inv_q);
+                    dp[2] = lt_q23_blend_u8((int32_t)ab, dp[2], inv_q);
+                    dp[3] = lt_q23_blend_u8(sa, dp[3], inv_q);
+                }
+            }
+            memset(drow, 0, row_bytes);
         }
     }
 }
@@ -1675,28 +1794,39 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
     if (!lt || !lt->active) return;
 
     /* 1. Retire all surviving live arcs with their final weight (U_cur - U_before) */
-    int32_t er = lt->q_cur[0], eg = lt->q_cur[1], eb = lt->q_cur[2];
+    int32_t er = lt->q_cur[0], eg = lt->q_cur[1], eb = lt->q_cur[2], ea = lt->q_cur[3];
     if (!lt->is_empty) {
         for (int ci = 0; ci < lt->n_chunks; ci++) {
             const lt_chunk *ch = &lt->chunks[ci];
             for (int i = 0; i < ch->n; i++) {
-                lt_push_dead(lt, &ch->arcs[i].c, ch->arcs[i].br, ch->arcs[i].bg, ch->arcs[i].bb, er, eg, eb);
+                lt_push_dead(lt, &ch->arcs[i].c,
+                             ch->arcs[i].br, ch->arcs[i].bg, ch->arcs[i].bb, ch->arcs[i].ba,
+                             er, eg, eb, ea);
             }
         }
     }
     lt_flush_dead(lt);
 
-    /* 2. Materialize accumulated pixels onto surf->rgba if any paint occurred */
-    if (lt->diff_ready) {
+    /* 2. Materialize accumulated pixels onto surf->rgba over dirty rows (zeroes diff in-place!) */
+    if (lt->diff_ready && lt->dirty_y0 < lt->dirty_y1) {
+        int span = lt->dirty_y1 - lt->dirty_y0;
         int n_bands = lt->nthreads * 4;
         if (n_bands < 4) n_bands = 4;
-        if (n_bands > lt->h) n_bands = lt->h;
-        int band_rows = (lt->h + n_bands - 1) / n_bands;
-        int actual_bands = (lt->h + band_rows - 1) / band_rows;
+        if (n_bands > span) n_bands = span;
+        int band_rows = (span + n_bands - 1) / n_bands;
+        int actual_bands = (span + band_rows - 1) / band_rows;
         lt_scan_ctx sc = { lt->diff, surf->rgba, lt->w, lt->h,
-                           { lt->q_u0[0], lt->q_u0[1], lt->q_u0[2] }, band_rows };
-        pgb_parallel_for(actual_bands, lt->nthreads, lt_scan_worker, &sc);
+                           lt->dirty_y0, lt->dirty_y1,
+                           { lt->q_u0[0], lt->q_u0[1], lt->q_u0[2], lt->q_u0[3] },
+                           lt->overlay_mode, band_rows };
+        if (span < 32 || lt->nthreads <= 1) {
+            for (int b = 0; b < actual_bands; b++) lt_scan_worker(b, 0, &sc);
+        } else {
+            pgb_parallel_for(actual_bands, lt->nthreads, lt_scan_worker, &sc);
+        }
     }
+    lt->dirty_y0 = lt->h;
+    lt->dirty_y1 = 0;
 
     /* 3. If continuing mid-page, materialize exact live boundary S_t into surf->clip! */
     if (need_clip_mask) {
@@ -1706,37 +1836,41 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
             if (lt->is_empty || lt->n_chunks == 0) {
                 memset(surf->clip, 0, npx);
             } else {
-                /* Reuse diff (or allocate) to integrate indicator 1_{S_t} with exact Green's theorem! */
+                /* Reuse already-zeroed diff to integrate indicator 1_{S_t} with exact Green's theorem! */
                 if (lt_ensure_diff(lt)) {
-                    memset(lt->diff, 0, npx * 3u * sizeof(uint32_t));
                     lt->n_dead = 0;
+                    lt->dirty_y0 = lt->h;
+                    lt->dirty_y1 = 0;
                     for (int ci = 0; ci < lt->n_chunks; ci++) {
                         const lt_chunk *ch = &lt->chunks[ci];
                         for (int i = 0; i < ch->n; i++) {
-                            lt_push_dead(lt, &ch->arcs[i].c, 0, 0, 0, LT_SCALE_I, 0, 0);
+                            lt_push_dead(lt, &ch->arcs[i].c, 0, 0, 0, 0, LT_SCALE_I, 0, 0, 0);
                         }
                     }
                     lt_flush_dead(lt);
-                    for (int y = 0; y < lt->h; y++) {
-                        const uint32_t *drow = lt->diff + (size_t)y * (size_t)lt->w * 3u;
+                    memset(surf->clip, 0, npx);
+                    size_t row_bytes = (size_t)lt->w * 4u * sizeof(uint32_t);
+                    for (int y = lt->dirty_y0; y < lt->dirty_y1; y++) {
+                        uint32_t *drow = lt->diff + (size_t)y * (size_t)lt->w * 4u;
                         uint8_t *crow = surf->clip + (size_t)y * (size_t)lt->w;
                         uint32_t acc = 0;
                         for (int x = lt->w - 1; x >= 0; x--) {
-                            acc += drow[x * 3 + 0];
+                            acc += drow[x * 4 + 0];
                             crow[x] = lt_q23_to_u8((int32_t)acc);
                         }
+                        memset(drow, 0, row_bytes);
                     }
+                    lt->dirty_y0 = lt->h;
+                    lt->dirty_y1 = 0;
                 }
             }
         }
     }
 
-    /* Reset engine to inactive and release the 12 MB difference buffer immediately */
-    free(lt->diff);
-    lt->diff = NULL;
-    lt->diff_ready = false;
+    /* Reset engine to inactive while keeping zeroed diff buffer for next group (zero page faults!) */
     lt->n_chunks = 0;
     lt->n_dead = 0;
     lt->active = false;
     lt->is_empty = false;
+    lt->overlay_mode = false;
 }

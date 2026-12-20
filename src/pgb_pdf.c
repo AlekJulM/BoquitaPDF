@@ -1402,7 +1402,7 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
     int fd = c->doc->fd;
     size_t flen = c->doc->file_size;
 
-    const size_t IO_WIN = 512 * 1024;
+    const size_t IO_WIN = 1024 * 1024;
     size_t io_cap = IO_WIN;
     uint8_t *io_buf = (uint8_t *)malloc(io_cap);
     size_t io_off = 0, io_len = 0;
@@ -1712,11 +1712,11 @@ static void build_fast_page_index(pgb_doc *doc) {
     pgb_pnode_fast *nodes = (pgb_pnode_fast *)calloc((size_t)max_obj, sizeof(pgb_pnode_fast));
     if (!nodes) { free(items); return; }
 
-    int nt = pgb_num_cpus();
+    int nt = pgb_num_all_cpus();
     int n_workers = nt > n_stms ? n_stms : nt;
     if (n_workers < 1) n_workers = 1;
     pgb_objstm_scan_ctx sctx = { doc, items, n_stms, 0, nodes, max_obj };
-    pgb_parallel_for(n_workers, nt, scan_objstm_slice_task, &sctx);
+    pgb_parallel_for_all_cpus(n_workers, scan_objstm_slice_task, &sctx);
 
     free(items);
     doc->fast_nodes = nodes;
