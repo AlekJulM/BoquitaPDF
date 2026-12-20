@@ -4336,40 +4336,41 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
             double nr  = (2.0 * zmag * disk_r + disk_r * disk_r + disk_rc) * (1.0 + 1e-11) + 1e-13;
             if (!isfinite(nzx) || !isfinite(nzy) || !isfinite(nr) || nr > 1e6) return false;
 
-            if ((it == 8 || it == 16 || it == 32 || it == 64 || it == 128) && (lit - it) > 6) {
-                /* Center candidate disk at next iterate with step-delta margin to catch
-                 * attracting fixed points / period-2..6 cycles BEFORE spiral settles! */
+            if ((it == 12 || it == 24 || it == 48 || it == 96 || it == 192) && (lit - it) > 6 && nr < 0.25) {
+                /* Center candidate disk at next iterate with step-delta margin when orbit is settling */
                 double step_d = hypot(nzx - disk_zx, nzy - disk_zy);
-                double rad = nr * 1.35 + 2.2 * step_d + 1e-7;
-                double cx_d = nzx, cy_d = nzy;
-                double dx = cx_d, dy = cy_d, dr = rad;
-                double xlo = dx - dr, xhi = dx + dr, ylo = dy - dr, yhi = dy + dr;
-                for (int per = 1; per <= 6; per++) {
-                    double dm = hypot(dx, dy);
-                    if (dm + dr >= disk_R - 1e-11) break;
-                    double ndx = dx * dx - dy * dy + disk_cx0;
-                    double ndy = 2.0 * dx * dy + disk_cy0;
-                    double ndr = (2.0 * dm * dr + dr * dr + disk_rc) * (1.0 + 1e-11) + 1e-13;
-                    dx = ndx; dy = ndy; dr = ndr;
-                    if (dx - dr < xlo) xlo = dx - dr;
-                    if (dx + dr > xhi) xhi = dx + dr;
-                    if (dy - dr < ylo) ylo = dy - dr;
-                    if (dy + dr > yhi) yhi = dy + dr;
-                    if (hypot(dx - cx_d, dy - cy_d) + dr <= rad) {
-                        double rem_d = (double)(lit - it) * cstep;
-                        s_iv[cs].lo += rem_d;
-                        s_iv[cs].hi += rem_d;
-                        s_iv[L->qc_sx] = (ps_iv){ ps_iv_dn(xlo), ps_iv_up(xhi) };
-                        s_iv[L->qc_sy] = (ps_iv){ ps_iv_dn(ylo), ps_iv_up(yhi) };
-                        disk_zx = 0.5 * (xlo + xhi);
-                        disk_zy = 0.5 * (ylo + yhi);
-                        disk_r  = hypot(0.5 * (xhi - xlo), 0.5 * (yhi - ylo));
-                        phase1_done = true;
-                        phase1_inv_disk = true;
-                        break;
+                if (step_d < 0.25) {
+                    double rad = nr * 1.35 + 2.0 * step_d + 1e-7;
+                    double cx_d = nzx, cy_d = nzy;
+                    double dx = cx_d, dy = cy_d, dr = rad;
+                    double xlo = dx - dr, xhi = dx + dr, ylo = dy - dr, yhi = dy + dr;
+                    for (int per = 1; per <= 4; per++) {
+                        double dm = hypot(dx, dy);
+                        if (dm + dr >= disk_R - 1e-11) break;
+                        double ndx = dx * dx - dy * dy + disk_cx0;
+                        double ndy = 2.0 * dx * dy + disk_cy0;
+                        double ndr = (2.0 * dm * dr + dr * dr + disk_rc) * (1.0 + 1e-11) + 1e-13;
+                        dx = ndx; dy = ndy; dr = ndr;
+                        if (dx - dr < xlo) xlo = dx - dr;
+                        if (dx + dr > xhi) xhi = dx + dr;
+                        if (dy - dr < ylo) ylo = dy - dr;
+                        if (dy + dr > yhi) yhi = dy + dr;
+                        if (hypot(dx - cx_d, dy - cy_d) + dr <= rad) {
+                            double rem_d = (double)(lit - it) * cstep;
+                            s_iv[cs].lo += rem_d;
+                            s_iv[cs].hi += rem_d;
+                            s_iv[L->qc_sx] = (ps_iv){ ps_iv_dn(xlo), ps_iv_up(xhi) };
+                            s_iv[L->qc_sy] = (ps_iv){ ps_iv_dn(ylo), ps_iv_up(yhi) };
+                            disk_zx = 0.5 * (xlo + xhi);
+                            disk_zy = 0.5 * (ylo + yhi);
+                            disk_r  = hypot(0.5 * (xhi - xlo), 0.5 * (yhi - ylo));
+                            phase1_done = true;
+                            phase1_inv_disk = true;
+                            break;
+                        }
                     }
+                    if (phase1_done) break;
                 }
-                if (phase1_done) break;
             }
 
             disk_zx = nzx; disk_zy = nzy; disk_r = nr;

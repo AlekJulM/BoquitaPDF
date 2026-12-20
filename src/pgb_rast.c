@@ -1406,7 +1406,7 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
             double perp_s = px0 * nx + py * ny;
             /* Fast exact interior span [in_l, in_r) where ALL pixels have 100% coverage! */
             int in_l = rx0, in_r = rx1;
-            if (hw_in > 0.0 && len + 2.0 * cap_ext > 1.0) {
+            if (rx1 - rx0 >= 6 && hw_in > 0.0 && len + 2.0 * cap_ext > 1.0) {
                 double lo_x = (double)rx0, hi_x = (double)rx1;
                 if (fabs(nx) > 1e-9) {
                     double t0 = (-hw_in - ny * py) / nx + x0 - 0.5;
@@ -1443,10 +1443,10 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
                 if (along <= -cap_ext - 0.5 || along >= len + cap_ext + 0.5) continue;
                 uint8_t *dp = drow + x * 4;
                 if (ap <= hw_in && along >= -cap_ext + 0.5 && along <= len + cap_ext - 0.5) {
-                    dp[0] = (uint8_t)(base_sr + ((dp[0] * base_inv + 127u) / 255u));
-                    dp[1] = (uint8_t)(base_sg + ((dp[1] * base_inv + 127u) / 255u));
-                    dp[2] = (uint8_t)(base_sb + ((dp[2] * base_inv + 127u) / 255u));
-                    dp[3] = (uint8_t)(base_a  + ((dp[3] * base_inv + 127u) / 255u));
+                    uint32_t t0 = dp[0] * base_inv + 128u; dp[0] = (uint8_t)(base_sr + ((t0 + (t0 >> 8)) >> 8));
+                    uint32_t t1 = dp[1] * base_inv + 128u; dp[1] = (uint8_t)(base_sg + ((t1 + (t1 >> 8)) >> 8));
+                    uint32_t t2 = dp[2] * base_inv + 128u; dp[2] = (uint8_t)(base_sb + ((t2 + (t2 >> 8)) >> 8));
+                    uint32_t t3 = dp[3] * base_inv + 128u; dp[3] = (uint8_t)(base_a  + ((t3 + (t3 >> 8)) >> 8));
                 } else {
                     double cp = hw_out - ap; if (cp > 1.0) cp = 1.0;
                     double cs = along + cap_ext + 0.5; if (cs > 1.0) cs = 1.0;
@@ -1455,39 +1455,58 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
                     uint32_t sa = (uint32_t)(cov * (double)base_a + 0.5);
                     if (sa == 0) continue;
                     uint32_t inv = 255u - sa;
-                    dp[0] = (uint8_t)((((uint32_t)s->r * sa + 127u) / 255u) + ((dp[0] * inv + 127u) / 255u));
-                    dp[1] = (uint8_t)((((uint32_t)s->g * sa + 127u) / 255u) + ((dp[1] * inv + 127u) / 255u));
-                    dp[2] = (uint8_t)((((uint32_t)s->b * sa + 127u) / 255u) + ((dp[2] * inv + 127u) / 255u));
-                    dp[3] = (uint8_t)(sa + ((dp[3] * inv + 127u) / 255u));
+                    uint32_t r0 = (uint32_t)s->r * sa + 128u, d0 = dp[0] * inv + 128u;
+                    uint32_t r1 = (uint32_t)s->g * sa + 128u, d1 = dp[1] * inv + 128u;
+                    uint32_t r2 = (uint32_t)s->b * sa + 128u, d2 = dp[2] * inv + 128u;
+                    uint32_t d3 = dp[3] * inv + 128u;
+                    dp[0] = (uint8_t)(((r0 + (r0 >> 8)) >> 8) + ((d0 + (d0 >> 8)) >> 8));
+                    dp[1] = (uint8_t)(((r1 + (r1 >> 8)) >> 8) + ((d1 + (d1 >> 8)) >> 8));
+                    dp[2] = (uint8_t)(((r2 + (r2 >> 8)) >> 8) + ((d2 + (d2 >> 8)) >> 8));
+                    dp[3] = (uint8_t)(sa + ((d3 + (d3 >> 8)) >> 8));
                 }
             }
 
-            /* 100% coverage interior span [in_l, in_r): NEON 16-px exact div255 blend! */
+            /* 100% coverage interior span [in_l, in_r): NEON 16-px & 8-px exact div255 blend! */
             int x = in_l;
 #if PGB_ARM64
-            if (in_r - x >= 16) {
+            if (in_r - x >= 8) {
                 uint8x8_t vinv = vdup_n_u8((uint8_t)base_inv);
                 uint8x16_t vsr = vdupq_n_u8((uint8_t)base_sr);
                 uint8x16_t vsg = vdupq_n_u8((uint8_t)base_sg);
                 uint8x16_t vsb = vdupq_n_u8((uint8_t)base_sb);
                 uint8x16_t vsa = vdupq_n_u8((uint8_t)base_a);
                 uint16x8_t v128 = vdupq_n_u16(128u);
-                #define NEON_DIV255_BLEND(chan, vs) do { \
+                #define NEON_DIV255_BLEND16(chan, vs) do { \
                     uint16x8_t lo_ = vaddq_u16(vmull_u8(vget_low_u8(chan), vinv), v128); \
                     uint16x8_t hi_ = vaddq_u16(vmull_u8(vget_high_u8(chan), vinv), v128); \
                     lo_ = vshrq_n_u16(vaddq_u16(lo_, vshrq_n_u16(lo_, 8)), 8); \
                     hi_ = vshrq_n_u16(vaddq_u16(hi_, vshrq_n_u16(hi_, 8)), 8); \
                     (chan) = vaddq_u8((vs), vcombine_u8(vmovn_u16(lo_), vmovn_u16(hi_))); \
                 } while (0)
+                #define NEON_DIV255_BLEND8(chan, vs) do { \
+                    uint16x8_t t_ = vaddq_u16(vmull_u8((chan), vinv), v128); \
+                    t_ = vshrq_n_u16(vaddq_u16(t_, vshrq_n_u16(t_, 8)), 8); \
+                    (chan) = vadd_u8(vget_low_u8(vs), vmovn_u16(t_)); \
+                } while (0)
                 for (; x + 16 <= in_r; x += 16) {
                     uint8x16x4_t px = vld4q_u8(drow + x * 4);
-                    NEON_DIV255_BLEND(px.val[0], vsr);
-                    NEON_DIV255_BLEND(px.val[1], vsg);
-                    NEON_DIV255_BLEND(px.val[2], vsb);
-                    NEON_DIV255_BLEND(px.val[3], vsa);
+                    NEON_DIV255_BLEND16(px.val[0], vsr);
+                    NEON_DIV255_BLEND16(px.val[1], vsg);
+                    NEON_DIV255_BLEND16(px.val[2], vsb);
+                    NEON_DIV255_BLEND16(px.val[3], vsa);
                     vst4q_u8(drow + x * 4, px);
                 }
-                #undef NEON_DIV255_BLEND
+                if (x + 8 <= in_r) {
+                    uint8x8x4_t px = vld4_u8(drow + x * 4);
+                    NEON_DIV255_BLEND8(px.val[0], vsr);
+                    NEON_DIV255_BLEND8(px.val[1], vsg);
+                    NEON_DIV255_BLEND8(px.val[2], vsb);
+                    NEON_DIV255_BLEND8(px.val[3], vsa);
+                    vst4_u8(drow + x * 4, px);
+                    x += 8;
+                }
+                #undef NEON_DIV255_BLEND16
+                #undef NEON_DIV255_BLEND8
             }
 #endif
             for (; x < in_r; x++) {
