@@ -484,7 +484,7 @@ static int xref_collect_cb(const uint8_t *data, size_t len, uint64_t off, void *
 
 static bool pdf_pread_full(int fd, uint8_t *buf, size_t len, off_t off);
 
-static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, int depth) {
+static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool override_free, int depth) {
     if (depth > 32 || xref_off >= doc->file_size) return -1;
     const uint8_t *buf = doc->map;
     size_t len = doc->file_size;
@@ -524,10 +524,17 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, int dep
                 pos += 18;
                 while (pos < len && (buf[pos] == ' ' || buf[pos] == '\r' || buf[pos] == '\n')) pos++;
                 int num = start + k;
-                if (doc->xref[num].type == 0 && flag == 'n') {
-                    doc->xref[num].type = 1;
-                    doc->xref[num].f1 = off;
-                    doc->xref[num].f2 = gen;
+                if (doc->xref[num].type == 0 || (override_free && doc->xref[num].type == 3)) {
+                    if (flag == 'n') {
+                        doc->xref[num].type = 1;
+                        doc->xref[num].f1 = off;
+                        doc->xref[num].f2 = gen;
+                    } else if (flag == 'f') {
+                        /* Explicit free tombstone blocks older /Prev revisions from resurrecting deleted objects */
+                        doc->xref[num].type = 3;
+                        doc->xref[num].f1 = off;
+                        doc->xref[num].f2 = gen;
+                    }
                 }
             }
         }
@@ -540,11 +547,17 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, int dep
             pgb_obj *root = pgb_dict_get(trailer, "Root");
             if (root && root->type == PGB_OBJ_REF) doc->root_num = root->u.ref.num;
         }
+        int64_t xstm_off = 0;
+        bool has_xstm = pgb_obj_as_int(pgb_dict_get(trailer, "XRefStm"), &xstm_off);
         int64_t prev_off = 0;
         bool has_prev = pgb_obj_as_int(pgb_dict_get(trailer, "Prev"), &prev_off);
         pgb_obj_free(trailer);
+        /* ISO 32000-1 §7.5.8.4: Hybrid-reference /XRefStm supplements this revision before /Prev */
+        if (has_xstm && xstm_off > 0) {
+            parse_xref_at(doc, (size_t)xstm_off, false, true, depth + 1);
+        }
         if (has_prev && prev_off > 0) {
-            return parse_xref_at(doc, (size_t)prev_off, false, depth + 1);
+            return parse_xref_at(doc, (size_t)prev_off, false, false, depth + 1);
         }
         return 0;
     }
@@ -683,8 +696,9 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, int dep
             for (int64_t k = 0; k < cnt && rpos + (size_t)stride <= raw_len; k++, rpos += (size_t)stride) {
                 const uint8_t *e = raw + rpos;
                 int num = (int)(start + k);
-                if (doc->xref[num].type == 0) {
-                    doc->xref[num].type = w0 ? (uint8_t)read_be_uint(e, (int)w0) : 1;
+                if (doc->xref[num].type == 0 || (override_free && doc->xref[num].type == 3)) {
+                    uint8_t raw_t = w0 ? (uint8_t)read_be_uint(e, (int)w0) : 1;
+                    doc->xref[num].type = (raw_t == 0) ? 3 : raw_t;
                     doc->xref[num].f1   = w1 ? read_be_uint(e + w0, (int)w1) : 0;
                     doc->xref[num].f2   = w2 ? (uint32_t)read_be_uint(e + w0 + w1, (int)w2) : 0;
                 }
@@ -694,8 +708,9 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, int dep
         xref_ensure(doc, (int)xsize + 1);
         for (int64_t k = 0; k < xsize && rpos + (size_t)stride <= raw_len; k++, rpos += (size_t)stride) {
             const uint8_t *e = raw + rpos;
-            if (doc->xref[k].type == 0) {
-                doc->xref[k].type = w0 ? (uint8_t)read_be_uint(e, (int)w0) : 1;
+            if (doc->xref[k].type == 0 || (override_free && doc->xref[k].type == 3)) {
+                uint8_t raw_t = w0 ? (uint8_t)read_be_uint(e, (int)w0) : 1;
+                doc->xref[k].type = (raw_t == 0) ? 3 : raw_t;
                 doc->xref[k].f1   = w1 ? read_be_uint(e + w0, (int)w1) : 0;
                 doc->xref[k].f2   = w2 ? (uint32_t)read_be_uint(e + w0 + w1, (int)w2) : 0;
             }
@@ -705,7 +720,7 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, int dep
     free(raw);
     pgb_obj_free(dict);
     if (has_prev && prev_off > 0) {
-        return parse_xref_at(doc, (size_t)prev_off, false, depth + 1);
+        return parse_xref_at(doc, (size_t)prev_off, false, false, depth + 1);
     }
     return 0;
 }
@@ -1035,6 +1050,23 @@ static inline const uint8_t *parse_int_ptr(const uint8_t *p, const uint8_t *end,
     return p;
 }
 
+static inline size_t fast_decode_name(const uint8_t *s, size_t slen, char *out, size_t out_cap) {
+    size_t n = 0;
+    for (size_t i = 0; i < slen && n + 1 < out_cap; i++) {
+        uint8_t ch = s[i];
+        if (ch == '#' && i + 2 < slen) {
+            int h1 = hex_val(s[i + 1]), h2 = hex_val(s[i + 2]);
+            if (h1 >= 0 && h2 >= 0) {
+                ch = (uint8_t)((h1 << 4) | h2);
+                i += 2;
+            }
+        }
+        out[n++] = (char)ch;
+    }
+    out[n] = '\0';
+    return n;
+}
+
 /* Ultra-fast zero-alloc scanner for a single `/Type /Pages` dictionary inside an ObjStm! */
 static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end,
                                   pgb_pnode_fast *out, pgb_pnode_attr *attr_out, bool *has_attr) {
@@ -1054,16 +1086,31 @@ static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end,
         if (p + 1 < end && p[0] == '>' && p[1] == '>') break;
         if (p >= end || *p != '/') break;
         p++;
-        const uint8_t *ks = p;
+        const uint8_t *ks_raw = p;
         while (p < end && !is_ws(*p) && !is_delim(*p)) p++;
-        size_t klen = (size_t)(p - ks);
+        size_t klen = (size_t)(p - ks_raw);
+        char kbuf[32];
+        const char *ks = (const char *)ks_raw;
+        if (PGB_UNLIKELY(memchr(ks_raw, '#', klen) != NULL)) {
+            klen = fast_decode_name(ks_raw, klen, kbuf, sizeof(kbuf));
+            ks = kbuf;
+        }
         p = skip_ws_ptr(p, end);
 
         if (klen == 4 && memcmp(ks, "Type", 4) == 0) {
-            if (p + 6 <= end && memcmp(p, "/Pages", 6) == 0 &&
-                (p + 6 == end || is_ws(p[6]) || is_delim(p[6]))) {
+            if (p >= end || *p != '/') return false;
+            p++;
+            const uint8_t *vs_raw = p;
+            while (p < end && !is_ws(*p) && !is_delim(*p)) p++;
+            size_t vlen = (size_t)(p - vs_raw);
+            char vbuf[32];
+            const char *vs = (const char *)vs_raw;
+            if (PGB_UNLIKELY(memchr(vs_raw, '#', vlen) != NULL)) {
+                vlen = fast_decode_name(vs_raw, vlen, vbuf, sizeof(vbuf));
+                vs = vbuf;
+            }
+            if (vlen == 5 && memcmp(vs, "Pages", 5) == 0) {
                 is_pages_type = true;
-                p += 6;
             } else {
                 return false; /* Not /Type /Pages -> bail immediately! */
             }
@@ -1104,6 +1151,18 @@ static bool fast_parse_pages_node(const uint8_t *p, const uint8_t *end,
                 while (p < end && *p != ']') p++;
                 if (p < end) p++;
                 a.has_mb = 1;
+                any_attr = true;
+            }
+        } else if (klen == 7 && memcmp(ks, "CropBox", 7) == 0) {
+            if (p < end && *p == '[') {
+                p++;
+                for (int j = 0; j < 4; j++) {
+                    p = skip_ws_ptr(p, end);
+                    p = pgb_fast_parse_double(p, end, &a.cb[j]);
+                }
+                while (p < end && *p != ']') p++;
+                if (p < end) p++;
+                a.has_cb = 1;
                 any_attr = true;
             }
         } else if (klen == 4 && memcmp(ks, "Kids", 4) == 0) {
@@ -1534,7 +1593,9 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
     }
 
     double inh_mb[4] = {0, 0, 612, 792};
+    double inh_cb[4] = {0, 0, 0, 0};
     bool has_mb = false; (void)has_mb;
+    bool has_cb = false;
     int inh_rot = 0;
     int inh_res_ref = 0;
     pgb_obj *inh_res_inline = NULL;
@@ -1555,6 +1616,7 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
             if (fn->attr_idx >= 2) {
                 const pgb_pnode_attr *fa = &doc->fast_attrs[fn->attr_idx - 2];
                 if (fa->has_mb) { memcpy(inh_mb, fa->mb, sizeof(inh_mb)); has_mb = true; }
+                if (fa->has_cb) { memcpy(inh_cb, fa->cb, sizeof(inh_cb)); has_cb = true; }
                 if (fa->has_rot) inh_rot = fa->rotate;
                 if (fa->res_ref > 0) { inh_res_ref = fa->res_ref; inh_res_inline = NULL; }
             }
@@ -1600,6 +1662,8 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
 
         double mb[4];
         if (extract_box(node, "MediaBox", mb)) { memcpy(inh_mb, mb, sizeof(mb)); has_mb = true; }
+        double cb[4];
+        if (extract_box(node, "CropBox", cb)) { memcpy(inh_cb, cb, sizeof(cb)); has_cb = true; }
         int64_t rot;
         if (pgb_obj_as_int(pgb_dict_get(node, "Rotate"), &rot)) inh_rot = (int)rot;
         pgb_obj *res = pgb_dict_get(node, "Resources");
@@ -1678,12 +1742,16 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
     double mb[4];
     if (extract_box(pdict, "MediaBox", mb)) { memcpy(inh_mb, mb, sizeof(mb)); has_mb = true; }
     double cb[4];
-    if (extract_box(pdict, "CropBox", cb)) {
-        /* Intersect CropBox with MediaBox */
-        if (cb[0] > inh_mb[0]) inh_mb[0] = cb[0];
-        if (cb[1] > inh_mb[1]) inh_mb[1] = cb[1];
-        if (cb[2] < inh_mb[2]) inh_mb[2] = cb[2];
-        if (cb[3] < inh_mb[3]) inh_mb[3] = cb[3];
+    if (extract_box(pdict, "CropBox", cb)) { memcpy(inh_cb, cb, sizeof(cb)); has_cb = true; }
+    if (has_cb) {
+        /* Intersect effective inherited/leaf CropBox with MediaBox (ISO 32000-1 §14.11.2) */
+        double ix0 = inh_cb[0] > inh_mb[0] ? inh_cb[0] : inh_mb[0];
+        double iy0 = inh_cb[1] > inh_mb[1] ? inh_cb[1] : inh_mb[1];
+        double ix1 = inh_cb[2] < inh_mb[2] ? inh_cb[2] : inh_mb[2];
+        double iy1 = inh_cb[3] < inh_mb[3] ? inh_cb[3] : inh_mb[3];
+        if (ix1 > ix0 && iy1 > iy0) {
+            inh_mb[0] = ix0; inh_mb[1] = iy0; inh_mb[2] = ix1; inh_mb[3] = iy1;
+        }
     }
     int64_t rot;
     if (pgb_obj_as_int(pgb_dict_get(pdict, "Rotate"), &rot)) inh_rot = (int)rot;
@@ -1788,7 +1856,7 @@ pgb_doc *pgb_open_file(const char *path, char *err, size_t err_cap) {
     pgb_fast_parse_double(p, doc->map + fsize, &dxref);
     size_t xref_off = (size_t)dxref;
 
-    if (parse_xref_at(doc, xref_off, true, 0) != 0 || doc->root_num <= 0) {
+    if (parse_xref_at(doc, xref_off, true, false, 0) != 0 || doc->root_num <= 0) {
         pgb_close(doc);
         if (err && err_cap) snprintf(err, err_cap, "failed to parse xref");
         return NULL;

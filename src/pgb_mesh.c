@@ -494,9 +494,10 @@ static int mesh_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_offset, 
     return 0;
 }
 
-static double ctm_hash_key(pgb_mat m) {
-    /* Compact double hash for cache matching */
-    return m.a * 1.13 + m.b * 2.31 + m.c * 3.77 + m.d * 5.19 + m.e * 0.0071 + m.f * 0.0137;
+static inline bool mat_exact_eq(pgb_mat a, pgb_mat b) {
+    return fabs(a.a - b.a) <= 1e-12 && fabs(a.b - b.b) <= 1e-12 &&
+           fabs(a.c - b.c) <= 1e-12 && fabs(a.d - b.d) <= 1e-12 &&
+           fabs(a.e - b.e) <= 1e-12 && fabs(a.f - b.f) <= 1e-12;
 }
 
 int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
@@ -505,14 +506,21 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
                             int nthreads) {
     if (!sh_obj || sh_obj->type != PGB_OBJ_STREAM) return -1;
 
-    /* Check texture cache first (100% general: reuses s1 when drawn again for SMask!) */
-    double skey = ctm_hash_key(ctm);
+    double decode[10] = { 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 };
+    pgb_obj *dec_arr = pgb_dict_get(sh_obj, "Decode");
+    if (dec_arr && dec_arr->type == PGB_OBJ_ARRAY) {
+        for (size_t i = 0; i < dec_arr->u.arr.len && i < 10; i++) {
+            pgb_obj_as_num(dec_arr->u.arr.items[i], &decode[i]);
+        }
+    }
+
+    /* Check texture cache using exact 6-double CTM + exact Decode comparison (zero hash collisions!) */
     uint8_t *cached_rgba = NULL;
     if (sh_obj_num > 0) {
         for (int i = 0; i < doc->tex_cache_len; i++) {
             pgb_tex_cache_entry *e = &doc->tex_cache[i];
-            if (e->obj_num == sh_obj_num && e->w == dst->w && e->h == dst->h &&
-                fabs(e->scale_key - skey) < 1e-6) {
+            if (e->obj_num == sh_obj_num && e->is_mesh && e->w == dst->w && e->h == dst->h &&
+                mat_exact_eq(e->ctm, ctm) && memcmp(e->decode, decode, sizeof(decode)) == 0) {
                 cached_rgba = e->rgba;
                 break;
             }
@@ -530,14 +538,6 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         pgb_obj_as_int(pgb_dict_get(sh_obj, "VerticesPerRow"), &vpr);
         if (sh_type != 5 || vpr < 2 || bpc_comp != 8 || (bpc_coord != 8 && bpc_coord != 16 && bpc_coord != 32)) {
             return -1;
-        }
-
-        double decode[10] = { 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 };
-        pgb_obj *dec_arr = pgb_dict_get(sh_obj, "Decode");
-        if (dec_arr && dec_arr->type == PGB_OBJ_ARRAY) {
-            for (size_t i = 0; i < dec_arr->u.arr.len && i < 10; i++) {
-                pgb_obj_as_num(dec_arr->u.arr.items[i], &decode[i]);
-            }
         }
 
         mesh_rgba = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h, 4u);
@@ -596,9 +596,14 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
 
         /* Store in doc->tex_cache if space available! */
         if (sh_obj_num > 0 && doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
-            doc->tex_cache[doc->tex_cache_len++] = (pgb_tex_cache_entry){
-                sh_obj_num, dst->w, dst->h, skey, mesh_rgba
-            };
+            pgb_tex_cache_entry *ce = &doc->tex_cache[doc->tex_cache_len++];
+            ce->obj_num = sh_obj_num;
+            ce->w = dst->w;
+            ce->h = dst->h;
+            ce->is_mesh = true;
+            ce->ctm = ctm;
+            memcpy(ce->decode, decode, sizeof(decode));
+            ce->rgba = mesh_rgba;
             owned_rgba = false;
         }
     }

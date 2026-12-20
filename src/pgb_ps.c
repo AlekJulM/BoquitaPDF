@@ -149,6 +149,9 @@ struct pgb_ps_func {
     int main_loop_pc;
     /* Fast batch flag: straight non-branching prefix -> PS_KEYED_MOD_LOOP -> tail */
     int main_keyed_pc;
+    /* Certified single-slot pure epilogue memoization (e.g. escape-count -> RGB palette!) */
+    int epilogue_pc;
+    int epilogue_slot;
 };
 
 /* ============================================================================
@@ -2622,6 +2625,159 @@ static void reroll_seq_loops(ps_builder *pb) {
     free(old_to_new);
 }
 
+/* Conservative symbolic dependency analysis for a post-loop epilogue starting at `start_pc`
+ * with `in_depth` stack slots. Returns `slot` in [0, in_depth) ONLY when every output of the
+ * epilogue is mathematically proved to depend solely on `stk[slot]`; otherwise returns -1. */
+static bool sim_epilogue_deps(const ps_inst *code, int pc0, int pc1,
+                              uint32_t mask[128], bool is_const[128], double cval[128], int *sp_io) {
+    int sp = *sp_io;
+    for (int pc = pc0; pc < pc1; pc++) {
+        const ps_inst *ins = &code[pc];
+        switch (ins->op) {
+        case PS_NOP:
+            if (ins->j1 > 0) {
+                if (ins->j1 < pc || ins->j1 > pc1) return false;
+                pc = ins->j1 - 1;
+            }
+            break;
+        case PS_PUSH:
+            if (sp >= 128) return false;
+            mask[sp] = 0; is_const[sp] = true; cval[sp] = ins->val; sp++;
+            break;
+        case PS_ADD: case PS_SUB: case PS_MUL: case PS_DIV: case PS_IDIV: case PS_MOD:
+        case PS_ATAN: case PS_EXP: case PS_EQ: case PS_NE: case PS_GT: case PS_GE:
+        case PS_LT: case PS_LE: case PS_AND: case PS_OR: case PS_XOR: case PS_BITSHIFT:
+            if (sp < 2) return false;
+            mask[sp - 2] |= mask[sp - 1];
+            is_const[sp - 2] = false;
+            sp--;
+            break;
+        case PS_NEG: case PS_ABS: case PS_CEIL: case PS_FLOOR: case PS_ROUND: case PS_TRUNC:
+        case PS_SQRT: case PS_SIN: case PS_COS: case PS_LN: case PS_LOG: case PS_CVI: case PS_CVR: case PS_NOT:
+            if (sp < 1) return false;
+            is_const[sp - 1] = false;
+            break;
+        case PS_DUP:
+            if (sp < 1 || sp >= 128) return false;
+            mask[sp] = mask[sp - 1]; is_const[sp] = is_const[sp - 1]; cval[sp] = cval[sp - 1]; sp++;
+            break;
+        case PS_POP:
+            if (sp < 1) return false;
+            sp--;
+            break;
+        case PS_EXCH:
+            if (sp < 2) return false;
+            {
+                uint32_t tm = mask[sp - 1]; mask[sp - 1] = mask[sp - 2]; mask[sp - 2] = tm;
+                bool tc = is_const[sp - 1]; is_const[sp - 1] = is_const[sp - 2]; is_const[sp - 2] = tc;
+                double tv = cval[sp - 1]; cval[sp - 1] = cval[sp - 2]; cval[sp - 2] = tv;
+            }
+            break;
+        case PS_INDEX:
+            if (sp < 1 || !is_const[sp - 1]) return false;
+            {
+                int idx = (int)cval[--sp];
+                if (idx < 0 || idx >= sp) return false;
+                mask[sp] = mask[sp - 1 - idx];
+                is_const[sp] = is_const[sp - 1 - idx];
+                cval[sp] = cval[sp - 1 - idx];
+                sp++;
+            }
+            break;
+        case PS_COPY:
+            if (sp < 1 || !is_const[sp - 1]) return false;
+            {
+                int n = (int)cval[--sp];
+                if (n < 0 || n > sp || sp + n > 128) return false;
+                for (int k = 0; k < n; k++) {
+                    mask[sp + k] = mask[sp - n + k];
+                    is_const[sp + k] = is_const[sp - n + k];
+                    cval[sp + k] = cval[sp - n + k];
+                }
+                sp += n;
+            }
+            break;
+        case PS_ROLL:
+            if (sp < 2 || !is_const[sp - 1] || !is_const[sp - 2]) return false;
+            {
+                int j = (int)cval[--sp], n = (int)cval[--sp];
+                if (n <= 0 || n > sp) return false;
+                j %= n; if (j < 0) j += n;
+                uint32_t tm[128]; bool tc[128]; double tv[128];
+                for (int k = 0; k < n; k++) {
+                    int dst = (k + j) % n;
+                    tm[dst] = mask[sp - n + k];
+                    tc[dst] = is_const[sp - n + k];
+                    tv[dst] = cval[sp - n + k];
+                }
+                for (int k = 0; k < n; k++) {
+                    mask[sp - n + k] = tm[k];
+                    is_const[sp - n + k] = tc[k];
+                    cval[sp - n + k] = tv[k];
+                }
+            }
+            break;
+        case PS_IF: {
+            if (sp < 1 || ins->j1 <= pc || ins->j1 > pc1) return false;
+            uint32_t cm = mask[--sp];
+            uint32_t m_br[128]; bool c_br[128]; double v_br[128];
+            memcpy(m_br, mask, sizeof(m_br));
+            memcpy(c_br, is_const, sizeof(c_br));
+            memcpy(v_br, cval, sizeof(v_br));
+            int sp_br = sp;
+            if (!sim_epilogue_deps(code, pc + 1, ins->j1, m_br, c_br, v_br, &sp_br)) return false;
+            if (sp_br != sp) return false;
+            for (int k = 0; k < sp; k++) {
+                mask[k] |= m_br[k] | cm;
+                if (!c_br[k] || !is_const[k] || v_br[k] != cval[k]) is_const[k] = false;
+            }
+            pc = ins->j1 - 1;
+            break;
+        }
+        case PS_IFELSE: {
+            if (sp < 1 || ins->j1 <= pc || ins->j1 > pc1 || ins->j2 < ins->j1 || ins->j2 > pc1) return false;
+            uint32_t cm = mask[--sp];
+            uint32_t m_a[128], m_b[128]; bool c_a[128], c_b[128]; double v_a[128], v_b[128];
+            memcpy(m_a, mask, sizeof(m_a)); memcpy(c_a, is_const, sizeof(c_a)); memcpy(v_a, cval, sizeof(v_a));
+            memcpy(m_b, mask, sizeof(m_b)); memcpy(c_b, is_const, sizeof(c_b)); memcpy(v_b, cval, sizeof(v_b));
+            int sp_a = sp, sp_b = sp;
+            int then_end = (ins->j1 > pc + 1 && code[ins->j1 - 1].op == PS_NOP) ? (ins->j1 - 1) : ins->j1;
+            if (!sim_epilogue_deps(code, pc + 1, then_end, m_a, c_a, v_a, &sp_a)) return false;
+            if (!sim_epilogue_deps(code, ins->j1, ins->j2, m_b, c_b, v_b, &sp_b)) return false;
+            if (sp_a != sp_b) return false;
+            sp = sp_a;
+            for (int k = 0; k < sp; k++) {
+                mask[k] = m_a[k] | m_b[k] | cm;
+                is_const[k] = (c_a[k] && c_b[k] && v_a[k] == v_b[k]);
+                cval[k] = v_a[k];
+            }
+            pc = ins->j2 - 1;
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    *sp_io = sp;
+    return true;
+}
+
+static int certify_epilogue_single_slot(const pgb_ps_func *fn, int start_pc, int in_depth) {
+    if (start_pc < 0 || start_pc >= fn->code_len || in_depth <= 0 || in_depth > 16) return -1;
+    uint32_t mask[128]; bool is_const[128]; double cval[128];
+    memset(mask, 0, sizeof(mask));
+    memset(is_const, 0, sizeof(is_const));
+    memset(cval, 0, sizeof(cval));
+    for (int s = 0; s < in_depth; s++) mask[s] = (1u << s);
+    int sp = in_depth;
+    if (!sim_epilogue_deps(fn->code, start_pc, fn->code_len, mask, is_const, cval, &sp)) return -1;
+    if (sp < fn->n_out) return -1;
+    uint32_t out_mask = 0;
+    for (int k = 0; k < fn->n_out; k++) out_mask |= mask[sp - fn->n_out + k];
+    if (out_mask == 0 || (out_mask & (out_mask - 1u)) != 0) return -1;
+    return __builtin_ctz(out_mask);
+}
+
 pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
                             int n_in, int n_out,
                             const double *domain, const double *range) {
@@ -2692,6 +2848,25 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
             if (op == PS_IF || op == PS_IFELSE || op == PS_NOP ||
                 op == PS_REPEAT_LOOP || op == PS_REPEAT_SEQ) {
                 break;
+            }
+        }
+    }
+    /* Certify single-slot pure epilogue for count-indexed L1 palette memoization */
+    fn->epilogue_pc = -1;
+    fn->epilogue_slot = -1;
+    if (fn->main_loop_pc >= 0 && fn->n_in == 2) {
+        int lpc = fn->main_loop_pc;
+        const ps_rerolled_loop *L = &fn->loops[fn->code[lpc].loop_idx];
+        if (L->stack_depth == 2 + lpc) {
+            int epc = lpc + 1;
+            if (epc < fn->code_len && fn->code[epc].op == PS_REPEAT_SEQ &&
+                fn->seqs[fn->code[epc].loop_idx].stack_depth == L->stack_depth) {
+                epc = lpc + 2;
+            }
+            int slot = certify_epilogue_single_slot(fn, epc, L->stack_depth);
+            if (slot >= 0) {
+                fn->epilogue_pc = epc;
+                fn->epilogue_slot = slot;
             }
         }
     }
@@ -2812,12 +2987,15 @@ void pgb_ps_eval_scalar(const pgb_ps_func *fn, const double *in, double *out) {
 /* ============================================================================
  * Parallel SIMD 2D Grid Evaluator (2-wide NEON JIT on ARM64, 4-wide AVX2 on x86_64!)
  * ============================================================================ */
+#define PS_PALETTE_MAX 16384
+
 typedef struct ps_grid_ctx {
     const pgb_ps_func *fn;
     int w, h;
     uint8_t *out_rgba;
     double d0, d1, d2, d3;
     pgb_mat dev_to_dom;
+    _Atomic uint32_t *pal; /* Shared lock-free 64 KiB count-indexed RGBA8 palette cache */
 } ps_grid_ctx;
 
 static inline void write_rgb_px(uint8_t *p, int n_out, const double *rgb) {
@@ -2827,6 +3005,32 @@ static inline void write_rgb_px(uint8_t *p, int n_out, const double *rgb) {
         uint8_t g = pgb_f2u8(rgb[0]); p[0] = p[1] = p[2] = g;
     }
     p[3] = 255;
+}
+
+static inline void eval_epilogue_cached(const pgb_ps_func *fn, int next_pc,
+                                        double *stk, int depth,
+                                        _Atomic uint32_t *pal, uint8_t *dst) {
+    if (pal && fn->epilogue_pc == next_pc && fn->epilogue_slot >= 0) {
+        double kv = stk[fn->epilogue_slot];
+        int ki = (int)kv;
+        if (ki >= 0 && ki < PS_PALETTE_MAX && (double)ki == kv) {
+            uint32_t cached = atomic_load_explicit(&pal[ki], memory_order_relaxed);
+            if (PGB_LIKELY(cached != 0)) {
+                memcpy(dst, &cached, 4);
+                return;
+            }
+            double rgb[4] = { 0 };
+            eval_from_pc(fn, next_pc, stk, depth, rgb);
+            write_rgb_px(dst, fn->n_out, rgb);
+            uint32_t packed = 0;
+            memcpy(&packed, dst, 4);
+            atomic_store_explicit(&pal[ki], packed, memory_order_relaxed);
+            return;
+        }
+    }
+    double rgb[4] = { 0 };
+    eval_from_pc(fn, next_pc, stk, depth, rgb);
+    write_rgb_px(dst, fn->n_out, rgb);
 }
 
 #if PGB_ARM64
@@ -3408,12 +3612,10 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
                     }
                     exec_jit2_cycle_fast(L, s2, lit);
                     if (S_next) exec_seq_jit2_fast(fn, S_next, s2, seq_it);
-                    double stk0[128], stk1[128], rgb0[4] = {0}, rgb1[4] = {0};
+                    double stk0[128], stk1[128];
                     for (int s = 0; s < L->stack_depth; s++) { stk0[s] = s2[s * 2]; stk1[s] = s2[s * 2 + 1]; }
-                    eval_from_pc(fn, next_pc, stk0, L->stack_depth, rgb0);
-                    eval_from_pc(fn, next_pc, stk1, L->stack_depth, rgb1);
-                    write_rgb_px(row + x * 4, fn->n_out, rgb0);
-                    write_rgb_px(row + (x + 1) * 4, fn->n_out, rgb1);
+                    eval_epilogue_cached(fn, next_pc, stk0, L->stack_depth, g->pal, row + x * 4);
+                    eval_epilogue_cached(fn, next_pc, stk1, L->stack_depth, g->pal, row + (x + 1) * 4);
                 } else {
                     for (int lane = 0; lane < 2; lane++) {
                         double u = bx + m.a * (x + lane), v2 = by + m.b * (x + lane);
@@ -3447,10 +3649,9 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
                     }
                     exec_avx2_cycle_fast(L, s4, lit);
                     for (int k = 0; k < 4; k++) {
-                        double stk[128], rgb[4] = {0};
+                        double stk[128];
                         for (int s = 0; s < L->stack_depth; s++) stk[s] = s4[s][k];
-                        eval_from_pc(fn, lpc + 1, stk, L->stack_depth, rgb);
-                        write_rgb_px(row + (x + k) * 4, fn->n_out, rgb);
+                        eval_epilogue_cached(fn, lpc + 1, stk, L->stack_depth, g->pal, row + (x + k) * 4);
                     }
                 } else {
                     for (int k = 0; k < 4; k++) {
@@ -3495,6 +3696,8 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
     ctx.d2 = clip_domain ? clip_domain[2] : fn->domain[2];
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
+    ctx.pal = (fn->epilogue_slot >= 0) ? (_Atomic uint32_t *)calloc(PS_PALETTE_MAX, sizeof(_Atomic uint32_t)) : NULL;
     int ntasks = (h + 3) / 4;
     pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
+    free(ctx.pal);
 }

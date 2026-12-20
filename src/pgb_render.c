@@ -448,6 +448,12 @@ static int giant_img_par_cb(const uint8_t *data, size_t len,
     return 0;
 }
 
+static inline bool render_mat_eq(pgb_mat a, pgb_mat b) {
+    return fabs(a.a - b.a) <= 1e-12 && fabs(a.b - b.b) <= 1e-12 &&
+           fabs(a.c - b.c) <= 1e-12 && fabs(a.d - b.d) <= 1e-12 &&
+           fabs(a.e - b.e) <= 1e-12 && fabs(a.f - b.f) <= 1e-12;
+}
+
 static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int64_t iw = 0, ih = 0, bpc = 8;
     pgb_obj_as_int(pgb_dict_get(img_obj, "Width"), &iw);
@@ -456,20 +462,54 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     if (iw <= 0 || ih <= 0 || bpc != 8) return -1;
 
     int ncomp = 3;
-    pgb_obj *cs = pgb_dict_get(img_obj, "ColorSpace");
-    if (cs && cs->type == PGB_OBJ_NAME && strcmp(cs->u.name, "DeviceGray") == 0) ncomp = 1;
+    bool cs_simple = false;
+    pgb_obj *cs_raw = pgb_dict_get(img_obj, "ColorSpace");
+    bool cs_owned = false;
+    pgb_obj *cs = pgb_resolve(rc->doc, cs_raw, &cs_owned);
+    if (cs && cs->type == PGB_OBJ_NAME) {
+        if (strcmp(cs->u.name, "DeviceRGB") == 0) { ncomp = 3; cs_simple = true; }
+        else if (strcmp(cs->u.name, "DeviceGray") == 0) { ncomp = 1; cs_simple = true; }
+    }
+    if (cs_owned) pgb_obj_free(cs);
+
+    /* Certify identity /Decode array (e.g. absent or [0 1 0 1 0 1]) and absence of per-image masks */
+    bool decode_identity = true;
+    pgb_obj *dec_raw = pgb_dict_get(img_obj, "Decode");
+    bool dec_owned = false;
+    pgb_obj *dec_arr = pgb_resolve(rc->doc, dec_raw, &dec_owned);
+    if (dec_arr) {
+        if (dec_arr->type != PGB_OBJ_ARRAY || dec_arr->u.arr.len != (size_t)(2 * ncomp)) {
+            decode_identity = false;
+        } else {
+            for (int i = 0; i < ncomp; i++) {
+                double d0 = 0.0, d1 = 1.0;
+                if (!pgb_obj_as_num(dec_arr->u.arr.items[i * 2], &d0) ||
+                    !pgb_obj_as_num(dec_arr->u.arr.items[i * 2 + 1], &d1) ||
+                    fabs(d0 - 0.0) > 1e-6 || fabs(d1 - 1.0) > 1e-6) {
+                    decode_identity = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (dec_owned) pgb_obj_free(dec_arr);
+
+    pgb_obj *im_mask = pgb_dict_get(img_obj, "ImageMask");
+    bool has_img_mask = (im_mask && im_mask->type == PGB_OBJ_BOOL && im_mask->u.b) ||
+                        pgb_dict_get(img_obj, "Mask") != NULL ||
+                        pgb_dict_get(img_obj, "SMask") != NULL;
 
     gs_state *g = &rc->stk[rc->sp];
     pgb_mat ctm = g->ctm;
 
-    /* Check if image fills the whole surface axis-aligned (fast streaming giant image path!) */
+    /* Check if image fills the whole surface axis-aligned (strictly certified fast streaming giant image path!) */
     double x0, y0, x1, y1;
     pgb_mat_apply(ctm, 0.0, 0.0, &x0, &y0);
     pgb_mat_apply(ctm, 1.0, 1.0, &x1, &y1);
     bool axis_aligned = (fabs(ctm.b) < 1e-4 && fabs(ctm.c) < 1e-4);
     uint64_t total_px = (uint64_t)iw * (uint64_t)ih;
 
-    if (axis_aligned && total_px >= 4000000ULL &&
+    if (cs_simple && decode_identity && !has_img_mask && axis_aligned && total_px >= 4000000ULL &&
         fabs(fmin(x0, x1)) < 1.5 && fabs(fmax(x0, x1) - rc->surf->w) < 1.5 &&
         fabs(fmin(y0, y1)) < 1.5 && fabs(fmax(y0, y1) - rc->surf->h) < 1.5) {
         int dw = rc->surf->w, dh = rc->surf->h;
@@ -848,7 +888,8 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                     if (gnum > 0) {
                         for (int ci = 0; ci < rc->doc->smask_cache_len; ci++) {
                             pgb_smask_cache_entry *se = &rc->doc->smask_cache[ci];
-                            if (se->obj_num == gnum && se->w == W && se->h == H && se->is_lum == is_lum) {
+                            if (se->obj_num == gnum && se->w == W && se->h == H &&
+                                se->is_lum == is_lum && render_mat_eq(se->ctm, st->ctm)) {
                                 cached_m = se->mask;
                                 break;
                             }
@@ -878,7 +919,7 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                             pgb_surface_free(&msurf);
                             if (gnum > 0 && rc->doc->smask_cache_len < PGB_SMASK_CACHE_MAX) {
                                 rc->doc->smask_cache[rc->doc->smask_cache_len++] = (pgb_smask_cache_entry){
-                                    gnum, W, H, is_lum, mbuf
+                                    gnum, W, H, is_lum, st->ctm, mbuf
                                 };
                                 st->smask = mbuf;
                                 st->smask_owned = false;
@@ -994,7 +1035,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
     if (form_obj_num > 0) {
         for (int i = 0; i < doc->tex_cache_len; i++) {
             pgb_tex_cache_entry *e = &doc->tex_cache[i];
-            if (e->obj_num == form_obj_num && e->w == cw && e->h == ch && e->scale_key == -1.0) {
+            if (e->obj_num == form_obj_num && !e->is_mesh && e->w == cw && e->h == ch) {
                 cached_rgba = e->rgba;
                 break;
             }
@@ -1038,9 +1079,13 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
         if (r_owned) pgb_obj_free(res);
 
         if (form_obj_num > 0 && doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
-            doc->tex_cache[doc->tex_cache_len++] = (pgb_tex_cache_entry){
-                form_obj_num, cw, ch, -1.0, tex.rgba
-            };
+            pgb_tex_cache_entry *ce = &doc->tex_cache[doc->tex_cache_len++];
+            memset(ce, 0, sizeof(*ce));
+            ce->obj_num = form_obj_num;
+            ce->w = cw;
+            ce->h = ch;
+            ce->is_mesh = false;
+            ce->rgba = tex.rgba;
             owned_tex = false;
         }
     }
@@ -1499,12 +1544,22 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
     size_t len = chunk_len;
     uint8_t *merged = NULL;
 
-    /* When not final, leave a tiny safe margin (up to 512 bytes back to last whitespace/newline)
-     * so we never split a number, string, comment, or operator in half across chunks! */
+    /* When not final, hold back a safe tail to the last newline (or whole small chunk) so a
+     * token, string, comment, or #xx name escape is never split across chunk or /Contents boundaries! */
     size_t parse_end = len;
-    if (!is_final && len > 512) {
+    if (!is_final && len > 0) {
+        if (len <= 512 && len < sizeof(rc->tail)) {
+            memcpy(rc->tail, buf, len);
+            rc->tail_len = len;
+            return;
+        }
+        size_t lim = (len > 512) ? (len - 512) : 0;
         size_t cut = len - 1;
-        while (cut > len - 512 && buf[cut] != '\n' && buf[cut] != '\r' && buf[cut] != ' ') cut--;
+        while (cut > lim && buf[cut] != '\n' && buf[cut] != '\r') cut--;
+        if (buf[cut] != '\n' && buf[cut] != '\r') {
+            cut = len - 1;
+            while (cut > lim && buf[cut] != ' ') cut--;
+        }
         if (buf[cut] == '\n' || buf[cut] == '\r' || buf[cut] == ' ') {
             parse_end = cut + 1;
             size_t rem = len - parse_end;
@@ -1564,8 +1619,15 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             p++;
             size_t k = 0;
             while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' && *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') {
-                if (k + 1 < sizeof(rc->last_name)) rc->last_name[k++] = (char)*p;
-                p++;
+                uint8_t ch = *p++;
+                if (ch == '#' && p + 2 <= end) {
+                    int h1 = hex_nibble(p[0]), h2 = hex_nibble(p[1]);
+                    if (h1 >= 0 && h2 >= 0) {
+                        ch = (uint8_t)((h1 << 4) | h2);
+                        p += 2;
+                    }
+                }
+                if (k + 1 < sizeof(rc->last_name)) rc->last_name[k++] = (char)ch;
             }
             rc->last_name[k] = '\0';
             continue;
@@ -1801,9 +1863,7 @@ static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
             free(dec);
         }
     }
-    /* Insert whitespace separator between streams in `/Contents [...]` array */
-    static const uint8_t sp = '\n';
-    exec_content_bytes(rc, &sp, 1, false);
+    /* Per ISO 32000-1 §7.7.3.3, /Contents [...] streams concatenate continuously with no synthetic newline! */
 }
 
 /* ============================================================================

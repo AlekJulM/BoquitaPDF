@@ -222,7 +222,7 @@ struct pgb_obj {
 
 /* Compact XRef storage */
 typedef struct pgb_xref_entry {
-    uint8_t type;   /* 0=free, 1=uncompressed offset, 2=in objstm */
+    uint8_t type;   /* 0=unseen, 1=uncompressed offset, 2=in objstm, 3=explicit free tombstone */
     uint64_t f1;    /* file offset or objstm num */
     uint32_t f2;    /* gen or index in objstm */
 } pgb_xref_entry;
@@ -239,12 +239,14 @@ typedef struct pgb_objstm_cache_slot {
     uint64_t last_used;
 } pgb_objstm_cache_slot;
 
-/* Compact attribute side-table for /Pages nodes that override MediaBox/Rotate/Resources */
+/* Compact attribute side-table for /Pages nodes that override MediaBox/CropBox/Rotate/Resources */
 typedef struct pgb_pnode_attr {
     double mb[4];
+    double cb[4];
     int32_t res_ref;
     int16_t rotate;
     uint8_t has_mb;
+    uint8_t has_cb;
     uint8_t has_rot;
 } pgb_pnode_attr;
 
@@ -257,19 +259,22 @@ typedef struct pgb_pnode_fast {
     int32_t attr_idx;
 } pgb_pnode_fast;
 
-/* Cached rendered Form XObject or Shading */
+/* Cached rendered Form XObject or Shading (exact CTM + Decode key, zero hash collisions!) */
 typedef struct pgb_tex_cache_entry {
     int obj_num;
     int w, h;
-    double scale_key;
+    bool is_mesh;
+    pgb_mat ctm;
+    double decode[10];
     uint8_t *rgba; /* premultiplied RGBA8 */
 } pgb_tex_cache_entry;
 
-/* Cached rendered SMask (8-bit W*H) */
+/* Cached rendered SMask (8-bit W*H, keyed by exact CTM as well!) */
 typedef struct pgb_smask_cache_entry {
     int obj_num;
     int w, h;
     bool is_lum;
+    pgb_mat ctm;
     uint8_t *mask;
 } pgb_smask_cache_entry;
 
