@@ -2477,6 +2477,59 @@ static inline int hex_nibble(uint8_t c) {
     return -1;
 }
 
+/* Inline fast sub-pixel Shoelace fill for tiny 3..16-vertex single-subpath polygons (1M buildings in abismo!) */
+static inline bool try_fast_subpixel_fill(render_ctx *rc, const gs_state *g) {
+    if (rc->path.has_deferred_cubics || rc->path.subs_len != 1) return false;
+    uint32_t n = rc->path.subs[0].count;
+    if (n < 3 || n > 16 || g->bm != PGB_BM_NORMAL || rc->surf->clip || g->smask) return false;
+    const pgb_pt *pts = rc->path.pts + rc->path.subs[0].start;
+    float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
+    float me = (float)g->ctm.e, mf = (float)g->ctm.f;
+    float tx[16], ty[16];
+    float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
+    for (uint32_t i = 0; i < n; i++) {
+        float px = pts[i].x, py = pts[i].y;
+        float dx = ma * px + mc * py + me;
+        float dy = mb * px + md * py + mf;
+        tx[i] = dx; ty[i] = dy;
+        if (dx < minx) minx = dx;
+        if (dx > maxx) maxx = dx;
+        if (dy < miny) miny = dy;
+        if (dy > maxy) maxy = dy;
+    }
+    int W = rc->surf->w, H = rc->surf->h;
+    if (maxx <= 0.0f || minx >= (float)W || maxy <= 0.0f || miny >= (float)H) return true;
+    if ((maxx - minx) > 1.0f || (maxy - miny) > 1.0f) return false;
+    float area2 = 0.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t j = (i + 1 == n) ? 0 : i + 1;
+        area2 += tx[i] * ty[j] - tx[j] * ty[i];
+    }
+    float poly_area = 0.5f * fabsf(area2);
+    if (poly_area <= 1e-7f) return true;
+    float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy);
+    int ix = (int)cx, iy = (int)cy;
+    if (cx < 0.0f) ix--;
+    if (cy < 0.0f) iy--;
+    if ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) {
+        ensure_bg_cleared(rc);
+        float cov = poly_area > 1.0f ? 1.0f : poly_area;
+        uint32_t sa = (uint32_t)(cov * g->ca * 255.0f + 0.5f);
+        if (sa > 0) {
+            uint32_t inv = 255u - sa;
+            uint32_t sr = (uint32_t)(g->fr * (float)sa + 0.5f);
+            uint32_t sg = (uint32_t)(g->fg * (float)sa + 0.5f);
+            uint32_t sb = (uint32_t)(g->fb * (float)sa + 0.5f);
+            uint8_t *dp = rc->surf->rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
+            uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
+            uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
+            uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
+            uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
+        }
+    }
+    return true;
+}
+
 /* Streaming zero-alloc content stream parser: splices tail in-place on stack (zero 8 MB memcpy!) */
 static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chunk_len, bool is_final) {
     /* If there is a small leftover tail from the previous chunk, splice ONLY up to the first
@@ -2746,17 +2799,19 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             if (oc == 'f' && rc->stroke_len == 0 && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt) && rc->oc_hidden_depth == 0) {
                 gs_state *g = &rc->stk[rc->sp];
                 if (!g->fill_is_pat) {
-                    pgb_path_ensure_flat(&rc->path);
-                    if (rc->bg_pending) {
-                        if (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip && !g->smask &&
-                            path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
-                            rc->bg_pending = false;
-                        } else {
-                            ensure_bg_cleared(rc);
+                    if (!try_fast_subpixel_fill(rc, g)) {
+                        pgb_path_ensure_flat(&rc->path);
+                        if (rc->bg_pending) {
+                            if (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip && !g->smask &&
+                                path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
+                                rc->bg_pending = false;
+                            } else {
+                                ensure_bg_cleared(rc);
+                            }
                         }
+                        pgb_raster_fill(rc->surf, &rc->path, g->ctm, false,
+                                        g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
                     }
-                    pgb_raster_fill(rc->surf, &rc->path, g->ctm, false,
-                                    g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
                     rc->surf_is_uniform = false;
                     pgb_path_reset(&rc->path);
                     rc->n_nums = 0;
@@ -2972,6 +3027,16 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     rc->n_nums = 0;
                     continue;
                 }
+                {
+                    const gs_state *g = &rc->stk[rc->sp];
+                    double a = rc->tm.a * g->ctm.a + rc->tm.b * g->ctm.c;
+                    double b = rc->tm.a * g->ctm.b + rc->tm.b * g->ctm.d;
+                    if (rc->font_size * rc->font_size * (a * a + b * b) < 0.1225) {
+                        rc->has_str = false;
+                        rc->n_nums = 0;
+                        continue;
+                    }
+                }
                 break;
             default:
                 break;
@@ -2987,645 +3052,18 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
     free(merged);
 }
 
-/* ============================================================================
- * Parallel ASCII-to-Binary Content Stream Pre-Lexer (Astra Pass 1 §5.3 + Pass 2 §3.2)
- *   - Splits large decompressed content chunks (>= 256 KiB) on newline boundaries
- *   - Pre-parses ASCII numbers & hot vector/color/text ops IN PARALLEL across all cores
- *   - Emits compact binary ops; any rare/complex statement emits PL_RAW -> exact fallback
- *   - Any unbalanced string/array/dict/BI slice automatically falls back to serial parser
- *   - Crushes 350 MB vector streams (abismo, ovillo, cebolla) by ~4-5x with 0% ISO risk!
- * ============================================================================ */
-enum {
-    PL_M = 1, PL_L, PL_C, PL_RE, PL_H, PL_F, PL_S,
-    PL_RG, PL_RG_S, PL_G, PL_G_S, PL_W, PL_Q, PL_Q_END, PL_CM,
-    PL_W_CLIP, PL_W_CLIP_EO, PL_N, PL_TEXT_BLK, PL_RAW
-};
-
-typedef struct pl_text_blk {
-    double fsz, tma, tmb;
-    uint32_t off, len;
-} pl_text_blk;
-
-typedef struct prelex_slice {
-    const uint8_t *buf;
-    size_t start, stop;
-    uint8_t *ops;
-    size_t len, cap;
-    bool fallback;
-} prelex_slice;
-
-static inline bool pl_reserve(prelex_slice *s, size_t need) {
-    if (PGB_LIKELY(s->len + need <= s->cap)) return true;
-    size_t nc = s->cap ? s->cap * 2u : 65536u;
-    while (nc < s->len + need) nc *= 2u;
-    uint8_t *nb = (uint8_t *)realloc(s->ops, nc);
-    if (!nb) { s->fallback = true; return false; }
-    s->ops = nb;
-    s->cap = nc;
-    return true;
-}
-
-static inline void pl_emit_u8(prelex_slice *s, uint8_t v) {
-    if (pl_reserve(s, 1)) s->ops[s->len++] = v;
-}
-
-static inline void pl_emit_bytes(prelex_slice *s, uint8_t tag, const void *data, size_t n) {
-    if (pl_reserve(s, 1 + n)) {
-        s->ops[s->len++] = tag;
-        memcpy(s->ops + s->len, data, n);
-        s->len += n;
-    }
-}
-
-static inline void pl_emit_raw(prelex_slice *s, size_t off, size_t rlen) {
-    if (rlen == 0) return;
-    uint32_t pair[2] = { (uint32_t)off, (uint32_t)rlen };
-    pl_emit_bytes(s, PL_RAW, pair, 8);
-}
-
-static void prelex_slice_task(int idx, int wid, void *v) {
-    (void)wid;
-    prelex_slice *slices = (prelex_slice *)v;
-    prelex_slice *s = &slices[idx];
-    const uint8_t *buf = s->buf;
-    const uint8_t *p = buf + s->start;
-    const uint8_t *end = buf + s->stop;
-
-    size_t init_cap = (s->stop - s->start) / 2u + 4096u;
-    s->ops = (uint8_t *)malloc(init_cap);
-    s->cap = s->ops ? init_cap : 0;
-    s->len = 0;
-    s->fallback = (!s->ops);
-    if (s->fallback) return;
-
-    double nums[64];
-    int nn = 0;
-    bool has_other_operand = false;
-    const uint8_t *stmt_start = p;
-
-    while (p < end && !s->fallback) {
-        uint8_t c = *p;
-        if (c <= ' ') {
-            p++;
-            if (nn == 0 && !has_other_operand) stmt_start = p;
-            continue;
-        }
-        if (c == '%') {
-            p++;
-            while (p < end && *p != '\n' && *p != '\r') p++;
-            if (nn == 0 && !has_other_operand) stmt_start = p;
-            continue;
-        }
-        if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') {
-            const uint8_t *ns = p;
-            for (;;) {
-                double val = 0.0;
-                const uint8_t *np = pgb_fast_parse_double(p, end, &val);
-                if (PGB_UNLIKELY(np == p)) break;
-                if (nn < 64) nums[nn++] = val;
-                p = np;
-                while (p < end && *p <= ' ') p++;
-                if (p >= end) break;
-                uint8_t nc = *p;
-                if (!((nc >= '0' && nc <= '9') || nc == '-' || nc == '+' || nc == '.')) break;
-            }
-            if (PGB_UNLIKELY(p == ns)) { s->fallback = true; break; }
-            continue;
-        }
-        if (c == '[') {
-            has_other_operand = true;
-            p++;
-            int depth = 1;
-            while (p < end && depth > 0) {
-                uint8_t ch = *p++;
-                if (ch == '[') depth++;
-                else if (ch == ']') depth--;
-                else if (ch == '(') {
-                    int pd = 1;
-                    while (p < end && pd > 0) {
-                        uint8_t sc = *p++;
-                        if (sc == '\\' && p < end) p++;
-                        else if (sc == '(') pd++;
-                        else if (sc == ')') pd--;
-                    }
-                    if (pd != 0) { s->fallback = true; break; }
-                } else if (ch == '%') {
-                    while (p < end && *p != '\n' && *p != '\r') p++;
-                }
-            }
-            if (depth != 0) { s->fallback = true; break; }
-            continue;
-        }
-        if (c == '(') {
-            has_other_operand = true;
-            p++;
-            int pd = 1;
-            while (p < end && pd > 0) {
-                uint8_t sc = *p++;
-                if (sc == '\\' && p < end) p++;
-                else if (sc == '(') pd++;
-                else if (sc == ')') pd--;
-            }
-            if (pd != 0) { s->fallback = true; break; }
-            continue;
-        }
-        if (c == '<') {
-            has_other_operand = true;
-            if (p + 1 < end && p[1] == '<') {
-                int dd = 1; p += 2;
-                while (p + 1 < end && dd > 0) {
-                    if (p[0] == '<' && p[1] == '<') { dd++; p += 2; }
-                    else if (p[0] == '>' && p[1] == '>') { dd--; p += 2; }
-                    else p++;
-                }
-                if (dd != 0) { s->fallback = true; break; }
-            } else {
-                p++;
-                while (p < end && *p != '>') p++;
-                if (p >= end) { s->fallback = true; break; }
-                p++;
-            }
-            continue;
-        }
-        if (c == '/') {
-            has_other_operand = true;
-            p++;
-            while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' &&
-                   *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') p++;
-            continue;
-        }
-        if (c == ']' || c == ')' || c == '>') {
-            s->fallback = true;
-            break;
-        }
-
-        const uint8_t *os = p;
-        while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' &&
-               *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') p++;
-        size_t olen = (size_t)(p - os);
-
-        if (olen == 2 && os[0] == 'B' && os[1] == 'I') {
-            /* Inline image binary data -> bail safely to exact serial parser */
-            s->fallback = true;
-            break;
-        }
-
-        /* Fast self-contained BT ... ET text block pre-scan (1.4M tiny labels in abismo!) */
-        if (!has_other_operand && nn == 0 && olen == 2 && os[0] == 'B' && os[1] == 'T') {
-            const uint8_t *tp = p;
-            const uint8_t *tlim = (p + 384 < end) ? (p + 384) : end;
-            double fsz = 0.0, tma = 1.0, tmb = 0.0;
-            bool has_tf = false, found_et = false, simple = true;
-            double tnums[16]; int tnn = 0;
-            while (tp < tlim) {
-                uint8_t tc = *tp;
-                if (tc <= ' ') { tp++; continue; }
-                if (tc == '%') { tp++; while (tp < tlim && *tp != '\n' && *tp != '\r') tp++; continue; }
-                if ((tc >= '0' && tc <= '9') || tc == '-' || tc == '+' || tc == '.') {
-                    double tv = 0.0;
-                    const uint8_t *tnp = pgb_fast_parse_double(tp, tlim, &tv);
-                    if (tnp == tp) { simple = false; break; }
-                    if (tnn < 16) tnums[tnn++] = tv;
-                    tp = tnp; continue;
-                }
-                if (tc == '/') {
-                    tp++;
-                    while (tp < tlim && *tp > ' ' && *tp != '/' && *tp != '[' && *tp != ']' &&
-                           *tp != '(' && *tp != ')' && *tp != '<' && *tp != '>' && *tp != '%') tp++;
-                    continue;
-                }
-                if (tc == '(') {
-                    tp++; int pd = 1;
-                    while (tp < tlim && pd > 0) {
-                        uint8_t sc = *tp++;
-                        if (sc == '\\' && tp < tlim) tp++;
-                        else if (sc == '(') pd++;
-                        else if (sc == ')') pd--;
-                    }
-                    if (pd != 0) { simple = false; break; }
-                    continue;
-                }
-                if (tc == '<') {
-                    if (tp + 1 < tlim && tp[1] == '<') { simple = false; break; }
-                    tp++;
-                    while (tp < tlim && *tp != '>') tp++;
-                    if (tp >= tlim) { simple = false; break; }
-                    tp++; continue;
-                }
-                const uint8_t *tos = tp;
-                while (tp < tlim && *tp > ' ' && *tp != '/' && *tp != '[' && *tp != ']' &&
-                       *tp != '(' && *tp != ')' && *tp != '<' && *tp != '>' && *tp != '%') tp++;
-                size_t tol = (size_t)(tp - tos);
-                if (tol == 2 && tos[0] == 'E' && tos[1] == 'T') {
-                    found_et = true;
-                    break;
-                } else if (tol == 2 && tos[0] == 'T' && tos[1] == 'f' && tnn >= 1) {
-                    fsz = tnums[tnn - 1]; has_tf = true; tnn = 0;
-                } else if (tol == 2 && tos[0] == 'T' && tos[1] == 'm' && tnn >= 6) {
-                    tma = tnums[tnn - 6]; tmb = tnums[tnn - 5]; tnn = 0;
-                } else if (tol == 2 && tos[0] == 'T' && (tos[1] == 'd' || tos[1] == 'D')) {
-                    tnn = 0;
-                } else if (tol == 2 && tos[0] == 'T' && (tos[1] == 'j' || tos[1] == 'J')) {
-                    tnn = 0;
-                } else {
-                    simple = false;
-                    break;
-                }
-            }
-            if (simple && found_et && has_tf) {
-                pl_text_blk blk = {
-                    fsz, tma, tmb, (uint32_t)(stmt_start - buf), (uint32_t)(tp - stmt_start)
-                };
-                pl_emit_bytes(s, PL_TEXT_BLK, &blk, sizeof(blk));
-                p = tp;
-                stmt_start = p;
-                continue;
-            }
-        }
-
-        if (!has_other_operand) {
-            if (olen == 1) {
-                uint8_t oc = os[0];
-                if (oc == 'l' && nn >= 2) {
-                    pl_emit_bytes(s, PL_L, &nums[nn - 2], 16);
-                    nn = 0; stmt_start = p; continue;
-                } else if (oc == 'm' && nn >= 2) {
-                    pl_emit_bytes(s, PL_M, &nums[nn - 2], 16);
-                    nn = 0; stmt_start = p; continue;
-                } else if (oc == 'c' && nn >= 6) {
-                    pl_emit_bytes(s, PL_C, &nums[nn - 6], 48);
-                    nn = 0; stmt_start = p; continue;
-                } else if (oc == 'h' && nn == 0) {
-                    pl_emit_u8(s, PL_H);
-                    stmt_start = p; continue;
-                } else if (oc == 'f' && nn == 0) {
-                    pl_emit_u8(s, PL_F);
-                    stmt_start = p; continue;
-                } else if (oc == 'S' && nn == 0) {
-                    pl_emit_u8(s, PL_S);
-                    stmt_start = p; continue;
-                } else if (oc == 'W' && nn == 0) {
-                    pl_emit_u8(s, PL_W_CLIP);
-                    stmt_start = p; continue;
-                } else if (oc == 'n' && nn == 0) {
-                    pl_emit_u8(s, PL_N);
-                    stmt_start = p; continue;
-                } else if (oc == 'q' && nn == 0) {
-                    pl_emit_u8(s, PL_Q);
-                    stmt_start = p; continue;
-                } else if (oc == 'Q' && nn == 0) {
-                    pl_emit_u8(s, PL_Q_END);
-                    stmt_start = p; continue;
-                } else if (oc == 'w' && nn >= 1) {
-                    pl_emit_bytes(s, PL_W, &nums[nn - 1], 8);
-                    nn = 0; stmt_start = p; continue;
-                } else if (oc == 'g' && nn >= 1) {
-                    float gv = (float)pgb_clampd(nums[nn - 1], 0.0, 1.0);
-                    pl_emit_bytes(s, PL_G, &gv, 4);
-                    nn = 0; stmt_start = p; continue;
-                } else if (oc == 'G' && nn >= 1) {
-                    float gv = (float)pgb_clampd(nums[nn - 1], 0.0, 1.0);
-                    pl_emit_bytes(s, PL_G_S, &gv, 4);
-                    nn = 0; stmt_start = p; continue;
-                }
-            } else if (olen == 2) {
-                uint32_t op2 = ((uint32_t)os[0] << 8) | (uint32_t)os[1];
-                if (op2 == (('r' << 8) | 'e') && nn >= 4) {
-                    pl_emit_bytes(s, PL_RE, &nums[nn - 4], 32);
-                    nn = 0; stmt_start = p; continue;
-                } else if (op2 == (('r' << 8) | 'g') && nn >= 3) {
-                    float rgb[3] = {
-                        (float)pgb_clampd(nums[nn - 3], 0.0, 1.0),
-                        (float)pgb_clampd(nums[nn - 2], 0.0, 1.0),
-                        (float)pgb_clampd(nums[nn - 1], 0.0, 1.0)
-                    };
-                    pl_emit_bytes(s, PL_RG, rgb, 12);
-                    nn = 0; stmt_start = p; continue;
-                } else if (op2 == (('R' << 8) | 'G') && nn >= 3) {
-                    float rgb[3] = {
-                        (float)pgb_clampd(nums[nn - 3], 0.0, 1.0),
-                        (float)pgb_clampd(nums[nn - 2], 0.0, 1.0),
-                        (float)pgb_clampd(nums[nn - 1], 0.0, 1.0)
-                    };
-                    pl_emit_bytes(s, PL_RG_S, rgb, 12);
-                    nn = 0; stmt_start = p; continue;
-                } else if (op2 == (('c' << 8) | 'm') && nn >= 6) {
-                    pl_emit_bytes(s, PL_CM, &nums[nn - 6], 48);
-                    nn = 0; stmt_start = p; continue;
-                } else if (op2 == (('W' << 8) | '*') && nn == 0) {
-                    pl_emit_u8(s, PL_W_CLIP_EO);
-                    stmt_start = p; continue;
-                }
-            }
-        }
-
-        pl_emit_raw(s, (size_t)(stmt_start - buf), (size_t)(p - stmt_start));
-        nn = 0;
-        has_other_operand = false;
-        stmt_start = p;
-    }
-
-    if (nn > 0 || has_other_operand) {
-        /* Leftover operands at slice boundary -> fall back cleanly */
-        s->fallback = true;
-    }
-}
-
-/* Inline fast sub-pixel Shoelace fill for tiny 3..16-vertex single-subpath polygons (1M buildings in abismo!) */
-static inline bool try_fast_subpixel_fill(render_ctx *rc, const gs_state *g) {
-    if (rc->path.has_deferred_cubics || rc->path.subs_len != 1) return false;
-    uint32_t n = rc->path.subs[0].count;
-    if (n < 3 || n > 16 || g->bm != PGB_BM_NORMAL || rc->surf->clip || g->smask) return false;
-    const pgb_pt *pts = rc->path.pts + rc->path.subs[0].start;
-    float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
-    float me = (float)g->ctm.e, mf = (float)g->ctm.f;
-    float tx[16], ty[16];
-    float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
-    for (uint32_t i = 0; i < n; i++) {
-        float px = pts[i].x, py = pts[i].y;
-        float dx = ma * px + mc * py + me;
-        float dy = mb * px + md * py + mf;
-        tx[i] = dx; ty[i] = dy;
-        if (dx < minx) minx = dx;
-        if (dx > maxx) maxx = dx;
-        if (dy < miny) miny = dy;
-        if (dy > maxy) maxy = dy;
-    }
-    int W = rc->surf->w, H = rc->surf->h;
-    if (maxx <= 0.0f || minx >= (float)W || maxy <= 0.0f || miny >= (float)H) return true;
-    if ((maxx - minx) > 1.0f || (maxy - miny) > 1.0f) return false;
-    float area2 = 0.0f;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t j = (i + 1 == n) ? 0 : i + 1;
-        area2 += tx[i] * ty[j] - tx[j] * ty[i];
-    }
-    float poly_area = 0.5f * fabsf(area2);
-    if (poly_area <= 1e-7f) return true;
-    float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy);
-    int ix = (int)cx, iy = (int)cy;
-    if (cx < 0.0f) ix--;
-    if (cy < 0.0f) iy--;
-    if ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) {
-        ensure_bg_cleared(rc);
-        float cov = poly_area > 1.0f ? 1.0f : poly_area;
-        uint32_t sa = (uint32_t)(cov * g->ca * 255.0f + 0.5f);
-        if (sa > 0) {
-            uint32_t inv = 255u - sa;
-            uint32_t sr = (uint32_t)(g->fr * (float)sa + 0.5f);
-            uint32_t sg = (uint32_t)(g->fg * (float)sa + 0.5f);
-            uint32_t sb = (uint32_t)(g->fb * (float)sa + 0.5f);
-            uint8_t *dp = rc->surf->rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
-            uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
-            uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
-            uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
-            uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
-        }
-    }
-    return true;
-}
-
-static void exec_content_parallel_prelex(render_ctx *rc, const uint8_t *chunk, size_t chunk_len) {
-    /* First splice any leftover tail from the previous chunk */
-    if (rc->tail_len > 0) {
-        size_t take = 0;
-        while (take < chunk_len && take < 4096 && chunk[take] != '\n' && chunk[take] != '\r' && chunk[take] != ' ') {
-            take++;
-        }
-        if (take < chunk_len && (chunk[take] == '\n' || chunk[take] == '\r' || chunk[take] == ' ')) take++;
-        if (rc->tail_len + take <= sizeof(rc->tail)) {
-            uint8_t splice_buf[8192];
-            size_t slen = rc->tail_len + take;
-            memcpy(splice_buf, rc->tail, rc->tail_len);
-            if (take > 0) memcpy(splice_buf + rc->tail_len, chunk, take);
-            rc->tail_len = 0;
-            chunk += take;
-            chunk_len -= take;
-            exec_content_bytes(rc, splice_buf, slen, true);
-        }
-    }
-    if (chunk_len < 256 * 1024 || rc->in_text || rc->in_array || rc->n_nums > 0 || rc->has_str) {
-        exec_content_bytes(rc, chunk, chunk_len, false);
-        return;
-    }
-
-    /* Hold back safe trailing tail after the last newline */
-    size_t parse_end = chunk_len;
-    size_t lim = (chunk_len > 512) ? (chunk_len - 512) : 0;
-    size_t cut = chunk_len - 1;
-    while (cut > lim && chunk[cut] != '\n' && chunk[cut] != '\r') cut--;
-    if (chunk[cut] != '\n' && chunk[cut] != '\r') {
-        exec_content_bytes(rc, chunk, chunk_len, false);
-        return;
-    }
-    parse_end = cut + 1;
-    size_t rem = chunk_len - parse_end;
-    if (rem >= sizeof(rc->tail)) {
-        exec_content_bytes(rc, chunk, chunk_len, false);
-        return;
-    }
-    if (rem > 0) {
-        memcpy(rc->tail, chunk + parse_end, rem);
-        rc->tail_len = rem;
-    }
-
-    int nslices = rc->nthreads * 2;
-    if (nslices > 16) nslices = 16;
-    if (nslices < 2) nslices = 2;
-
-    prelex_slice slices[16];
-    memset(slices, 0, sizeof(slices));
-    int actual_slices = 0;
-    size_t cur = 0;
-    for (int i = 0; i < nslices && cur < parse_end; i++) {
-        size_t target = ((size_t)(i + 1) * parse_end) / (size_t)nslices;
-        size_t stop = parse_end;
-        if (i + 1 < nslices && target < parse_end) {
-            size_t pos = target;
-            while (pos < parse_end && chunk[pos] != '\n') pos++;
-            if (pos < parse_end) stop = pos + 1;
-        }
-        if (stop > cur) {
-            slices[actual_slices].buf = chunk;
-            slices[actual_slices].start = cur;
-            slices[actual_slices].stop = stop;
-            actual_slices++;
-            cur = stop;
-        }
-    }
-    if (actual_slices < 2) {
-        exec_content_bytes(rc, chunk, parse_end, true);
-        return;
-    }
-
-    pgb_parallel_for(actual_slices, rc->nthreads, prelex_slice_task, slices);
-
-    bool fell_back = false;
-    for (int si = 0; si < actual_slices; si++) {
-        if (fell_back || slices[si].fallback) {
-            fell_back = true;
-            exec_content_bytes(rc, chunk + slices[si].start, slices[si].stop - slices[si].start, true);
-            continue;
-        }
-        const uint8_t *op = slices[si].ops;
-        const uint8_t *oend = op + slices[si].len;
-        while (op < oend) {
-            uint8_t tag = *op++;
-            switch (tag) {
-            case PL_M: {
-                double xy[2]; memcpy(xy, op, 16); op += 16;
-                pgb_path_moveto(&rc->path, xy[0], xy[1]);
-                break;
-            }
-            case PL_L: {
-                double xy[2]; memcpy(xy, op, 16); op += 16;
-                pgb_path_lineto(&rc->path, xy[0], xy[1]);
-                break;
-            }
-            case PL_C: {
-                double pts[6]; memcpy(pts, op, 48); op += 48;
-                pgb_path_curveto(&rc->path, pts[0], pts[1], pts[2], pts[3], pts[4], pts[5]);
-                break;
-            }
-            case PL_RE: {
-                double r[4]; memcpy(r, op, 32); op += 32;
-                pgb_path_rect(&rc->path, r[0], r[1], r[2], r[3]);
-                break;
-            }
-            case PL_H:
-                pgb_path_close(&rc->path);
-                break;
-            case PL_F: {
-                gs_state *g = &rc->stk[rc->sp];
-                if (rc->stroke_len == 0 && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt) &&
-                    rc->oc_hidden_depth == 0 && !g->fill_is_pat) {
-                    if (!try_fast_subpixel_fill(rc, g)) {
-                        pgb_path_ensure_flat(&rc->path);
-                        if (rc->bg_pending) {
-                            if (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip && !g->smask &&
-                                path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
-                                rc->bg_pending = false;
-                            } else {
-                                ensure_bg_cleared(rc);
-                            }
-                        }
-                        pgb_raster_fill(rc->surf, &rc->path, g->ctm, false,
-                                        g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
-                    }
-                    rc->surf_is_uniform = false;
-                    pgb_path_reset(&rc->path);
-                } else {
-                    end_path(rc, PGB_END_F);
-                }
-                break;
-            }
-            case PL_S:
-                end_path(rc, PGB_END_S);
-                break;
-            case PL_W_CLIP:
-                rc->clip_pending = true; rc->clip_eo = false;
-                break;
-            case PL_W_CLIP_EO:
-                rc->clip_pending = true; rc->clip_eo = true;
-                break;
-            case PL_N:
-                end_path(rc, PGB_END_N);
-                break;
-            case PL_RG: {
-                float rgb[3]; memcpy(rgb, op, 12); op += 12;
-                gs_state *g = &rc->stk[rc->sp];
-                g->fr = rgb[0]; g->fg = rgb[1]; g->fb = rgb[2];
-                g->fill_is_pat = false;
-                g->fill_cs_name[0] = '\0';
-                break;
-            }
-            case PL_RG_S: {
-                float rgb[3]; memcpy(rgb, op, 12); op += 12;
-                gs_state *g = &rc->stk[rc->sp];
-                g->sr = rgb[0]; g->sg = rgb[1]; g->sb = rgb[2];
-                g->stroke_cs_name[0] = '\0';
-                break;
-            }
-            case PL_G: {
-                float gv; memcpy(&gv, op, 4); op += 4;
-                gs_state *g = &rc->stk[rc->sp];
-                g->fr = g->fg = g->fb = gv;
-                g->fill_is_pat = false;
-                g->fill_cs_name[0] = '\0';
-                break;
-            }
-            case PL_G_S: {
-                float gv; memcpy(&gv, op, 4); op += 4;
-                gs_state *g = &rc->stk[rc->sp];
-                g->sr = g->sg = g->sb = gv;
-                g->stroke_cs_name[0] = '\0';
-                break;
-            }
-            case PL_W: {
-                double lw; memcpy(&lw, op, 8); op += 8;
-                rc->stk[rc->sp].lw = lw;
-                break;
-            }
-            case PL_Q: {
-                uint8_t qop = 'q';
-                dispatch_op(rc, &qop, 1);
-                break;
-            }
-            case PL_Q_END: {
-                uint8_t qop = 'Q';
-                dispatch_op(rc, &qop, 1);
-                break;
-            }
-            case PL_CM: {
-                double m[6]; memcpy(m, op, 48); op += 48;
-                gs_state *g = &rc->stk[rc->sp];
-                pgb_mat cm = { m[0], m[1], m[2], m[3], m[4], m[5] };
-                g->ctm = pgb_mat_mul(cm, g->ctm);
-                g->ctm_scale = pgb_mat_scale(g->ctm);
-                break;
-            }
-            case PL_TEXT_BLK: {
-                pl_text_blk blk;
-                memcpy(&blk, op, sizeof(blk)); op += sizeof(blk);
-                if (rc->oc_hidden_depth == 0) {
-                    const gs_state *g = &rc->stk[rc->sp];
-                    double a = blk.tma * g->ctm.a + blk.tmb * g->ctm.c;
-                    double b = blk.tma * g->ctm.b + blk.tmb * g->ctm.d;
-                    if (blk.fsz * blk.fsz * (a * a + b * b) >= 0.1225) {
-                        exec_content_bytes(rc, chunk + blk.off, blk.len, true);
-                    }
-                }
-                break;
-            }
-            case PL_RAW: {
-                uint32_t pair[2]; memcpy(pair, op, 8); op += 8;
-                exec_content_bytes(rc, chunk + pair[0], pair[1], true);
-                break;
-            }
-            default:
-                break;
-            }
-        }
-    }
-
-    for (int si = 0; si < actual_slices; si++) free(slices[si].ops);
-}
-
 static int content_stream_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
     (void)byte_offset;
     render_ctx *rc = (render_ctx *)v;
-    if (len >= 256 * 1024 && rc->nthreads > 1) {
-        exec_content_parallel_prelex(rc, data, len);
-    } else {
-        exec_content_bytes(rc, data, len, false);
-    }
+    exec_content_bytes(rc, data, len, false);
     return 0;
 }
 
 static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
     if (!stm || stm->type != PGB_OBJ_STREAM) return;
     int pred = 1;
-    /* Stream directly through parallel DEFLATE + parallel pre-lexer for huge content streams! */
-    if (pgb_stream_is_flate(stm, &pred, NULL, NULL, NULL) && pred <= 1 && stm->u.stm.data_len >= 1536 * 1024) {
+    /* Stream directly through parallel DEFLATE for huge content streams (zero prelex overhead!). */
+    if (pgb_stream_is_flate(stm, &pred, NULL, NULL, NULL) && pred <= 1 && stm->u.stm.data_len >= 4 * 1024 * 1024) {
         if (rc->doc->fd >= 0) {
             if (rc->nthreads > 1) {
                 pgb_inflate_zlib_parallel_stream_fd(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
@@ -3638,14 +3076,13 @@ static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
             const uint8_t *raw = rc->doc->map + stm->u.stm.data_off;
             pgb_inflate_zlib_parallel_stream(raw, stm->u.stm.data_len, rc->nthreads, content_stream_cb, rc);
         }
+    } else if (pgb_stream_is_flate(stm, &pred, NULL, NULL, NULL) && pred <= 1 && stm->u.stm.data_len >= 256 * 1024 && rc->doc->fd >= 0) {
+        pgb_inflate_zlib_pipelined_fd(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
+                                      content_stream_cb, rc);
     } else {
         uint8_t *dec = NULL; size_t dlen = 0;
         if (pgb_decode_stream(rc->doc, stm, rc->nthreads, &dec, &dlen) == 0) {
-            if (dlen >= 256 * 1024 && rc->nthreads > 1) {
-                exec_content_parallel_prelex(rc, dec, dlen);
-            } else {
-                exec_content_bytes(rc, dec, dlen, false);
-            }
+            exec_content_bytes(rc, dec, dlen, false);
             free(dec);
         }
     }

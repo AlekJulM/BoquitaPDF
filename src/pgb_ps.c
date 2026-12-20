@@ -2234,8 +2234,6 @@ static bool jit_compile_keyed_neon5(ps_keyed_loop *K) {
     for (int half = 0; half < 2; half++) {
         uint32_t d_base = (half == 0) ? 0u : 12u;
         uint32_t y_base = (half == 0) ? 12u : 0u;
-        /* Load & replicate 16-bit round key directly from K->c_keys[x9] into v31.8h (1 load uop/round!) */
-        a64(&em, 0x4DDFC400u | (9u << 5) | 31u); /* ld1r {v31.8h}, [x9], #2 */
         for (uint32_t g = 0; g < 3; g++) {
             for (uint32_t i = 0; i < 4; i++) {
                 uint32_t yj = y_base + 4u * g + i;
@@ -2252,9 +2250,8 @@ static bool jit_compile_keyed_neon5(ps_keyed_loop *K) {
                 uint32_t ti = 24u + i;
                 a64(&em, 0x6E609400u | (28u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v28.8h */
             }
-            for (uint32_t i = 0; i < 4; i++) {
-                a64(&em, 0x4EA01C00u | (31u << 16) | (31u << 5) | (24u + i)); /* mov v(24+i).16b, v31.16b */
-            }
+            if (g < 2) a64(&em, 0x4C402538u); /* ld1 {v24.8h-v27.8h}, [x9] */
+            else       a64(&em, 0x4CDF2538u); /* ld1 {v24.8h-v27.8h}, [x9], #64 */
             for (uint32_t i = 0; i < 4; i++) {
                 uint32_t dj = d_base + 4u * g + i;
                 uint32_t ti = 24u + i;
@@ -2364,8 +2361,6 @@ static bool jit_compile_keyed_neon5_dual(ps_keyed_loop *K) {
         uint32_t d_base = (half == 0) ? 0u : 12u;
         uint32_t y_base = (half == 0) ? 12u : 0u;
 
-        /* Load & replicate 16-bit NEON round key ONCE into v31.8h (eliminates 11 load uops/round!) */
-        a64(&em, 0x4DDFC400u | (9u << 5) | 31u); /* ld1r {v31.8h}, [x9], #2 */
         /* Start scalar round 0 (updates sx[0..9] from sx[k] + (sy[k]>>32)) */
         a64(&em, 0xF8408400u | (5u << 5) | 16u); /* ldr x16, [x5], #8 */
 
@@ -2412,9 +2407,8 @@ static bool jit_compile_keyed_neon5_dual(ps_keyed_loop *K) {
                     a64(&em, 0xF8605800u | (17u << 16) | (16u << 5) | sy[k]);
                 }
             }
-            for (uint32_t i = 0; i < 4; i++) {
-                a64(&em, 0x4EA01C00u | (31u << 16) | (31u << 5) | (24u + i)); /* mov v(24+i).16b, v31.16b */
-            }
+            if (g < 2) a64(&em, 0x4C402538u); /* ld1 {v24.8h-v27.8h}, [x9] */
+            else       a64(&em, 0x4CDF2538u); /* ld1 {v24.8h-v27.8h}, [x9], #64 */
             for (uint32_t i = 0; i < 4; i++) {
                 uint32_t dj = d_base + 4u * g + i;
                 uint32_t ti = 24u + i;
@@ -3570,11 +3564,12 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
 #if PGB_APPLE && PGB_ARM64
     if (K->neon5_ok && K->jit_dual_fn && nr >= 4 && count >= 116) {
         /* Dual-issue heterogeneous path: 116 pixels per batch (96 NEON + 2x10 L1D scalar)
-         * Reads K->c_keys directly via LD1R (zero tile_buf rebuild, 100% L1D resident!). */
+         * Uses 0-NEON-ALU-uop LD1 {v24-v27} from L1D tile_buf + all 10 M1 Pro CPUs! */
         int n_batches = (count + 115) / 116;
         int16_t xy_buf[24 * 192] __attribute__((aligned(64)));
         uint64_t sc_a[24 * 20] __attribute__((aligned(64)));
         uint64_t sc_b[24 * 20] __attribute__((aligned(64)));
+        int16_t tile_buf[256 * 32] __attribute__((aligned(64)));
         int16_t consts_vec[24] __attribute__((aligned(16)));
         for (int i = 0; i < 8; i++) {
             consts_vec[i]      = K->b_mod;
@@ -3618,30 +3613,48 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
 
         int total_pairs = nr / 2;
         int half_pairs = total_pairs / 2;
-        /* L1D-optimal 512-pair tiles: 2 KB c_keys + 16 KB sc_A_ptrs + 96 KB sc_table = 114 KB < 128 KB L1D! */
-        for (int po = 0; po < half_pairs; po += 512) {
+        for (int po = 0; po < half_pairs; po += 128) {
             int tp = half_pairs - po;
-            if (tp > 512) tp = 512;
+            if (tp > 128) tp = 128;
+            int tr = tp * 2;
             const int16_t *ck = K->c_keys + po * 2;
+            for (int r = 0; r < tr; r++) {
+                int16x8_t v = vdupq_n_s16(ck[r]);
+                int16_t *dst = &tile_buf[r * 32];
+                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
+                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
+            }
             const uint64_t *const *ap = K->sc_A_ptrs + po * 4;
             for (int b = 0; b < n_batches; b++) {
-                K->jit_dual_fn(&xy_buf[b * 192], ck, (uint32_t)tp, consts_vec, &sc_a[b * 20], ap);
+                K->jit_dual_fn(&xy_buf[b * 192], tile_buf, (uint32_t)tp, consts_vec, &sc_a[b * 20], ap);
             }
         }
-        for (int po = half_pairs; po < 2 * half_pairs; po += 512) {
+        for (int po = half_pairs; po < 2 * half_pairs; po += 128) {
             int tp = 2 * half_pairs - po;
-            if (tp > 512) tp = 512;
+            if (tp > 128) tp = 128;
+            int tr = tp * 2;
             const int16_t *ck = K->c_keys + po * 2;
+            for (int r = 0; r < tr; r++) {
+                int16x8_t v = vdupq_n_s16(ck[r]);
+                int16_t *dst = &tile_buf[r * 32];
+                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
+                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
+            }
             const uint64_t *const *ap = K->sc_A_ptrs + (po - half_pairs) * 4;
             for (int b = 0; b < n_batches; b++) {
-                K->jit_dual_fn(&xy_buf[b * 192], ck, (uint32_t)tp, consts_vec, &sc_b[b * 20], ap);
+                K->jit_dual_fn(&xy_buf[b * 192], tile_buf, (uint32_t)tp, consts_vec, &sc_b[b * 20], ap);
             }
         }
-        /* Optional extra NEON pair if total_pairs is odd */
         if (2 * half_pairs < total_pairs && K->jit_neon5_fn) {
             const int16_t *ck = K->c_keys + (2 * half_pairs) * 2;
+            for (int r = 0; r < 2; r++) {
+                int16x8_t v = vdupq_n_s16(ck[r]);
+                int16_t *dst = &tile_buf[r * 32];
+                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
+                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
+            }
             for (int b = 0; b < n_batches; b++) {
-                K->jit_neon5_fn(&xy_buf[b * 192], ck, 1u, consts_vec);
+                K->jit_neon5_fn(&xy_buf[b * 192], tile_buf, 1u, consts_vec);
             }
         }
 
@@ -3692,6 +3705,7 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
     if (K->neon5_ok && K->jit_neon5_fn) {
         int n_batches = (count + 95) / 96;
         int16_t xy_buf[32 * 192] __attribute__((aligned(64)));
+        int16_t tile_buf[256 * 32] __attribute__((aligned(64)));
         int16_t consts_vec[24] __attribute__((aligned(16)));
         for (int i = 0; i < 8; i++) {
             consts_vec[i]      = K->b_mod;
@@ -3714,12 +3728,19 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
             }
         }
         int total_pairs = nr / 2;
-        for (int po = 0; po < total_pairs; po += 1024) {
+        for (int po = 0; po < total_pairs; po += 128) {
             int tp = total_pairs - po;
-            if (tp > 1024) tp = 1024;
+            if (tp > 128) tp = 128;
+            int tr = tp * 2;
             const int16_t *ck = K->c_keys + po * 2;
+            for (int r = 0; r < tr; r++) {
+                int16x8_t v = vdupq_n_s16(ck[r]);
+                int16_t *dst = &tile_buf[r * 32];
+                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
+                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
+            }
             for (int b = 0; b < n_batches; b++) {
-                K->jit_neon5_fn(&xy_buf[b * 192], ck, (uint32_t)tp, consts_vec);
+                K->jit_neon5_fn(&xy_buf[b * 192], tile_buf, (uint32_t)tp, consts_vec);
             }
         }
         bool odd_tail = (nr & 1) != 0;

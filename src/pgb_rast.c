@@ -784,9 +784,9 @@ static void band_scan_task(int band_idx, int wid, void *v) {
 
     size_t stride = (size_t)(bw + 2);
     size_t nfloats = (size_t)bh * stride;
-    float cov_stk[4096], area_stk[4096];
+    float cov_stk[8400], area_stk[8400];
     float *cov = NULL, *area = NULL;
-    bool on_heap = (nfloats > 4096);
+    bool on_heap = (nfloats > 8400);
     if (on_heap) {
         cov = (float *)calloc(nfloats, sizeof(float));
         area = (float *)calloc(nfloats, sizeof(float));
@@ -1345,7 +1345,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                         surf, ix0, ix1, iy0, iy1, in_x0, in_x1, rx0, rx1, ry0, ry1,
                         r, g, b, alpha, px_u32, base_a, base_sr, base_sg, base_sb, base_inv, bh
                     };
-                    pgb_parallel_for(nb, nthreads, rect_fill_band_task, &rctx);
+                    pgb_parallel_for_all_cpus(nb, rect_fill_band_task, &rctx);
                     return;
                 }
                 for (int y = iy0; y < iy1; y++) {
@@ -1630,7 +1630,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         }
     }
 
-    if (ne >= 4096 && ne < 200000) {
+    if (ne >= 4096) {
         ne = cancel_opposite_edges(edges, ne);
     }
 
@@ -1649,7 +1649,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     /* Lock-free parallel horizontal band rasterization (exact continuous-X for dense overlapping paths!) */
     int bw = x_max - x_min;
     bool use_exact = (ne >= 50000 && bw <= 65535);
-    int band_h = use_exact ? 16 : ((bw <= 1024) ? 64 : ((bw <= 2048) ? 32 : 16));
+    int band_h = use_exact ? 16 : ((bw <= 256) ? 32 : ((bw <= 512) ? 16 : ((bw <= 1024) ? 8 : 8)));
     int n_bands = ((y_max - y_min) + band_h - 1) / band_h;
 
     uint32_t *g_row_off = NULL;

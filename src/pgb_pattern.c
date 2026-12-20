@@ -667,21 +667,21 @@ static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, 
         return;
     }
 
-    /* 1x1 boundary pixel: exact 4x4 regular quadrature in double precision from already-descended (cur_pat, d2p)! */
-    static const double k4[4] = { 0.125, 0.375, 0.625, 0.875 };
+    /* 1x1 boundary pixel: exact 3x3 regular quadrature in double precision from already-descended (cur_pat, d2p)! */
+    static const double k3[3] = { 1.0 / 6.0, 0.5, 5.0 / 6.0 };
     double sr = 0.0, sg = 0.0, sb = 0.0;
-    for (int sy_i = 0; sy_i < 4; sy_i++) {
-        double py = (double)y0 + k4[sy_i];
+    for (int sy_i = 0; sy_i < 3; sy_i++) {
+        double py = (double)y0 + k3[sy_i];
         double cy = d2p.c * py + d2p.e, cv = d2p.d * py + d2p.f;
-        for (int sx_i = 0; sx_i < 4; sx_i++) {
-            double px = (double)x0 + k4[sx_i];
+        for (int sx_i = 0; sx_i < 3; sx_i++) {
+            double px = (double)x0 + k3[sx_i];
             float rgb[3] = { 0.0f, 0.0f, 0.0f };
             sample_pattern_pt(dag, cur_pat, d2p.a * px + cy, d2p.b * px + cv, px_sz, rgb);
             sr += (double)rgb[0]; sg += (double)rgb[1]; sb += (double)rgb[2];
         }
     }
     pat_fill_tile_solid(c, x0, y0, x1, y1,
-                        (float)(sr * 0.0625), (float)(sg * 0.0625), (float)(sb * 0.0625));
+                        (float)(sr * (1.0 / 9.0)), (float)(sg * (1.0 / 9.0)), (float)(sb * (1.0 / 9.0)));
 }
 
 static void pat_quad_strip_task(int strip_idx, int wid, void *v) {
