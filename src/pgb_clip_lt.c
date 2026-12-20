@@ -303,6 +303,48 @@ static inline lt_cubic lt_restrict_cubic_angle(const lt_live_arc *a, double ox, 
     return lt_sub_cubic(&a->c, t0, t1);
 }
 
+/* Certified 2D disjointness test for two cubics ca, cb on the same angular span:
+ *  1. Compute exact 3-point circumcenter c_ref of ca(0), ca(0.5), ca(1) and check
+ *     degree-6 Bernstein radial enclosures around c_ref -> O(dtheta^3) tight!
+ *  2. Also check chord separating-axis normal -> exact for straight/nearly-straight lines!
+ * Returns true ONLY when ca([0,1]) and cb([0,1]) are mathematically proved disjoint. */
+static inline bool lt_cubics_certified_disjoint(const lt_cubic *ca, const lt_cubic *cb) {
+    /* 1. Straight-chord separating axis */
+    double dx = ca->x3 - ca->x0, dy = ca->y3 - ca->y0;
+    if (dx * dx + dy * dy > 1e-12) {
+        double nx = dy, ny = -dx;
+        double a0 = ca->x0 * nx + ca->y0 * ny, a1 = ca->x1 * nx + ca->y1 * ny;
+        double a2 = ca->x2 * nx + ca->y2 * ny, a3 = ca->x3 * nx + ca->y3 * ny;
+        double b0 = cb->x0 * nx + cb->y0 * ny, b1 = cb->x1 * nx + cb->y1 * ny;
+        double b2 = cb->x2 * nx + cb->y2 * ny, b3 = cb->x3 * nx + cb->y3 * ny;
+        double alo = fmin(fmin(a0, a1), fmin(a2, a3));
+        double ahi = fmax(fmax(a0, a1), fmax(a2, a3));
+        double blo = fmin(fmin(b0, b1), fmin(b2, b3));
+        double bhi = fmax(fmax(b0, b1), fmax(b2, b3));
+        if (blo > ahi || bhi < alo) return true;
+    }
+    /* 2. Osculating circumcenter degree-6 Bernstein radial disjointness */
+    double x1 = ca->x0, y1 = ca->y0;
+    double x2 = 0.125 * (ca->x0 + 3.0 * ca->x1 + 3.0 * ca->x2 + ca->x3);
+    double y2 = 0.125 * (ca->y0 + 3.0 * ca->y1 + 3.0 * ca->y2 + ca->y3);
+    double x3 = ca->x3, y3 = ca->y3;
+    double D = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
+    if (fabs(D) > 1e-5) {
+        double s1 = x1 * x1 + y1 * y1;
+        double s2 = x2 * x2 + y2 * y2;
+        double s3 = x3 * x3 + y3 * y3;
+        double ux = (s1 * (y2 - y3) + s2 * (y3 - y1) + s3 * (y1 - y2)) / D;
+        double uy = (s1 * (x3 - x2) + s2 * (x1 - x3) + s3 * (x2 - x1)) / D;
+        if (isfinite(ux) && isfinite(uy) && fabs(ux) < 1e7 && fabs(uy) < 1e7) {
+            double alo, ahi, blo, bhi;
+            lt_radial_bounds(ca, ux, uy, &alo, &ahi);
+            lt_radial_bounds(cb, ux, uy, &blo, &bhi);
+            if (ahi < blo || bhi < alo) return true;
+        }
+    }
+    return false;
+}
+
 /* Find all distinct radial crossings r_A(th) == r_B(th) on [th_a, th_b] via certified subdivision + Newton. */
 static void lt_find_crossings_rec(const lt_cubic *ca, const lt_cubic *cb,
                                   double ox, double oy,
@@ -325,8 +367,11 @@ static void lt_find_crossings_rec(const lt_cubic *ca, const lt_cubic *cb,
     double by1 = fmax(fmax(cb->y0, cb->y1), fmax(cb->y2, cb->y3));
     if (ax1 + 1e-9 < bx0 || bx1 + 1e-9 < ax0 || ay1 + 1e-9 < by0 || by1 + 1e-9 < ay0) return;
 
-    /* Try 2D Newton-Raphson once the sub-arcs are small enough (usually depth 2..4) */
-    if (depth >= 2 && (th_b - th_a) < 0.08) {
+    /* Osculating circumcenter + separating-chord certificate (eliminates parallel-arc recursion!) */
+    if (lt_cubics_certified_disjoint(ca, cb)) return;
+
+    /* Try 2D Newton-Raphson once the sub-arcs are small enough */
+    if (depth >= 1 && (th_b - th_a) < 0.12) {
         double s = 0.5, t = 0.5;
         bool ok = false;
         for (int it = 0; it < 10; it++) {
@@ -348,11 +393,9 @@ static void lt_find_crossings_rec(const lt_cubic *ca, const lt_cubic *cb,
             double px, py;
             lt_eval_cubic(ca, s, &px, &py);
             double thx = lt_angle(px, py, ox, oy);
-            /* Handle angle near 2*pi if th_b is near 2*pi */
             if (thx < th_a - 1e-6 && th_b > LT_TWO_PI - 0.1) thx += LT_TWO_PI;
             if (thx > th_a + 1e-11 && thx < th_b - 1e-11) {
-                /* Verify uniqueness vs depth cap */
-                if (depth >= 6 || (th_b - th_a) < 0.01) {
+                if (depth >= 4 || (th_b - th_a) < 0.02) {
                     out_th[(*n_out)++] = thx;
                     return;
                 }
@@ -361,7 +404,6 @@ static void lt_find_crossings_rec(const lt_cubic *ca, const lt_cubic *cb,
     }
 
     if (depth >= 24) {
-        /* Fallback bisection on sign change of r_B - r_A */
         double fa = hypot(cb->x0 - ox, cb->y0 - oy) - hypot(ca->x0 - ox, ca->y0 - oy);
         double fb = hypot(cb->x3 - ox, cb->y3 - oy) - hypot(ca->x3 - ox, ca->y3 - oy);
         if ((fa < 0.0 && fb > 0.0) || (fa > 0.0 && fb < 0.0)) {
@@ -370,11 +412,14 @@ static void lt_find_crossings_rec(const lt_cubic *ca, const lt_cubic *cb,
         return;
     }
 
-    double th_m = 0.5 * (th_a + th_b);
-    double ta = lt_ray_param(ca, ox, oy, th_m);
-    double tb = lt_ray_param(cb, ox, oy, th_m);
+    /* Trig-free split of ca at 0.5 and cb at the exact same ray (mx - ox, my - oy)! */
     lt_cubic caL, caR, cbL, cbR;
-    lt_split_cubic(ca, ta, &caL, &caR);
+    lt_split_cubic(ca, 0.5, &caL, &caR);
+    double mx = caL.x3, my = caL.y3;
+    double th_m = lt_angle(mx, my, ox, oy);
+    if (th_m < th_a - 1e-6 && th_b > LT_TWO_PI - 0.1) th_m += LT_TWO_PI;
+    if (th_m <= th_a + 1e-12 || th_m >= th_b - 1e-12) th_m = 0.5 * (th_a + th_b);
+    double tb = lt_ray_param_vec(cb, ox, oy, mx - ox, my - oy);
     lt_split_cubic(cb, tb, &cbL, &cbR);
     lt_find_crossings_rec(&caL, &cbL, ox, oy, th_a, th_m, out_th, n_out, max_out, depth + 1);
     lt_find_crossings_rec(&caR, &cbR, ox, oy, th_m, th_b, out_th, n_out, max_out, depth + 1);
@@ -1047,6 +1092,37 @@ static void lt_merge_node(lt_merge_state *ms, int node, int s, int e,
             return;
         }
         lt_cubic ca = old_full ? oa->c : lt_restrict_cubic_angle(oa, ox, oy, a, b);
+        /* Fast osculating-center / chord disjointness check -> ZERO crossings, ZERO trig! */
+        if (lt_cubics_certified_disjoint(&ca, &sub_c)) {
+            double d0 = ((sub_c.x0 - ox) * (sub_c.x0 - ox) + (sub_c.y0 - oy) * (sub_c.y0 - oy)) -
+                        ((ca.x0 - ox) * (ca.x0 - ox) + (ca.y0 - oy) * (ca.y0 - oy));
+            double d1 = ((sub_c.x3 - ox) * (sub_c.x3 - ox) + (sub_c.y3 - oy) * (sub_c.y3 - oy)) -
+                        ((ca.x3 - ox) * (ca.x3 - ox) + (ca.y3 - oy) * (ca.y3 - oy));
+            double diff_end = (fabs(d0) >= fabs(d1)) ? d0 : d1;
+            bool old_wins;
+            if (fabs(diff_end) > 1e-6) {
+                old_wins = (diff_end >= 0.0);
+            } else {
+                double mid = 0.5 * (a + b);
+                old_wins = (lt_ray_radius(&oa->c, ox, oy, mid, NULL) <= lt_ray_radius(&ms->inc[ni].c, ox, oy, mid, NULL));
+            }
+            if (old_wins) {
+                lt_merge_flush_pend(ms);
+                if (old_full) {
+                    lt_push_arc(&lt->scratch, &ms->n_out, &lt->scratch_cap, oa);
+                } else {
+                    lt_live_arc sub;
+                    sub.c = ca; sub.th0 = a; sub.th1 = b;
+                    lt_radial_bounds(&sub.c, ox, oy, &sub.r_lo, &sub.r_hi);
+                    sub.br = oa->br; sub.bg = oa->bg; sub.bb = oa->bb;
+                    lt_push_arc(&lt->scratch, &ms->n_out, &lt->scratch_cap, &sub);
+                }
+            } else {
+                lt_push_dead(lt, &ca, oa->br, oa->bg, oa->bb, ms->er, ms->eg, ms->eb);
+                lt_merge_win_new(ms, ni, a, b);
+            }
+            return;
+        }
         double xth[12];
         int nx = 0;
         lt_find_crossings_rec(&ca, &sub_c, ox, oy, a, b, xth, &nx, 12, 0);
@@ -1278,7 +1354,14 @@ bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm) {
         return true;
     }
 
-    /* Already active: first try current witness (ox, oy) */
+    /* Already active: keep witness centered within 8 px of live bbox center so radial bounds stay tight! */
+    double lmx = 0.5 * (lt->live_x0 + lt->live_x1);
+    double lmy = 0.5 * (lt->live_y0 + lt->live_y1);
+    if ((lmx - lt->ox) * (lmx - lt->ox) + (lmy - lt->oy) * (lmy - lt->oy) > 64.0) {
+        lt_reindex_live(lt, lmx, lmy);
+    }
+
+    /* Try current witness (ox, oy) */
     lt_live_arc inc[256];
     int n_inc = 0;
     if (lt_extract_star_loop(path, ctm, lt->ox, lt->oy, inc, &n_inc, 256)) {
