@@ -1577,8 +1577,8 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                                         free_codes[n_free++] = (uint8_t)c;
                                     }
                                 }
-                                if (n_free > 0) {
-                                    /* Exact Separated (n_free >= n_roots) or Grouped (n_free >= 1) Marker Mode! */
+                                if (n_free >= n_roots) {
+                                    /* Exact Separated Marker Mode (n_free >= n_roots): guaranteed zero root-root conflicts! */
                                     use_audit_zblock = true;
                                     int r_idx = 0;
                                     for (int wi = 0; wi < 512; wi++) {
@@ -1587,17 +1587,11 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                                             int bit = __builtin_ctzll(m);
                                             m &= m - 1ULL;
                                             int root = (wi << 6) | bit;
-                                            if (n_free >= n_roots) {
-                                                out->tp_e[root] = free_codes[r_idx++];
-                                            } else if (n_free >= 3) {
-                                                out->tp_e[root] = free_codes[root % 3];
-                                            } else {
-                                                out->tp_e[root] = free_codes[0];
-                                            }
+                                            out->tp_e[root] = free_codes[r_idx++];
                                         }
                                     }
-                                } else {
-                                    /* All 256 literal values used -> Predicted Identity Mode (full alphabet V) */
+                                } else if (n_roots <= 4) {
+                                    /* Tiny root set with full alphabet -> try Predicted Identity */
                                     out->tp_vmask[0] = out->tp_vmask[1] = out->tp_vmask[2] = out->tp_vmask[3] = ~0ULL;
                                     for (int wi = 0; wi < 512; wi++) {
                                         uint64_t m = out->tp_roots[wi];
@@ -1608,6 +1602,10 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                                             out->tp_e[root] = pred_win ? pred_win[root] : 0u;
                                         }
                                     }
+                                } else {
+                                    /* Dense unseparable live roots (> n_free): fall through directly to SIMD u16
+                                     * without wasting a doomed z0 + z1 replay! */
+                                    pair_valid = false;
                                 }
                                 for (size_t j = 0; j < 32768u; j++) {
                                     uint8_t a = p0_tail[j], b = p1_tail[j];
@@ -2569,20 +2567,16 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
 
-    /* With Two-Probe native Apple libz, ALL chunks (not just Chunk 0) run at 100% native libz speed
-     * at 1 byte/byte with ZERO uint16_t pre[] allocation! Equal 12 MiB waves keep RSS <= 75 MB! */
-    const size_t c0_num = 10, c0_den = 10;
+    /* Dynamic wave sizing: starts balanced for Two-Probe native libz; if a stream has dense
+     * unseparable taint (n_roots > n_free) and falls back to SIMD u16, switches Chunk 0 to 2.2x weight! */
+    size_t c0_num = 10, c0_den = 10;
     size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
     size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
-    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 2048 * 1024;
-    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 1792 * 1024;
+    if (raw_len >= 200 * 1024 * 1024) max_cbytes = 2800 * 1024;
+    else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 2048 * 1024;
     else max_cbytes = 1024 * 1024;
-#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
-    size_t max_wave_in = (nt >= 6) ? (12 * 1024 * 1024) : (10 * 1024 * 1024);
-#else
     size_t max_wave_in = (nt >= 6) ? (16 * 1024 * 1024) : (14 * 1024 * 1024);
-#endif
     if ((max_cbytes * total_num) / c0_den > max_wave_in) {
         max_cbytes = (max_wave_in * c0_den) / total_num;
     }
@@ -2946,20 +2940,33 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 }
             }
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+            /* If speculative chunks declined Two-Probe (dense unseparable taint) or missed twice,
+             * permanently disable Two-Probe for this stream and weight Chunk 0 at 2.2x for peak Apple libz balance! */
+            int tp_declined = 0;
+            if (wave_use_tp && active_chunks > 1) {
+                for (int i = 1; i < active_chunks; i++) {
+                    if (!results[i].tp_active && results[i].pre_len > 0) tp_declined++;
+                }
+            }
             if (!tp_framing_ok) {
                 /* Roll back cleanly to wave start and fall through to authoritative sequential fallback */
                 memcpy(window, wave_pred_win, 32768);
                 all_ok = false;
-            } else if (tp_tested > 0) {
-                if (tp_misses * 2 > tp_tested) {
-                    tp_miss_streak++;
-                    if (tp_miss_streak >= 2) {
-                        tp_cooldown = 16;
-                        tp_miss_streak = 0;
-                    }
-                } else {
+            } else if (tp_declined > 0 || (tp_tested > 0 && tp_misses * 2 > tp_tested)) {
+                tp_miss_streak += (tp_declined > 0) ? 2 : 1;
+                if (tp_miss_streak >= 2) {
+                    tp_cooldown = 1000000;
                     tp_miss_streak = 0;
+                    c0_num = 22;
+                    total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
+                    size_t nc = (max_wave_in * c0_den) / total_num;
+                    if (nc < min_chunk) nc = min_chunk;
+                    cbytes = nc;
+                    c0_bytes = (cbytes * c0_num) / c0_den;
+                    full_wave_span = c0_bytes + cbytes * (size_t)(max_wave - 1);
                 }
+            } else if (tp_tested > 0) {
+                tp_miss_streak = 0;
             }
 #endif
         }
