@@ -20,10 +20,22 @@ typedef struct gs_state {
     pgb_blend_mode bm;
     bool fill_is_pat;
     char fill_pat_name[64];
+    char fill_cs_name[64];
+    char stroke_cs_name[64];
     uint8_t *smask;       /* W*H luminosity/alpha mask (0..255), or NULL (may borrow from doc->smask_cache!) */
     bool smask_owned;
     uint8_t *saved_clip;  /* owned copy of surf->clip saved on `q` */
 } gs_state;
+
+static inline void gs_init_default(gs_state *g, pgb_mat ctm) {
+    memset(g, 0, sizeof(*g));
+    g->ctm = ctm;
+    g->ctm_scale = pgb_mat_scale(ctm);
+    g->ca = 1.0f;
+    g->CA = 1.0f;
+    g->lw = 1.0;
+    g->bm = PGB_BM_NORMAL;
+}
 
 typedef struct render_ctx {
     pgb_doc *doc;
@@ -49,6 +61,12 @@ typedef struct render_ctx {
     pgb_mat tm;
     pgb_mat tlm;
     double font_size;
+    char font_name[64];
+
+    /* Optional Content Group (OCG) nesting state */
+    uint8_t oc_stack[64];
+    int oc_sp;
+    int oc_hidden_depth;
 
     /* Content token operand stack (persistent across streaming chunks!) */
     double nums[64];
@@ -56,6 +74,7 @@ typedef struct render_ctx {
     double arr_nums[64];
     int n_arr_nums;
     bool in_array;
+    char prev_name[64];
     char last_name[64];
     uint8_t str_buf[4096];
     size_t str_len;
@@ -455,26 +474,463 @@ static inline bool render_mat_eq(pgb_mat a, pgb_mat b) {
            fabs(a.e - b.e) <= 1e-12 && fabs(a.f - b.f) <= 1e-12;
 }
 
+/* ============================================================================
+ * ISO 32000-1 Functions (Types 0/2/3/4) & Color Spaces (Lab, Separation, DeviceN, Indexed)
+ * ============================================================================ */
+static int eval_pdf_function(pgb_doc *doc, pgb_obj *fobj_raw,
+                             const double *in, int n_in, double *out, int max_out, int depth) {
+    if (!fobj_raw || depth > 8 || max_out <= 0) return 0;
+    bool owned = false;
+    pgb_obj *fobj = pgb_resolve(doc, fobj_raw, &owned);
+    if (!fobj) return 0;
+
+    int64_t ftype = -1;
+    pgb_obj_as_int(pgb_dict_get(fobj, "FunctionType"), &ftype);
+
+    /* Clamp inputs to /Domain if present */
+    double cin[16];
+    int ni = n_in > 16 ? 16 : n_in;
+    for (int i = 0; i < ni; i++) cin[i] = in[i];
+    pgb_obj *dom = pgb_dict_get(fobj, "Domain");
+    if (dom && dom->type == PGB_OBJ_ARRAY) {
+        for (int i = 0; i < ni && (size_t)(i * 2 + 1) < dom->u.arr.len; i++) {
+            double d0 = 0.0, d1 = 1.0;
+            pgb_obj_as_num(dom->u.arr.items[i * 2], &d0);
+            pgb_obj_as_num(dom->u.arr.items[i * 2 + 1], &d1);
+            cin[i] = pgb_clampd(cin[i], d0, d1);
+        }
+    }
+
+    int n_out = 0;
+    if (ftype == 2) {
+        /* Exponential interpolation */
+        double N = 1.0;
+        pgb_obj_as_num(pgb_dict_get(fobj, "N"), &N);
+        double x = (ni > 0) ? cin[0] : 0.0;
+        double d0 = 0.0, d1 = 1.0;
+        if (dom && dom->type == PGB_OBJ_ARRAY && dom->u.arr.len >= 2) {
+            pgb_obj_as_num(dom->u.arr.items[0], &d0);
+            pgb_obj_as_num(dom->u.arr.items[1], &d1);
+        }
+        double t = (d1 > d0) ? ((x - d0) / (d1 - d0)) : 0.0;
+        t = pgb_clampd(t, 0.0, 1.0);
+        double s = (fabs(N - 1.0) < 1e-9) ? t : pow(t, N);
+        double c0[8] = {0}, c1[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+        n_out = 1;
+        pgb_obj *a0 = pgb_dict_get(fobj, "C0");
+        if (a0 && a0->type == PGB_OBJ_ARRAY && a0->u.arr.len > 0) {
+            n_out = (int)a0->u.arr.len;
+            if (n_out > max_out) n_out = max_out;
+            if (n_out > 8) n_out = 8;
+            for (int i = 0; i < n_out; i++) pgb_obj_as_num(a0->u.arr.items[i], &c0[i]);
+        }
+        pgb_obj *a1 = pgb_dict_get(fobj, "C1");
+        if (a1 && a1->type == PGB_OBJ_ARRAY) {
+            for (int i = 0; i < n_out && i < (int)a1->u.arr.len; i++) pgb_obj_as_num(a1->u.arr.items[i], &c1[i]);
+        }
+        for (int i = 0; i < n_out; i++) out[i] = c0[i] + s * (c1[i] - c0[i]);
+    } else if (ftype == 3) {
+        /* Stitching function */
+        pgb_obj *funcs = pgb_dict_get(fobj, "Functions");
+        pgb_obj *bounds = pgb_dict_get(fobj, "Bounds");
+        pgb_obj *encode = pgb_dict_get(fobj, "Encode");
+        if (funcs && funcs->type == PGB_OBJ_ARRAY && funcs->u.arr.len > 0) {
+            double x = (ni > 0) ? cin[0] : 0.0;
+            double d0 = 0.0, d1 = 1.0;
+            if (dom && dom->type == PGB_OBJ_ARRAY && dom->u.arr.len >= 2) {
+                pgb_obj_as_num(dom->u.arr.items[0], &d0);
+                pgb_obj_as_num(dom->u.arr.items[1], &d1);
+            }
+            size_t nf = funcs->u.arr.len;
+            size_t idx = 0;
+            double seg0 = d0, seg1 = d1;
+            if (bounds && bounds->type == PGB_OBJ_ARRAY) {
+                for (size_t i = 0; i < bounds->u.arr.len && i + 1 < nf; i++) {
+                    double bv = 0.0;
+                    pgb_obj_as_num(bounds->u.arr.items[i], &bv);
+                    if (x < bv) { seg1 = bv; break; }
+                    seg0 = bv;
+                    idx = i + 1;
+                }
+            }
+            double e0 = 0.0, e1 = 1.0;
+            if (encode && encode->type == PGB_OBJ_ARRAY && idx * 2 + 1 < encode->u.arr.len) {
+                pgb_obj_as_num(encode->u.arr.items[idx * 2], &e0);
+                pgb_obj_as_num(encode->u.arr.items[idx * 2 + 1], &e1);
+            }
+            double sub_in = (seg1 > seg0) ? (e0 + (x - seg0) / (seg1 - seg0) * (e1 - e0)) : e0;
+            n_out = eval_pdf_function(doc, funcs->u.arr.items[idx], &sub_in, 1, out, max_out, depth + 1);
+        }
+    } else if (ftype == 4 && fobj->type == PGB_OBJ_STREAM) {
+        /* PostScript calculator function */
+        double fdom[32] = {0}, frng[32] = {0};
+        int dom_in = ni;
+        if (dom && dom->type == PGB_OBJ_ARRAY && dom->u.arr.len >= 2) {
+            dom_in = (int)(dom->u.arr.len / 2);
+            if (dom_in > 16) dom_in = 16;
+            for (int i = 0; i < dom_in * 2; i++) pgb_obj_as_num(dom->u.arr.items[i], &fdom[i]);
+        }
+        pgb_obj *rng = pgb_dict_get(fobj, "Range");
+        int rng_out = max_out;
+        if (rng && rng->type == PGB_OBJ_ARRAY && rng->u.arr.len >= 2) {
+            rng_out = (int)(rng->u.arr.len / 2);
+            if (rng_out > max_out) rng_out = max_out;
+            if (rng_out > 16) rng_out = 16;
+            for (int i = 0; i < rng_out * 2; i++) pgb_obj_as_num(rng->u.arr.items[i], &frng[i]);
+        }
+        uint8_t *code = NULL; size_t clen = 0;
+        if (pgb_decode_stream(doc, fobj, 1, &code, &clen) == 0) {
+            pgb_ps_func *ps = pgb_ps_compile(code, clen, dom_in, rng_out, fdom, frng);
+            free(code);
+            if (ps) {
+                pgb_ps_eval_scalar(ps, cin, out);
+                pgb_ps_free(ps);
+                n_out = rng_out;
+            }
+        }
+    } else if (ftype == 0 && fobj->type == PGB_OBJ_STREAM) {
+        /* Sampled function (1D/multi-D nearest-linear lookup) */
+        pgb_obj *sz_arr = pgb_dict_get(fobj, "Size");
+        pgb_obj *rng = pgb_dict_get(fobj, "Range");
+        int64_t bps = 8;
+        pgb_obj_as_int(pgb_dict_get(fobj, "BitsPerSample"), &bps);
+        if (sz_arr && sz_arr->type == PGB_OBJ_ARRAY && sz_arr->u.arr.len >= 1 &&
+            rng && rng->type == PGB_OBJ_ARRAY && rng->u.arr.len >= 2 && (bps == 8 || bps == 16)) {
+            int m = (int)sz_arr->u.arr.len;
+            int n = (int)(rng->u.arr.len / 2);
+            if (n > max_out) n = max_out;
+            uint8_t *sdata = NULL; size_t slen = 0;
+            if (pgb_decode_stream(doc, fobj, 1, &sdata, &slen) == 0) {
+                size_t flat = 0, stride = 1;
+                for (int i = 0; i < m; i++) {
+                    int64_t szi = 1;
+                    pgb_obj_as_int(sz_arr->u.arr.items[i], &szi);
+                    if (szi < 1) szi = 1;
+                    double d0 = 0.0, d1 = 1.0;
+                    if (dom && dom->type == PGB_OBJ_ARRAY && (size_t)(i * 2 + 1) < dom->u.arr.len) {
+                        pgb_obj_as_num(dom->u.arr.items[i * 2], &d0);
+                        pgb_obj_as_num(dom->u.arr.items[i * 2 + 1], &d1);
+                    }
+                    double xi = (i < ni) ? cin[i] : d0;
+                    double t = (d1 > d0) ? ((xi - d0) / (d1 - d0)) : 0.0;
+                    t = pgb_clampd(t, 0.0, 1.0);
+                    size_t idx = (size_t)llround(t * (double)(szi - 1));
+                    if (idx >= (size_t)szi) idx = (size_t)(szi - 1);
+                    flat += idx * stride;
+                    stride *= (size_t)szi;
+                }
+                size_t b_per_s = (bps == 16) ? 2u : 1u;
+                size_t base_off = flat * (size_t)n * b_per_s;
+                double dmax = (bps == 16) ? 65535.0 : 255.0;
+                for (int j = 0; j < n; j++) {
+                    double r0 = 0.0, r1 = 1.0;
+                    pgb_obj_as_num(rng->u.arr.items[j * 2], &r0);
+                    pgb_obj_as_num(rng->u.arr.items[j * 2 + 1], &r1);
+                    uint32_t sv = 0;
+                    if (base_off + (size_t)(j + 1) * b_per_s <= slen) {
+                        if (bps == 16) sv = ((uint32_t)sdata[base_off + j * 2] << 8) | sdata[base_off + j * 2 + 1];
+                        else           sv = sdata[base_off + j];
+                    }
+                    out[j] = r0 + ((double)sv / dmax) * (r1 - r0);
+                }
+                free(sdata);
+                n_out = n;
+            }
+        }
+    }
+
+    /* Clamp outputs to /Range if present */
+    pgb_obj *rng = pgb_dict_get(fobj, "Range");
+    if (rng && rng->type == PGB_OBJ_ARRAY) {
+        for (int i = 0; i < n_out && (size_t)(i * 2 + 1) < rng->u.arr.len; i++) {
+            double r0 = 0.0, r1 = 1.0;
+            pgb_obj_as_num(rng->u.arr.items[i * 2], &r0);
+            pgb_obj_as_num(rng->u.arr.items[i * 2 + 1], &r1);
+            out[i] = pgb_clampd(out[i], r0, r1);
+        }
+    }
+
+    if (owned) pgb_obj_free(fobj);
+    return n_out;
+}
+
+static inline double lab_g(double x) {
+    return (x >= 6.0 / 29.0) ? (x * x * x) : ((108.0 / 841.0) * (x - 4.0 / 29.0));
+}
+
+static inline double linear_to_srgb(double c) {
+    if (c <= 0.0) return 0.0;
+    if (c >= 1.0) return 1.0;
+    return (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+static int cs_num_comps(pgb_doc *doc, const pgb_obj *cs_raw, int depth) {
+    if (!cs_raw || depth > 4) return 3;
+    bool owned = false;
+    pgb_obj *cs = pgb_resolve(doc, (pgb_obj *)cs_raw, &owned);
+    int nc = 3;
+    if (cs) {
+        if (cs->type == PGB_OBJ_NAME) {
+            if (strcmp(cs->u.name, "DeviceGray") == 0 || strcmp(cs->u.name, "G") == 0 || strcmp(cs->u.name, "CalGray") == 0) nc = 1;
+            else if (strcmp(cs->u.name, "DeviceCMYK") == 0 || strcmp(cs->u.name, "CMYK") == 0) nc = 4;
+            else nc = 3;
+        } else if (cs->type == PGB_OBJ_ARRAY && cs->u.arr.len >= 1 && cs->u.arr.items[0]->type == PGB_OBJ_NAME) {
+            const char *t = cs->u.arr.items[0]->u.name;
+            if (strcmp(t, "DeviceGray") == 0 || strcmp(t, "CalGray") == 0 || strcmp(t, "Separation") == 0 || strcmp(t, "Indexed") == 0 || strcmp(t, "I") == 0) nc = 1;
+            else if (strcmp(t, "DeviceCMYK") == 0) nc = 4;
+            else if (strcmp(t, "DeviceRGB") == 0 || strcmp(t, "CalRGB") == 0 || strcmp(t, "Lab") == 0) nc = 3;
+            else if (strcmp(t, "DeviceN") == 0 && cs->u.arr.len >= 2) {
+                bool no = false;
+                pgb_obj *names = pgb_resolve(doc, cs->u.arr.items[1], &no);
+                if (names && names->type == PGB_OBJ_ARRAY) nc = (int)names->u.arr.len;
+                if (no) pgb_obj_free(names);
+            } else if (strcmp(t, "ICCBased") == 0 && cs->u.arr.len >= 2) {
+                bool io = false;
+                pgb_obj *icc = pgb_resolve(doc, cs->u.arr.items[1], &io);
+                int64_t n = 3;
+                if (icc) pgb_obj_as_int(pgb_dict_get(icc, "N"), &n);
+                nc = (int)n;
+                if (io) pgb_obj_free(icc);
+            }
+        }
+    }
+    if (owned) pgb_obj_free(cs);
+    return nc < 1 ? 1 : (nc > 16 ? 16 : nc);
+}
+
+static bool eval_cs_obj_rgb(pgb_doc *doc, const pgb_obj *cs_raw,
+                            const double *comps, int n_comps,
+                            float *or_, float *og_, float *ob_, int depth) {
+    if (!cs_raw || depth > 4) return false;
+    bool owned = false;
+    pgb_obj *cs = pgb_resolve(doc, (pgb_obj *)cs_raw, &owned);
+    if (!cs) return false;
+    bool ok = false;
+
+    if (cs->type == PGB_OBJ_NAME) {
+        const char *nm = cs->u.name;
+        if ((strcmp(nm, "DeviceRGB") == 0 || strcmp(nm, "RGB") == 0) && n_comps >= 3) {
+            *or_ = (float)pgb_clampd(comps[0], 0.0, 1.0);
+            *og_ = (float)pgb_clampd(comps[1], 0.0, 1.0);
+            *ob_ = (float)pgb_clampd(comps[2], 0.0, 1.0);
+            ok = true;
+        } else if ((strcmp(nm, "DeviceGray") == 0 || strcmp(nm, "G") == 0) && n_comps >= 1) {
+            float g = (float)pgb_clampd(comps[0], 0.0, 1.0);
+            *or_ = *og_ = *ob_ = g;
+            ok = true;
+        } else if ((strcmp(nm, "DeviceCMYK") == 0 || strcmp(nm, "CMYK") == 0) && n_comps >= 4) {
+            double c = comps[0], m = comps[1], y = comps[2], k = comps[3];
+            *or_ = (float)pgb_clampd((1.0 - c) * (1.0 - k), 0.0, 1.0);
+            *og_ = (float)pgb_clampd((1.0 - m) * (1.0 - k), 0.0, 1.0);
+            *ob_ = (float)pgb_clampd((1.0 - y) * (1.0 - k), 0.0, 1.0);
+            ok = true;
+        }
+    } else if (cs->type == PGB_OBJ_ARRAY && cs->u.arr.len >= 1 && cs->u.arr.items[0]->type == PGB_OBJ_NAME) {
+        const char *tag = cs->u.arr.items[0]->u.name;
+        if (strcmp(tag, "DeviceRGB") == 0 || strcmp(tag, "CalRGB") == 0) {
+            if (n_comps >= 3) {
+                *or_ = (float)pgb_clampd(comps[0], 0.0, 1.0);
+                *og_ = (float)pgb_clampd(comps[1], 0.0, 1.0);
+                *ob_ = (float)pgb_clampd(comps[2], 0.0, 1.0);
+                ok = true;
+            }
+        } else if (strcmp(tag, "DeviceGray") == 0 || strcmp(tag, "CalGray") == 0) {
+            if (n_comps >= 1) {
+                float g = (float)pgb_clampd(comps[0], 0.0, 1.0);
+                *or_ = *og_ = *ob_ = g;
+                ok = true;
+            }
+        } else if (strcmp(tag, "DeviceCMYK") == 0) {
+            if (n_comps >= 4) {
+                double c = comps[0], m = comps[1], y = comps[2], k = comps[3];
+                *or_ = (float)pgb_clampd((1.0 - c) * (1.0 - k), 0.0, 1.0);
+                *og_ = (float)pgb_clampd((1.0 - m) * (1.0 - k), 0.0, 1.0);
+                *ob_ = (float)pgb_clampd((1.0 - y) * (1.0 - k), 0.0, 1.0);
+                ok = true;
+            }
+        } else if (strcmp(tag, "Lab") == 0 && cs->u.arr.len >= 2 && n_comps >= 3) {
+            bool do_ = false;
+            pgb_obj *dict = pgb_resolve(doc, cs->u.arr.items[1], &do_);
+            double xw = 0.9505, yw = 1.0, zw = 1.089;
+            double amin = -100.0, amax = 100.0, bmin = -100.0, bmax = 100.0;
+            if (dict && dict->type == PGB_OBJ_DICT) {
+                pgb_obj *wp = pgb_dict_get(dict, "WhitePoint");
+                if (wp && wp->type == PGB_OBJ_ARRAY && wp->u.arr.len >= 3) {
+                    pgb_obj_as_num(wp->u.arr.items[0], &xw);
+                    pgb_obj_as_num(wp->u.arr.items[1], &yw);
+                    pgb_obj_as_num(wp->u.arr.items[2], &zw);
+                }
+                pgb_obj *rg = pgb_dict_get(dict, "Range");
+                if (rg && rg->type == PGB_OBJ_ARRAY && rg->u.arr.len >= 4) {
+                    pgb_obj_as_num(rg->u.arr.items[0], &amin);
+                    pgb_obj_as_num(rg->u.arr.items[1], &amax);
+                    pgb_obj_as_num(rg->u.arr.items[2], &bmin);
+                    pgb_obj_as_num(rg->u.arr.items[3], &bmax);
+                }
+            }
+            if (do_) pgb_obj_free(dict);
+            double L = pgb_clampd(comps[0], 0.0, 100.0);
+            double a = pgb_clampd(comps[1], amin, amax);
+            double b = pgb_clampd(comps[2], bmin, bmax);
+            double M = (L + 16.0) / 116.0;
+            double X = xw * lab_g(M + a / 500.0);
+            double Y = yw * lab_g(M);
+            double Z = zw * lab_g(M - b / 200.0);
+            double rl =  3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z;
+            double gl = -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z;
+            double bl =  0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
+            *or_ = (float)linear_to_srgb(rl);
+            *og_ = (float)linear_to_srgb(gl);
+            *ob_ = (float)linear_to_srgb(bl);
+            ok = true;
+        } else if ((strcmp(tag, "Separation") == 0 || strcmp(tag, "DeviceN") == 0) && cs->u.arr.len >= 4) {
+            double alt_out[8] = {0};
+            int n_alt = eval_pdf_function(doc, cs->u.arr.items[3], comps, n_comps, alt_out, 8, 0);
+            if (n_alt > 0) {
+                ok = eval_cs_obj_rgb(doc, cs->u.arr.items[2], alt_out, n_alt, or_, og_, ob_, depth + 1);
+            }
+        } else if ((strcmp(tag, "Indexed") == 0 || strcmp(tag, "I") == 0) && cs->u.arr.len >= 4 && n_comps >= 1) {
+            int64_t hival = 255;
+            pgb_obj_as_int(cs->u.arr.items[2], &hival);
+            if (hival < 0) hival = 0; if (hival > 255) hival = 255;
+            int idx = (int)llround(comps[0]);
+            if (idx < 0) idx = 0; if (idx > (int)hival) idx = (int)hival;
+            int base_nc = cs_num_comps(doc, cs->u.arr.items[1], depth + 1);
+            bool lo = false;
+            pgb_obj *lookup = pgb_resolve(doc, cs->u.arr.items[3], &lo);
+            const uint8_t *lbytes = NULL;
+            uint8_t *lalloc = NULL;
+            size_t llen = 0;
+            if (lookup && lookup->type == PGB_OBJ_STRING) {
+                lbytes = lookup->u.str.bytes; llen = lookup->u.str.len;
+            } else if (lookup && lookup->type == PGB_OBJ_STREAM) {
+                if (pgb_decode_stream(doc, lookup, 1, &lalloc, &llen) == 0) lbytes = lalloc;
+            }
+            if (lbytes && (size_t)(idx + 1) * (size_t)base_nc <= llen) {
+                double bc[8] = {0};
+                for (int k = 0; k < base_nc && k < 8; k++) {
+                    bc[k] = (double)lbytes[(size_t)idx * (size_t)base_nc + (size_t)k] / 255.0;
+                }
+                ok = eval_cs_obj_rgb(doc, cs->u.arr.items[1], bc, base_nc, or_, og_, ob_, depth + 1);
+            }
+            free(lalloc);
+            if (lo) pgb_obj_free(lookup);
+        } else if (strcmp(tag, "ICCBased") == 0 && cs->u.arr.len >= 2) {
+            int nc = cs_num_comps(doc, cs, depth + 1);
+            if (nc == 1 && n_comps >= 1) { *or_ = *og_ = *ob_ = (float)pgb_clampd(comps[0], 0.0, 1.0); ok = true; }
+            else if (nc == 3 && n_comps >= 3) {
+                *or_ = (float)pgb_clampd(comps[0], 0.0, 1.0);
+                *og_ = (float)pgb_clampd(comps[1], 0.0, 1.0);
+                *ob_ = (float)pgb_clampd(comps[2], 0.0, 1.0);
+                ok = true;
+            } else if (nc == 4 && n_comps >= 4) {
+                double c = comps[0], m = comps[1], y = comps[2], k = comps[3];
+                *or_ = (float)pgb_clampd((1.0 - c) * (1.0 - k), 0.0, 1.0);
+                *og_ = (float)pgb_clampd((1.0 - m) * (1.0 - k), 0.0, 1.0);
+                *ob_ = (float)pgb_clampd((1.0 - y) * (1.0 - k), 0.0, 1.0);
+                ok = true;
+            }
+        }
+    }
+
+    if (owned) pgb_obj_free(cs);
+    return ok;
+}
+
+static bool eval_named_cs_rgb(render_ctx *rc, const char *cs_name,
+                              const double *comps, int n_comps,
+                              float *or_, float *og_, float *ob_) {
+    if (!cs_name || !cs_name[0]) return false;
+    if (strcmp(cs_name, "DeviceRGB") == 0) {
+        if (n_comps >= 3) {
+            *or_ = (float)pgb_clampd(comps[0], 0.0, 1.0);
+            *og_ = (float)pgb_clampd(comps[1], 0.0, 1.0);
+            *ob_ = (float)pgb_clampd(comps[2], 0.0, 1.0);
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(cs_name, "DeviceGray") == 0) {
+        if (n_comps >= 1) {
+            *or_ = *og_ = *ob_ = (float)pgb_clampd(comps[0], 0.0, 1.0);
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(cs_name, "DeviceCMYK") == 0) {
+        if (n_comps >= 4) {
+            double c = comps[0], m = comps[1], y = comps[2], k = comps[3];
+            *or_ = (float)pgb_clampd((1.0 - c) * (1.0 - k), 0.0, 1.0);
+            *og_ = (float)pgb_clampd((1.0 - m) * (1.0 - k), 0.0, 1.0);
+            *ob_ = (float)pgb_clampd((1.0 - y) * (1.0 - k), 0.0, 1.0);
+            return true;
+        }
+        return false;
+    }
+    if (!rc->resources) return false;
+    pgb_obj *csd = pgb_dict_get(rc->resources, "ColorSpace");
+    bool cd_o = false;
+    csd = pgb_resolve(rc->doc, csd, &cd_o);
+    bool ok = false;
+    if (csd && csd->type == PGB_OBJ_DICT) {
+        pgb_obj *cso = pgb_dict_get(csd, cs_name);
+        if (cso) ok = eval_cs_obj_rgb(rc->doc, cso, comps, n_comps, or_, og_, ob_, 0);
+    }
+    if (cd_o) pgb_obj_free(csd);
+    return ok;
+}
+
 static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int64_t iw = 0, ih = 0, bpc = 8;
     pgb_obj_as_int(pgb_dict_get(img_obj, "Width"), &iw);
     pgb_obj_as_int(pgb_dict_get(img_obj, "Height"), &ih);
     pgb_obj_as_int(pgb_dict_get(img_obj, "BitsPerComponent"), &bpc);
-    if (iw <= 0 || ih <= 0 || bpc != 8) return -1;
+    pgb_obj *im_mask = pgb_dict_get(img_obj, "ImageMask");
+    bool is_image_mask = (im_mask && im_mask->type == PGB_OBJ_BOOL && im_mask->u.b);
+    if (is_image_mask) bpc = 1;
+    if (iw <= 0 || ih <= 0 || iw > 100000 || ih > 100000 ||
+        (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8)) return -1;
 
-    int ncomp = 3;
+    int ncomp = is_image_mask ? 1 : 3;
     bool cs_simple = false;
     pgb_obj *cs_raw = pgb_dict_get(img_obj, "ColorSpace");
     bool cs_owned = false;
-    pgb_obj *cs = pgb_resolve(rc->doc, cs_raw, &cs_owned);
-    if (cs && cs->type == PGB_OBJ_NAME) {
-        if (strcmp(cs->u.name, "DeviceRGB") == 0) { ncomp = 3; cs_simple = true; }
-        else if (strcmp(cs->u.name, "DeviceGray") == 0) { ncomp = 1; cs_simple = true; }
+    pgb_obj *cs = is_image_mask ? NULL : pgb_resolve(rc->doc, cs_raw, &cs_owned);
+    if (cs && cs->type == PGB_OBJ_NAME && rc->resources) {
+        /* ColorSpace name might reference /Resources /ColorSpace */
+        if (strcmp(cs->u.name, "DeviceRGB") != 0 && strcmp(cs->u.name, "DeviceGray") != 0 &&
+            strcmp(cs->u.name, "DeviceCMYK") != 0) {
+            bool cdo = false;
+            pgb_obj *csd = pgb_resolve(rc->doc, pgb_dict_get(rc->resources, "ColorSpace"), &cdo);
+            if (csd && csd->type == PGB_OBJ_DICT) {
+                pgb_obj *lu = pgb_dict_get(csd, cs->u.name);
+                if (lu) {
+                    bool lo = false;
+                    pgb_obj *res_cs = pgb_resolve(rc->doc, lu, &lo);
+                    if (res_cs) {
+                        if (cs_owned) pgb_obj_free(cs);
+                        cs = res_cs;
+                        cs_owned = lo;
+                    }
+                }
+            }
+            if (cdo) pgb_obj_free(csd);
+        }
     }
-    if (cs_owned) pgb_obj_free(cs);
+    if (cs) {
+        if (cs->type == PGB_OBJ_NAME) {
+            if (strcmp(cs->u.name, "DeviceRGB") == 0) { ncomp = 3; cs_simple = true; }
+            else if (strcmp(cs->u.name, "DeviceGray") == 0) { ncomp = 1; cs_simple = true; }
+            else if (strcmp(cs->u.name, "DeviceCMYK") == 0) { ncomp = 4; }
+        } else {
+            ncomp = cs_num_comps(rc->doc, cs, 0);
+        }
+    }
 
-    /* Certify identity /Decode array (e.g. absent or [0 1 0 1 0 1]) and absence of per-image masks */
+    /* Certify identity /Decode array and read decode bounds */
     bool decode_identity = true;
+    double dec_bounds[16];
+    for (int i = 0; i < 8; i++) { dec_bounds[i * 2] = 0.0; dec_bounds[i * 2 + 1] = 1.0; }
     pgb_obj *dec_raw = pgb_dict_get(img_obj, "Decode");
     bool dec_owned = false;
     pgb_obj *dec_arr = pgb_resolve(rc->doc, dec_raw, &dec_owned);
@@ -482,21 +938,22 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         if (dec_arr->type != PGB_OBJ_ARRAY || dec_arr->u.arr.len != (size_t)(2 * ncomp)) {
             decode_identity = false;
         } else {
-            for (int i = 0; i < ncomp; i++) {
+            for (int i = 0; i < ncomp && i < 8; i++) {
                 double d0 = 0.0, d1 = 1.0;
                 if (!pgb_obj_as_num(dec_arr->u.arr.items[i * 2], &d0) ||
-                    !pgb_obj_as_num(dec_arr->u.arr.items[i * 2 + 1], &d1) ||
-                    fabs(d0 - 0.0) > 1e-6 || fabs(d1 - 1.0) > 1e-6) {
+                    !pgb_obj_as_num(dec_arr->u.arr.items[i * 2 + 1], &d1)) {
                     decode_identity = false;
-                    break;
+                } else {
+                    dec_bounds[i * 2] = d0;
+                    dec_bounds[i * 2 + 1] = d1;
+                    if (fabs(d0 - 0.0) > 1e-6 || fabs(d1 - 1.0) > 1e-6) decode_identity = false;
                 }
             }
         }
     }
     if (dec_owned) pgb_obj_free(dec_arr);
 
-    pgb_obj *im_mask = pgb_dict_get(img_obj, "ImageMask");
-    bool has_img_mask = (im_mask && im_mask->type == PGB_OBJ_BOOL && im_mask->u.b) ||
+    bool has_img_mask = is_image_mask ||
                         pgb_dict_get(img_obj, "Mask") != NULL ||
                         pgb_dict_get(img_obj, "SMask") != NULL;
 
@@ -510,9 +967,10 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     bool axis_aligned = (fabs(ctm.b) < 1e-4 && fabs(ctm.c) < 1e-4);
     uint64_t total_px = (uint64_t)iw * (uint64_t)ih;
 
-    if (cs_simple && decode_identity && !has_img_mask && axis_aligned && total_px >= 4000000ULL &&
+    if (bpc == 8 && cs_simple && decode_identity && !has_img_mask && axis_aligned && total_px >= 4000000ULL &&
         fabs(fmin(x0, x1)) < 1.5 && fabs(fmax(x0, x1) - rc->surf->w) < 1.5 &&
         fabs(fmin(y0, y1)) < 1.5 && fabs(fmax(y0, y1) - rc->surf->h) < 1.5) {
+        if (cs_owned) pgb_obj_free(cs);
         int dw = rc->surf->w, dh = rc->surf->h;
         giant_img_ctx gi;
         memset(&gi, 0, sizeof(gi));
@@ -580,22 +1038,99 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         return 0;
     }
 
-    /* General small image path */
+    /* General small image & ImageMask path */
+    if (total_px > 16777216ULL) { if (cs_owned) pgb_obj_free(cs); return -1; }
     uint8_t *dec = NULL; size_t dlen = 0;
-    if (pgb_decode_stream(rc->doc, img_obj, rc->nthreads, &dec, &dlen) != 0) return -1;
+    if (pgb_decode_stream(rc->doc, img_obj, rc->nthreads, &dec, &dlen) != 0) {
+        if (cs_owned) pgb_obj_free(cs);
+        return -1;
+    }
     pgb_surface src = pgb_surface_create((int)iw, (int)ih, 0);
-    size_t npx = (size_t)iw * (size_t)ih;
-    for (size_t i = 0; i < npx && i * (size_t)ncomp + (size_t)ncomp <= dlen; i++) {
-        if (ncomp == 3) {
-            src.rgba[i * 4 + 0] = dec[i * 3 + 0];
-            src.rgba[i * 4 + 1] = dec[i * 3 + 1];
-            src.rgba[i * 4 + 2] = dec[i * 3 + 2];
-        } else {
-            src.rgba[i * 4 + 0] = src.rgba[i * 4 + 1] = src.rgba[i * 4 + 2] = dec[i];
+    if (!src.rgba) { free(dec); if (cs_owned) pgb_obj_free(cs); return -1; }
+
+    if (is_image_mask) {
+        size_t row_bytes = ((size_t)iw + 7u) / 8u;
+        uint8_t fr = pgb_f2u8(g->fr), fg = pgb_f2u8(g->fg), fb = pgb_f2u8(g->fb);
+        double d0 = dec_bounds[0], d1 = dec_bounds[1];
+        for (int64_t y = 0; y < ih; y++) {
+            size_t roff = (size_t)y * row_bytes;
+            if (roff >= dlen) break;
+            for (int64_t x = 0; x < iw; x++) {
+                size_t bi = roff + (size_t)(x >> 3);
+                if (bi >= dlen) break;
+                int bit = (dec[bi] >> (7 - (x & 7))) & 1;
+                double val = d0 + (double)bit * (d1 - d0);
+                size_t pi = ((size_t)y * (size_t)iw + (size_t)x) * 4u;
+                if (val < 0.5) {
+                    src.rgba[pi + 0] = fr;
+                    src.rgba[pi + 1] = fg;
+                    src.rgba[pi + 2] = fb;
+                    src.rgba[pi + 3] = 255;
+                }
+            }
         }
-        src.rgba[i * 4 + 3] = 255;
+    } else if (bpc == 8 && cs_simple && decode_identity) {
+        size_t npx = (size_t)iw * (size_t)ih;
+        for (size_t i = 0; i < npx && i * (size_t)ncomp + (size_t)ncomp <= dlen; i++) {
+            if (ncomp == 3) {
+                src.rgba[i * 4 + 0] = dec[i * 3 + 0];
+                src.rgba[i * 4 + 1] = dec[i * 3 + 1];
+                src.rgba[i * 4 + 2] = dec[i * 3 + 2];
+            } else {
+                src.rgba[i * 4 + 0] = src.rgba[i * 4 + 1] = src.rgba[i * 4 + 2] = dec[i];
+            }
+            src.rgba[i * 4 + 3] = 255;
+        }
+    } else {
+        /* General bpc (1/2/4/8) + arbitrary /Decode + arbitrary /ColorSpace */
+        size_t row_bits = (size_t)iw * (size_t)ncomp * (size_t)bpc;
+        size_t row_bytes = (row_bits + 7u) / 8u;
+        uint32_t mask = (1u << bpc) - 1u;
+        double inv_max = 1.0 / (double)mask;
+        bool is_indexed = (cs && cs->type == PGB_OBJ_ARRAY && cs->u.arr.len >= 1 &&
+                           cs->u.arr.items[0]->type == PGB_OBJ_NAME &&
+                           (strcmp(cs->u.arr.items[0]->u.name, "Indexed") == 0 ||
+                            strcmp(cs->u.arr.items[0]->u.name, "I") == 0));
+        for (int64_t y = 0; y < ih; y++) {
+            size_t roff = (size_t)y * row_bytes;
+            if (roff >= dlen) break;
+            for (int64_t x = 0; x < iw; x++) {
+                double cv[8] = {0};
+                for (int c = 0; c < ncomp && c < 8; c++) {
+                    size_t bit_idx = ((size_t)x * (size_t)ncomp + (size_t)c) * (size_t)bpc;
+                    size_t bi = roff + (bit_idx >> 3);
+                    uint32_t raw = 0;
+                    if (bi < dlen) {
+                        int sh = 8 - (int)bpc - (int)(bit_idx & 7u);
+                        raw = (dec[bi] >> sh) & mask;
+                    }
+                    if (is_indexed && decode_identity) {
+                        cv[c] = (double)raw;
+                    } else {
+                        cv[c] = dec_bounds[c * 2] + ((double)raw * inv_max) * (dec_bounds[c * 2 + 1] - dec_bounds[c * 2]);
+                    }
+                }
+                float r = 0, gr = 0, b = 0;
+                if (cs) {
+                    eval_cs_obj_rgb(rc->doc, cs, cv, ncomp, &r, &gr, &b, 0);
+                } else if (ncomp == 1) {
+                    r = gr = b = (float)pgb_clampd(cv[0], 0.0, 1.0);
+                } else {
+                    r = (float)pgb_clampd(cv[0], 0.0, 1.0);
+                    gr = (float)pgb_clampd(cv[1], 0.0, 1.0);
+                    b = (float)pgb_clampd(cv[2], 0.0, 1.0);
+                }
+                size_t pi = ((size_t)y * (size_t)iw + (size_t)x) * 4u;
+                src.rgba[pi + 0] = pgb_f2u8(r);
+                src.rgba[pi + 1] = pgb_f2u8(gr);
+                src.rgba[pi + 2] = pgb_f2u8(b);
+                src.rgba[pi + 3] = 255;
+            }
+        }
     }
     free(dec);
+    if (cs_owned) pgb_obj_free(cs);
+
     /* Map src pixel (px, py) -> unit square (px/iw, 1 - py/ih) -> ctm */
     pgb_mat img_to_unit = { 1.0 / (double)iw, 0.0, 0.0, -1.0 / (double)ih, 0.0, 1.0 };
     pgb_mat src_to_dst = pgb_mat_mul(img_to_unit, ctm);
@@ -669,6 +1204,7 @@ static void radial_sh_band_task(int tile_idx, int wid, void *v) {
 
     for (int y = ty0; y < ty1; y++) {
         uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
+        const uint8_t *crow = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
         double py = (double)y + 0.5;
         double bx = m.c * py + m.e + m.a * 0.5;
         double by = m.d * py + m.f + m.b * 0.5;
@@ -709,35 +1245,97 @@ static void radial_sh_band_task(int tile_idx, int wid, void *v) {
                 drow[x * 4 + 2] = pgb_f2u8(b);
                 drow[x * 4 + 3] = 255;
             } else {
-                uint8_t sa = pgb_f2u8(c->ca);
-                pgb_composite_pixel_premul(drow + x * 4,
-                                           pgb_f2u8(r * c->ca), pgb_f2u8(gr * c->ca),
-                                           pgb_f2u8(b * c->ca), sa, c->bm);
+                float eff = c->ca;
+                if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                uint8_t sa = pgb_f2u8(eff);
+                if (sa > 0) {
+                    pgb_composite_pixel_premul(drow + x * 4,
+                                               pgb_f2u8(r * eff), pgb_f2u8(gr * eff),
+                                               pgb_f2u8(b * eff), sa, c->bm);
+                }
             }
         }
     }
 }
 
-static int render_shading(render_ctx *rc, const char *sh_name) {
-    if (!rc->resources) return -1;
-    pgb_obj *sh_dict = pgb_dict_get(rc->resources, "Shading");
-    bool sd_owned = false;
-    sh_dict = pgb_resolve(rc->doc, sh_dict, &sd_owned);
-    if (!sh_dict) return -1;
-    pgb_obj *sh_ref = pgb_dict_get(sh_dict, sh_name);
-    int sh_num = (sh_ref && sh_ref->type == PGB_OBJ_REF) ? sh_ref->u.ref.num : 0;
-    bool sh_owned = false;
-    pgb_obj *sh = pgb_resolve(rc->doc, sh_ref, &sh_owned);
-    if (!sh) { if (sd_owned) pgb_obj_free(sh_dict); return -1; }
+typedef struct axial_sh_ctx {
+    pgb_surface *surf;
+    pgb_mat inv_ctm;
+    double x0, y0, dx, dy, inv_len2;
+    double dom0, dom1;
+    bool ext0, ext1;
+    pdf_func_t2 f2;
+    float ca;
+    pgb_blend_mode bm;
+    const uint8_t *smask;
+    bool fast_opaque;
+} axial_sh_ctx;
 
+static void axial_sh_band_task(int tile_idx, int wid, void *v) {
+    (void)wid;
+    axial_sh_ctx *c = (axial_sh_ctx *)v;
+    int rows = 16;
+    int ty0 = tile_idx * rows;
+    int ty1 = ty0 + rows;
+    if (ty1 > c->surf->h) ty1 = c->surf->h;
+    int W = c->surf->w;
+    bool n_is_1 = (fabs(c->f2.N - 1.0) < 1e-9);
+    pgb_mat m = c->inv_ctm;
+    double fdom_span = c->f2.d1 - c->f2.d0;
+
+    for (int y = ty0; y < ty1; y++) {
+        uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
+        const uint8_t *crow = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
+        const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
+        double py = (double)y + 0.5;
+        double bx = m.c * py + m.e + m.a * 0.5;
+        double by = m.d * py + m.f + m.b * 0.5;
+        for (int x = 0; x < W; x++, bx += m.a, by += m.b) {
+            double u = ((bx - c->x0) * c->dx + (by - c->y0) * c->dy) * c->inv_len2;
+            if (u < 0.0) { if (!c->ext0) continue; u = 0.0; }
+            else if (u > 1.0) { if (!c->ext1) continue; u = 1.0; }
+            double t = c->dom0 + u * (c->dom1 - c->dom0);
+            double fn_t = (fdom_span > 1e-12) ? pgb_clampd((t - c->f2.d0) / fdom_span, 0.0, 1.0) : 0.0;
+            double s = n_is_1 ? fn_t : pow(fn_t, c->f2.N);
+            float r = (float)(c->f2.c0[0] + s * (c->f2.c1[0] - c->f2.c0[0]));
+            float gr = c->f2.n_out >= 3 ? (float)(c->f2.c0[1] + s * (c->f2.c1[1] - c->f2.c0[1])) : r;
+            float b = c->f2.n_out >= 3 ? (float)(c->f2.c0[2] + s * (c->f2.c1[2] - c->f2.c0[2])) : r;
+            if (c->fast_opaque) {
+                drow[x * 4 + 0] = pgb_f2u8(r);
+                drow[x * 4 + 1] = pgb_f2u8(gr);
+                drow[x * 4 + 2] = pgb_f2u8(b);
+                drow[x * 4 + 3] = 255;
+            } else {
+                float eff = c->ca;
+                if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                if (srow) eff *= srow[x] * (1.0f / 255.0f);
+                uint8_t sa = pgb_f2u8(eff);
+                if (sa > 0) {
+                    pgb_composite_pixel_premul(drow + x * 4,
+                                               pgb_f2u8(r * eff), pgb_f2u8(gr * eff),
+                                               pgb_f2u8(b * eff), sa, c->bm);
+                }
+            }
+        }
+    }
+}
+
+static int render_shading_obj(render_ctx *rc, const pgb_obj *sh, int sh_num, pgb_mat sh_ctm) {
+    if (!sh) return -1;
     gs_state *g = &rc->stk[rc->sp];
     int64_t sh_type = 0;
     pgb_obj_as_int(pgb_dict_get(sh, "ShadingType"), &sh_type);
 
     int res_rc = 0;
     if (sh_type == 5) {
-        res_rc = pgb_render_shading_mesh(rc->doc, sh, sh_num, g->ctm, rc->surf,
+        res_rc = pgb_render_shading_mesh(rc->doc, sh, sh_num, sh_ctm, rc->surf,
                                          g->ca, g->bm, g->smask, rc->nthreads);
+    } else if (sh_type == 4) {
+        res_rc = pgb_render_shading_type4(rc->doc, sh, sh_ctm, rc->surf,
+                                          g->ca, g->bm, g->smask, rc->nthreads);
+    } else if (sh_type == 6 || sh_type == 7) {
+        res_rc = pgb_render_shading_type67(rc->doc, sh, (int)sh_type, sh_ctm, rc->surf,
+                                           g->ca, g->bm, g->smask, rc->nthreads);
     } else if (sh_type == 1) {
         /* Type 1 Function-Based Shading (used in fractal leaf & oraculo!) */
         double dom[4] = { 0, 1, 0, 1 };
@@ -755,7 +1353,7 @@ static int render_shading(render_ctx *rc, const char *sh_name) {
             pgb_obj_as_num(ma->u.arr.items[4], &smat.e);
             pgb_obj_as_num(ma->u.arr.items[5], &smat.f);
         }
-        pgb_mat dom_to_dev = pgb_mat_mul(smat, g->ctm);
+        pgb_mat dom_to_dev = pgb_mat_mul(smat, sh_ctm);
         pgb_mat dev_to_dom;
         if (pgb_mat_invert(dom_to_dev, &dev_to_dom)) {
             pgb_obj *fobj = pgb_dict_get(sh, "Function");
@@ -783,7 +1381,6 @@ static int render_shading(render_ctx *rc, const char *sh_name) {
                         pgb_ps_func *ps = pgb_ps_compile(code, clen, 2, n_out, fdom, frng);
                         free(code);
                         if (ps) {
-                            /* Fast path: direct write if opaque Normal unclipped unmasked! */
                             bool direct = (g->bm == PGB_BM_NORMAL && g->ca >= 0.999 &&
                                            !rc->surf->clip && !g->smask);
                             if (direct) {
@@ -806,6 +1403,95 @@ static int render_shading(render_ctx *rc, const char *sh_name) {
             }
             if (f_owned) pgb_obj_free(fobj);
         }
+    } else if (sh_type == 2) {
+        /* Type 2 Axial Shading */
+        double coords[4] = {0, 0, 1, 0};
+        pgb_obj *ca = pgb_dict_get(sh, "Coords");
+        if (ca && ca->type == PGB_OBJ_ARRAY && ca->u.arr.len >= 4) {
+            for (int i = 0; i < 4; i++) pgb_obj_as_num(ca->u.arr.items[i], &coords[i]);
+        }
+        double dom[2] = { 0.0, 1.0 };
+        pgb_obj *da = pgb_dict_get(sh, "Domain");
+        if (da && da->type == PGB_OBJ_ARRAY && da->u.arr.len >= 2) {
+            pgb_obj_as_num(da->u.arr.items[0], &dom[0]);
+            pgb_obj_as_num(da->u.arr.items[1], &dom[1]);
+        }
+        bool ext0 = false, ext1 = false;
+        pgb_obj *ea = pgb_dict_get(sh, "Extend");
+        if (ea && ea->type == PGB_OBJ_ARRAY && ea->u.arr.len >= 2) {
+            if (ea->u.arr.items[0]->type == PGB_OBJ_BOOL) ext0 = ea->u.arr.items[0]->u.b;
+            if (ea->u.arr.items[1]->type == PGB_OBJ_BOOL) ext1 = ea->u.arr.items[1]->u.b;
+        }
+        double dx = coords[2] - coords[0], dy = coords[3] - coords[1];
+        double len2 = dx * dx + dy * dy;
+        pgb_mat inv_ctm;
+        if (len2 > 1e-18 && pgb_mat_invert(sh_ctm, &inv_ctm)) {
+            pgb_obj *fn_obj = pgb_dict_get(sh, "Function");
+            pdf_func_t2 f2;
+            if (load_func_t2(rc->doc, fn_obj, &f2)) {
+                axial_sh_ctx actx = {
+                    rc->surf, inv_ctm, coords[0], coords[1], dx, dy, 1.0 / len2,
+                    dom[0], dom[1], ext0, ext1, f2, g->ca, g->bm, g->smask,
+                    (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip && !g->smask)
+                };
+                int ntasks = (rc->surf->h + 15) / 16;
+                if (ntasks <= 1 || (size_t)rc->surf->w * (size_t)rc->surf->h < 16384) {
+                    for (int i = 0; i < ntasks; i++) axial_sh_band_task(i, 0, &actx);
+                } else {
+                    pgb_parallel_for(ntasks, rc->nthreads, axial_sh_band_task, &actx);
+                }
+            } else if (fn_obj) {
+                /* General Function (Type 0/3/4) axial fallback using 256-entry LUT */
+                uint8_t lut[257][3];
+                pgb_obj *cs_obj = pgb_dict_get(sh, "ColorSpace");
+                for (int i = 0; i <= 256; i++) {
+                    double t = dom[0] + ((double)i / 256.0) * (dom[1] - dom[0]);
+                    double fout[8] = {0};
+                    int no = eval_pdf_function(rc->doc, fn_obj, &t, 1, fout, 8, 0);
+                    float r = 0, gr = 0, b = 0;
+                    if (no > 0) {
+                        if (!cs_obj || !eval_cs_obj_rgb(rc->doc, cs_obj, fout, no, &r, &gr, &b, 0)) {
+                            r = (float)pgb_clampd(fout[0], 0.0, 1.0);
+                            gr = no >= 3 ? (float)pgb_clampd(fout[1], 0.0, 1.0) : r;
+                            b = no >= 3 ? (float)pgb_clampd(fout[2], 0.0, 1.0) : r;
+                        }
+                    }
+                    lut[i][0] = pgb_f2u8(r); lut[i][1] = pgb_f2u8(gr); lut[i][2] = pgb_f2u8(b);
+                }
+                int W = rc->surf->w, H = rc->surf->h;
+                double inv_l2 = 1.0 / len2;
+                for (int y = 0; y < H; y++) {
+                    uint8_t *drow = rc->surf->rgba + (size_t)y * (size_t)W * 4u;
+                    const uint8_t *crow = rc->surf->clip ? (rc->surf->clip + (size_t)y * (size_t)W) : NULL;
+                    const uint8_t *srow = g->smask ? (g->smask + (size_t)y * (size_t)W) : NULL;
+                    double py = (double)y + 0.5;
+                    double bx = inv_ctm.c * py + inv_ctm.e + inv_ctm.a * 0.5;
+                    double by = inv_ctm.d * py + inv_ctm.f + inv_ctm.b * 0.5;
+                    for (int x = 0; x < W; x++, bx += inv_ctm.a, by += inv_ctm.b) {
+                        double u = ((bx - coords[0]) * dx + (by - coords[1]) * dy) * inv_l2;
+                        if (u < 0.0) { if (!ext0) continue; u = 0.0; }
+                        else if (u > 1.0) { if (!ext1) continue; u = 1.0; }
+                        int idx = (int)llround(u * 256.0);
+                        if (idx < 0) idx = 0; else if (idx > 256) idx = 256;
+                        float eff = g->ca;
+                        if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                        if (srow) eff *= srow[x] * (1.0f / 255.0f);
+                        uint8_t sa = pgb_f2u8(eff);
+                        if (sa == 255 && g->bm == PGB_BM_NORMAL) {
+                            drow[x * 4 + 0] = lut[idx][0];
+                            drow[x * 4 + 1] = lut[idx][1];
+                            drow[x * 4 + 2] = lut[idx][2];
+                            drow[x * 4 + 3] = 255;
+                        } else if (sa > 0) {
+                            pgb_composite_pixel_premul(drow + x * 4,
+                                (uint8_t)((lut[idx][0] * sa + 127u) / 255u),
+                                (uint8_t)((lut[idx][1] * sa + 127u) / 255u),
+                                (uint8_t)((lut[idx][2] * sa + 127u) / 255u), sa, g->bm);
+                        }
+                    }
+                }
+            }
+        }
     } else if (sh_type == 3) {
         /* Type 3 Radial Shading (used in fractal's radial Luminosity SMask!) */
         double coords[6] = {0};
@@ -821,14 +1507,14 @@ static int render_shading(render_ctx *rc, const char *sh_name) {
         }
         pdf_func_t2 f2;
         pgb_mat inv_ctm;
-        if (load_func_t2(rc->doc, pgb_dict_get(sh, "Function"), &f2) && pgb_mat_invert(g->ctm, &inv_ctm)) {
+        if (load_func_t2(rc->doc, pgb_dict_get(sh, "Function"), &f2) && pgb_mat_invert(sh_ctm, &inv_ctm)) {
             double dx = coords[3] - coords[0], dy = coords[4] - coords[1], dr = coords[5] - coords[2];
             radial_sh_ctx rctx = {
                 rc->surf, inv_ctm,
                 coords[0], coords[1], coords[2], coords[3], coords[4], coords[5],
                 dx, dy, dr, dx * dx + dy * dy - dr * dr,
                 ext0, ext1, (fabs(dx) < 1e-9 && fabs(dy) < 1e-9 && fabs(dr) > 1e-9),
-                f2, g->ca, g->bm, (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip)
+                f2, g->ca, g->bm, (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip && !g->smask)
             };
             int ntasks = (rc->surf->h + 15) / 16;
             if (ntasks <= 1 || (size_t)rc->surf->w * (size_t)rc->surf->h < 16384) {
@@ -838,7 +1524,23 @@ static int render_shading(render_ctx *rc, const char *sh_name) {
             }
         }
     }
+    return res_rc;
+}
 
+static int render_shading(render_ctx *rc, const char *sh_name) {
+    if (!rc->resources) return -1;
+    pgb_obj *sh_dict = pgb_dict_get(rc->resources, "Shading");
+    bool sd_owned = false;
+    sh_dict = pgb_resolve(rc->doc, sh_dict, &sd_owned);
+    if (!sh_dict) return -1;
+    pgb_obj *sh_ref = pgb_dict_get(sh_dict, sh_name);
+    int sh_num = (sh_ref && sh_ref->type == PGB_OBJ_REF) ? sh_ref->u.ref.num : 0;
+    bool sh_owned = false;
+    pgb_obj *sh = pgb_resolve(rc->doc, sh_ref, &sh_owned);
+    int res_rc = -1;
+    if (sh) {
+        res_rc = render_shading_obj(rc, sh, sh_num, rc->stk[rc->sp].ctm);
+    }
     if (sh_owned) pgb_obj_free(sh);
     if (sd_owned) pgb_obj_free(sh_dict);
     return res_rc;
@@ -999,9 +1701,10 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
     pgb_obj *grp = pgb_dict_get(form_obj, "Group");
     bool is_group = (grp != NULL);
 
-    /* If we're rendering a simple non-cached top-level SMask form directly (like malla's mform),
-     * render directly onto dst when ctm is full-page and bm==Normal! */
-    bool direct_ok = (!is_group && bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask && depth == 0);
+    /* Cache shared Form XObjects across multi-page documents (e.g. pergamino /Fr background!)
+     * as well as transparency groups, while still rendering unshared single-page forms directly. */
+    bool direct_ok = (!is_group && bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask && depth == 0 &&
+                      !(doc->page_count > 1 && form_obj_num > 0));
     if (direct_ok) {
         /* Execute directly onto dst */
         pgb_obj *res = pgb_dict_get(form_obj, "Resources");
@@ -1013,7 +1716,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
             memset(&sub, 0, sizeof(sub));
             sub.doc = doc; sub.surf = dst; sub.resources = res;
             sub.page_to_dev = full_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
-            sub.stk[0] = (gs_state){ full_ctm, pgb_mat_scale(full_ctm), 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, false, NULL };
+            gs_init_default(&sub.stk[0], full_ctm);
             pgb_path_init(&sub.path);
             exec_content_bytes(&sub, code, clen, true);
             flush_stroke_batch(&sub);
@@ -1028,8 +1731,17 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
 
     int max_dim = dst->w > dst->h ? dst->w : dst->h;
     if (max_dim < 64) max_dim = 64;
-    int cw = quantize_res_bucket(proj_w, max_dim);
-    int ch = quantize_res_bucket(proj_h, max_dim);
+    int cw, ch;
+    /* Exact 1:1 pixel match when Form projects axis-aligned onto the full destination surface
+     * (zero resampling blur AND hits 1:1 identity fast composite path!). */
+    if (fabs(full_ctm.b) < 1e-6 && fabs(full_ctm.c) < 1e-6 &&
+        fabs(proj_w - (double)dst->w) < 1.5 && fabs(proj_h - (double)dst->h) < 1.5) {
+        cw = dst->w;
+        ch = dst->h;
+    } else {
+        cw = quantize_res_bucket(proj_w, max_dim);
+        ch = quantize_res_bucket(proj_h, max_dim);
+    }
 
     /* Check Form XObject texture cache! */
     uint8_t *cached_rgba = NULL;
@@ -1068,7 +1780,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
             memset(&sub, 0, sizeof(sub));
             sub.doc = doc; sub.surf = &tex; sub.resources = res;
             sub.page_to_dev = form_to_tex; sub.nthreads = nthreads; sub.depth = depth + 1;
-            sub.stk[0] = (gs_state){ form_to_tex, pgb_mat_scale(form_to_tex), 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0, PGB_BM_NORMAL, false, {0}, NULL, false, NULL };
+            gs_init_default(&sub.stk[0], form_to_tex);
             pgb_path_init(&sub.path);
             exec_content_bytes(&sub, code, clen, true);
             flush_stroke_batch(&sub);
@@ -1105,6 +1817,35 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
     return 0;
 }
 
+void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
+                           const uint8_t *code, size_t clen, pgb_mat glyph_to_dev,
+                           pgb_surface *surf, float r, float g, float b, float alpha,
+                           pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth) {
+    if (!code || clen == 0 || depth > 16) return;
+    render_ctx sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.doc = doc;
+    sub.surf = surf;
+    sub.resources = resources;
+    sub.page_to_dev = glyph_to_dev;
+    sub.nthreads = nthreads;
+    sub.depth = depth + 1;
+    gs_init_default(&sub.stk[0], glyph_to_dev);
+    sub.stk[0].fr = sub.stk[0].sr = r;
+    sub.stk[0].fg = sub.stk[0].sg = g;
+    sub.stk[0].fb = sub.stk[0].sb = b;
+    sub.stk[0].ca = sub.stk[0].CA = alpha;
+    sub.stk[0].bm = bm;
+    sub.stk[0].smask = (uint8_t *)smask;
+    sub.stk[0].smask_owned = false;
+    pgb_path_init(&sub.path);
+    exec_content_bytes(&sub, code, clen, true);
+    flush_stroke_batch(&sub);
+    free(sub.stroke_batch);
+    for (int i = 0; i <= sub.sp; i++) gs_cleanup(&sub.stk[i]);
+    pgb_path_free(&sub.path);
+}
+
 /* ============================================================================
  * Unified ISO 32000-1 §8.5.4 Path-Ending Exit (paint under OLD clip, THEN commit W/W*, THEN reset)
  * ============================================================================ */
@@ -1131,6 +1872,11 @@ static void end_path(render_ctx *rc, path_end_op op) {
 
     if (do_close) pgb_path_close(&rc->path);
 
+    if (rc->oc_hidden_depth > 0) {
+        do_fill = false;
+        do_stroke = false;
+    }
+
     /* 1. Submit requested painting operation under OLD clip */
     if (do_fill) {
         bool handled_by_lt = false;
@@ -1151,8 +1897,44 @@ static void end_path(render_ctx *rc, path_end_op op) {
                     int pnum = (pref && pref->type == PGB_OBJ_REF) ? pref->u.ref.num : 0;
                     bool p_o = false; pgb_obj *po = pgb_resolve(rc->doc, pref, &p_o);
                     if (po) {
-                        pgb_render_tiling_pattern(rc->doc, pnum, po, rc->page_to_dev, g->ctm,
-                                                  &rc->path, rc->surf, g->ca, g->bm, g->smask, rc->nthreads);
+                        int64_t ptype = 1;
+                        pgb_obj_as_int(pgb_dict_get(po, "PatternType"), &ptype);
+                        if (ptype == 2) {
+                            /* PatternType 2: Shading Pattern! */
+                            pgb_mat pmat = pgb_mat_ident();
+                            pgb_obj *ma = pgb_dict_get(po, "Matrix");
+                            if (ma && ma->type == PGB_OBJ_ARRAY && ma->u.arr.len >= 6) {
+                                pgb_obj_as_num(ma->u.arr.items[0], &pmat.a);
+                                pgb_obj_as_num(ma->u.arr.items[1], &pmat.b);
+                                pgb_obj_as_num(ma->u.arr.items[2], &pmat.c);
+                                pgb_obj_as_num(ma->u.arr.items[3], &pmat.d);
+                                pgb_obj_as_num(ma->u.arr.items[4], &pmat.e);
+                                pgb_obj_as_num(ma->u.arr.items[5], &pmat.f);
+                            }
+                            pgb_mat sh_ctm = pgb_mat_mul(pmat, rc->page_to_dev);
+                            pgb_obj *sh_ref = pgb_dict_get(po, "Shading");
+                            int sh_num = (sh_ref && sh_ref->type == PGB_OBJ_REF) ? sh_ref->u.ref.num : 0;
+                            bool sh_o = false;
+                            pgb_obj *sh = pgb_resolve(rc->doc, sh_ref, &sh_o);
+                            if (sh) {
+                                size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
+                                uint8_t *old_clip = rc->surf->clip;
+                                uint8_t *tmp_clip = (uint8_t *)malloc(npx);
+                                if (tmp_clip) {
+                                    if (old_clip) memcpy(tmp_clip, old_clip, npx);
+                                    pgb_raster_clip_mask(&rc->path, g->ctm, fill_eo,
+                                                         rc->surf->w, rc->surf->h, tmp_clip, old_clip != NULL);
+                                    rc->surf->clip = tmp_clip;
+                                    render_shading_obj(rc, sh, sh_num, sh_ctm);
+                                    rc->surf->clip = old_clip;
+                                    free(tmp_clip);
+                                }
+                            }
+                            if (sh_o) pgb_obj_free(sh);
+                        } else {
+                            pgb_render_tiling_pattern(rc->doc, pnum, po, rc->page_to_dev, g->ctm,
+                                                      &rc->path, rc->surf, g->ca, g->bm, g->smask, rc->nthreads);
+                        }
                     }
                     if (p_o) pgb_obj_free(po);
                 }
@@ -1330,10 +2112,10 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             }
             break;
         case 'g':
-            if (nn >= 1) { g->fr = g->fg = g->fb = (float)pgb_clampd(N[nn - 1], 0.0, 1.0); g->fill_is_pat = false; }
+            if (nn >= 1) { g->fr = g->fg = g->fb = (float)pgb_clampd(N[nn - 1], 0.0, 1.0); g->fill_is_pat = false; g->fill_cs_name[0] = '\0'; }
             break;
         case 'G':
-            if (nn >= 1) { g->sr = g->sg = g->sb = (float)pgb_clampd(N[nn - 1], 0.0, 1.0); }
+            if (nn >= 1) { g->sr = g->sg = g->sb = (float)pgb_clampd(N[nn - 1], 0.0, 1.0); g->stroke_cs_name[0] = '\0'; }
             break;
         case 'k':
             if (nn >= 4) {
@@ -1342,6 +2124,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 g->fg = (float)pgb_clampd((1.0 - m) * (1.0 - k), 0.0, 1.0);
                 g->fb = (float)pgb_clampd((1.0 - y) * (1.0 - k), 0.0, 1.0);
                 g->fill_is_pat = false;
+                g->fill_cs_name[0] = '\0';
             }
             break;
         case 'K':
@@ -1350,6 +2133,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 g->sr = (float)pgb_clampd((1.0 - c) * (1.0 - k), 0.0, 1.0);
                 g->sg = (float)pgb_clampd((1.0 - m) * (1.0 - k), 0.0, 1.0);
                 g->sb = (float)pgb_clampd((1.0 - y) * (1.0 - k), 0.0, 1.0);
+                g->stroke_cs_name[0] = '\0';
             }
             break;
         case 'W':
@@ -1386,16 +2170,21 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             g->fg = (float)pgb_clampd(N[nn-2], 0.0, 1.0);
             g->fb = (float)pgb_clampd(N[nn-1], 0.0, 1.0);
             g->fill_is_pat = false;
+            g->fill_cs_name[0] = '\0';
         } else if (memcmp(os, "RG", 2) == 0 && nn >= 3) {
             g->sr = (float)pgb_clampd(N[nn-3], 0.0, 1.0);
             g->sg = (float)pgb_clampd(N[nn-2], 0.0, 1.0);
             g->sb = (float)pgb_clampd(N[nn-1], 0.0, 1.0);
+            g->stroke_cs_name[0] = '\0';
         } else if (memcmp(os, "cs", 2) == 0) {
             g->fill_is_pat = (strcmp(rc->last_name, "Pattern") == 0);
+            snprintf(g->fill_cs_name, sizeof(g->fill_cs_name), "%s", rc->last_name);
         } else if (memcmp(os, "CS", 2) == 0) {
-            /* stroke colorspace */
+            snprintf(g->stroke_cs_name, sizeof(g->stroke_cs_name), "%s", rc->last_name);
         } else if (memcmp(os, "sc", 2) == 0) {
-            if (nn >= 3) {
+            if (g->fill_cs_name[0] && eval_named_cs_rgb(rc, g->fill_cs_name, N, nn, &g->fr, &g->fg, &g->fb)) {
+                g->fill_is_pat = false;
+            } else if (nn >= 3) {
                 g->fr = (float)pgb_clampd(N[nn-3], 0.0, 1.0);
                 g->fg = (float)pgb_clampd(N[nn-2], 0.0, 1.0);
                 g->fb = (float)pgb_clampd(N[nn-1], 0.0, 1.0);
@@ -1405,7 +2194,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 g->fill_is_pat = false;
             }
         } else if (memcmp(os, "SC", 2) == 0) {
-            if (nn >= 3) {
+            if (g->stroke_cs_name[0] && eval_named_cs_rgb(rc, g->stroke_cs_name, N, nn, &g->sr, &g->sg, &g->sb)) {
+                /* resolved via named stroke colorspace */
+            } else if (nn >= 3) {
                 g->sr = (float)pgb_clampd(N[nn-3], 0.0, 1.0);
                 g->sg = (float)pgb_clampd(N[nn-2], 0.0, 1.0);
                 g->sb = (float)pgb_clampd(N[nn-1], 0.0, 1.0);
@@ -1415,35 +2206,39 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         } else if (memcmp(os, "gs", 2) == 0) {
             apply_extgstate(rc, rc->last_name);
         } else if (memcmp(os, "sh", 2) == 0) {
-            materialize_lt_if_active(rc, true);
-            flush_stroke_batch(rc);
-            rc->surf_is_uniform = false;
-            render_shading(rc, rc->last_name);
+            if (rc->oc_hidden_depth == 0) {
+                materialize_lt_if_active(rc, true);
+                flush_stroke_batch(rc);
+                rc->surf_is_uniform = false;
+                render_shading(rc, rc->last_name);
+            }
         } else if (memcmp(os, "Do", 2) == 0) {
-            materialize_lt_if_active(rc, true);
-            flush_stroke_batch(rc);
-            rc->surf_is_uniform = false;
-            if (rc->resources && rc->last_name[0]) {
-                pgb_obj *xod = pgb_dict_get(rc->resources, "XObject");
-                bool xd_o = false; xod = pgb_resolve(rc->doc, xod, &xd_o);
-                if (xod) {
-                    pgb_obj *xref = pgb_dict_get(xod, rc->last_name);
-                    int xnum = (xref && xref->type == PGB_OBJ_REF) ? xref->u.ref.num : 0;
-                    bool x_o = false; pgb_obj *xo = pgb_resolve(rc->doc, xref, &x_o);
-                    if (xo && xo->type == PGB_OBJ_STREAM) {
-                        pgb_obj *st = pgb_dict_get(xo, "Subtype");
-                        if (st && st->type == PGB_OBJ_NAME) {
-                            if (strcmp(st->u.name, "Form") == 0) {
-                                pgb_render_form_xobject(rc->doc, xnum, xo, g->ctm, rc->surf,
-                                                        g->ca, g->bm, g->smask, rc->nthreads, rc->depth + 1);
-                            } else if (strcmp(st->u.name, "Image") == 0) {
-                                render_image_xobject(rc, xo);
+            if (rc->oc_hidden_depth == 0) {
+                materialize_lt_if_active(rc, true);
+                flush_stroke_batch(rc);
+                rc->surf_is_uniform = false;
+                if (rc->resources && rc->last_name[0]) {
+                    pgb_obj *xod = pgb_dict_get(rc->resources, "XObject");
+                    bool xd_o = false; xod = pgb_resolve(rc->doc, xod, &xd_o);
+                    if (xod) {
+                        pgb_obj *xref = pgb_dict_get(xod, rc->last_name);
+                        int xnum = (xref && xref->type == PGB_OBJ_REF) ? xref->u.ref.num : 0;
+                        bool x_o = false; pgb_obj *xo = pgb_resolve(rc->doc, xref, &x_o);
+                        if (xo && xo->type == PGB_OBJ_STREAM) {
+                            pgb_obj *st = pgb_dict_get(xo, "Subtype");
+                            if (st && st->type == PGB_OBJ_NAME) {
+                                if (strcmp(st->u.name, "Form") == 0) {
+                                    pgb_render_form_xobject(rc->doc, xnum, xo, g->ctm, rc->surf,
+                                                            g->ca, g->bm, g->smask, rc->nthreads, rc->depth + 1);
+                                } else if (strcmp(st->u.name, "Image") == 0) {
+                                    render_image_xobject(rc, xo);
+                                }
                             }
                         }
+                        if (x_o) pgb_obj_free(xo);
                     }
-                    if (x_o) pgb_obj_free(xo);
+                    if (xd_o) pgb_obj_free(xod);
                 }
-                if (xd_o) pgb_obj_free(xod);
             }
         } else if (memcmp(os, "f*", 2) == 0) {
             end_path(rc, PGB_END_F_EO);
@@ -1461,6 +2256,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             rc->in_text = false;
         } else if (memcmp(os, "Tf", 2) == 0 && nn >= 1) {
             rc->font_size = N[nn - 1];
+            snprintf(rc->font_name, sizeof(rc->font_name), "%s", rc->last_name);
         } else if ((memcmp(os, "Td", 2) == 0 || memcmp(os, "TD", 2) == 0) && nn >= 2) {
             pgb_mat tr = { 1, 0, 0, 1, N[nn - 2], N[nn - 1] };
             rc->tlm = pgb_mat_mul(tr, rc->tlm);
@@ -1469,14 +2265,21 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             rc->tm = (pgb_mat){ N[nn-6], N[nn-5], N[nn-4], N[nn-3], N[nn-2], N[nn-1] };
             rc->tlm = rc->tm;
         } else if ((memcmp(os, "Tj", 2) == 0 || memcmp(os, "TJ", 2) == 0) && rc->has_str) {
-            pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
-            double fpx2 = rc->font_size * rc->font_size * (t2d.a * t2d.a + t2d.b * t2d.b);
-            if (fpx2 >= 0.1225) {
-                materialize_lt_if_active(rc, true);
-                flush_stroke_batch(rc);
-                rc->surf_is_uniform = false;
-                pgb_raster_text(rc->surf, rc->str_buf, rc->str_len, t2d, rc->font_size,
-                                g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
+            if (rc->oc_hidden_depth == 0) {
+                pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
+                double fpx2 = rc->font_size * rc->font_size * (t2d.a * t2d.a + t2d.b * t2d.b);
+                if (fpx2 >= 0.1225) {
+                    materialize_lt_if_active(rc, true);
+                    flush_stroke_batch(rc);
+                    rc->surf_is_uniform = false;
+                    if (!pgb_render_font_text(rc->doc, rc->resources, rc->font_name,
+                                              rc->str_buf, rc->str_len, t2d, rc->font_size,
+                                              rc->surf, g->fr, g->fg, g->fb, g->ca, g->bm,
+                                              g->smask, rc->nthreads, rc->depth)) {
+                        pgb_raster_text(rc->surf, rc->str_buf, rc->str_len, t2d, rc->font_size,
+                                        g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
+                    }
+                }
             }
             rc->has_str = false;
             rc->str_len = 0;
@@ -1485,6 +2288,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         if (memcmp(os, "scn", 3) == 0) {
             if (g->fill_is_pat && rc->last_name[0]) {
                 snprintf(g->fill_pat_name, sizeof(g->fill_pat_name), "%s", rc->last_name);
+            } else if (g->fill_cs_name[0] && eval_named_cs_rgb(rc, g->fill_cs_name, N, nn, &g->fr, &g->fg, &g->fb)) {
+                g->fill_is_pat = false;
             } else if (nn >= 3) {
                 g->fr = (float)pgb_clampd(N[nn-3], 0.0, 1.0);
                 g->fg = (float)pgb_clampd(N[nn-2], 0.0, 1.0);
@@ -1495,12 +2300,36 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 g->fill_is_pat = false;
             }
         } else if (memcmp(os, "SCN", 3) == 0) {
-            if (nn >= 3) {
+            if (g->stroke_cs_name[0] && eval_named_cs_rgb(rc, g->stroke_cs_name, N, nn, &g->sr, &g->sg, &g->sb)) {
+                /* resolved via named stroke colorspace */
+            } else if (nn >= 3) {
                 g->sr = (float)pgb_clampd(N[nn-3], 0.0, 1.0);
                 g->sg = (float)pgb_clampd(N[nn-2], 0.0, 1.0);
                 g->sb = (float)pgb_clampd(N[nn-1], 0.0, 1.0);
             } else if (nn == 1) {
                 g->sr = g->sg = g->sb = (float)pgb_clampd(N[0], 0.0, 1.0);
+            }
+        } else if (memcmp(os, "BMC", 3) == 0) {
+            if (rc->oc_sp < 64) rc->oc_stack[rc->oc_sp++] = 0;
+        } else if (memcmp(os, "BDC", 3) == 0) {
+            uint8_t hidden = 0;
+            if (strcmp(rc->prev_name, "OC") == 0 && rc->resources && rc->last_name[0]) {
+                pgb_obj *props = pgb_dict_get(rc->resources, "Properties");
+                bool po = false; props = pgb_resolve(rc->doc, props, &po);
+                if (props && props->type == PGB_OBJ_DICT) {
+                    pgb_obj *ocg = pgb_dict_get(props, rc->last_name);
+                    if (ocg && ocg->type == PGB_OBJ_REF) {
+                        if (pgb_ocg_is_hidden(rc->doc, ocg->u.ref.num)) hidden = 1;
+                    }
+                }
+                if (po) pgb_obj_free(props);
+            }
+            if (rc->oc_sp < 64) rc->oc_stack[rc->oc_sp++] = hidden;
+            if (hidden) rc->oc_hidden_depth++;
+        } else if (memcmp(os, "EMC", 3) == 0) {
+            if (rc->oc_sp > 0) {
+                uint8_t hidden = rc->oc_stack[--rc->oc_sp];
+                if (hidden && rc->oc_hidden_depth > 0) rc->oc_hidden_depth--;
             }
         }
     }
@@ -1508,6 +2337,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
     rc->n_nums = 0;
     rc->has_str = false;
     rc->str_len = 0;
+    rc->prev_name[0] = '\0';
 }
 
 static inline int hex_nibble(uint8_t c) {
@@ -1618,6 +2448,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             continue;
         }
         if (c == '/') {
+            memcpy(rc->prev_name, rc->last_name, sizeof(rc->prev_name));
             p++;
             size_t k = 0;
             while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' && *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') {
@@ -1745,7 +2576,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 rc->n_nums = 0;
                 continue;
             }
-            if (oc == 'S' && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt)) {
+            if (oc == 'S' && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt) && rc->oc_hidden_depth == 0) {
                 gs_state *g = &rc->stk[rc->sp];
                 if (PGB_LIKELY(g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask && g->dash_len == 0 &&
                                !rc->path.defer_flatten && rc->path.subs_len > 0 && rc->path.subs_len < 4096)) {
@@ -1780,7 +2611,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     }
                 }
             }
-            if (oc == 'f' && rc->stroke_len == 0 && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt)) {
+            if (oc == 'f' && rc->stroke_len == 0 && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt) && rc->oc_hidden_depth == 0) {
                 gs_state *g = &rc->stk[rc->sp];
                 if (!g->fill_is_pat) {
                     pgb_path_ensure_flat(&rc->path);
@@ -1808,6 +2639,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     g->fg = (float)pgb_clampd(rc->nums[nn - 2], 0.0, 1.0);
                     g->fb = (float)pgb_clampd(rc->nums[nn - 1], 0.0, 1.0);
                     g->fill_is_pat = false;
+                    g->fill_cs_name[0] = '\0';
                 }
                 rc->n_nums = 0;
                 continue;
@@ -1817,6 +2649,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     g->sr = (float)pgb_clampd(rc->nums[nn - 3], 0.0, 1.0);
                     g->sg = (float)pgb_clampd(rc->nums[nn - 2], 0.0, 1.0);
                     g->sb = (float)pgb_clampd(rc->nums[nn - 1], 0.0, 1.0);
+                    g->stroke_cs_name[0] = '\0';
                 }
                 rc->n_nums = 0;
                 continue;
@@ -1832,8 +2665,148 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 continue;
             case (('T' << 8) | 'f'):
                 if (nn >= 1) rc->font_size = rc->nums[nn - 1];
+                snprintf(rc->font_name, sizeof(rc->font_name), "%s", rc->last_name);
                 rc->n_nums = 0;
                 continue;
+            case (('B' << 8) | 'I'): {
+                /* Inline image: BI <key/val pairs> ID <1 ws byte> <data> EI */
+                int iw = 0, ih = 0, bpc = 8, ncomp = 3;
+                bool im_mask = false;
+                char flt_name[32] = {0};
+                double dec_b[8] = {0, 1, 0, 1, 0, 1, 0, 1};
+                while (p < end) {
+                    while (p < end && *p <= ' ') p++;
+                    if (p + 2 <= end && p[0] == 'I' && p[1] == 'D' &&
+                        (p + 2 == end || p[2] <= ' ')) {
+                        p += 2;
+                        if (p < end && *p == '\r') { p++; if (p < end && *p == '\n') p++; }
+                        else if (p < end && *p <= ' ') p++;
+                        break;
+                    }
+                    if (*p != '/') { p++; continue; }
+                    p++;
+                    char key[32]; size_t kl = 0;
+                    while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' && *p != '<' && *p != '>') {
+                        if (kl + 1 < sizeof(key)) key[kl++] = (char)*p;
+                        p++;
+                    }
+                    key[kl] = '\0';
+                    size_t vpos = (size_t)(p - buf);
+                    pgb_obj *vo = pgb_parse_obj_at(buf, parse_end, &vpos);
+                    p = buf + vpos;
+                    if (!vo) continue;
+                    int64_t iv = 0;
+                    if (strcmp(key, "W") == 0 || strcmp(key, "Width") == 0) { if (pgb_obj_as_int(vo, &iv)) iw = (int)iv; }
+                    else if (strcmp(key, "H") == 0 || strcmp(key, "Height") == 0) { if (pgb_obj_as_int(vo, &iv)) ih = (int)iv; }
+                    else if (strcmp(key, "BPC") == 0 || strcmp(key, "BitsPerComponent") == 0) { if (pgb_obj_as_int(vo, &iv)) bpc = (int)iv; }
+                    else if (strcmp(key, "IM") == 0 || strcmp(key, "ImageMask") == 0) { if (vo->type == PGB_OBJ_BOOL) im_mask = vo->u.b; }
+                    else if (strcmp(key, "CS") == 0 || strcmp(key, "ColorSpace") == 0) {
+                        if (vo->type == PGB_OBJ_NAME) {
+                            if (strcmp(vo->u.name, "G") == 0 || strcmp(vo->u.name, "DeviceGray") == 0) ncomp = 1;
+                            else if (strcmp(vo->u.name, "RGB") == 0 || strcmp(vo->u.name, "DeviceRGB") == 0) ncomp = 3;
+                            else if (strcmp(vo->u.name, "CMYK") == 0 || strcmp(vo->u.name, "DeviceCMYK") == 0) ncomp = 4;
+                        }
+                    } else if (strcmp(key, "F") == 0 || strcmp(key, "Filter") == 0) {
+                        if (vo->type == PGB_OBJ_NAME) snprintf(flt_name, sizeof(flt_name), "%s", vo->u.name);
+                        else if (vo->type == PGB_OBJ_ARRAY && vo->u.arr.len > 0 && vo->u.arr.items[0]->type == PGB_OBJ_NAME)
+                            snprintf(flt_name, sizeof(flt_name), "%s", vo->u.arr.items[0]->u.name);
+                    } else if ((strcmp(key, "D") == 0 || strcmp(key, "Decode") == 0) && vo->type == PGB_OBJ_ARRAY) {
+                        for (size_t di = 0; di < vo->u.arr.len && di < 8; di++) pgb_obj_as_num(vo->u.arr.items[di], &dec_b[di]);
+                    }
+                    pgb_obj_free(vo);
+                }
+                if (im_mask) { ncomp = 1; bpc = 1; }
+                const uint8_t *dstart = p;
+                const uint8_t *dend = p;
+                size_t expected = 0;
+                if (flt_name[0] == '\0' && iw > 0 && ih > 0 && iw <= 16384 && ih <= 16384 && bpc > 0 && bpc <= 8) {
+                    expected = (((size_t)iw * (size_t)ncomp * (size_t)bpc + 7u) / 8u) * (size_t)ih;
+                }
+                if (expected > 0 && dstart + expected <= end) {
+                    const uint8_t *q = dstart + expected;
+                    while (q < end && *q <= ' ') q++;
+                    if (q + 2 <= end && q[0] == 'E' && q[1] == 'I') {
+                        dend = dstart + expected;
+                        p = q + 2;
+                    }
+                }
+                if (dend == dstart) {
+                    while (p + 2 <= end) {
+                        if (p[0] == 'E' && p[1] == 'I' &&
+                            (p == dstart || p[-1] <= ' ') &&
+                            (p + 2 == end || p[2] <= ' ')) {
+                            dend = (p > dstart && p[-1] <= ' ') ? (p - 1) : p;
+                            p += 2;
+                            break;
+                        }
+                        p++;
+                    }
+                }
+                if (rc->oc_hidden_depth == 0 && iw > 0 && ih > 0 && (uint64_t)iw * (uint64_t)ih <= 4194304ULL && dend > dstart) {
+                    size_t dlen = (size_t)(dend - dstart);
+                    const uint8_t *img_bytes = dstart;
+                    uint8_t *dec_alloc = NULL;
+                    if (flt_name[0]) {
+                        if (strcmp(flt_name, "Fl") == 0 || strcmp(flt_name, "FlateDecode") == 0) {
+                            if (pgb_inflate_zlib(dstart, dlen, &dec_alloc, &dlen, 0) == 0) img_bytes = dec_alloc;
+                        } else if (strcmp(flt_name, "A85") == 0 || strcmp(flt_name, "ASCII85Decode") == 0) {
+                            if (pgb_decode_ascii85(dstart, dlen, &dec_alloc, &dlen) == 0) img_bytes = dec_alloc;
+                        } else if (strcmp(flt_name, "LZW") == 0 || strcmp(flt_name, "LZWDecode") == 0) {
+                            if (pgb_decode_lzw(dstart, dlen, 1, &dec_alloc, &dlen) == 0) img_bytes = dec_alloc;
+                        } else if (strcmp(flt_name, "DCT") == 0 || strcmp(flt_name, "DCTDecode") == 0) {
+                            if (pgb_decode_dct(dstart, dlen, -1, &dec_alloc, &dlen) == 0) img_bytes = dec_alloc;
+                        }
+                    }
+                    materialize_lt_if_active(rc, true);
+                    flush_stroke_batch(rc);
+                    rc->surf_is_uniform = false;
+                    pgb_surface src = pgb_surface_create(iw, ih, 0);
+                    if (src.rgba) {
+                        gs_state *g = &rc->stk[rc->sp];
+                        if (im_mask) {
+                            size_t rb = ((size_t)iw + 7u) / 8u;
+                            uint8_t fr = pgb_f2u8(g->fr), fg = pgb_f2u8(g->fg), fb = pgb_f2u8(g->fb);
+                            for (int y = 0; y < ih; y++) {
+                                for (int x = 0; x < iw; x++) {
+                                    size_t bi = (size_t)y * rb + (size_t)(x >> 3);
+                                    if (bi >= dlen) break;
+                                    int bit = (img_bytes[bi] >> (7 - (x & 7))) & 1;
+                                    double val = dec_b[0] + (double)bit * (dec_b[1] - dec_b[0]);
+                                    if (val < 0.5) {
+                                        size_t pi = ((size_t)y * (size_t)iw + (size_t)x) * 4u;
+                                        src.rgba[pi] = fr; src.rgba[pi+1] = fg; src.rgba[pi+2] = fb; src.rgba[pi+3] = 255;
+                                    }
+                                }
+                            }
+                        } else if (bpc == 8) {
+                            size_t npx = (size_t)iw * (size_t)ih;
+                            for (size_t i = 0; i < npx && (i + 1) * (size_t)ncomp <= dlen; i++) {
+                                if (ncomp == 3) {
+                                    src.rgba[i*4+0] = img_bytes[i*3+0];
+                                    src.rgba[i*4+1] = img_bytes[i*3+1];
+                                    src.rgba[i*4+2] = img_bytes[i*3+2];
+                                } else if (ncomp == 1) {
+                                    src.rgba[i*4+0] = src.rgba[i*4+1] = src.rgba[i*4+2] = img_bytes[i];
+                                } else if (ncomp == 4) {
+                                    double c = img_bytes[i*4+0]/255.0, m = img_bytes[i*4+1]/255.0,
+                                           y2 = img_bytes[i*4+2]/255.0, k = img_bytes[i*4+3]/255.0;
+                                    src.rgba[i*4+0] = pgb_f2u8((1.0 - c) * (1.0 - k));
+                                    src.rgba[i*4+1] = pgb_f2u8((1.0 - m) * (1.0 - k));
+                                    src.rgba[i*4+2] = pgb_f2u8((1.0 - y2) * (1.0 - k));
+                                }
+                                src.rgba[i*4+3] = 255;
+                            }
+                        }
+                        pgb_mat img_to_unit = { 1.0 / (double)iw, 0.0, 0.0, -1.0 / (double)ih, 0.0, 1.0 };
+                        pgb_mat src_to_dst = pgb_mat_mul(img_to_unit, g->ctm);
+                        pgb_composite_surface(rc->surf, &src, src_to_dst, g->ca, g->bm, g->smask, rc->nthreads);
+                        pgb_surface_free(&src);
+                    }
+                    free(dec_alloc);
+                }
+                rc->n_nums = 0;
+                continue;
+            }
             case (('T' << 8) | 'd'):
             case (('T' << 8) | 'D'):
                 if (nn >= 2) {
@@ -1946,10 +2919,7 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
     rc.resources = res;
     rc.page_to_dev = page_to_dev;
     rc.nthreads = nthreads > 0 ? nthreads : pgb_num_cpus();
-    rc.stk[0] = (gs_state){
-        page_to_dev, pgb_mat_scale(page_to_dev), 0, 0, 0, 0, 0, 0, 1.0f, 1.0f, 1.0, 0, 0, {0}, 0, 0.0,
-        PGB_BM_NORMAL, false, {0}, NULL, false, NULL
-    };
+    gs_init_default(&rc.stk[0], page_to_dev);
     pgb_path_init(&rc.path);
     rc.lt = pgb_clip_lt_create(w, h, bg_rgba, rc.nthreads);
     rc.surf_is_uniform = true;

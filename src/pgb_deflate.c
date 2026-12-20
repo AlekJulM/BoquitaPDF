@@ -543,8 +543,10 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
             if (br.p + len > br.end) return -1;
             if (pos + len > cap) {
                 if (!growable) return -1;
+                if (pos + len > 512ULL * 1024ULL * 1024ULL) return -1;
                 size_t ncap = cap ? cap * 2 : 65536;
                 while (ncap < pos + len + 64) ncap *= 2;
+                if (ncap > 512ULL * 1024ULL * 1024ULL + 65536ULL) ncap = 512ULL * 1024ULL * 1024ULL + 65536ULL;
                 uint8_t *nb = (uint8_t *)realloc(out, ncap);
                 if (!nb) return -1;
                 out = nb; cap = ncap;
@@ -572,8 +574,10 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                         /* Only fail if we actually overflow cap */
                         if (pos >= cap) return -1;
                     } else {
+                        if (pos + 320 > 512ULL * 1024ULL * 1024ULL) return -1;
                         size_t ncap = cap ? cap * 2 : 65536;
                         while (ncap < pos + 65536) ncap *= 2;
+                        if (ncap > 512ULL * 1024ULL * 1024ULL + 65536ULL) ncap = 512ULL * 1024ULL * 1024ULL + 65536ULL;
                         uint8_t *nb = (uint8_t *)realloc(out, ncap);
                         if (!nb) return -1;
                         out = nb; cap = ncap;
@@ -765,8 +769,10 @@ int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
                 size_t total = 0;
                 int zrc = Z_OK;
                 while (zrc == Z_OK) {
+                    if (total > 512u * 1024u * 1024u) { zrc = Z_MEM_ERROR; break; }
                     if (total + 16384 > cap) {
                         size_t nc = cap * 2;
+                        if (nc > 512u * 1024u * 1024u + 65536u) nc = 512u * 1024u * 1024u + 65536u;
                         uint8_t *nb = (uint8_t *)realloc(buf, nc);
                         if (!nb) { zrc = Z_MEM_ERROR; break; }
                         buf = nb; cap = nc;

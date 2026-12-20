@@ -647,3 +647,390 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
     if (owned_rgba) free(mesh_rgba);
     return 0;
 }
+
+/* ============================================================================
+ * ShadingType 4 (Free-Form Gouraud), Type 6 (Coons Patch), Type 7 (Tensor Patch)
+ * ============================================================================ */
+typedef struct sh_bitr {
+    const uint8_t *data;
+    size_t len;
+    size_t byte_pos;
+    uint64_t buf;
+    int bits;
+} sh_bitr;
+
+static bool sh_read_bits(sh_bitr *br, int n, uint32_t *out) {
+    while (br->bits < n && br->byte_pos < br->len) {
+        br->buf = (br->buf << 8) | br->data[br->byte_pos++];
+        br->bits += 8;
+    }
+    if (br->bits < n) return false;
+    br->bits -= n;
+    *out = (n == 32) ? (uint32_t)(br->buf >> br->bits)
+                     : (uint32_t)((br->buf >> br->bits) & ((1ULL << n) - 1ULL));
+    return true;
+}
+
+static bool sh_read_xy(sh_bitr *br, int bpc_coord, const double *dec, pgb_mat ctm,
+                       float *ox, float *oy) {
+    uint32_t rx = 0, ry = 0;
+    if (!sh_read_bits(br, bpc_coord, &rx) || !sh_read_bits(br, bpc_coord, &ry)) return false;
+    double cmax = (bpc_coord == 32) ? 4294967295.0 : (double)((1ULL << bpc_coord) - 1ULL);
+    double x = dec[0] + ((double)rx / cmax) * (dec[1] - dec[0]);
+    double y = dec[2] + ((double)ry / cmax) * (dec[3] - dec[2]);
+    double dx, dy;
+    pgb_mat_apply(ctm, x, y, &dx, &dy);
+    *ox = (float)dx;
+    *oy = (float)dy;
+    return true;
+}
+
+static bool sh_read_rgb(sh_bitr *br, int bpc_comp, int ncomp, const double *dec,
+                        uint8_t *or_, uint8_t *og_, uint8_t *ob_) {
+    double cmax = (double)((1ULL << bpc_comp) - 1ULL);
+    double cv[4] = {0, 0, 0, 0};
+    for (int i = 0; i < ncomp && i < 4; i++) {
+        uint32_t raw = 0;
+        if (!sh_read_bits(br, bpc_comp, &raw)) return false;
+        double d0 = dec[4 + i * 2], d1 = dec[5 + i * 2];
+        cv[i] = d0 + ((double)raw / cmax) * (d1 - d0);
+    }
+    double r = 0, g = 0, b = 0;
+    if (ncomp == 1) { r = g = b = cv[0]; }
+    else if (ncomp == 3) { r = cv[0]; g = cv[1]; b = cv[2]; }
+    else if (ncomp == 4) {
+        r = (1.0 - cv[0]) * (1.0 - cv[3]);
+        g = (1.0 - cv[1]) * (1.0 - cv[3]);
+        b = (1.0 - cv[2]) * (1.0 - cv[3]);
+    }
+    *or_ = pgb_f2u8(r);
+    *og_ = pgb_f2u8(g);
+    *ob_ = pgb_f2u8(b);
+    return true;
+}
+
+/* Forward-painter's-order Gouraud triangle into a premul RGBA surface */
+static void raster_tri_fwd(const mesh_vtx *a, const mesh_vtx *b, const mesh_vtx *c,
+                           int W, int H, uint32_t *px_buf) {
+    float ax = a->x, ay = a->y;
+    float bx = b->x, by = b->y;
+    float cx = c->x, cy = c->y;
+    float minx = fminf(ax, fminf(bx, cx));
+    float maxx = fmaxf(ax, fmaxf(bx, cx));
+    float miny = fminf(ay, fminf(by, cy));
+    float maxy = fmaxf(ay, fmaxf(by, cy));
+    if (maxx < 0.0f || minx >= (float)W || maxy < 0.0f || miny >= (float)H) return;
+
+    int ix0 = (minx > 0.0f) ? (int)floorf(minx) : 0;
+    int ix1 = (maxx < (float)W) ? (int)floorf(maxx) : (W - 1);
+    int iy0 = (miny > 0.0f) ? (int)floorf(miny) : 0;
+    int iy1 = (maxy < (float)H) ? (int)floorf(maxy) : (H - 1);
+    if (ix0 > ix1 || iy0 > iy1) return;
+
+    float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if (fabsf(area) < 1e-7f) return;
+    if (area < 0.0f) {
+        const mesh_vtx *tmp = b; b = c; c = tmp;
+        float tx = bx, ty = by; bx = cx; by = cy; cx = tx; cy = ty;
+        area = -area;
+    }
+    float inv_area = 1.0f / area;
+    float dx0 = -(cy - by), dy0 = (cx - bx);
+    float dx1 = -(ay - cy), dy1 = (ax - cx);
+    float dx2 = -(by - ay), dy2 = (bx - ax);
+
+    float sx = (float)ix0 + 0.5f, sy = (float)iy0 + 0.5f;
+    float w0_row = (cx - bx) * (sy - by) - (cy - by) * (sx - bx);
+    float w1_row = (ax - cx) * (sy - cy) - (ay - cy) * (sx - cx);
+    float w2_row = (bx - ax) * (sy - ay) - (by - ay) * (sx - ax);
+
+    for (int y = iy0; y <= iy1; y++) {
+        float w0 = w0_row, w1 = w1_row, w2 = w2_row;
+        uint32_t *row = px_buf + (size_t)y * (size_t)W;
+        for (int x = ix0; x <= ix1; x++) {
+            if (w0 >= -1e-4f && w1 >= -1e-4f && w2 >= -1e-4f) {
+                float u0 = w0 * inv_area, u1 = w1 * inv_area, u2 = w2 * inv_area;
+                uint32_t rr = (uint32_t)(u0 * a->r + u1 * b->r + u2 * c->r + 0.5f);
+                uint32_t gg = (uint32_t)(u0 * a->g + u1 * b->g + u2 * c->g + 0.5f);
+                uint32_t bb = (uint32_t)(u0 * a->b + u1 * b->b + u2 * c->b + 0.5f);
+                if (rr > 255u) rr = 255u;
+                if (gg > 255u) gg = 255u;
+                if (bb > 255u) bb = 255u;
+                row[x] = rr | (gg << 8) | (bb << 16) | 0xFF000000u;
+            }
+            w0 += dx0; w1 += dx1; w2 += dx2;
+        }
+        w0_row += dy0; w1_row += dy1; w2_row += dy2;
+    }
+}
+
+static bool sh_parse_common(pgb_doc *doc, const pgb_obj *sh_obj,
+                            int *bpf, int *bpc_coord, int *bpc_comp,
+                            int *ncomp, double dec[12]) {
+    int64_t f = 8, cc = 16, cp = 8;
+    pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerFlag"), &f);
+    pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerCoordinate"), &cc);
+    pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerComponent"), &cp);
+    if ((f != 2 && f != 4 && f != 8) || cc < 1 || cc > 32 || cp < 1 || cp > 16) return false;
+    *bpf = (int)f;
+    *bpc_coord = (int)cc;
+    *bpc_comp = (int)cp;
+
+    int nc = 3;
+    pgb_obj *cs_raw = pgb_dict_get(sh_obj, "ColorSpace");
+    bool cs_o = false;
+    pgb_obj *cs = pgb_resolve(doc, cs_raw, &cs_o);
+    if (cs && cs->type == PGB_OBJ_NAME) {
+        if (strcmp(cs->u.name, "DeviceGray") == 0) nc = 1;
+        else if (strcmp(cs->u.name, "DeviceCMYK") == 0) nc = 4;
+    }
+    if (cs_o) pgb_obj_free(cs);
+    *ncomp = nc;
+
+    double def_dec[12] = { 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 };
+    memcpy(dec, def_dec, sizeof(def_dec));
+    pgb_obj *da = pgb_dict_get(sh_obj, "Decode");
+    bool da_o = false;
+    da = pgb_resolve(doc, da, &da_o);
+    if (da && da->type == PGB_OBJ_ARRAY) {
+        for (size_t i = 0; i < da->u.arr.len && i < 12; i++) pgb_obj_as_num(da->u.arr.items[i], &dec[i]);
+    }
+    if (da_o) pgb_obj_free(da);
+    return true;
+}
+
+static void sh_blit_rgba(pgb_surface *dst, uint8_t *mesh_rgba, double alpha,
+                         pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    if (bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask && !dst->clip) {
+        const uint32_t *sp = (const uint32_t *)mesh_rgba;
+        uint32_t *dp = (uint32_t *)dst->rgba;
+        size_t npx = (size_t)dst->w * (size_t)dst->h;
+        for (size_t i = 0; i < npx; i++) {
+            if (sp[i]) dp[i] = sp[i];
+        }
+    } else {
+        pgb_surface src = { dst->w, dst->h, mesh_rgba, NULL };
+        pgb_composite_surface(dst, &src, pgb_mat_ident(), alpha, bm, smask, nthreads);
+    }
+}
+
+int pgb_render_shading_type4(pgb_doc *doc, const pgb_obj *sh_obj,
+                             pgb_mat ctm, pgb_surface *dst,
+                             double alpha, pgb_blend_mode bm, const uint8_t *smask,
+                             int nthreads) {
+    int bpf, bpc_coord, bpc_comp, ncomp;
+    double dec[12];
+    if (!sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &ncomp, dec)) return -1;
+
+    uint8_t *data = NULL;
+    size_t dlen = 0;
+    if (pgb_decode_stream(doc, sh_obj, nthreads, &data, &dlen) != 0) return -1;
+
+    uint8_t *mesh_rgba = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h * 4u, 1);
+    if (!mesh_rgba) { free(data); return -1; }
+    uint32_t *px_buf = (uint32_t *)mesh_rgba;
+
+    sh_bitr br = { data, dlen, 0, 0, 0 };
+    mesh_vtx va = {0}, vb = {0}, vc = {0};
+    bool has_tri = false;
+
+    for (int iter = 0; iter < 5000000; iter++) {
+        uint32_t flag = 0;
+        if (!sh_read_bits(&br, bpf, &flag)) break;
+        mesh_vtx v = {0};
+        if (!sh_read_xy(&br, bpc_coord, dec, ctm, &v.x, &v.y)) break;
+        if (!sh_read_rgb(&br, bpc_comp, ncomp, dec, &v.r, &v.g, &v.b)) break;
+
+        if (flag == 0) {
+            uint32_t f1 = 0, f2 = 0;
+            mesh_vtx v1 = {0}, v2 = {0};
+            if (!sh_read_bits(&br, bpf, &f1) || !sh_read_xy(&br, bpc_coord, dec, ctm, &v1.x, &v1.y) ||
+                !sh_read_rgb(&br, bpc_comp, ncomp, dec, &v1.r, &v1.g, &v1.b)) break;
+            if (!sh_read_bits(&br, bpf, &f2) || !sh_read_xy(&br, bpc_coord, dec, ctm, &v2.x, &v2.y) ||
+                !sh_read_rgb(&br, bpc_comp, ncomp, dec, &v2.r, &v2.g, &v2.b)) break;
+            va = v; vb = v1; vc = v2;
+            has_tri = true;
+            raster_tri_fwd(&va, &vb, &vc, dst->w, dst->h, px_buf);
+        } else if (flag == 1 && has_tri) {
+            va = vb; vb = vc; vc = v;
+            raster_tri_fwd(&va, &vb, &vc, dst->w, dst->h, px_buf);
+        } else if (flag == 2 && has_tri) {
+            vb = vc; vc = v;
+            raster_tri_fwd(&va, &vb, &vc, dst->w, dst->h, px_buf);
+        } else {
+            break;
+        }
+    }
+
+    free(data);
+    sh_blit_rgba(dst, mesh_rgba, alpha, bm, smask, nthreads);
+    free(mesh_rgba);
+    return 0;
+}
+
+static inline void eval_cubic_pt(float x0, float y0, float x1, float y1,
+                                 float x2, float y2, float x3, float y3,
+                                 float t, float *ox, float *oy) {
+    float it = 1.0f - t;
+    float b0 = it * it * it;
+    float b1 = 3.0f * it * it * t;
+    float b2 = 3.0f * it * t * t;
+    float b3 = t * t * t;
+    *ox = b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3;
+    *oy = b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3;
+}
+
+int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type,
+                              pgb_mat ctm, pgb_surface *dst,
+                              double alpha, pgb_blend_mode bm, const uint8_t *smask,
+                              int nthreads) {
+    int bpf, bpc_coord, bpc_comp, ncomp;
+    double dec[12];
+    if (!sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &ncomp, dec)) return -1;
+
+    uint8_t *data = NULL;
+    size_t dlen = 0;
+    if (pgb_decode_stream(doc, sh_obj, nthreads, &data, &dlen) != 0) return -1;
+
+    uint8_t *mesh_rgba = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h * 4u, 1);
+    if (!mesh_rgba) { free(data); return -1; }
+    uint32_t *px_buf = (uint32_t *)mesh_rgba;
+
+    sh_bitr br = { data, dlen, 0, 0, 0 };
+    float px[16] = {0}, py[16] = {0};
+    uint8_t cr[4] = {0}, cg[4] = {0}, cb[4] = {0};
+    bool has_prev = false;
+    bool is_tensor = (sh_type == 7);
+
+    enum { GRID_N = 16 };
+    mesh_vtx grid[(GRID_N + 1) * (GRID_N + 1)];
+
+    for (int iter = 0; iter < 100000; iter++) {
+        uint32_t flag = 0;
+        if (!sh_read_bits(&br, bpf, &flag)) break;
+        if (flag == 0) {
+            int npts = is_tensor ? 16 : 12;
+            bool ok = true;
+            for (int i = 0; i < npts; i++) {
+                if (!sh_read_xy(&br, bpc_coord, dec, ctm, &px[i], &py[i])) { ok = false; break; }
+            }
+            if (!ok) break;
+            for (int i = 0; i < 4; i++) {
+                if (!sh_read_rgb(&br, bpc_comp, ncomp, dec, &cr[i], &cg[i], &cb[i])) { ok = false; break; }
+            }
+            if (!ok) break;
+            has_prev = true;
+        } else if (flag <= 3 && has_prev) {
+            float npx[16] = {0}, npy[16] = {0};
+            uint8_t ncr[4] = {0}, ncg[4] = {0}, ncb[4] = {0};
+            if (flag == 1) {
+                for (int k = 0; k < 4; k++) { npx[k] = px[3 + k]; npy[k] = py[3 + k]; }
+                ncr[0] = cr[1]; ncg[0] = cg[1]; ncb[0] = cb[1];
+                ncr[1] = cr[2]; ncg[1] = cg[2]; ncb[1] = cb[2];
+            } else if (flag == 2) {
+                for (int k = 0; k < 4; k++) { npx[k] = px[6 + k]; npy[k] = py[6 + k]; }
+                ncr[0] = cr[2]; ncg[0] = cg[2]; ncb[0] = cb[2];
+                ncr[1] = cr[3]; ncg[1] = cg[3]; ncb[1] = cb[3];
+            } else {
+                npx[0] = px[9]; npy[0] = py[9];
+                npx[1] = px[10]; npy[1] = py[10];
+                npx[2] = px[11]; npy[2] = py[11];
+                npx[3] = px[0]; npy[3] = py[0];
+                ncr[0] = cr[3]; ncg[0] = cg[3]; ncb[0] = cb[3];
+                ncr[1] = cr[0]; ncg[1] = cg[0]; ncb[1] = cb[0];
+            }
+            int npts = is_tensor ? 16 : 12;
+            bool ok = true;
+            for (int i = 4; i < npts; i++) {
+                if (!sh_read_xy(&br, bpc_coord, dec, ctm, &npx[i], &npy[i])) { ok = false; break; }
+            }
+            if (!ok) break;
+            for (int i = 2; i < 4; i++) {
+                if (!sh_read_rgb(&br, bpc_comp, ncomp, dec, &ncr[i], &ncg[i], &ncb[i])) { ok = false; break; }
+            }
+            if (!ok) break;
+            memcpy(px, npx, sizeof(px)); memcpy(py, npy, sizeof(py));
+            memcpy(cr, ncr, sizeof(cr)); memcpy(cg, ncg, sizeof(cg)); memcpy(cb, ncb, sizeof(cb));
+        } else {
+            break;
+        }
+
+        /* Evaluate patch on (GRID_N+1) x (GRID_N+1) parametric grid */
+        float Bx[4][4], By[4][4];
+        if (is_tensor) {
+            Bx[0][0] = px[0];  By[0][0] = py[0];
+            Bx[0][1] = px[1];  By[0][1] = py[1];
+            Bx[0][2] = px[2];  By[0][2] = py[2];
+            Bx[0][3] = px[3];  By[0][3] = py[3];
+            Bx[1][3] = px[4];  By[1][3] = py[4];
+            Bx[2][3] = px[5];  By[2][3] = py[5];
+            Bx[3][3] = px[6];  By[3][3] = py[6];
+            Bx[3][2] = px[7];  By[3][2] = py[7];
+            Bx[3][1] = px[8];  By[3][1] = py[8];
+            Bx[3][0] = px[9];  By[3][0] = py[9];
+            Bx[2][0] = px[10]; By[2][0] = py[10];
+            Bx[1][0] = px[11]; By[1][0] = py[11];
+            Bx[1][1] = px[12]; By[1][1] = py[12];
+            Bx[1][2] = px[13]; By[1][2] = py[13];
+            Bx[2][2] = px[14]; By[2][2] = py[14];
+            Bx[2][1] = px[15]; By[2][1] = py[15];
+        }
+
+        for (int iv = 0; iv <= GRID_N; iv++) {
+            float v = (float)iv / (float)GRID_N;
+            float iv1 = 1.0f - v;
+            float bv[4] = { iv1*iv1*iv1, 3.0f*iv1*iv1*v, 3.0f*iv1*v*v, v*v*v };
+            float d1x = 0, d1y = 0, d2x = 0, d2y = 0;
+            if (!is_tensor) {
+                eval_cubic_pt(px[0], py[0], px[1], py[1], px[2], py[2], px[3], py[3], v, &d1x, &d1y);
+                eval_cubic_pt(px[9], py[9], px[8], py[8], px[7], py[7], px[6], py[6], v, &d2x, &d2y);
+            }
+            for (int iu = 0; iu <= GRID_N; iu++) {
+                float u = (float)iu / (float)GRID_N;
+                float iu1 = 1.0f - u;
+                float sx = 0, sy = 0;
+                if (!is_tensor) {
+                    float c1x, c1y, c2x, c2y;
+                    eval_cubic_pt(px[0], py[0], px[11], py[11], px[10], py[10], px[9], py[9], u, &c1x, &c1y);
+                    eval_cubic_pt(px[3], py[3], px[4], py[4], px[5], py[5], px[6], py[6], u, &c2x, &c2y);
+                    float sbx = iu1*iv1*px[0] + iu1*v*px[3] + u*v*px[6] + u*iv1*px[9];
+                    float sby = iu1*iv1*py[0] + iu1*v*py[3] + u*v*py[6] + u*iv1*py[9];
+                    sx = iv1 * c1x + v * c2x + iu1 * d1x + u * d2x - sbx;
+                    sy = iv1 * c1y + v * c2y + iu1 * d1y + u * d2y - sby;
+                } else {
+                    float bu[4] = { iu1*iu1*iu1, 3.0f*iu1*iu1*u, 3.0f*iu1*u*u, u*u*u };
+                    for (int i = 0; i < 4; i++) {
+                        for (int j = 0; j < 4; j++) {
+                            float w = bu[i] * bv[j];
+                            sx += w * Bx[i][j];
+                            sy += w * By[i][j];
+                        }
+                    }
+                }
+                float rr = iu1*iv1*cr[0] + iu1*v*cr[1] + u*v*cr[2] + u*iv1*cr[3];
+                float gg = iu1*iv1*cg[0] + iu1*v*cg[1] + u*v*cg[2] + u*iv1*cg[3];
+                float bb = iu1*iv1*cb[0] + iu1*v*cb[1] + u*v*cb[2] + u*iv1*cb[3];
+                grid[iv * (GRID_N + 1) + iu] = (mesh_vtx){
+                    sx, sy,
+                    (uint8_t)(rr + 0.5f), (uint8_t)(gg + 0.5f), (uint8_t)(bb + 0.5f), 0
+                };
+            }
+        }
+
+        for (int iv = 0; iv < GRID_N; iv++) {
+            for (int iu = 0; iu < GRID_N; iu++) {
+                const mesh_vtx *v00 = &grid[iv * (GRID_N + 1) + iu];
+                const mesh_vtx *v10 = &grid[iv * (GRID_N + 1) + iu + 1];
+                const mesh_vtx *v01 = &grid[(iv + 1) * (GRID_N + 1) + iu];
+                const mesh_vtx *v11 = &grid[(iv + 1) * (GRID_N + 1) + iu + 1];
+                raster_tri_fwd(v00, v10, v11, dst->w, dst->h, px_buf);
+                raster_tri_fwd(v00, v11, v01, dst->w, dst->h, px_buf);
+            }
+        }
+    }
+
+    free(data);
+    sh_blit_rgba(dst, mesh_rgba, alpha, bm, smask, nthreads);
+    free(mesh_rgba);
+    return 0;
+}

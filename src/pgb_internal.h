@@ -331,6 +331,16 @@ struct pgb_doc {
     pgb_page_box last_page_box;
     int last_res_ref;
     pgb_obj *last_res_inline;
+
+    /* Recursion guard for cyclic object / ObjStm / indirect /Length references */
+    int load_depth;
+
+    /* Optional Content Groups (/OCProperties in Catalog) */
+    int *ocg_off;
+    int ocg_off_len;
+    int *ocg_on;
+    int ocg_on_len;
+    bool ocg_base_off;
 };
 
 /* PDF parsing & resolution */
@@ -344,9 +354,18 @@ pgb_obj *pgb_load_obj(pgb_doc *doc, int obj_num);
 pgb_obj *pgb_resolve(pgb_doc *doc, pgb_obj *o, bool *owned);
 pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos);
 
-/* Decode stream bytes (handles FlateDecode, ASCIIHex, ASCII85, RLE, PNG Predictors). */
+/* Decode stream bytes (handles FlateDecode, ASCIIHex, ASCII85, RLE, LZW, CCITT, DCT, PNG Predictors). */
 int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
                       int nthreads, uint8_t **out_data, size_t *out_len);
+int pgb_decode_ascii85(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len);
+int pgb_decode_lzw(const uint8_t *src, size_t len, int early_change,
+                   uint8_t **out_data, size_t *out_len);
+int pgb_decode_ccitt(const uint8_t *src, size_t len, int k_param,
+                     int columns, int rows, bool black_is_1,
+                     uint8_t **out_data, size_t *out_len);
+int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform,
+                   uint8_t **out_data, size_t *out_len);
+bool pgb_ocg_is_hidden(const pgb_doc *doc, int ocg_num);
 bool pgb_stream_is_flate(const pgb_obj *stm_obj, int *predictor, int *colors, int *bpc, int *columns);
 size_t pgb_stream_raw_len(pgb_doc *doc, const pgb_obj *stm_obj);
 
@@ -587,11 +606,32 @@ void pgb_raster_text(pgb_surface *surf, const uint8_t *str, size_t len,
                      float r, float g, float b, float alpha,
                      pgb_blend_mode bm, const uint8_t *smask);
 
-/* ========================== Mesh Shading (Type 5 / Type 4) ========================== */
+/* Embedded font text renderer (Type 3, TrueType, Type 0/CIDFontType2, CFF/Type1C, Type 1).
+ * Returns true if font was handled (embedded/Type3), false to fall back to built-in stroke font. */
+bool pgb_render_font_text(pgb_doc *doc, const pgb_obj *resources, const char *font_name,
+                          const uint8_t *str, size_t len, pgb_mat text_to_dev, double font_size,
+                          pgb_surface *surf, float r, float g, float b, float alpha,
+                          pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth);
+
+/* Execute a PDF content stream fragment into a surface (used by Type 3 glyph CharProcs). */
+void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
+                           const uint8_t *code, size_t clen, pgb_mat glyph_to_dev,
+                           pgb_surface *surf, float r, float g, float b, float alpha,
+                           pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth);
+
+/* ========================== Mesh Shadings (Types 4, 5, 6, 7) ========================== */
 int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
                             pgb_mat ctm, pgb_surface *dst,
                             double alpha, pgb_blend_mode bm, const uint8_t *smask,
                             int nthreads);
+int pgb_render_shading_type4(pgb_doc *doc, const pgb_obj *sh_obj,
+                             pgb_mat ctm, pgb_surface *dst,
+                             double alpha, pgb_blend_mode bm, const uint8_t *smask,
+                             int nthreads);
+int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type,
+                              pgb_mat ctm, pgb_surface *dst,
+                              double alpha, pgb_blend_mode bm, const uint8_t *smask,
+                              int nthreads);
 
 /* ========================== Tiling Pattern DAG (Type 1) ========================== */
 int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_obj,

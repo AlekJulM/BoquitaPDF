@@ -59,3 +59,56 @@ jobs:
             --refs /tmp/pdf-arena/out/medidas \
             --infinito-pages 50000 \
             --kret-skip firmamento,enigma,cebolla
+
+      - name: Verify Conformidad (33/33 ISO 32000-1)
+        run: |
+          mkdir -p /tmp/pdf-arena/lectores/bin
+          cp /tmp/boquita-bin/boquitapdf /tmp/pdf-arena/lectores/bin/boquitapdf
+          /tmp/venv/bin/python3 /tmp/pdf-arena/conforme.py todos
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/conformidad.py medir --lectores boquitapdf
+          /tmp/venv/bin/python3 - <<'PY'
+          import json
+          rows = [json.loads(l) for l in open("/tmp/pdf-arena/medir/conformidad.jsonl") if l.strip()]
+          rows = [r for r in rows if r["lector"] == "boquitapdf"]
+          bad = [r for r in rows if r["clase"] != "bien"]
+          print(f"Conformidad boquitapdf: {len(rows) - len(bad)}/{len(rows)} bien")
+          for r in bad:
+              print("  FAIL:", r["prueba"], r["clase"], "dif=", r["dif"], "medio=", r["medio"], "obj=", r["objetivo"], r.get("stderr"))
+          assert len(rows) >= 33 and len(bad) == 0, f"{len(bad)} conformidad failures"
+          PY
+
+      - name: Verify Estabilidad (18 hostile + 150 fuzz under ASan + UBSan)
+        run: |
+          mkdir -p /tmp/pdf-arena/lectores/bin-asan
+          cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-asan-build \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/pdf-arena/lectores/bin-asan \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DBOQUITAPDF_FUENTE="$PWD"
+          cmake --build /tmp/boquita-asan-build --parallel
+          /tmp/venv/bin/python3 /tmp/pdf-arena/hostil.py todos
+          ASAN_OPTIONS=detect_leaks=0 /tmp/venv/bin/python3 /tmp/pdf-arena/medir/estabilidad.py medir --lectores boquitapdf --asan --limite 15
+          /tmp/venv/bin/python3 - <<'PY'
+          import json
+          rows = [json.loads(l) for l in open("/tmp/pdf-arena/medir/estabilidad.jsonl") if l.strip()]
+          rows = [r for r in rows if r["lector"] == "boquitapdf" and r.get("asan")]
+          bad = [r for r in rows if r["estado"] != "aguanta" or r.get("sanitizer")]
+          print(f"Estabilidad ASan/UBSan boquitapdf: {len(rows) - len(bad)}/{len(rows)} clean")
+          for r in bad:
+              print("  FAIL:", r["caso"], r["estado"], "san=", r.get("sanitizer"), r.get("stderr"))
+          assert len(rows) >= 168 and len(bad) == 0, f"{len(bad)} estabilidad failures"
+          PY
+
+      - name: Verify Interactividad (pergamino scroll / salto / zoom 4000px)
+        run: |
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py pergamino
+          cp /tmp/pdfs/singularidad_abismo.pdf /tmp/pdf-arena/out/singularidad_abismo.pdf || true
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/interactividad.py medir --lectores boquitapdf --limite 60
+          /tmp/venv/bin/python3 - <<'PY'
+          import json
+          rows = [json.loads(l) for l in open("/tmp/pdf-arena/medir/interactividad.jsonl") if l.strip()]
+          for r in rows:
+              if r["lector"] == "boquitapdf":
+                  print("Interactividad:", r["subprueba"], f"ms={r.get('ms')}", f"estado={r.get('estado')}")
+          PY

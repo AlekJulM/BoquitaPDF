@@ -6,12 +6,14 @@ option(BOQUITA_BUILD_CLI "Build standalone boquitapdf CLI" ON)
 set(PGB_SOURCES
     src/pgb_threads.c
     src/pgb_deflate.c
+    src/pgb_filters.c
     src/pgb_pdf.c
     src/pgb_ps.c
     src/pgb_rast.c
     src/pgb_clip_lt.c
     src/pgb_mesh.c
     src/pgb_pattern.c
+    src/pgb_font.c
     src/pgb_render.c
     src/pgb_api.c
 )
