@@ -1867,6 +1867,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         clean_pos = (size_t)(op - clean);
                         if (err_hit) goto spec_fail;
                         if (eob_hit) goto spec_block_done;
+                        if (clean_pos + 320 > clean_cap) continue;
                     }
                     /* Tail path in clean mode */
                     bitr_refill(&br);
@@ -2029,7 +2030,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                         pre_len = (size_t)(op - pre);
                         if (err_hit) goto spec_fail;
                         if (eob_hit) goto spec_block_done;
-                        if (!in_pre) continue;
+                        if (!in_pre || pre_len + 320 > pre_cap) continue;
                     }
                     bitr_refill(&br);
                     uint32_t e = ltab[br.buf & PGB_FAST_MASK];

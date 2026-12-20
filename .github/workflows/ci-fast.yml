@@ -36,6 +36,7 @@ jobs:
           mkdir -p /tmp/pdf-arena/lectores/bin
           cp /tmp/boquita-bin/boquitapdf /tmp/pdf-arena/lectores/bin/boquitapdf
           /tmp/venv/bin/python3 /tmp/pdf-arena/conforme.py todos
+          rm -f /tmp/pdf-arena/medir/conformidad.jsonl
           /tmp/venv/bin/python3 /tmp/pdf-arena/medir/conformidad.py medir --lectores boquitapdf
           /tmp/venv/bin/python3 - <<'PY'
           import json
@@ -59,6 +60,7 @@ jobs:
             -DBOQUITAPDF_FUENTE="$PWD"
           cmake --build /tmp/boquita-asan-build --parallel
           /tmp/venv/bin/python3 /tmp/pdf-arena/hostil.py todos
+          rm -f /tmp/pdf-arena/medir/estabilidad.jsonl
           ASAN_OPTIONS=detect_leaks=0 /tmp/venv/bin/python3 /tmp/pdf-arena/medir/estabilidad.py medir --lectores boquitapdf --asan --limite 15
           /tmp/venv/bin/python3 - <<'PY'
           import json
@@ -83,6 +85,7 @@ jobs:
       - name: Verify Interactividad (pergamino scroll / salto / zoom 4000px)
         run: |
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py pergamino
+          rm -f /tmp/pdf-arena/medir/interactividad.jsonl
           /tmp/venv/bin/python3 /tmp/pdf-arena/medir/interactividad.py medir --lectores boquitapdf --limite 60
           /tmp/venv/bin/python3 - <<'PY'
           import json
