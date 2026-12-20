@@ -2545,11 +2545,11 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
             }
         }
 
+        bool any_pre = false;
+        size_t wave_pre_total = 0;
         if (all_ok && active_chunks > 0) {
             /* Phase 3a (~0.02 ms serial): validate Two-Probe roots (replaying parked z1 on mismatch)
              * and propagate exact 32 KiB sliding windows across chunks */
-            bool any_pre = false;
-            size_t wave_pre_total = 0;
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
             int tp_tested = 0, tp_misses = 0;
             bool tp_framing_ok = true;
