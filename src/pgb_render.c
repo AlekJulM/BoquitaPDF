@@ -235,10 +235,37 @@ static inline void dot_4x4_clip_bounds(int W, int H, bool has_rect_clip,
     *ogx0 = cgx0; *ogx1 = cgx1; *ogy0 = cgy0; *ogy1 = cgy1;
 }
 
+static inline bool ctm_is_isotropic(pgb_mat m) {
+    double n1 = m.a * m.a + m.b * m.b;
+    double n2 = m.c * m.c + m.d * m.d;
+    double dot = m.a * m.c + m.b * m.d;
+    double tol = 1e-6 * (n1 + n2 + 1e-18);
+    return fabs(n1 - n2) <= tol && fabs(dot) <= tol;
+}
+
 static inline void stamp_dot_4x4_subpx(uint16_t *mask, int W, float scx, float scy,
                                        float r4, float r2_16,
                                        int cgx0, int cgx1, int cgy0, int cgy1,
                                        int *dy0, int *dy1) {
+    /* Astra §3.6 single-site fast path: when diameter < 0.25 px (r4 < 0.5 subpixels),
+     * at most ONE 4x4 lattice site (nearest integer) can ever lie inside the disk! */
+    if (PGB_LIKELY(r4 < 0.5f)) {
+        float sx = scx + 0.5f;
+        int gx = (int)sx; if ((float)gx > sx) gx--;
+        if (gx < cgx0 || gx > cgx1) return;
+        float sy = scy + 0.5f;
+        int gy = (int)sy; if ((float)gy > sy) gy--;
+        if (gy < cgy0 || gy > cgy1) return;
+        float dx = (float)gx - scx, dy = (float)gy - scy;
+        if (dx * dx + dy * dy <= r2_16) {
+            int iy = gy >> 2;
+            if (iy < *dy0) *dy0 = iy;
+            if (iy + 1 > *dy1) *dy1 = iy + 1;
+            mask[(size_t)iy * (size_t)W + (size_t)(gx >> 2)] |=
+                (uint16_t)(1u << (((gy & 3) << 2) | (gx & 3)));
+        }
+        return;
+    }
     float fx0 = scx - r4, fx1 = scx + r4;
     if (fx1 < (float)cgx0 || fx0 > (float)cgx1) return;
     float fy0 = scy - r4, fy1 = scy + r4;
@@ -253,17 +280,6 @@ static inline void stamp_dot_4x4_subpx(uint16_t *mask, int W, float scx, float s
     if (gy0 < cgy0) gy0 = cgy0;
     if (gy1 > cgy1) gy1 = cgy1;
     if (gy0 > gy1) return;
-    if (gx0 == gx1 && gy0 == gy1) {
-        float dx = (float)gx0 - scx, dy = (float)gy0 - scy;
-        if (dx * dx + dy * dy <= r2_16) {
-            int iy = gy0 >> 2;
-            if (iy < *dy0) *dy0 = iy;
-            if (iy + 1 > *dy1) *dy1 = iy + 1;
-            mask[(size_t)iy * (size_t)W + (size_t)(gx0 >> 2)] |=
-                (uint16_t)(1u << (((gy0 & 3) << 2) | (gx0 & 3)));
-        }
-        return;
-    }
     int py0 = gy0 >> 2, py1 = (gy1 >> 2) + 1;
     if (py0 < *dy0) *dy0 = py0;
     if (py1 > *dy1) *dy1 = py1;
@@ -276,6 +292,48 @@ static inline void stamp_dot_4x4_subpx(uint16_t *mask, int W, float scx, float s
         for (int gx = gx0; gx <= gx1; gx++) {
             float dx = (float)gx - scx;
             if (dx * dx + dy2 <= r2_16) {
+                mrow[gx >> 2] |= (uint16_t)(1u << ((sy << 2) | (gx & 3)));
+            }
+        }
+    }
+}
+
+/* Exact Astra §3.6 adjugate quadratic form ||adj(A)(z - c)||^2 <= r_u^2 * det(A)^2
+ * for non-isotropic / sheared / reflected CTMs (zero division by det(A)). */
+static inline void stamp_dot_4x4_ellipse(uint16_t *mask, int W, float scx, float scy,
+                                         pgb_mat A, double r_u,
+                                         int cgx0, int cgx1, int cgy0, int cgy1,
+                                         int *dy0, int *dy1) {
+    double det = A.a * A.d - A.b * A.c;
+    if (fabs(det) <= 1e-18) return;
+    double ex4 = 4.0 * r_u * hypot(A.a, A.c);
+    double ey4 = 4.0 * r_u * hypot(A.b, A.d);
+    double rhs = (4.0 * r_u * det) * (4.0 * r_u * det);
+    double fx0 = (double)scx - ex4, fx1 = (double)scx + ex4;
+    if (fx1 < (double)cgx0 || fx0 > (double)cgx1) return;
+    double fy0 = (double)scy - ey4, fy1 = (double)scy + ey4;
+    if (fy1 < (double)cgy0 || fy0 > (double)cgy1) return;
+    int gx0 = (int)ceil(fx0), gx1 = (int)floor(fx1);
+    if (gx0 < cgx0) gx0 = cgx0;
+    if (gx1 > cgx1) gx1 = cgx1;
+    if (gx0 > gx1) return;
+    int gy0 = (int)ceil(fy0), gy1 = (int)floor(fy1);
+    if (gy0 < cgy0) gy0 = cgy0;
+    if (gy1 > cgy1) gy1 = cgy1;
+    if (gy0 > gy1) return;
+    int py0 = gy0 >> 2, py1 = (gy1 >> 2) + 1;
+    if (py0 < *dy0) *dy0 = py0;
+    if (py1 > *dy1) *dy1 = py1;
+    for (int gy = gy0; gy <= gy1; gy++) {
+        double dy = (double)gy - (double)scy;
+        int iy = gy >> 2;
+        int sy = gy & 3;
+        uint16_t *mrow = mask + (size_t)iy * (size_t)W;
+        for (int gx = gx0; gx <= gx1; gx++) {
+            double dx = (double)gx - (double)scx;
+            double u = A.d * dx - A.c * dy;
+            double v = -A.b * dx + A.a * dy;
+            if (u * u + v * v <= rhs) {
                 mrow[gx >> 2] |= (uint16_t)(1u << ((sy << 2) | (gx & 3)));
             }
         }
@@ -2192,12 +2250,22 @@ static bool try_stroke_zero_len_dots(render_ctx *rc, const gs_state *g) {
         int cgx0, cgx1, cgy0, cgy1;
         dot_4x4_clip_bounds(W, H, g->clip_is_rect, g->clip_x0, g->clip_y0, g->clip_x1, g->clip_y1,
                             &cgx0, &cgx1, &cgy0, &cgy1);
+        bool iso = ctm_is_isotropic(g->ctm);
+        double r_u = (g->lw > 0.0) ? (0.5 * g->lw) : (0.025 / (g->ctm_scale + 1e-18));
         for (size_t si = 0; si < rc->path.subs_len; si++) {
-            const pgb_pt pt = rc->path.pts[rc->path.subs[si].start];
+            const pgb_subpath *sp = &rc->path.subs[si];
+            /* ISO 32000-1 §8.5.3.2: a lone unclosed moveto produces NO mark */
+            if (sp->count == 1 && !sp->closed) continue;
+            const pgb_pt pt = rc->path.pts[sp->start];
             float scx = ma4 * pt.x + mc4 * pt.y + me4;
             float scy = mb4 * pt.x + md4 * pt.y + mf4;
-            stamp_dot_4x4_subpx(rc->dot_mask, W, scx, scy, r4, r2_16,
-                                cgx0, cgx1, cgy0, cgy1, &rc->dot_y0, &rc->dot_y1);
+            if (PGB_LIKELY(iso)) {
+                stamp_dot_4x4_subpx(rc->dot_mask, W, scx, scy, r4, r2_16,
+                                    cgx0, cgx1, cgy0, cgy1, &rc->dot_y0, &rc->dot_y1);
+            } else {
+                stamp_dot_4x4_ellipse(rc->dot_mask, W, scx, scy, g->ctm, r_u,
+                                      cgx0, cgx1, cgy0, cgy1, &rc->dot_y0, &rc->dot_y1);
+            }
         }
         return true;
     }
@@ -3591,6 +3659,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         &dot_cgx0, &dot_cgx1, &dot_cgy0, &dot_cgy1);
     float dot_r4 = ctx->dot_radius * 4.0f;
     float dot_r2_16 = dot_r4 * dot_r4;
+    bool dot_iso = ctm_is_isotropic(ctx->ctm);
+    double dot_r_u = (ctx->init_lw > 0.0) ? (0.5 * ctx->init_lw) : (0.025 / (sqrt(ctx->ctm_scale2) + 1e-18));
     float dot_ma4 = (float)(ctx->ctm.a * 4.0), dot_mb4 = (float)(ctx->ctm.b * 4.0);
     float dot_mc4 = (float)(ctx->ctm.c * 4.0), dot_md4 = (float)(ctx->ctm.d * 4.0);
     float dot_me4 = (float)(ctx->ctm.e * 4.0 - 0.5), dot_mf4 = (float)(ctx->ctm.f * 4.0 - 0.5);
@@ -4148,13 +4218,14 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             }
             if (oc == 'S' || oc == 's') {
                 if (ir_clip_pending) { ok = false; break; }
-                /* Exact ISO 32000-1 §8.4.3.3 zero-length subpath fast path (round cap = 4x4 bitmask, butt/square = no-op!) */
+                /* Exact ISO 32000-1 §8.4.3.3 & §8.5.3.2 zero-length subpath fast path */
                 if (sp_active && !in_cont && !sl->has_cont && lpath.subs_len == 0 &&
                     (sp_n == 1 || (sp_n == 2 && spx[0] == spx[1] && spy[0] == spy[1]))) {
-                    if (ctx->stroke_cap != 1 && !stroke_state_dirty) {
+                    bool is_lone_open = (sp_n == 1 && !sp_closed && oc == 'S');
+                    if (is_lone_open || (ctx->stroke_cap != 1 && !stroke_state_dirty)) {
                         if (!had_paint) sl->needs_empty_path_at_entry = true;
                         had_paint = true;
-                        sl->used_stroke_cap = true;
+                        if (!is_lone_open) sl->used_stroke_cap = true;
                         sp_active = false; sp_n = 0; sp_closed = false;
                         n_nums = 0;
                         continue;
@@ -4173,9 +4244,15 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         if (!sl->dot_mask) { ok = false; break; }
                         float scx = dot_ma4 * spx[0] + dot_mc4 * spy[0] + dot_me4;
                         float scy = dot_mb4 * spx[0] + dot_md4 * spy[0] + dot_mf4;
-                        stamp_dot_4x4_subpx(sl->dot_mask, ctx->W, scx, scy, dot_r4, dot_r2_16,
-                                            dot_cgx0, dot_cgx1, dot_cgy0, dot_cgy1,
-                                            &sl->dot_y0, &sl->dot_y1);
+                        if (PGB_LIKELY(dot_iso)) {
+                            stamp_dot_4x4_subpx(sl->dot_mask, ctx->W, scx, scy, dot_r4, dot_r2_16,
+                                                dot_cgx0, dot_cgx1, dot_cgy0, dot_cgy1,
+                                                &sl->dot_y0, &sl->dot_y1);
+                        } else {
+                            stamp_dot_4x4_ellipse(sl->dot_mask, ctx->W, scx, scy, ctx->ctm, dot_r_u,
+                                                  dot_cgx0, dot_cgx1, dot_cgy0, dot_cgy1,
+                                                  &sl->dot_y0, &sl->dot_y1);
+                        }
                         sl->has_dots = true;
                         sp_active = false; sp_n = 0; sp_closed = false;
                         n_nums = 0;
