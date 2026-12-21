@@ -25,6 +25,8 @@ typedef struct gs_state {
     uint8_t *smask;       /* W*H luminosity/alpha mask (0..255), or NULL (may borrow from doc->smask_cache!) */
     bool smask_owned;
     uint8_t *saved_clip;  /* owned copy of surf->clip saved on `q` */
+    bool clip_is_rect;    /* true when surf->clip is an exact axis-aligned rectangle [clip_x0..clip_x1]x[clip_y0..clip_y1] */
+    float clip_x0, clip_y0, clip_x1, clip_y1;
 } gs_state;
 
 static inline void gs_init_default(gs_state *g, pgb_mat ctm) {
@@ -87,6 +89,12 @@ typedef struct render_ctx {
     /* Deferred stroke batch for parallel band rasterization (guiones + abismo!) */
     pgb_stroke_seg *stroke_batch;
     size_t stroke_len, stroke_cap;
+
+    /* Exact 4x4 subpixel bitmask batch for same-color opaque round-cap zero-length strokes (ISO 32000 §8.4.3.3) */
+    uint16_t *dot_mask;
+    bool dot_active;
+    uint8_t dot_r, dot_g, dot_b;
+    int dot_y0, dot_y1;
 
     /* Reusable parallel IR slice pool (eliminates 2,500+ realloc/free cycles on abismo/cebolla) */
     struct ir_slice *ir_pool;
@@ -176,7 +184,152 @@ static inline bool path_covers_full_surface_opaque_rect(const pgb_path *path, pg
     return aa && minx <= 0.0001 && miny <= 0.0001 && maxx >= (double)W - 0.0001 && maxy >= (double)H - 0.0001;
 }
 
+static inline bool path_is_axis_aligned_rect(const pgb_path *path, pgb_mat ctm,
+                                             float *ox0, float *oy0, float *ox1, float *oy1) {
+    if (path->has_deferred_cubics || path->subs_len != 1) return false;
+    uint32_t n = path->subs[0].count;
+    if (n < 4 || n > 256) return false;
+    const pgb_pt *p = path->pts + path->subs[0].start;
+    double tx[256], ty[256];
+    double minx = 1e30, maxx = -1e30, miny = 1e30, maxy = -1e30;
+    for (uint32_t i = 0; i < n; i++) {
+        pgb_mat_apply(ctm, p[i].x, p[i].y, &tx[i], &ty[i]);
+        if (tx[i] < minx) minx = tx[i];
+        if (tx[i] > maxx) maxx = tx[i];
+        if (ty[i] < miny) miny = ty[i];
+        if (ty[i] > maxy) maxy = ty[i];
+    }
+    double w = maxx - minx, h = maxy - miny;
+    if (w <= 1e-3 || h <= 1e-3) return false;
+    double area2 = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t j = (i + 1 == n) ? 0 : (i + 1);
+        bool on_side = ((fabs(tx[i] - minx) < 1e-2 && fabs(tx[j] - minx) < 1e-2) ||
+                        (fabs(tx[i] - maxx) < 1e-2 && fabs(tx[j] - maxx) < 1e-2) ||
+                        (fabs(ty[i] - miny) < 1e-2 && fabs(ty[j] - miny) < 1e-2) ||
+                        (fabs(ty[i] - maxy) < 1e-2 && fabs(ty[j] - maxy) < 1e-2));
+        if (!on_side) return false;
+        area2 += tx[i] * ty[j] - tx[j] * ty[i];
+    }
+    double rect_area = w * h;
+    if (fabs(0.5 * fabs(area2) - rect_area) > 1e-3 * rect_area + 1e-2) return false;
+    *ox0 = (float)minx; *oy0 = (float)miny;
+    *ox1 = (float)maxx; *oy1 = (float)maxy;
+    return true;
+}
+
+static inline void dot_4x4_clip_bounds(int W, int H, bool has_rect_clip,
+                                       float rx0, float ry0, float rx1, float ry1,
+                                       int *ogx0, int *ogx1, int *ogy0, int *ogy1) {
+    int cgx0 = 0, cgx1 = W * 4 - 1, cgy0 = 0, cgy1 = H * 4 - 1;
+    if (has_rect_clip) {
+        int rx0i = (int)ceilf(rx0 * 4.0f - 0.5f);
+        int rx1i = (int)floorf(rx1 * 4.0f - 0.5f);
+        int ry0i = (int)ceilf(ry0 * 4.0f - 0.5f);
+        int ry1i = (int)floorf(ry1 * 4.0f - 0.5f);
+        if (rx0i > cgx0) cgx0 = rx0i;
+        if (rx1i < cgx1) cgx1 = rx1i;
+        if (ry0i > cgy0) cgy0 = ry0i;
+        if (ry1i < cgy1) cgy1 = ry1i;
+    }
+    *ogx0 = cgx0; *ogx1 = cgx1; *ogy0 = cgy0; *ogy1 = cgy1;
+}
+
+static inline void stamp_dot_4x4_subpx(uint16_t *mask, int W, float scx, float scy,
+                                       float r4, float r2_16,
+                                       int cgx0, int cgx1, int cgy0, int cgy1,
+                                       int *dy0, int *dy1) {
+    float fx0 = scx - r4, fx1 = scx + r4;
+    if (fx1 < (float)cgx0 || fx0 > (float)cgx1) return;
+    float fy0 = scy - r4, fy1 = scy + r4;
+    if (fy1 < (float)cgy0 || fy0 > (float)cgy1) return;
+    int gx0 = (int)fx0; if ((float)gx0 < fx0) gx0++;
+    int gx1 = (int)fx1; if ((float)gx1 > fx1) gx1--;
+    if (gx0 < cgx0) gx0 = cgx0;
+    if (gx1 > cgx1) gx1 = cgx1;
+    if (gx0 > gx1) return;
+    int gy0 = (int)fy0; if ((float)gy0 < fy0) gy0++;
+    int gy1 = (int)fy1; if ((float)gy1 > fy1) gy1--;
+    if (gy0 < cgy0) gy0 = cgy0;
+    if (gy1 > cgy1) gy1 = cgy1;
+    if (gy0 > gy1) return;
+    if (gx0 == gx1 && gy0 == gy1) {
+        float dx = (float)gx0 - scx, dy = (float)gy0 - scy;
+        if (dx * dx + dy * dy <= r2_16) {
+            int iy = gy0 >> 2;
+            if (iy < *dy0) *dy0 = iy;
+            if (iy + 1 > *dy1) *dy1 = iy + 1;
+            mask[(size_t)iy * (size_t)W + (size_t)(gx0 >> 2)] |=
+                (uint16_t)(1u << (((gy0 & 3) << 2) | (gx0 & 3)));
+        }
+        return;
+    }
+    int py0 = gy0 >> 2, py1 = (gy1 >> 2) + 1;
+    if (py0 < *dy0) *dy0 = py0;
+    if (py1 > *dy1) *dy1 = py1;
+    for (int gy = gy0; gy <= gy1; gy++) {
+        float dy = (float)gy - scy;
+        float dy2 = dy * dy;
+        int iy = gy >> 2;
+        int sy = gy & 3;
+        uint16_t *mrow = mask + (size_t)iy * (size_t)W;
+        for (int gx = gx0; gx <= gx1; gx++) {
+            float dx = (float)gx - scx;
+            if (dx * dx + dy2 <= r2_16) {
+                mrow[gx >> 2] |= (uint16_t)(1u << ((sy << 2) | (gx & 3)));
+            }
+        }
+    }
+}
+
+static void flush_dot_batch(render_ctx *rc) {
+    if (!rc->dot_active || !rc->dot_mask) return;
+    ensure_bg_cleared(rc);
+    int W = rc->surf->w, H = rc->surf->h;
+    int y0 = rc->dot_y0 < 0 ? 0 : rc->dot_y0;
+    int y1 = rc->dot_y1 > H ? H : rc->dot_y1;
+    uint8_t cr = rc->dot_r, cg = rc->dot_g, cb = rc->dot_b;
+    const gs_state *g = &rc->stk[rc->sp];
+    const uint8_t *clip = (!g->clip_is_rect) ? rc->surf->clip : NULL;
+    for (int y = y0; y < y1; y++) {
+        uint16_t *mrow = rc->dot_mask + (size_t)y * (size_t)W;
+        uint8_t *drow = rc->surf->rgba + (size_t)y * (size_t)W * 4u;
+        const uint8_t *crow = clip ? (clip + (size_t)y * (size_t)W) : NULL;
+        for (int x = 0; x < W; x++) {
+            uint16_t m = mrow[x];
+            if (!m) continue;
+            mrow[x] = 0;
+            uint8_t *dp = drow + (size_t)x * 4u;
+            if (m == 0xFFFFu && !crow) {
+                dp[0] = cr; dp[1] = cg; dp[2] = cb; dp[3] = 255;
+            } else {
+                uint32_t pop = (uint32_t)__builtin_popcount((unsigned)m);
+                uint32_t sa = (pop * 255u + 8u) >> 4;
+                if (crow) sa = (sa * (uint32_t)crow[x] + 127u) / 255u;
+                if (sa == 0) continue;
+                if (sa == 255u) {
+                    dp[0] = cr; dp[1] = cg; dp[2] = cb; dp[3] = 255;
+                } else {
+                    uint32_t inv = 255u - sa;
+                    uint32_t sr = (cr * sa + 128u); sr = (sr + (sr >> 8)) >> 8;
+                    uint32_t sg = (cg * sa + 128u); sg = (sg + (sg >> 8)) >> 8;
+                    uint32_t sb = (cb * sa + 128u); sb = (sb + (sb >> 8)) >> 8;
+                    uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
+                    uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
+                    uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
+                    uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
+                }
+            }
+        }
+    }
+    rc->dot_active = false;
+    rc->dot_y0 = H;
+    rc->dot_y1 = 0;
+    rc->surf_is_uniform = false;
+}
+
 static inline void flush_stroke_batch(render_ctx *rc) {
+    if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
     if (rc->stroke_len > 0) {
         ensure_bg_cleared(rc);
         pgb_raster_stroke_batch(rc->surf, rc->stroke_batch, rc->stroke_len, rc->nthreads);
@@ -258,9 +411,11 @@ typedef struct giant_dy_slot {
 
 typedef struct giant_img_ctx {
     int src_w, src_h;
+    int dst_x0, dst_y0;
     int dst_w, dst_h;
     int ncomp; /* 1 (Gray) or 3 (RGB) */
     size_t src_row_bytes;
+    bool flip_x;
     bool flip_y; /* PDF image y=0 is top, device y=0 is top when mapped normally */
     pgb_surface *dst;
     double alpha;
@@ -282,14 +437,18 @@ static void giant_write_dst_row(const giant_img_ctx *g, int dy,
                                 const uint32_t *ar, const uint32_t *ag,
                                 const uint32_t *ab, const uint32_t *ac) {
     if (dy < 0 || dy >= g->dst_h) return;
-    int out_y = g->flip_y ? (g->dst_h - 1 - dy) : dy;
-    uint8_t *drow = g->dst->rgba + (size_t)out_y * (size_t)g->dst->w * 4u;
-    const uint8_t *crow = g->dst->clip ? (g->dst->clip + (size_t)out_y * (size_t)g->dst->w) : NULL;
-    const uint8_t *srow = g->smask ? (g->smask + (size_t)out_y * (size_t)g->dst->w) : NULL;
+    int out_y = g->dst_y0 + (g->flip_y ? (g->dst_h - 1 - dy) : dy);
+    if (out_y < 0 || out_y >= g->dst->h) return;
+    int sw = g->dst->w;
+    uint8_t *drow = g->dst->rgba + (size_t)out_y * (size_t)sw * 4u;
+    const uint8_t *crow = g->dst->clip ? (g->dst->clip + (size_t)out_y * (size_t)sw) : NULL;
+    const uint8_t *srow = g->smask ? (g->smask + (size_t)out_y * (size_t)sw) : NULL;
     int dw = g->dst_w;
     bool fast_opaque = (g->bm == PGB_BM_NORMAL && g->alpha >= 0.999 && !crow && !srow);
 
     for (int x = 0; x < dw; x++) {
+        int out_x = g->dst_x0 + (g->flip_x ? (dw - 1 - x) : x);
+        if ((unsigned)out_x >= (unsigned)sw) continue;
         uint32_t cnt = ac[x];
         if (cnt == 0) continue;
         uint32_t half = cnt >> 1;
@@ -297,16 +456,16 @@ static void giant_write_dst_row(const giant_img_ctx *g, int dy,
         uint8_t gr = (uint8_t)((ag[x] + half) / cnt);
         uint8_t b = (uint8_t)((ab[x] + half) / cnt);
         if (fast_opaque) {
-            drow[x * 4 + 0] = r;
-            drow[x * 4 + 1] = gr;
-            drow[x * 4 + 2] = b;
-            drow[x * 4 + 3] = 255;
+            drow[(size_t)out_x * 4u + 0] = r;
+            drow[(size_t)out_x * 4u + 1] = gr;
+            drow[(size_t)out_x * 4u + 2] = b;
+            drow[(size_t)out_x * 4u + 3] = 255;
         } else {
             float eff = (float)g->alpha;
-            if (crow) eff *= crow[x] * (1.0f / 255.0f);
-            if (srow) eff *= srow[x] * (1.0f / 255.0f);
+            if (crow) eff *= crow[out_x] * (1.0f / 255.0f);
+            if (srow) eff *= srow[out_x] * (1.0f / 255.0f);
             uint8_t sa = (uint8_t)(eff * 255.0f + 0.5f);
-            pgb_composite_pixel_premul(drow + x * 4,
+            pgb_composite_pixel_premul(drow + (size_t)out_x * 4u,
                                        (uint8_t)((r * sa + 127u) / 255u),
                                        (uint8_t)((gr * sa + 127u) / 255u),
                                        (uint8_t)((b * sa + 127u) / 255u), sa, g->bm);
@@ -1055,26 +1214,33 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     gs_state *g = &rc->stk[rc->sp];
     pgb_mat ctm = g->ctm;
 
-    /* Check if image fills the whole surface axis-aligned (strictly certified fast streaming giant image path!) */
+    /* General axis-aligned streaming giant image path: works for ANY margin, position, crop, or flip! */
     double x0, y0, x1, y1;
     pgb_mat_apply(ctm, 0.0, 0.0, &x0, &y0);
     pgb_mat_apply(ctm, 1.0, 1.0, &x1, &y1);
     bool axis_aligned = (fabs(ctm.b) < 1e-4 && fabs(ctm.c) < 1e-4);
     uint64_t total_px = (uint64_t)iw * (uint64_t)ih;
+    double rx0 = fmin(x0, x1), rx1 = fmax(x0, x1);
+    double ry0 = fmin(y0, y1), ry1 = fmax(y0, y1);
+    int ox0 = (int)floor(rx0 + 0.5), ox1 = (int)floor(rx1 + 0.5);
+    int oy0 = (int)floor(ry0 + 0.5), oy1 = (int)floor(ry1 + 0.5);
+    int dw = ox1 - ox0, dh = oy1 - oy0;
 
     if (bpc == 8 && cs_simple && decode_identity && !has_img_mask && axis_aligned && total_px >= 4000000ULL &&
-        fabs(fmin(x0, x1)) < 1.5 && fabs(fmax(x0, x1) - rc->surf->w) < 1.5 &&
-        fabs(fmin(y0, y1)) < 1.5 && fabs(fmax(y0, y1) - rc->surf->h) < 1.5) {
+        dw >= 1 && dh >= 1 && dw <= 16384 && dh <= 16384) {
         if (cs_owned) pgb_obj_free(cs);
-        int dw = rc->surf->w, dh = rc->surf->h;
+        if (ox1 <= 0 || ox0 >= rc->surf->w || oy1 <= 0 || oy0 >= rc->surf->h) return 0;
         giant_img_ctx gi;
         memset(&gi, 0, sizeof(gi));
         gi.src_w = (int)iw;
         gi.src_h = (int)ih;
+        gi.dst_x0 = ox0;
+        gi.dst_y0 = oy0;
         gi.dst_w = dw;
         gi.dst_h = dh;
         gi.ncomp = ncomp;
         gi.src_row_bytes = (size_t)iw * (size_t)ncomp;
+        gi.flip_x = (x1 < x0);
         gi.flip_y = (y1 > y0);
         gi.dst = rc->surf;
         gi.alpha = g->ca;
@@ -1844,6 +2010,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
             pgb_path_init(&sub.path);
             exec_content_bytes(&sub, code, clen, true);
             flush_stroke_batch(&sub);
+            free(sub.dot_mask);
             free(sub.stroke_batch);
             for (int i = 0; i <= sub.sp; i++) gs_cleanup(&sub.stk[i]);
             pgb_path_free(&sub.path);
@@ -1908,6 +2075,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
             pgb_path_init(&sub.path);
             exec_content_bytes(&sub, code, clen, true);
             flush_stroke_batch(&sub);
+            free(sub.dot_mask);
             free(sub.stroke_batch);
             for (int i = 0; i <= sub.sp; i++) gs_cleanup(&sub.stk[i]);
             pgb_path_free(&sub.path);
@@ -1965,6 +2133,7 @@ void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
     pgb_path_init(&sub.path);
     exec_content_bytes(&sub, code, clen, true);
     flush_stroke_batch(&sub);
+    free(sub.dot_mask);
     free(sub.stroke_batch);
     for (int i = 0; i <= sub.sp; i++) gs_cleanup(&sub.stk[i]);
     pgb_path_free(&sub.path);
@@ -1984,6 +2153,57 @@ typedef enum path_end_op {
     PGB_END_B_CLOSE,
     PGB_END_B_CLOSE_EO
 } path_end_op;
+
+static bool try_stroke_zero_len_dots(render_ctx *rc, const gs_state *g) {
+    if (rc->path.has_deferred_cubics || rc->path.subs_len == 0) return false;
+    for (size_t si = 0; si < rc->path.subs_len; si++) {
+        const pgb_subpath *sp = &rc->path.subs[si];
+        if (sp->count == 1) continue;
+        if (sp->count == 2) {
+            const pgb_pt *pts = rc->path.pts + sp->start;
+            if (pts[0].x == pts[1].x && pts[0].y == pts[1].y) continue;
+        }
+        return false;
+    }
+    /* All subpaths are zero-length: ISO 32000-1 §8.4.3.3 draws filled circles ONLY for round cap (1 J) */
+    if (g->line_cap != 1) return true;
+    double wpx = g->lw * g->ctm_scale;
+    if (wpx <= 0.0) wpx = 0.05;
+    int W = rc->surf->w, H = rc->surf->h;
+    if (g->bm == PGB_BM_NORMAL && g->CA >= 0.999f && !g->smask && g->dash_len == 0 &&
+        wpx <= 8.0 && (int64_t)W * (int64_t)H <= 4194304) {
+        if (rc->stroke_len > 0) flush_stroke_batch(rc);
+        uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb);
+        if (rc->dot_active && (rc->dot_r != cr || rc->dot_g != cg || rc->dot_b != cb)) {
+            flush_dot_batch(rc);
+        }
+        if (!rc->dot_mask) {
+            rc->dot_mask = (uint16_t *)calloc((size_t)W * (size_t)H, sizeof(uint16_t));
+            if (!rc->dot_mask) return false;
+            rc->dot_y0 = H; rc->dot_y1 = 0;
+        }
+        rc->dot_active = true;
+        rc->dot_r = cr; rc->dot_g = cg; rc->dot_b = cb;
+        float r4 = (float)(2.0 * wpx);
+        float r2_16 = r4 * r4;
+        float ma4 = (float)(g->ctm.a * 4.0), mb4 = (float)(g->ctm.b * 4.0);
+        float mc4 = (float)(g->ctm.c * 4.0), md4 = (float)(g->ctm.d * 4.0);
+        float me4 = (float)(g->ctm.e * 4.0 - 0.5), mf4 = (float)(g->ctm.f * 4.0 - 0.5);
+        int cgx0, cgx1, cgy0, cgy1;
+        dot_4x4_clip_bounds(W, H, g->clip_is_rect, g->clip_x0, g->clip_y0, g->clip_x1, g->clip_y1,
+                            &cgx0, &cgx1, &cgy0, &cgy1);
+        for (size_t si = 0; si < rc->path.subs_len; si++) {
+            const pgb_pt pt = rc->path.pts[rc->path.subs[si].start];
+            float scx = ma4 * pt.x + mc4 * pt.y + me4;
+            float scy = mb4 * pt.x + md4 * pt.y + mf4;
+            stamp_dot_4x4_subpx(rc->dot_mask, W, scx, scy, r4, r2_16,
+                                cgx0, cgx1, cgy0, cgy1, &rc->dot_y0, &rc->dot_y1);
+        }
+        return true;
+    }
+    /* General fallback (translucent, blend mode, smask, or large diameter > 8 px) -> draw_segment_analytic */
+    return false;
+}
 
 static void end_path(render_ctx *rc, path_end_op op) {
     gs_state *g = &rc->stk[rc->sp];
@@ -2085,8 +2305,8 @@ static void end_path(render_ctx *rc, path_end_op op) {
         ensure_bg_cleared(rc);
         pgb_path_ensure_flat(&rc->path);
         rc->surf_is_uniform = false;
-        bool batched = false;
-        if (!do_fill && !rc->clip_pending && g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
+        bool batched = (!do_fill && !rc->clip_pending && try_stroke_zero_len_dots(rc, g));
+        if (!batched && !do_fill && !rc->clip_pending && g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
             double scale = g->ctm_scale;
             double wpx = g->lw * scale;
             if (wpx <= 0.0) wpx = 0.05;
@@ -2166,6 +2386,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
 
     /* 2. Commit pending clip (W / W*) AFTER painting under old clip */
     if (rc->clip_pending) {
+        if (rc->dot_active || rc->stroke_len > 0) flush_stroke_batch(rc);
         bool admitted = false;
         if (rc->lt && !rc->surf->clip) {
             bool use_overlay = !rc->surf_is_uniform || rc->sp > 0;
@@ -2179,10 +2400,24 @@ static void end_path(render_ctx *rc, path_end_op op) {
             pgb_path_ensure_flat(&rc->path);
             size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
             bool had = (rc->surf->clip != NULL);
+            float rx0 = 0.0f, ry0 = 0.0f, rx1 = 0.0f, ry1 = 0.0f;
+            bool is_rect = path_is_axis_aligned_rect(&rc->path, g->ctm, &rx0, &ry0, &rx1, &ry1);
             if (!had) rc->surf->clip = (uint8_t *)malloc(npx);
             if (rc->surf->clip) {
                 pgb_raster_clip_mask(&rc->path, g->ctm, rc->clip_eo,
                                      rc->surf->w, rc->surf->h, rc->surf->clip, had);
+                if (!had && is_rect) {
+                    g->clip_is_rect = true;
+                    g->clip_x0 = rx0; g->clip_y0 = ry0;
+                    g->clip_x1 = rx1; g->clip_y1 = ry1;
+                } else if (had && g->clip_is_rect && is_rect) {
+                    if (rx0 > g->clip_x0) g->clip_x0 = rx0;
+                    if (ry0 > g->clip_y0) g->clip_y0 = ry0;
+                    if (rx1 < g->clip_x1) g->clip_x1 = rx1;
+                    if (ry1 < g->clip_y1) g->clip_y1 = ry1;
+                } else {
+                    g->clip_is_rect = false;
+                }
             }
             rc->surf_is_uniform = false;
         }
@@ -2206,6 +2441,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         switch (os[0]) {
         case 'q':
             materialize_lt_if_active(rc, true);
+            flush_stroke_batch(rc);
             if (rc->sp + 1 < 32) {
                 size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
                 gs_copy(&rc->stk[rc->sp + 1], g, npx);
@@ -2789,6 +3025,17 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             }
             if (oc == 'S' && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt) && rc->oc_hidden_depth == 0) {
                 gs_state *g = &rc->stk[rc->sp];
+                if (rc->path.subs_len == 1 && !rc->path.has_deferred_cubics) {
+                    const pgb_subpath *sp0 = &rc->path.subs[0];
+                    const pgb_pt *p0 = rc->path.pts + sp0->start;
+                    if (sp0->count == 1 || (sp0->count == 2 && p0[0].x == p0[1].x && p0[0].y == p0[1].y)) {
+                        if (try_stroke_zero_len_dots(rc, g)) {
+                            pgb_path_reset(&rc->path);
+                            rc->n_nums = 0;
+                            continue;
+                        }
+                    }
+                }
                 if (PGB_LIKELY(g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask && g->dash_len == 0 &&
                                !rc->path.defer_flatten && rc->path.subs_len > 0 && rc->path.subs_len < 4096)) {
                     double wpx = g->lw * g->ctm_scale;
@@ -2796,6 +3043,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     if (g->line_cap != 1 || wpx <= 1.5) {
                         uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(g->CA);
                         if (ca > 0) {
+                            if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
                             if (rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash) flush_stroke_batch(rc);
                             uint8_t cap_code = (wpx <= 1.5 && g->line_cap == 1) ? 0 : (uint8_t)g->line_cap;
                             float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
@@ -2824,7 +3072,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     }
                 }
             }
-            if (oc == 'f' && rc->stroke_len == 0 && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt) && rc->oc_hidden_depth == 0) {
+            if (oc == 'f' && rc->stroke_len == 0 && !rc->dot_active && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt) && rc->oc_hidden_depth == 0) {
                 gs_state *g = &rc->stk[rc->sp];
                 if (!g->fill_is_pat) {
                     if (!try_fast_subpixel_fill(rc, g)) {
@@ -3120,6 +3368,11 @@ typedef struct ir_slice {
     size_t pts_len, pts_cap;
     pgb_subpath *subs;
     size_t subs_len, subs_cap;
+    uint16_t *dot_mask;
+    size_t dot_mask_cap;
+    int dot_y0, dot_y1;
+    bool has_dots;
+    bool used_stroke_cap;
     double end_cur_x, end_cur_y, end_start_x, end_start_y;
     bool has_end_cur;
     bool ok;
@@ -3143,7 +3396,15 @@ typedef struct ir_wave_ctx {
     float ma, mb, mc, md, me, mf;
     int W, H;
     float init_fr, init_fg, init_fb;
+    double init_lw;
+    float init_sr, init_sg, init_sb;
+    int stroke_cap;
+    float dot_radius;
     bool allow_disk_clip;
+    bool allow_subpx_dot;
+    bool stroke_dot_ok;
+    bool has_rect_clip;
+    float clip_x0, clip_y0, clip_x1, clip_y1;
 } ir_wave_ctx;
 
 static inline bool ir_push_op(ir_slice *sl, ir_op op) {
@@ -3322,7 +3583,17 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     double tm_scale2 = ctx->ctm_scale2;
     bool in_cont = false;
     bool had_paint = false;
+    bool stroke_state_dirty = false;
     uint32_t cont_start = 0, cont_cnt = 0;
+    int dot_cgx0, dot_cgx1, dot_cgy0, dot_cgy1;
+    dot_4x4_clip_bounds(ctx->W, ctx->H, ctx->has_rect_clip,
+                        ctx->clip_x0, ctx->clip_y0, ctx->clip_x1, ctx->clip_y1,
+                        &dot_cgx0, &dot_cgx1, &dot_cgy0, &dot_cgy1);
+    float dot_r4 = ctx->dot_radius * 4.0f;
+    float dot_r2_16 = dot_r4 * dot_r4;
+    float dot_ma4 = (float)(ctx->ctm.a * 4.0), dot_mb4 = (float)(ctx->ctm.b * 4.0);
+    float dot_mc4 = (float)(ctx->ctm.c * 4.0), dot_md4 = (float)(ctx->ctm.d * 4.0);
+    float dot_me4 = (float)(ctx->ctm.e * 4.0 - 0.5), dot_mf4 = (float)(ctx->ctm.f * 4.0 - 0.5);
     bool ok = true;
 
     while (p < end) {
@@ -3722,9 +3993,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 ok = false; break;
             }
             if (oc == 'f' || oc == 'F') {
-                if (ir_clip_pending) { ok = false; break; }
+                if (ir_clip_pending || sl->has_dots) { ok = false; break; }
                 if (sp_active) {
-                    if (!in_cont && !sl->has_cont && sp_n >= 3) {
+                    if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && sp_n >= 3) {
                         float tx[16], ty[16];
                         float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
                         for (int i = 0; i < sp_n; i++) {
@@ -3782,7 +4053,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     ir_flush_sp(&lpath, spx, spy, &sp_n, &sp_active, &sp_closed);
                 }
                 if (raw_c_active) ir_flush_raw_cubics(&lpath, raw_c, &n_raw_c, &raw_c_active, raw_sx, raw_sy);
-                if (!in_cont && !sl->has_cont && ir_lpath_covers_surface(&lpath, ctx->ctm, ctx->W, ctx->H)) {
+                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && ir_lpath_covers_surface(&lpath, ctx->ctm, ctx->W, ctx->H)) {
                     if (!had_paint) sl->needs_empty_path_at_entry = true;
                     had_paint = true;
                     if (frgb_dirty) {
@@ -3797,7 +4068,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     n_nums = 0;
                     continue;
                 }
-                if (!in_cont && !sl->has_cont && lpath.subs_len == 1 &&
+                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && lpath.subs_len == 1 &&
                     lpath.subs[0].count >= 3 && lpath.subs[0].count <= 32) {
                     const pgb_pt *pts = lpath.pts + lpath.subs[0].start;
                     uint32_t n = lpath.subs[0].count;
@@ -3877,6 +4148,41 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             }
             if (oc == 'S' || oc == 's') {
                 if (ir_clip_pending) { ok = false; break; }
+                /* Exact ISO 32000-1 §8.4.3.3 zero-length subpath fast path (round cap = 4x4 bitmask, butt/square = no-op!) */
+                if (sp_active && !in_cont && !sl->has_cont && lpath.subs_len == 0 &&
+                    (sp_n == 1 || (sp_n == 2 && spx[0] == spx[1] && spy[0] == spy[1]))) {
+                    if (ctx->stroke_cap != 1 && !stroke_state_dirty) {
+                        if (!had_paint) sl->needs_empty_path_at_entry = true;
+                        had_paint = true;
+                        sl->used_stroke_cap = true;
+                        sp_active = false; sp_n = 0; sp_closed = false;
+                        n_nums = 0;
+                        continue;
+                    }
+                    if (ctx->stroke_cap == 1 && ctx->stroke_dot_ok && !stroke_state_dirty && sl->ops_len == 0) {
+                        if (!had_paint) sl->needs_empty_path_at_entry = true;
+                        had_paint = true;
+                        sl->used_stroke_cap = true;
+                        size_t npx = (size_t)ctx->W * (size_t)ctx->H;
+                        if (sl->dot_mask_cap < npx) {
+                            free(sl->dot_mask);
+                            sl->dot_mask = (uint16_t *)calloc(npx, sizeof(uint16_t));
+                            sl->dot_mask_cap = sl->dot_mask ? npx : 0;
+                            sl->dot_y0 = ctx->H; sl->dot_y1 = 0;
+                        }
+                        if (!sl->dot_mask) { ok = false; break; }
+                        float scx = dot_ma4 * spx[0] + dot_mc4 * spy[0] + dot_me4;
+                        float scy = dot_mb4 * spx[0] + dot_md4 * spy[0] + dot_mf4;
+                        stamp_dot_4x4_subpx(sl->dot_mask, ctx->W, scx, scy, dot_r4, dot_r2_16,
+                                            dot_cgx0, dot_cgx1, dot_cgy0, dot_cgy1,
+                                            &sl->dot_y0, &sl->dot_y1);
+                        sl->has_dots = true;
+                        sp_active = false; sp_n = 0; sp_closed = false;
+                        n_nums = 0;
+                        continue;
+                    }
+                }
+                if (sl->has_dots) { ok = false; break; }
                 if (sp_active) ir_flush_sp(&lpath, spx, spy, &sp_n, &sp_active, &sp_closed);
                 if (raw_c_active) ir_flush_raw_cubics(&lpath, raw_c, &n_raw_c, &raw_c_active, raw_sx, raw_sy);
                 if (in_cont) {
@@ -3896,6 +4202,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if (oc == 'w' && n_nums >= 1) {
+                if (sl->has_dots) { ok = false; break; }
+                stroke_state_dirty = true;
                 ir_op op; memset(&op, 0, sizeof(op));
                 op.kind = IR_SET_LW;
                 op.u.f3.a = (float)nums[n_nums - 1];
@@ -3967,6 +4275,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if ((op2 == (('R' << 8) | 'G') || (op2 == (('S' << 8) | 'C') && stroke_cs_devrgb)) && n_nums >= 3) {
+                if (sl->has_dots) { ok = false; break; }
+                stroke_state_dirty = true;
                 stroke_cs_devrgb = true;
                 ir_op op; memset(&op, 0, sizeof(op));
                 op.kind = IR_SET_SRGB;
@@ -3994,6 +4304,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if (os[0] == 'S' && os[1] == 'C' && os[2] == 'N' && stroke_cs_devrgb && n_nums >= 3) {
+                if (sl->has_dots) { ok = false; break; }
+                stroke_state_dirty = true;
                 ir_op op; memset(&op, 0, sizeof(op));
                 op.kind = IR_SET_SRGB;
                 op.u.f3.a = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
@@ -4094,6 +4406,7 @@ static size_t ir_find_stmt_split(const uint8_t *data, size_t start, size_t limit
 
 typedef struct ir_wave_item {
     bool is_slice;
+    bool is_complete;
     int slice_idx;
     const uint8_t *ptr;
     size_t len;
@@ -4159,7 +4472,8 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             memcpy(splice_buf, rc->tail, rc->tail_len);
             if (take > 0) memcpy(splice_buf + rc->tail_len, seg_p[s0], take);
             rc->tail_len = 0;
-            exec_content_bytes(rc, splice_buf, slen, false);
+            bool ws_end = (take > 0 && ir_is_ws(seg_p[s0][take - 1]));
+            exec_content_bytes(rc, splice_buf, slen, ws_end);
             seg_p[s0] += take;
             seg_l[s0] -= take;
             if (seg_l[s0] == 0) s0++;
@@ -4173,9 +4487,10 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     for (int i = s0; i < m; i++) rem_total += seg_l[i];
     const gs_state *g0 = &rc->stk[rc->sp];
     bool lt_ok = (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt));
-    if (rc->tail_len > 0 || rem_total < 131072 || rc->sp != 0 || rc->in_text || rc->in_array ||
+    bool clip_ok = (!rc->surf->clip || g0->clip_is_rect);
+    if (rc->tail_len > 0 || rem_total < 131072 || rc->in_text || rc->in_array ||
         rc->clip_pending || !lt_ok || rc->oc_hidden_depth != 0 ||
-        rc->surf->clip || g0->smask || g0->bm != PGB_BM_NORMAL || g0->ca < 0.999f ||
+        !clip_ok || g0->smask || g0->bm != PGB_BM_NORMAL || g0->ca < 0.999f ||
         g0->fill_is_pat || g0->dash_len != 0 ||
         g0->fill_cs_name[0] != '\0' || g0->stroke_cs_name[0] != '\0') {
         for (int i = s0; i < m; i++) {
@@ -4200,6 +4515,8 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     }
 
     /* 2. Partition all wave segments into statement-aligned parallel slices + tiny bridges (ZERO big copy!) */
+    double wpx0 = g0->lw * g0->ctm_scale;
+    if (wpx0 <= 0.0) wpx0 = 0.05;
     ir_wave_ctx wctx;
     memset(&wctx, 0, sizeof(wctx));
     wctx.slices = rc->ir_pool;
@@ -4211,11 +4528,25 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     wctx.me = (float)g0->ctm.e; wctx.mf = (float)g0->ctm.f;
     wctx.W = rc->surf->w; wctx.H = rc->surf->h;
     wctx.init_fr = g0->fr; wctx.init_fg = g0->fg; wctx.init_fb = g0->fb;
-    wctx.allow_disk_clip = (rc->lt != NULL && (int64_t)rc->surf->w * (int64_t)rc->surf->h <= 4194304);
+    wctx.init_lw = g0->lw;
+    wctx.init_sr = g0->sr; wctx.init_sg = g0->sg; wctx.init_sb = g0->sb;
+    wctx.stroke_cap = g0->line_cap;
+    wctx.dot_radius = (float)(0.5 * wpx0);
+    wctx.allow_disk_clip = (rc->sp == 0 && !rc->surf->clip && rc->lt != NULL &&
+                            (int64_t)rc->surf->w * (int64_t)rc->surf->h <= 4194304);
+    wctx.allow_subpx_dot = (!rc->surf->clip);
+    wctx.stroke_dot_ok = (g0->CA >= 0.999f && wpx0 <= 8.0 &&
+                          (int64_t)rc->surf->w * (int64_t)rc->surf->h <= 4194304);
+    wctx.has_rect_clip = (rc->surf->clip != NULL && g0->clip_is_rect);
+    wctx.clip_x0 = g0->clip_x0; wctx.clip_y0 = g0->clip_y0;
+    wctx.clip_x1 = g0->clip_x1; wctx.clip_y1 = g0->clip_y1;
 
+    int max_sl = (wctx.stroke_dot_ok && wctx.stroke_cap == 1 && rc->surf->clip != NULL)
+                 ? (rc->nthreads < 16 ? rc->nthreads : 16) : IR_MAX_SLICES;
     int K_target = rc->nthreads * 2;
     if (K_target < 4) K_target = 4;
     if (K_target > 24) K_target = 24;
+    if (K_target > max_sl) K_target = max_sl;
     size_t target_slice = rem_total / (size_t)K_target;
     if (target_slice < 196608u) target_slice = 196608u;
 
@@ -4244,7 +4575,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 n_bridges++;
                 memcpy(b, carry, carry_len);
                 memcpy(b + carry_len, p, take);
-                items[n_items++] = (ir_wave_item){ false, 0, b, carry_len + take };
+                items[n_items++] = (ir_wave_item){ false, ir_is_ws(p[take - 1]), 0, b, carry_len + take };
                 carry_len = 0;
                 p += take;
                 l -= take;
@@ -4253,9 +4584,9 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 uint8_t *b = rc->ir_bridges + (size_t)n_bridges * IR_BRIDGE_SZ;
                 n_bridges++;
                 memcpy(b, carry, carry_len);
-                items[n_items++] = (ir_wave_item){ false, 0, b, carry_len };
+                items[n_items++] = (ir_wave_item){ false, false, 0, b, carry_len };
                 carry_len = 0;
-                items[n_items++] = (ir_wave_item){ false, 0, p, l };
+                items[n_items++] = (ir_wave_item){ false, false, 0, p, l };
                 continue;
             } else {
                 plan_ok = false;
@@ -4263,17 +4594,17 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             }
         }
 
-        if (l < 65536u || n_slices >= IR_MAX_SLICES) {
+        if (l < 65536u || n_slices >= max_sl) {
             if (n_items >= 192) { plan_ok = false; break; }
             size_t sbody = (i + 1 < m) ? ir_find_stmt_end(p, l) : 0;
             if (sbody > 0 && (l - sbody) <= sizeof(carry)) {
-                items[n_items++] = (ir_wave_item){ false, 0, p, sbody };
+                items[n_items++] = (ir_wave_item){ false, true, 0, p, sbody };
                 if (l > sbody) {
                     memcpy(carry, p + sbody, l - sbody);
                     carry_len = l - sbody;
                 }
             } else {
-                items[n_items++] = (ir_wave_item){ false, 0, p, l };
+                items[n_items++] = (ir_wave_item){ false, false, 0, p, l };
             }
             continue;
         }
@@ -4282,12 +4613,12 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
         size_t tail_l = (body_len > 0) ? (l - body_len) : l;
         if (body_len < 32768u || tail_l > sizeof(carry)) {
             if (n_items >= 192) { plan_ok = false; break; }
-            items[n_items++] = (ir_wave_item){ false, 0, p, l };
+            items[n_items++] = (ir_wave_item){ false, false, 0, p, l };
             continue;
         }
 
         /* Subdivide body_len into sub-slices targeting target_slice bytes each */
-        int rem_slots = IR_MAX_SLICES - n_slices;
+        int rem_slots = max_sl - n_slices;
         int ns = (int)((body_len + target_slice / 2u) / target_slice);
         if (ns < 1) ns = 1;
         if (ns > rem_slots) ns = rem_slots;
@@ -4300,20 +4631,20 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             if (pos <= cur_off) continue;
             pos = ir_find_stmt_split(p, pos, body_len);
             if (pos > cur_off && pos < body_len) {
-                if (n_slices >= IR_MAX_SLICES || n_items >= 192) { plan_ok = false; break; }
+                if (n_slices >= max_sl || n_items >= 192) { plan_ok = false; break; }
                 wctx.s_ptr[n_slices] = p + cur_off;
                 wctx.s_len[n_slices] = pos - cur_off;
-                items[n_items++] = (ir_wave_item){ true, n_slices, p + cur_off, pos - cur_off };
+                items[n_items++] = (ir_wave_item){ true, true, n_slices, p + cur_off, pos - cur_off };
                 n_slices++;
                 cur_off = pos;
             }
         }
         if (!plan_ok) break;
         if (cur_off < body_len) {
-            if (n_slices >= IR_MAX_SLICES || n_items >= 192) { plan_ok = false; break; }
+            if (n_slices >= max_sl || n_items >= 192) { plan_ok = false; break; }
             wctx.s_ptr[n_slices] = p + cur_off;
             wctx.s_len[n_slices] = body_len - cur_off;
-            items[n_items++] = (ir_wave_item){ true, n_slices, p + cur_off, body_len - cur_off };
+            items[n_items++] = (ir_wave_item){ true, true, n_slices, p + cur_off, body_len - cur_off };
             n_slices++;
         }
 
@@ -4333,6 +4664,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     for (int k = 0; k < n_slices; k++) {
         ir_slice *sl = &wctx.slices[k];
         sl->ops_len = 0; sl->pts_len = 0; sl->subs_len = 0;
+        sl->has_dots = false; sl->used_stroke_cap = false; sl->dot_y0 = wctx.H; sl->dot_y1 = 0;
         sl->has_end_cur = false; sl->ok = false;
         sl->read_inherited_frgb = false; sl->needs_empty_path_at_entry = false;
         sl->has_cont = false; sl->has_disk_clip = false;
@@ -4346,37 +4678,92 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     }
 
     /* 4. Commit all items (parallel slices + tiny boundary bridges) in exact stream order */
-    int W = rc->surf->w;
+    int W = rc->surf->w, H = rc->surf->h;
     for (int ii = 0; ii < n_items; ii++) {
         if (!items[ii].is_slice) {
-            exec_content_bytes(rc, items[ii].ptr, items[ii].len, false);
+            exec_content_bytes(rc, items[ii].ptr, items[ii].len, items[ii].is_complete);
             continue;
         }
         int k = items[ii].slice_idx;
         ir_slice *sl = &wctx.slices[k];
         gs_state *g = &rc->stk[rc->sp];
         bool slice_lt_ok = (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt));
-        bool cur_ok = sl->ok && rc->tail_len == 0 && rc->sp == 0 && !rc->in_text && !rc->in_array &&
-                      !rc->clip_pending && slice_lt_ok &&
-                      rc->oc_hidden_depth == 0 && !rc->surf->clip && !g->smask &&
+        bool slice_clip_ok = (!rc->surf->clip && !wctx.has_rect_clip) ||
+                             (rc->surf->clip && wctx.has_rect_clip && g->clip_is_rect &&
+                              g->clip_x0 == wctx.clip_x0 && g->clip_y0 == wctx.clip_y0 &&
+                              g->clip_x1 == wctx.clip_x1 && g->clip_y1 == wctx.clip_y1);
+        bool dot_state_ok = (!sl->used_stroke_cap || g->line_cap == wctx.stroke_cap) &&
+                            ((!sl->has_dots) ||
+                             (g->line_cap == 1 && g->lw == wctx.init_lw &&
+                              g->sr == wctx.init_sr && g->sg == wctx.init_sg && g->sb == wctx.init_sb &&
+                              g->CA >= 0.999f));
+        bool cur_ok = sl->ok && rc->tail_len == 0 && !rc->in_text && !rc->in_array &&
+                      !rc->clip_pending && slice_lt_ok && slice_clip_ok && dot_state_ok &&
+                      rc->oc_hidden_depth == 0 && !g->smask &&
                       g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->fill_is_pat &&
                       g->dash_len == 0 &&
                       g->fill_cs_name[0] == '\0' && g->stroke_cs_name[0] == '\0' &&
                       memcmp(&g->ctm, &wctx.ctm, sizeof(pgb_mat)) == 0 &&
+                      (!sl->has_disk_clip || (rc->sp == 0 && !rc->surf->clip)) &&
                       (!sl->read_inherited_frgb ||
                        (g->fr == wctx.init_fr && g->fg == wctx.init_fg && g->fb == wctx.init_fb)) &&
                       (!sl->needs_empty_path_at_entry || rc->path.subs_len == 0) &&
                       (!sl->has_cont || (rc->path.has_cur && rc->path.subs_len > 0));
         if (!cur_ok) {
-            exec_content_bytes(rc, items[ii].ptr, items[ii].len, false);
+            if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
+                int cy0 = sl->dot_y0 < 0 ? 0 : sl->dot_y0;
+                int cy1 = sl->dot_y1 > H ? H : sl->dot_y1;
+                if (cy0 < cy1) {
+                    memset(sl->dot_mask + (size_t)cy0 * (size_t)W, 0,
+                           (size_t)(cy1 - cy0) * (size_t)W * sizeof(uint16_t));
+                }
+            }
+            bool ws_end = (items[ii].len > 0 && ir_is_ws(items[ii].ptr[items[ii].len - 1]));
+            exec_content_bytes(rc, items[ii].ptr, items[ii].len, ws_end);
         } else {
+            if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
+                if (rc->stroke_len > 0) flush_stroke_batch(rc);
+                uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb);
+                if (rc->dot_active && (rc->dot_r != cr || rc->dot_g != cg || rc->dot_b != cb)) {
+                    flush_dot_batch(rc);
+                }
+                if (!rc->dot_mask) {
+                    rc->dot_mask = (uint16_t *)calloc((size_t)W * (size_t)H, sizeof(uint16_t));
+                    rc->dot_y0 = H; rc->dot_y1 = 0;
+                }
+                if (rc->dot_mask) {
+                    int cy0 = sl->dot_y0 < 0 ? 0 : sl->dot_y0;
+                    int cy1 = sl->dot_y1 > H ? H : sl->dot_y1;
+                    if (cy0 < cy1) {
+                        rc->dot_active = true;
+                        rc->dot_r = cr; rc->dot_g = cg; rc->dot_b = cb;
+                        if (cy0 < rc->dot_y0) rc->dot_y0 = cy0;
+                        if (cy1 > rc->dot_y1) rc->dot_y1 = cy1;
+                        size_t off = (size_t)cy0 * (size_t)W;
+                        size_t cnt = (size_t)(cy1 - cy0) * (size_t)W;
+                        uint16_t *dst_m = rc->dot_mask + off;
+                        uint16_t *src_m = sl->dot_mask + off;
+                        size_t j = 0;
+#if PGB_ARM64
+                        uint16x8_t vz = vdupq_n_u16(0);
+                        for (; j + 8 <= cnt; j += 8) {
+                            uint16x8_t sv = vld1q_u16(src_m + j);
+                            uint16x8_t dv = vld1q_u16(dst_m + j);
+                            vst1q_u16(dst_m + j, vorrq_u16(dv, sv));
+                            vst1q_u16(src_m + j, vz);
+                        }
+#endif
+                        for (; j < cnt; j++) { dst_m[j] |= src_m[j]; src_m[j] = 0; }
+                    }
+                }
+            }
             uint8_t *rgba = rc->surf->rgba;
             for (size_t oi = 0; oi < sl->ops_len; oi++) {
                 const ir_op *op = &sl->ops[oi];
                 switch (op->kind) {
                 case IR_SUBPX_DOT: {
                     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) materialize_lt_if_active(rc, true);
-                    if (PGB_UNLIKELY(rc->stroke_len > 0)) flush_stroke_batch(rc);
+                    if (PGB_UNLIKELY(rc->stroke_len > 0 || rc->dot_active)) flush_stroke_batch(rc);
                     if (PGB_UNLIKELY(rc->bg_pending)) ensure_bg_cleared(rc);
                     uint32_t sa = op->u.dot.sa;
                     uint32_t inv = 255u - sa;
@@ -4389,7 +4776,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     break;
                 }
                 case IR_DISK_CLIP: {
-                    if (PGB_UNLIKELY(rc->stroke_len > 0)) flush_stroke_batch(rc);
+                    if (PGB_UNLIKELY(rc->stroke_len > 0 || rc->dot_active)) flush_stroke_batch(rc);
                     bool use_overlay = !rc->surf_is_uniform || rc->sp > 0;
                     pgb_clip_lt_add_disk(rc->lt, op->u.disk.cx, op->u.disk.cy,
                                          op->u.disk.r_in, op->u.disk.r_out, use_overlay);
@@ -4399,7 +4786,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     if (PGB_LIKELY(pgb_clip_lt_is_active(rc->lt))) {
                         pgb_clip_lt_paint_full(rc->lt, g->fr, g->fg, g->fb, g->ca, g->bm);
                     } else {
-                        if (rc->stroke_len > 0) flush_stroke_batch(rc);
+                        if (rc->stroke_len > 0 || rc->dot_active) flush_stroke_batch(rc);
                         rc->bg_pending = false;
                         uint8_t px[4] = { pgb_f2u8(g->fr), pgb_f2u8(g->fg), pgb_f2u8(g->fb), 255 };
                         uint32_t v; memcpy(&v, px, 4);
@@ -4473,7 +4860,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     break;
                 case IR_FILL: {
                     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) materialize_lt_if_active(rc, true);
-                    if (rc->stroke_len > 0) flush_stroke_batch(rc);
+                    if (rc->stroke_len > 0 || rc->dot_active) flush_stroke_batch(rc);
                     if (rc->bg_pending) {
                         if (path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
                             rc->bg_pending = false;
@@ -4653,11 +5040,13 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
             free(rc.ir_pool[i].ops);
             free(rc.ir_pool[i].pts);
             free(rc.ir_pool[i].subs);
+            free(rc.ir_pool[i].dot_mask);
         }
         free(rc.ir_pool);
     }
     free(rc.ir_bridges);
     pgb_clip_lt_free(rc.lt);
+    free(rc.dot_mask);
     free(rc.stroke_batch);
     for (int i = 0; i <= rc.sp; i++) gs_cleanup(&rc.stk[i]);
     pgb_path_free(&rc.path);

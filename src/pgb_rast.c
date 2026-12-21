@@ -1851,7 +1851,44 @@ static void draw_segment_analytic(pgb_surface *surf,
     if (wpx > (double)(W + H) * 2.0) wpx = (double)(W + H) * 2.0;
     double dx = x1 - x0, dy = y1 - y0;
     double len = hypot(dx, dy);
-    if (!isfinite(len) || len < 1e-9) return;
+    if (!isfinite(len)) return;
+    if (len < 1e-9) {
+        /* ISO 32000-1 §8.4.3.3: zero-length subpath paints a filled circle of diameter wpx ONLY for round cap (1 J) */
+        if (line_cap != 1) return;
+        double rad = 0.5 * wpx;
+        double rad2 = rad * rad;
+        int ix0 = (int)floor(x0 - rad); if (ix0 < 0) ix0 = 0;
+        int ix1 = (int)ceil(x0 + rad);  if (ix1 > W) ix1 = W;
+        int iy0 = (int)floor(y0 - rad); if (iy0 < 0) iy0 = 0;
+        int iy1 = (int)ceil(y0 + rad);  if (iy1 > H) iy1 = H;
+        if (ix0 >= ix1 || iy0 >= iy1) return;
+        for (int py = iy0; py < iy1; py++) {
+            uint8_t *drow = surf->rgba + (size_t)py * (size_t)W * 4u;
+            const uint8_t *crow = surf->clip ? (surf->clip + (size_t)py * (size_t)W) : NULL;
+            const uint8_t *srow = smask ? (smask + (size_t)py * (size_t)W) : NULL;
+            for (int px = ix0; px < ix1; px++) {
+                int hits = 0;
+                for (int sy = 0; sy < 4; sy++) {
+                    double qy = (double)py + ((double)sy + 0.5) * 0.25 - y0;
+                    double qy2 = qy * qy;
+                    for (int sx = 0; sx < 4; sx++) {
+                        double qx = (double)px + ((double)sx + 0.5) * 0.25 - x0;
+                        if (qx * qx + qy2 <= rad2) hits++;
+                    }
+                }
+                if (hits == 0) continue;
+                float eff = alpha * ((float)hits * (1.0f / 16.0f));
+                if (crow) eff *= crow[px] * (1.0f / 255.0f);
+                if (srow) eff *= srow[px] * (1.0f / 255.0f);
+                uint8_t sa = pgb_f2u8(eff);
+                if (sa > 0) {
+                    pgb_composite_pixel_premul(drow + px * 4, pgb_f2u8(r * eff), pgb_f2u8(g * eff),
+                                               pgb_f2u8(b * eff), sa, bm);
+                }
+            }
+        }
+        return;
+    }
 
     double half_w = 0.5 * wpx;
     double pad = half_w + 1.5;
@@ -3093,8 +3130,16 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
 
     for (size_t si = 0; si < path->subs_len; si++) {
         const pgb_subpath *sp = &path->subs[si];
-        if (sp->count < 2) continue;
+        if (sp->count == 0) continue;
         const pgb_pt *pts = path->pts + sp->start;
+        if (sp->count == 1) {
+            if (sp->closed && line_cap == 1) {
+                double x0, y0;
+                pgb_mat_apply(ctm, pts[0].x, pts[0].y, &x0, &y0);
+                draw_segment_analytic(surf, x0, y0, x0, y0, wpx, 1, r, g, b, eff_alpha, bm, smask);
+            }
+            continue;
+        }
         size_t nseg = sp->closed ? sp->count : (sp->count - 1);
 
         if (use_dash_moments) {

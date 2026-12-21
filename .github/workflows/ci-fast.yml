@@ -2,7 +2,7 @@ name: Cloud Fast CI & Verify
 
 on:
   push:
-    branches: [ main, v3-wip ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -124,15 +124,34 @@ jobs:
             --infinito-pages 50000 \
             --kret-skip firmamento,enigma,cebolla
 
-      - name: Verify full-scale malla (3000x3000) & abismo (L10, 185 MB)
+      - name: Verify full-scale malla (3000x3000), abismo (L10), helipuerto (22.5M) & gigapixel margin
         run: |
           mkdir -p /tmp/pdfs_full
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py malla --out /tmp/pdfs_full --rejilla 3000 --semilla 42
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/pdfs_full --niveles 10 --semilla 42
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py helipuerto --out /tmp/pdfs_full --semilla 42
           /tmp/venv/bin/python3 - <<'PY'
           import os, resource, subprocess, sys, time
+          import numpy as np
+          sys.path.insert(0, "/tmp/pdf-arena/medir")
+          import arena
+
+          def load_ppm(path):
+              with open(path, "rb") as f:
+                  hdr = b""
+                  toks = []
+                  while len(toks) < 4:
+                      line = f.readline()
+                      if line.startswith(b"#"): continue
+                      toks.extend(line.split())
+                  w, h = int(toks[1]), int(toks[2])
+                  data = f.read(w * h * 3)
+              return np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3)
+
           for name, pdf in [("malla_3000", "/tmp/pdfs_full/singularidad_malla.pdf"),
-                            ("abismo_L10", "/tmp/pdfs_full/singularidad_abismo.pdf")]:
+                            ("abismo_L10", "/tmp/pdfs_full/singularidad_abismo.pdf"),
+                            ("helipuerto_22M", "/tmp/pdfs_full/singularidad_helipuerto.pdf"),
+                            ("gigapixel_margin", "/tmp/pdfs/singularidad_gigapixel.pdf")]:
               pref = f"/tmp/full_{name}"
               t0 = time.perf_counter()
               r = subprocess.run(["/tmp/boquita-bin/boquitapdf", pdf, "1000", pref, "1"],
@@ -141,9 +160,24 @@ jobs:
               ppm = f"{pref}_p1.ppm"
               sz = os.path.getsize(ppm)
               assert sz > 2900000, f"{name}: unexpected PPM size {sz}"
+              img = load_ppm(ppm)
+              extra = ""
+              if name == "abismo_L10":
+                  err = arena.testigo_abismo(img)
+                  assert err is None, f"testigo_abismo FAILED: {err}"
+                  extra = " [testigo_abismo OK]"
+              elif name == "gigapixel_margin":
+                  inner = img[100:900, 100:900]
+                  assert float(inner.std()) > 5.0, f"gigapixel inner blank! std={inner.std():.3f}"
+                  extra = f" [inner_std={inner.std():.1f} OK]"
+              elif name == "helipuerto_22M":
+                  ref = load_ppm("/tmp/pdf-arena/out/medidas/referencia_helipuerto_p1.ppm")
+                  mae = float(np.abs(img.astype(np.int16) - ref.astype(np.int16)).mean())
+                  assert mae < 0.25, f"helipuerto MAE too high: {mae:.3f}"
+                  extra = f" [MAE={mae:.3f} OK]"
               ru = resource.getrusage(resource.RUSAGE_CHILDREN)
               rss_mb = ru.ru_maxrss / (1024 * 1024) if sys.platform == "darwin" else ru.ru_maxrss / 1024
-              print(f"FULL-SCALE {name} OK: wall={dt:.1f} ms, max_rss~{rss_mb:.1f} MB, PPM={sz} B")
+              print(f"FULL-SCALE {name} OK: wall={dt:.1f} ms, max_rss~{rss_mb:.1f} MB, PPM={sz} B{extra}")
               for line in r.stdout.strip().splitlines():
                   print("  ", line)
           PY
