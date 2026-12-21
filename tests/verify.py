@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Head-to-head verifier & benchmark for BoquitaPDF vs referencia.py and kret-pdf-engine."""
+"""Head-to-head verifier, witness checker & benchmark for BoquitaPDF vs referencia.py and kret-pdf-engine."""
 import argparse
-import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import numpy as np
 
@@ -22,22 +22,6 @@ def read_ppm(path):
     return np.frombuffer(data, np.uint8, w * h * 3, pos + 1).reshape(h, w, 3)
 
 
-def run_one(exe, pdf_path, side, prefix, page):
-    ppm = f"{prefix}_p{page}.ppm"
-    if os.path.exists(ppm):
-        os.remove(ppm)
-    t0 = time.perf_counter()
-    proc = subprocess.Popen(
-        [exe, pdf_path, str(side), prefix, str(page)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    out, err = proc.communicate(timeout=300)
-    # Wait already collected via communicate; get wall time. For rusage we use wait4 below if needed.
-    wall = time.perf_counter() - t0
-    return proc.returncode, wall, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), ppm
-
-
 def run_one_rusage(exe, pdf_path, side, prefix, page):
     ppm = f"{prefix}_p{page}.ppm"
     if os.path.exists(ppm):
@@ -50,7 +34,6 @@ def run_one_rusage(exe, pdf_path, side, prefix, page):
     )
     out_bytes = []
     err_bytes = []
-    import threading
     t1 = threading.Thread(target=lambda: out_bytes.append(proc.stdout.read()))
     t2 = threading.Thread(target=lambda: err_bytes.append(proc.stderr.read()))
     t1.start(); t2.start()
@@ -72,18 +55,58 @@ def mae_diff(a, b):
     return float(np.mean(np.abs(a.astype(np.float32) - b.astype(np.float32))))
 
 
+def resolve_ref_path(refs_dir, pdf, page, seed):
+    if not refs_dir:
+        return None
+    direct = os.path.join(refs_dir, f"referencia_{pdf}_p{page}.ppm")
+    if os.path.exists(direct):
+        return direct
+    if seed is not None:
+        nested = os.path.join(refs_dir, "referencias", str(seed), f"referencia_{pdf}_p{page}.ppm")
+        if os.path.exists(nested):
+            return nested
+    return None
+
+
+def load_arena_module(arena_dir, refs_dir):
+    candidates = []
+    if arena_dir:
+        candidates.append(os.path.join(arena_dir, "medir"))
+        candidates.append(arena_dir)
+    if refs_dir:
+        cur = os.path.abspath(refs_dir)
+        for _ in range(5):
+            candidates.append(os.path.join(cur, "medir"))
+            cur = os.path.dirname(cur)
+    for c in candidates:
+        if os.path.isfile(os.path.join(c, "arena.py")):
+            if c not in sys.path:
+                sys.path.insert(0, c)
+            import arena  # noqa: PLC0415
+            return arena
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pgb", required=True, help="Path to boquitapdf binary")
     ap.add_argument("--kret", default="", help="Optional path to kret-pdf-engine binary")
     ap.add_argument("--pdfs", required=True, help="Directory with singularidad_*.pdf")
     ap.add_argument("--refs", default="", help="Directory with referencia_*.ppm")
+    ap.add_argument("--seed", type=int, default=None, help="Round seed for witnesses & seeded references")
+    ap.add_argument("--arena-dir", default="", help="Path to pdf-arena checkout for arena.TESTIGOS")
     ap.add_argument("--out", default="/tmp/pgb_verify", help="Output directory for PPMs")
     ap.add_argument("--infinito-pages", type=int, default=1000000)
     ap.add_argument("--side", type=int, default=1000)
     ap.add_argument("--kret-skip", default="", help="Comma-separated pdf names to skip for kret")
     args = ap.parse_args()
     kret_skip = {x.strip() for x in args.kret_skip.split(",") if x.strip()}
+
+    arena = load_arena_module(args.arena_dir, args.refs)
+    con_umbral_ref = set(getattr(arena, "CON_UMBRAL_REF",
+                                 {"babel", "oraculo", "firmamento", "enigma", "cebolla", "helipuerto"}))
+    umbral_ref = float(getattr(arena, "UMBRAL_REF", 16.0))
+    testigos = getattr(arena, "TESTIGOS", {}) if arena is not None else {}
 
     os.makedirs(args.out, exist_ok=True)
     inf_rand = 982335 if args.infinito_pages >= 1000000 else max(2, int(args.infinito_pages * 0.87))
@@ -105,9 +128,12 @@ def main():
         ("guiones", "portada", 1),
         ("ovillo", "portada", 1),
         ("cebolla", "portada", 1),
+        ("helipuerto", "portada", 1),
     ]
 
-    hdr = f"{'TEST':<20} | {'PGB ms':>8} {'CPU':>7} {'RSS':>6} | {'KRET ms':>8} {'CPU':>7} {'RSS':>6} | {'SPEEDUP':>7} | {'MAE ref':>7} {'MAE kret':>8}"
+    hdr = (f"{'TEST':<20} | {'PGB ms':>8} {'CPU':>7} {'RSS':>6} | "
+           f"{'KRET ms':>8} {'CPU':>7} {'RSS':>6} | {'SPEEDUP':>7} | "
+           f"{'MAE ref':>7} {'MAE kret':>8} | {'WITNESS':<7}")
     print(hdr)
     print("-" * len(hdr))
 
@@ -146,15 +172,28 @@ def main():
 
         # Reference MAE
         ref_str = "   -   "
-        if args.refs:
-            ref_path = os.path.join(args.refs, f"referencia_{pdf}_p{page}.ppm")
-            if os.path.exists(ref_path) and img1 is not None:
-                ref_img = read_ppm(ref_path)
-                m = mae_diff(img1, ref_img)
-                ref_str = f"{m:7.2f}"
-                if m > 15.0:
-                    failures += 1
-                    print(f"HIGH MAE vs ref on {label}: {m:.2f}  pgb_mean={img1.mean((0,1)).round(1)} ref_mean={ref_img.mean((0,1)).round(1)}")
+        ref_path = resolve_ref_path(args.refs, pdf, page, args.seed)
+        if ref_path and img1 is not None:
+            ref_img = read_ppm(ref_path)
+            m = mae_diff(img1, ref_img)
+            ref_str = f"{m:7.2f}"
+            if pdf in con_umbral_ref and m >= umbral_ref:
+                failures += 1
+                print(
+                    f"HIGH MAE vs ref on {label}: {m:.2f} (limit < {umbral_ref:.1f}) "
+                    f"pgb_mean={img1.mean((0,1)).round(1)} ref_mean={ref_img.mean((0,1)).round(1)}"
+                )
+
+        # Arena witnesses (babel, gigapixel, abismo, ovillo, guiones)
+        wit_str = "-"
+        if img1 is not None and pdf in testigos and img1.shape[0] == img1.shape[1]:
+            w_err = testigos[pdf](img1, args.seed)
+            if w_err:
+                wit_str = "FAIL"
+                failures += 1
+                print(f"FAIL WITNESS {label} (seed={args.seed}): {w_err}")
+            else:
+                wit_str = "OK"
 
         kret_mae_str = "    -   "
         if img1 is not None and img2 is not None:
@@ -168,7 +207,11 @@ def main():
         k_cpu = f"{c2*1000:7.0f}" if w2 > 0 else "      -"
         k_rss = f"{r2:5.1f}M" if w2 > 0 else "     -"
 
-        print(f"{label:<20} | {w1*1000:8.1f} {c1*1000:7.0f} {r1:5.1f}M | {k_ms} {k_cpu} {k_rss} | {sp} | {ref_str} {kret_mae_str}", flush=True)
+        print(
+            f"{label:<20} | {w1*1000:8.1f} {c1*1000:7.0f} {r1:5.1f}M | "
+            f"{k_ms} {k_cpu} {k_rss} | {sp} | {ref_str} {kret_mae_str} | {wit_str:<7}",
+            flush=True,
+        )
 
     print("-" * len(hdr))
     sp_tot = f"{(tot_kret / tot_pgb):6.2f}x" if (tot_pgb > 0 and tot_kret > 0) else "   -   "

@@ -1472,9 +1472,31 @@ bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_
         double dy = cs[i].y3 - cs[nxt].y0;
         if (dx * dx + dy * dy > 1e-4) return false;
     }
-    /* Initial center estimate: mean of vertices; refine with bbox center check */
+    /* Initial center estimate: circumcenter of 3 well-spaced vertices (invariant to cubic subdivision!),
+     * falling back to vertex mean if degenerate. */
     double cx = sx / (double)n_cubics;
     double cy = sy / (double)n_cubics;
+    {
+        int i1 = n_cubics / 3;
+        int i2 = (2 * n_cubics) / 3;
+        if (i1 > 0 && i2 > i1 && i2 < n_cubics) {
+            double x1 = cs[0].x0,  y1 = cs[0].y0;
+            double x2 = cs[i1].x0, y2 = cs[i1].y0;
+            double x3 = cs[i2].x0, y3 = cs[i2].y0;
+            double D = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
+            if (fabs(D) > 1e-4) {
+                double s1 = x1 * x1 + y1 * y1;
+                double s2 = x2 * x2 + y2 * y2;
+                double s3 = x3 * x3 + y3 * y3;
+                double ux = (s1 * (y2 - y3) + s2 * (y3 - y1) + s3 * (y1 - y2)) / D;
+                double uy = (s1 * (x3 - x2) + s2 * (x1 - x3) + s3 * (x2 - x1)) / D;
+                if (isfinite(ux) && isfinite(uy) && fabs(ux) < 1e7 && fabs(uy) < 1e7) {
+                    cx = ux;
+                    cy = uy;
+                }
+            }
+        }
+    }
 
     /* Check exact degree-6 Bernstein radial bounds around (cx, cy) */
     double r2_min = 1e300, r2_max = 0.0;
@@ -2399,6 +2421,10 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
             }
             free(b1);
             free(b2);
+        } else if (need_clip_mask) {
+            size_t npx = (size_t)surf->w * (size_t)surf->h;
+            if (!surf->clip) surf->clip = (uint8_t *)malloc(npx);
+            if (surf->clip) memset(surf->clip, lt->is_empty ? 0u : 255u, npx);
         }
         lt->n_disks = 0;
         lt->disk_mode = false;

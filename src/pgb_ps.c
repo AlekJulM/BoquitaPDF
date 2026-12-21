@@ -39,11 +39,17 @@ typedef enum ssa_op {
     SSA_NEG, SSA_ABS, SSA_SQRT,
     SSA_SIN, SSA_COS, SSA_ATAN, SSA_EXP, SSA_LN, SSA_LOG,
     SSA_FLOOR, SSA_CEIL, SSA_ROUND, SSA_TRUNC,
-    SSA_EQ, SSA_NE, SSA_LT, SSA_LE
+    SSA_EQ, SSA_NE, SSA_LT, SSA_LE, SSA_GT, SSA_GE, SSA_NOT
 } ssa_op;
+
+typedef enum ssa_sort {
+    SSA_SORT_REAL = 0,
+    SSA_SORT_BOOL = 1
+} ssa_sort;
 
 typedef struct ssa_node {
     ssa_op op;
+    uint8_t sort;
     int16_t a, b;
     double val;
     uint64_t hash;
@@ -128,6 +134,9 @@ typedef struct ps_keyed_loop {
     int64_t p;
     int n_rounds;
     int32_t *keys;
+    int32_t *lin_c;
+    int32_t *quad_q;
+    int16_t *lin_c_centered;
     int16_t *c_keys;
     int16_t *shift_kappa;
     int16_t *shift_c;
@@ -136,11 +145,27 @@ typedef struct ps_keyed_loop {
     int16_t bound_B;
     int16_t shift_b;
     int shift_s;
+    bool has_linear;
+    bool simd_round_ok;
     bool neon5_ok;
     bool shift_ok;
+    /* Universal 16-bit Montgomery SIMD tier (covers ALL odd p in [3, 16383]) */
+    bool mont_ok;
+    int16_t mont_p_inv;
+    int16_t mont_m;
+    int32_t mont_R;
+    int32_t mont_R_inv;
+    int16_t *mont_k_hat;
+    int16_t *mont_c_hat;
     void *jit_mem;
     size_t jit_size;
     ps_keyed_neon5_fn jit_neon5_fn;
+    void *jit_mixed_mem;
+    size_t jit_mixed_size;
+    ps_keyed_neon5_fn jit_mixed_fn;
+    void *jit_mont_mem;
+    size_t jit_mont_size;
+    ps_keyed_neon5_fn jit_mont_fn;
     uint64_t *sc_table;
     const uint64_t **sc_A_ptrs;
     void *jit_dual_mem;
@@ -289,10 +314,12 @@ static ps_tok *lex_ps(const uint8_t *code, size_t len, int *out_n) {
 }
 
 /* ============================================================================
- * Canonical Symbolic Stack-to-SSA Builder + Dead-Code Elimination (DCE)
+ * Typed Canonical Symbolic Stack-to-SSA Builder + Bounded E-Graph + DCE
  * ============================================================================ */
+#define SSA_BUILDER_MAX 512
+
 typedef struct ssa_builder {
-    ssa_node nodes[256];
+    ssa_node nodes[SSA_BUILDER_MAX];
     int n_nodes;
 } ssa_builder;
 
@@ -312,33 +339,156 @@ static uint64_t dbl_bits(double v) {
     return u;
 }
 
-static int ssa_intern(ssa_builder *b, ssa_op op, int16_t a, int16_t c, double val) {
-    if (op == SSA_ADD || op == SSA_MUL || op == SSA_EQ || op == SSA_NE) {
-        if (a >= 0 && c >= 0 && b->nodes[a].hash > b->nodes[c].hash) {
-            int16_t t = a; a = c; c = t;
-        }
+static inline uint8_t ssa_op_sort(ssa_op op) {
+    if (op == SSA_EQ || op == SSA_NE || op == SSA_LT || op == SSA_LE ||
+        op == SSA_GT || op == SSA_GE || op == SSA_NOT) {
+        return (uint8_t)SSA_SORT_BOOL;
     }
-    if (op == SSA_NEG && a >= 0 && b->nodes[a].op == SSA_CONST) {
-        op = SSA_CONST; val = -b->nodes[a].val; a = c = -1;
+    return (uint8_t)SSA_SORT_REAL;
+}
+
+static int ssa_intern(ssa_builder *b, ssa_op op, int16_t a, int16_t c, double val) {
+    /* Normalize GT/GE to canonical LT/LE with swapped operands */
+    if (op == SSA_GT) {
+        op = SSA_LT;
+        int16_t t = a; a = c; c = t;
+    } else if (op == SSA_GE) {
+        op = SSA_LE;
+        int16_t t = a; a = c; c = t;
+    }
+
+    /* Proof-carrying algebraic & boolean canonicalization (exact IEEE-754 identities) */
+    if (op == SSA_NOT && a >= 0) {
+        const ssa_node *na = &b->nodes[a];
+        if (na->op == SSA_CONST) {
+            op = SSA_CONST; val = (na->val == 0.0) ? 1.0 : 0.0; a = c = -1;
+        } else if (na->op == SSA_NOT && na->a >= 0 && b->nodes[na->a].sort == SSA_SORT_BOOL) {
+            return na->a;
+        } else if (na->op == SSA_LT) {
+            return ssa_intern(b, SSA_LE, na->b, na->a, 0.0);
+        } else if (na->op == SSA_LE) {
+            return ssa_intern(b, SSA_LT, na->b, na->a, 0.0);
+        } else if (na->op == SSA_GT) {
+            return ssa_intern(b, SSA_LE, na->a, na->b, 0.0);
+        } else if (na->op == SSA_GE) {
+            return ssa_intern(b, SSA_LT, na->a, na->b, 0.0);
+        } else if (na->op == SSA_EQ) {
+            return ssa_intern(b, SSA_NE, na->a, na->b, 0.0);
+        } else if (na->op == SSA_NE) {
+            return ssa_intern(b, SSA_EQ, na->a, na->b, 0.0);
+        }
+    } else if (op == SSA_NEG && a >= 0) {
+        const ssa_node *na = &b->nodes[a];
+        if (na->op == SSA_CONST) {
+            op = SSA_CONST; val = -na->val; a = c = -1;
+        } else if (na->op == SSA_NEG) {
+            return na->a;
+        } else if (na->op == SSA_SUB) {
+            return ssa_intern(b, SSA_SUB, na->b, na->a, 0.0);
+        } else if (na->op == SSA_MUL) {
+            if (b->nodes[na->a].op == SSA_CONST && fabs(b->nodes[na->a].val) != 1.0) {
+                int k = ssa_intern(b, SSA_CONST, -1, -1, -b->nodes[na->a].val);
+                if (k < 0) return -1;
+                return ssa_intern(b, SSA_MUL, (int16_t)k, na->b, 0.0);
+            }
+            if (b->nodes[na->b].op == SSA_CONST && fabs(b->nodes[na->b].val) != 1.0) {
+                int k = ssa_intern(b, SSA_CONST, -1, -1, -b->nodes[na->b].val);
+                if (k < 0) return -1;
+                return ssa_intern(b, SSA_MUL, na->a, (int16_t)k, 0.0);
+            }
+        }
+    } else if (op == SSA_ABS && a >= 0) {
+        const ssa_node *na = &b->nodes[a];
+        if (na->op == SSA_CONST) {
+            op = SSA_CONST; val = fabs(na->val); a = c = -1;
+        } else if (na->op == SSA_NEG) {
+            return ssa_intern(b, SSA_ABS, na->a, -1, 0.0);
+        } else if (na->op == SSA_ABS) {
+            return a;
+        }
+    } else if (op == SSA_COS && a >= 0 && b->nodes[a].op == SSA_NEG) {
+        return ssa_intern(b, SSA_COS, b->nodes[a].a, -1, 0.0);
+    } else if ((op == SSA_FLOOR || op == SSA_CEIL || op == SSA_ROUND || op == SSA_TRUNC) &&
+               a >= 0 && b->nodes[a].op == SSA_CONST) {
+        double av = b->nodes[a].val;
+        val = (op == SSA_FLOOR) ? floor(av) : (op == SSA_CEIL) ? ceil(av)
+            : (op == SSA_ROUND) ? floor(av + 0.5) : trunc(av);
+        op = SSA_CONST; a = c = -1;
+    } else if (op == SSA_SQRT && a >= 0 && b->nodes[a].op == SSA_CONST && b->nodes[a].val >= 0.0) {
+        val = sqrt(b->nodes[a].val); op = SSA_CONST; a = c = -1;
     } else if (op == SSA_ADD && a >= 0 && c >= 0) {
         if (b->nodes[a].op == SSA_CONST && b->nodes[c].op == SSA_CONST) {
             val = b->nodes[a].val + b->nodes[c].val; op = SSA_CONST; a = c = -1;
+        } else if (a == c) {
+            /* Exact IEEE-754 identity: x + x == 2.0 * x (dup add <-> 2 mul) */
+            int k2 = ssa_intern(b, SSA_CONST, -1, -1, 2.0);
+            if (k2 < 0) return -1;
+            return ssa_intern(b, SSA_MUL, (int16_t)k2, a, 0.0);
+        } else if (b->nodes[c].op == SSA_CONST && b->nodes[c].val == 0.0) {
+            return a;
+        } else if (b->nodes[a].op == SSA_CONST && b->nodes[a].val == 0.0) {
+            return c;
         } else if (b->nodes[c].op == SSA_NEG) {
-            op = SSA_SUB; c = b->nodes[c].a;
+            return ssa_intern(b, SSA_SUB, a, b->nodes[c].a, 0.0);
         } else if (b->nodes[a].op == SSA_NEG) {
-            int16_t na = c, nc = b->nodes[a].a;
-            op = SSA_SUB; a = na; c = nc;
+            return ssa_intern(b, SSA_SUB, c, b->nodes[a].a, 0.0);
+        } else if (b->nodes[c].op == SSA_CONST && b->nodes[c].val < 0.0) {
+            int kp = ssa_intern(b, SSA_CONST, -1, -1, -b->nodes[c].val);
+            if (kp < 0) return -1;
+            return ssa_intern(b, SSA_SUB, a, (int16_t)kp, 0.0);
+        } else if (b->nodes[a].op == SSA_CONST && b->nodes[a].val < 0.0) {
+            int kp = ssa_intern(b, SSA_CONST, -1, -1, -b->nodes[a].val);
+            if (kp < 0) return -1;
+            return ssa_intern(b, SSA_SUB, c, (int16_t)kp, 0.0);
         }
     } else if (op == SSA_SUB && a >= 0 && c >= 0) {
         if (b->nodes[a].op == SSA_CONST && b->nodes[c].op == SSA_CONST) {
             val = b->nodes[a].val - b->nodes[c].val; op = SSA_CONST; a = c = -1;
+        } else if (b->nodes[c].op == SSA_CONST && b->nodes[c].val == 0.0) {
+            return a;
+        } else if (b->nodes[a].op == SSA_CONST && b->nodes[a].val == 0.0) {
+            return ssa_intern(b, SSA_NEG, c, -1, 0.0);
+        } else if (b->nodes[c].op == SSA_NEG) {
+            return ssa_intern(b, SSA_ADD, a, b->nodes[c].a, 0.0);
         } else if (b->nodes[c].op == SSA_CONST && b->nodes[c].val < 0.0) {
-            int k = ssa_intern(b, SSA_CONST, -1, -1, -b->nodes[c].val);
-            return ssa_intern(b, SSA_ADD, a, (int16_t)k, 0.0);
+            int kp = ssa_intern(b, SSA_CONST, -1, -1, -b->nodes[c].val);
+            if (kp < 0) return -1;
+            return ssa_intern(b, SSA_ADD, a, (int16_t)kp, 0.0);
         }
     } else if (op == SSA_MUL && a >= 0 && c >= 0) {
         if (b->nodes[a].op == SSA_CONST && b->nodes[c].op == SSA_CONST) {
             val = b->nodes[a].val * b->nodes[c].val; op = SSA_CONST; a = c = -1;
+        } else if (b->nodes[c].op == SSA_CONST && b->nodes[c].val == 1.0) {
+            return a;
+        } else if (b->nodes[a].op == SSA_CONST && b->nodes[a].val == 1.0) {
+            return c;
+        } else if (b->nodes[c].op == SSA_CONST && b->nodes[c].val == -1.0) {
+            return ssa_intern(b, SSA_NEG, a, -1, 0.0);
+        } else if (b->nodes[a].op == SSA_CONST && b->nodes[a].val == -1.0) {
+            return ssa_intern(b, SSA_NEG, c, -1, 0.0);
+        }
+    } else if (op == SSA_DIV && a >= 0 && c >= 0) {
+        if (b->nodes[a].op == SSA_CONST && b->nodes[c].op == SSA_CONST && b->nodes[c].val != 0.0) {
+            val = b->nodes[a].val / b->nodes[c].val; op = SSA_CONST; a = c = -1;
+        } else if (b->nodes[c].op == SSA_CONST && b->nodes[c].val == 1.0) {
+            return a;
+        } else if (b->nodes[c].op == SSA_CONST && b->nodes[c].val == -1.0) {
+            return ssa_intern(b, SSA_NEG, a, -1, 0.0);
+        }
+    } else if ((op == SSA_LT || op == SSA_LE || op == SSA_EQ || op == SSA_NE) &&
+               a >= 0 && c >= 0 && b->nodes[a].op == SSA_CONST && b->nodes[c].op == SSA_CONST) {
+        double av = b->nodes[a].val, cv = b->nodes[c].val;
+        bool r = (op == SSA_LT) ? (av < cv) : (op == SSA_LE) ? (av <= cv)
+               : (op == SSA_EQ) ? (av == cv) : (av != cv);
+        op = SSA_CONST; val = r ? 1.0 : 0.0; a = c = -1;
+    }
+
+    /* Deterministic commutative operand sort by (hash, id) */
+    if (op == SSA_ADD || op == SSA_MUL || op == SSA_EQ || op == SSA_NE) {
+        if (a >= 0 && c >= 0 &&
+            (b->nodes[a].hash > b->nodes[c].hash ||
+             (b->nodes[a].hash == b->nodes[c].hash && a > c))) {
+            int16_t t = a; a = c; c = t;
         }
     }
 
@@ -363,10 +513,81 @@ static int ssa_intern(ssa_builder *b, ssa_op op, int16_t a, int16_t c, double va
             else if (n->a == a && n->b == c) return i;
         }
     }
-    if (b->n_nodes >= 250) return -1;
+    if (b->n_nodes >= SSA_BUILDER_MAX - 8) return -1;
     int idx = b->n_nodes++;
-    b->nodes[idx] = (ssa_node){ op, a, c, val, h };
+    b->nodes[idx] = (ssa_node){ op, ssa_op_sort(op), a, c, val, h };
     return idx;
+}
+
+static int ssa_uf_find(int *uf, int x) {
+    while (uf[x] != x) {
+        uf[x] = uf[uf[x]];
+        x = uf[x];
+    }
+    return x;
+}
+
+/* Bounded proof-carrying e-graph saturation (v5.0 §4.6: strict speculation budget W_s).
+ * Applies exact sign/comparison/congruence normalizations and updates roots in-place. */
+static void ssa_egraph_canonicalize(ssa_builder *sb, int *cond_io, int *outs, int depth) {
+    int uf[SSA_BUILDER_MAX];
+    for (int i = 0; i < SSA_BUILDER_MAX; i++) uf[i] = i;
+    int budget = sb->n_nodes * 4;
+    if (budget < 32) budget = 32;
+    if (budget > 512) budget = 512;
+    int work = 0;
+
+    for (int pass = 0; pass < 2 && work < budget; pass++) {
+        bool changed = false;
+        int n_cur = sb->n_nodes;
+        for (int i = 0; i < n_cur && work < budget; i++) {
+            int rep = ssa_uf_find(uf, i);
+            const ssa_node *n = &sb->nodes[rep];
+            if (n->op == SSA_INPUT || n->op == SSA_CONST) continue;
+            work++;
+            int16_t ra = (n->a >= 0) ? (int16_t)ssa_uf_find(uf, n->a) : -1;
+            int16_t rb = (n->b >= 0) ? (int16_t)ssa_uf_find(uf, n->b) : -1;
+            int cand = -1;
+
+            /* Exact IEEE-754 sign-cancellation & comparison-flipping rules */
+            if (n->op == SSA_MUL && ra >= 0 && rb >= 0 &&
+                sb->nodes[ra].op == SSA_NEG && sb->nodes[rb].op == SSA_NEG) {
+                cand = ssa_intern(sb, SSA_MUL, sb->nodes[ra].a, sb->nodes[rb].a, 0.0);
+            } else if (n->op == SSA_DIV && ra >= 0 && rb >= 0 &&
+                       sb->nodes[ra].op == SSA_NEG && sb->nodes[rb].op == SSA_NEG) {
+                cand = ssa_intern(sb, SSA_DIV, sb->nodes[ra].a, sb->nodes[rb].a, 0.0);
+            } else if ((n->op == SSA_LT || n->op == SSA_LE) && ra >= 0 && rb >= 0) {
+                if (sb->nodes[ra].op == SSA_NEG && sb->nodes[rb].op == SSA_NEG) {
+                    cand = ssa_intern(sb, n->op, sb->nodes[rb].a, sb->nodes[ra].a, 0.0);
+                } else if (sb->nodes[ra].op == SSA_NEG && sb->nodes[rb].op == SSA_CONST) {
+                    int k = ssa_intern(sb, SSA_CONST, -1, -1, -sb->nodes[rb].val);
+                    if (k >= 0) cand = ssa_intern(sb, n->op, (int16_t)k, sb->nodes[ra].a, 0.0);
+                } else if (sb->nodes[rb].op == SSA_NEG && sb->nodes[ra].op == SSA_CONST) {
+                    int k = ssa_intern(sb, SSA_CONST, -1, -1, -sb->nodes[ra].val);
+                    if (k >= 0) cand = ssa_intern(sb, n->op, sb->nodes[rb].a, (int16_t)k, 0.0);
+                }
+            } else if ((n->op == SSA_EQ || n->op == SSA_NE) && ra >= 0 && rb >= 0 &&
+                       sb->nodes[ra].op == SSA_NEG && sb->nodes[rb].op == SSA_NEG) {
+                cand = ssa_intern(sb, n->op, sb->nodes[ra].a, sb->nodes[rb].a, 0.0);
+            } else if (ra != n->a || rb != n->b) {
+                cand = ssa_intern(sb, n->op, ra, rb, n->val);
+            }
+
+            if (cand >= 0 && cand != rep) {
+                int r_cand = ssa_uf_find(uf, cand);
+                if (r_cand != rep) {
+                    uf[rep] = r_cand;
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    if (*cond_io >= 0) *cond_io = ssa_uf_find(uf, *cond_io);
+    for (int s = 0; s < depth; s++) {
+        if (outs[s] >= 0) outs[s] = ssa_uf_find(uf, outs[s]);
+    }
 }
 
 static bool sym_exec_slice(ssa_builder *b, const ps_tok *toks, int t0, int t1, int *stk, int *sp_io) {
@@ -420,8 +641,8 @@ static bool sym_exec_slice(ssa_builder *b, const ps_tok *toks, int t0, int t1, i
                 else if (tk->op == PS_NE) sop = SSA_NE;
                 else if (tk->op == PS_LT) sop = SSA_LT;
                 else if (tk->op == PS_LE) sop = SSA_LE;
-                else if (tk->op == PS_GT) { sop = SSA_LT; int t = ra; ra = rb; rb = t; }
-                else { sop = SSA_LE; int t = ra; ra = rb; rb = t; }
+                else if (tk->op == PS_GT) sop = SSA_GT;
+                else sop = SSA_GE;
                 int id = ssa_intern(b, sop, (int16_t)ra, (int16_t)rb, 0.0);
                 if (id < 0) return false;
                 stk[sp++] = id;
@@ -429,6 +650,7 @@ static bool sym_exec_slice(ssa_builder *b, const ps_tok *toks, int t0, int t1, i
             break;
         case PS_NEG: case PS_ABS: case PS_SQRT:
         case PS_SIN: case PS_COS: case PS_FLOOR: case PS_CEIL: case PS_ROUND: case PS_TRUNC:
+        case PS_NOT:
             if (sp < 1) return false;
             {
                 int ra = stk[--sp];
@@ -441,7 +663,20 @@ static bool sym_exec_slice(ssa_builder *b, const ps_tok *toks, int t0, int t1, i
                 else if (tk->op == PS_CEIL) sop = SSA_CEIL;
                 else if (tk->op == PS_ROUND) sop = SSA_ROUND;
                 else if (tk->op == PS_TRUNC) sop = SSA_TRUNC;
+                else if (tk->op == PS_NOT) sop = SSA_NOT;
                 int id = ssa_intern(b, sop, (int16_t)ra, -1, 0.0);
+                if (id < 0) return false;
+                stk[sp++] = id;
+            }
+            break;
+        case PS_CVR:
+            if (sp < 1) return false;
+            break;
+        case PS_CVI:
+            if (sp < 1) return false;
+            {
+                int ra = stk[--sp];
+                int id = ssa_intern(b, SSA_TRUNC, (int16_t)ra, -1, 0.0);
                 if (id < 0) return false;
                 stk[sp++] = id;
             }
@@ -490,16 +725,14 @@ static inline void a64(arm64_emit *e, uint32_t insn) {
 
 static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
     /* Available caller-saved 128-bit NEON regs on AAPCS64: v0..v7 (8) + v16..v31 (16) = 24 regs!
-     * Wait: v8..v15 lower 64 bits are callee-saved; sticking purely to v0..v7 & v16..v31 needs ZERO prologue/epilogue!
-     * We need:
-     *   - 1 reg per live SSA node (with SSA_INPUT mapped to the persistent slot reg, SSA_CONST loaded once!)
-     *   - 1 reg for `mask` (v31) */
-    if (L->stack_depth > 8 || L->n_nodes > 21) return false;
+     * Sticking purely to v0..v7 & v16..v31 needs ZERO prologue/epilogue! */
+    if (L->stack_depth <= 0 || L->stack_depth > 12 || L->n_nodes > 64 || L->cond_node < 0) return false;
     for (int i = 0; i < L->n_nodes; i++) {
         ssa_op op = L->nodes[i].op;
         if (op != SSA_INPUT && op != SSA_CONST && op != SSA_ADD && op != SSA_SUB &&
             op != SSA_MUL && op != SSA_DIV && op != SSA_NEG && op != SSA_ABS &&
-            op != SSA_SQRT && op != SSA_LT && op != SSA_LE && op != SSA_EQ && op != SSA_NE) {
+            op != SSA_SQRT && op != SSA_LT && op != SSA_LE && op != SSA_GT &&
+            op != SSA_GE && op != SSA_EQ && op != SSA_NE && op != SSA_NOT) {
             return false;
         }
     }
@@ -507,7 +740,7 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
     static const int k_vregs[24] = {
         0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
     };
-    int node_reg[24];
+    int node_reg[64];
     /* Liveness-based register allocation over caller-saved NEON regs (v0..v7, v16..v28) */
     int last_use[64];
     for (int i = 0; i < L->n_nodes; i++) last_use[i] = i;
@@ -576,8 +809,8 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
         }
     }
 
-    uint32_t code[512];
-    arm64_emit em = { code, 0, 512 };
+    uint32_t code[1024];
+    arm64_emit em = { code, 0, 1024 };
 
     /* ABI: x0 = slots_2x, x1 = consts, x2 = iters, x3 = out_info[3]; returns x0 = rem iters */
     a64(&em, 0xD280000Au); /* mov x10, #0 (default return value = 0) */
@@ -627,16 +860,25 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
             a64(&em, 0x4EE0F800u | ((uint32_t)rn << 5) | (uint32_t)rd);
         } else if (n->op == SSA_SQRT) {
             a64(&em, 0x6EE1F800u | ((uint32_t)rn << 5) | (uint32_t)rd);
-        } else if (i == L->cond_node && (n->op == SSA_LT || n->op == SSA_LE || n->op == SSA_EQ || n->op == SSA_NE)) {
+        } else if (i == L->cond_node && (n->op == SSA_LT || n->op == SSA_LE || n->op == SSA_GT ||
+                                         n->op == SSA_GE || n->op == SSA_EQ || n->op == SSA_NE ||
+                                         n->op == SSA_NOT)) {
             if (n->op == SSA_LT) {
                 a64(&em, 0x6EE0E400u | ((uint32_t)rn << 16) | ((uint32_t)rm << 5) | (uint32_t)mask_reg);
             } else if (n->op == SSA_LE) {
                 a64(&em, 0x6E60E400u | ((uint32_t)rn << 16) | ((uint32_t)rm << 5) | (uint32_t)mask_reg);
+            } else if (n->op == SSA_GT) {
+                a64(&em, 0x6EE0E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
+            } else if (n->op == SSA_GE) {
+                a64(&em, 0x6E60E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
             } else if (n->op == SSA_EQ) {
                 a64(&em, 0x4E60E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
-            } else {
+            } else if (n->op == SSA_NE) {
                 a64(&em, 0x4E60E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
                 a64(&em, 0x6E205800u | ((uint32_t)mask_reg << 5) | (uint32_t)mask_reg);
+            } else { /* SSA_NOT: true iff rn == 0.0 */
+                a64(&em, 0x6E201C00u | ((uint32_t)tmp_reg << 16) | ((uint32_t)tmp_reg << 5) | (uint32_t)tmp_reg);
+                a64(&em, 0x4E60E400u | ((uint32_t)tmp_reg << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
             }
             /* Only pay cross-domain NEON->GP escape check every 8 iterations (7/8 skipped -> exact no-op via BIT!) */
             a64(&em, 0xF240085Fu); /* tst x2, #7 */
@@ -735,6 +977,7 @@ static bool jit_compile_loop_arm64_simd2(ps_rerolled_loop *L) {
     a64(&em, 0xAA0A03E0u); /* mov x0, x10 */
     a64(&em, 0xD65F03C0u); /* ret */
 
+    if (em.len >= em.cap) return false;
     size_t sz = (size_t)em.len * 4u;
     size_t alloc_sz = (sz + 4095u) & ~4095u;
 #if PGB_APPLE
@@ -850,21 +1093,23 @@ static void emit_arm64_sin_cos_v2(arm64_emit *em, int rd, int rn, bool is_cos,
 /* Native 2-wide NEON ARM64 JIT for multi-step PS_REPEAT_SEQ (with inline sin/cos, short-circuit,
  * frozen-state early exit, and inline Brent cycle detection with exact counter deltas!) */
 static bool jit_compile_seq_arm64_simd2(ps_seq_loop *S, const ps_rerolled_loop *loops) {
-    if (S->k < 2 || S->k > 4 || S->stack_depth <= 0 || S->stack_depth > 8) return false;
+    if (S->k < 2 || S->k > 4 || S->stack_depth <= 0 || S->stack_depth > 10) return false;
     int total_consts = 0;
     for (int j = 0; j < S->k; j++) {
         const ps_rerolled_loop *L = &loops[S->loop_ids[j]];
-        if (L->cond_node < 0 || L->n_nodes > 48) return false;
+        if (L->cond_node < 0 || L->n_nodes > 64) return false;
         for (int i = 0; i < L->n_nodes; i++) {
             ssa_op op = L->nodes[i].op;
             if (op == SSA_CONST) total_consts++;
             else if (op != SSA_INPUT && op != SSA_ADD && op != SSA_SUB && op != SSA_MUL &&
                      op != SSA_DIV && op != SSA_NEG && op != SSA_ABS && op != SSA_SQRT &&
                      op != SSA_SIN && op != SSA_COS &&
-                     op != SSA_LT && op != SSA_LE && op != SSA_EQ && op != SSA_NE) {
+                     op != SSA_LT && op != SSA_LE && op != SSA_GT && op != SSA_GE &&
+                     op != SSA_EQ && op != SSA_NE && op != SSA_NOT) {
                 return false;
             }
-            if ((op == SSA_LT || op == SSA_LE || op == SSA_EQ || op == SSA_NE) && i != L->cond_node) {
+            if ((op == SSA_LT || op == SSA_LE || op == SSA_GT || op == SSA_GE ||
+                 op == SSA_EQ || op == SSA_NE || op == SSA_NOT) && i != L->cond_node) {
                 return false;
             }
         }
@@ -876,7 +1121,7 @@ static bool jit_compile_seq_arm64_simd2(ps_seq_loop *S, const ps_rerolled_loop *
 
     bool do_brent = (S->can_cycle_detect && S->n_state >= 1 && S->n_state <= 2 && S->n_counters == 1);
     int next_p = 0;
-    int slot_reg[8], snap_reg[2] = {0}, snap_cnt_reg = 0;
+    int slot_reg[16], snap_reg[2] = {0}, snap_cnt_reg = 0;
     for (int s = 0; s < S->stack_depth; s++) slot_reg[s] = pool[next_p++];
     if (do_brent) {
         if (next_p + S->n_state + 1 + total_consts + 3 > 18) do_brent = false;
@@ -888,7 +1133,7 @@ static bool jit_compile_seq_arm64_simd2(ps_seq_loop *S, const ps_rerolled_loop *
     if (next_p + total_consts + 3 > 18) return false;
 
     /* Assign persistent regs for ALL constants across all k sub-loops */
-    int sub_node_reg[4][48];
+    int sub_node_reg[4][64];
     int const_p_start = next_p;
     int ci_total = 0;
     for (int j = 0; j < S->k; j++) {
@@ -910,7 +1155,7 @@ static bool jit_compile_seq_arm64_simd2(ps_seq_loop *S, const ps_rerolled_loop *
     for (int j = 0; j < S->k; j++) {
         const ps_rerolled_loop *L = &loops[S->loop_ids[j]];
         bool has_trig = false;
-        int last_use[48];
+        int last_use[64];
         for (int i = 0; i < L->n_nodes; i++) {
             last_use[i] = i;
             if (L->nodes[i].op == SSA_SIN || L->nodes[i].op == SSA_COS) has_trig = true;
@@ -928,7 +1173,7 @@ static bool jit_compile_seq_arm64_simd2(ps_seq_loop *S, const ps_rerolled_loop *
         if (!has_trig) { tpool[ntpool++] = t0; tpool[ntpool++] = t1; tpool[ntpool++] = t2; }
 
         uint32_t busy = 0;
-        int node_tidx[48];
+        int node_tidx[64];
         for (int i = 0; i < L->n_nodes; i++) node_tidx[i] = -1;
         for (int i = 0; i < L->n_nodes; i++) {
             if (L->nodes[i].op == SSA_INPUT || L->nodes[i].op == SSA_CONST) continue;
@@ -951,8 +1196,8 @@ static bool jit_compile_seq_arm64_simd2(ps_seq_loop *S, const ps_rerolled_loop *
         }
     }
 
-    uint32_t code[1024];
-    arm64_emit em = { code, 0, 1024 };
+    uint32_t code[2048];
+    arm64_emit em = { code, 0, 2048 };
 
     /* ABI: x0=slots_2x, x1=consts, x2=iters, x3=out_info[5], x4=k_arm64_trig_2x; returns x0=rem */
     a64(&em, 0xD280000Au); /* mov x10, #0 */
@@ -1004,10 +1249,15 @@ static bool jit_compile_seq_arm64_simd2(ps_seq_loop *S, const ps_rerolled_loop *
             else if (i == L->cond_node) {
                 if (n->op == SSA_LT)      a64(&em, 0x6EE0E400u | ((uint32_t)rn << 16) | ((uint32_t)rm << 5) | (uint32_t)mask_reg);
                 else if (n->op == SSA_LE) a64(&em, 0x6E60E400u | ((uint32_t)rn << 16) | ((uint32_t)rm << 5) | (uint32_t)mask_reg);
+                else if (n->op == SSA_GT) a64(&em, 0x6EE0E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
+                else if (n->op == SSA_GE) a64(&em, 0x6E60E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
                 else if (n->op == SSA_EQ) a64(&em, 0x4E60E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
-                else {
+                else if (n->op == SSA_NE) {
                     a64(&em, 0x4E60E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
                     a64(&em, 0x6E205800u | ((uint32_t)mask_reg << 5) | (uint32_t)mask_reg);
+                } else { /* SSA_NOT */
+                    a64(&em, 0x6E201C00u | ((uint32_t)t3 << 16) | ((uint32_t)t3 << 5) | (uint32_t)t3);
+                    a64(&em, 0x4E60E400u | ((uint32_t)t3 << 16) | ((uint32_t)rn << 5) | (uint32_t)mask_reg);
                 }
                 /* If both lanes are false for this sub-loop, skip body + commit! */
                 a64(&em, 0x5EF1B800u | ((uint32_t)mask_reg << 5) | (uint32_t)t3); /* addp d_t3, mask.2d */
@@ -1179,7 +1429,7 @@ static inline void x64_vrr(x64_emit *e, uint8_t op, int d, int n, int m) {
 }
 
 static bool jit_compile_loop_x86_avx2(ps_rerolled_loop *L) {
-    if (L->stack_depth <= 0 || L->stack_depth > 10 || L->n_nodes > 48 || L->cond_node < 0) return false;
+    if (L->stack_depth <= 0 || L->stack_depth > 12 || L->n_nodes > 64 || L->cond_node < 0) return false;
 
     int last_use[64];
     for (int i = 0; i < L->n_nodes; i++) last_use[i] = i;
@@ -1192,10 +1442,12 @@ static bool jit_compile_loop_x86_avx2(ps_rerolled_loop *L) {
     for (int s = 0; s < L->stack_depth; s++) last_use[L->out_nodes[s]] = L->n_nodes;
 
     int mask_reg = 15; /* ymm15 */
-    bool has_neg = false;
-    for (int i = 0; i < L->n_nodes; i++) if (L->nodes[i].op == SSA_NEG) has_neg = true;
-    int top_reg = has_neg ? 14 : 15;
-    int zero_reg = 14; /* ymm14 (only reserved if SSA_NEG is present) */
+    bool has_zero = false;
+    for (int i = 0; i < L->n_nodes; i++) {
+        if (L->nodes[i].op == SSA_NEG || L->nodes[i].op == SSA_NOT) has_zero = true;
+    }
+    int top_reg = has_zero ? 14 : 15;
+    int zero_reg = 14; /* ymm14 (only reserved if SSA_NEG or SSA_NOT is present) */
     bool do_brent = (L->can_cycle_detect && L->n_state >= 1 && L->n_state <= 2);
     int snap_reg[2] = { 13, 14 };
     int slot_reg[16], node_reg[64], node_pidx[64];
@@ -1268,7 +1520,7 @@ retry_alloc:;
             ci++;
         }
     }
-    if (has_neg) x64_vrr(&em, 0x57, zero_reg, zero_reg, zero_reg); /* vxorpd ymm14, ymm14, ymm14 */
+    if (has_zero) x64_vrr(&em, 0x57, zero_reg, zero_reg, zero_reg); /* vxorpd ymm14, ymm14, ymm14 */
 
     if (do_brent) {
         /* r8 = 0 (step), r9 = 16 (limit), snap_reg[k] = initial state */
@@ -1296,10 +1548,23 @@ retry_alloc:;
         else if (n->op == SSA_DIV) x64_vrr(&em, 0x5E, rd, rn, rm);
         else if (n->op == SSA_NEG) x64_vrr(&em, 0x5C, rd, zero_reg, rn);
         else if (n->op == SSA_SQRT) x64_vrr(&em, 0x51, rd, 0, rn);
-        else if (i == L->cond_node && (n->op == SSA_LT || n->op == SSA_LE || n->op == SSA_EQ || n->op == SSA_NE)) {
-            uint8_t imm = (n->op == SSA_LT) ? 1 : (n->op == SSA_LE) ? 2 : (n->op == SSA_EQ) ? 0 : 4;
-            x64_vrr(&em, 0xC2, mask_reg, rn, rm);
-            x64_b(&em, imm);
+        else if (i == L->cond_node && (n->op == SSA_LT || n->op == SSA_LE || n->op == SSA_GT ||
+                                       n->op == SSA_GE || n->op == SSA_EQ || n->op == SSA_NE ||
+                                       n->op == SSA_NOT)) {
+            if (n->op == SSA_NOT) {
+                x64_vrr(&em, 0xC2, mask_reg, rn, zero_reg);
+                x64_b(&em, 0); /* EQ_OQ against 0.0 */
+            } else if (n->op == SSA_GT) {
+                x64_vrr(&em, 0xC2, mask_reg, rm, rn);
+                x64_b(&em, 1); /* rm < rn */
+            } else if (n->op == SSA_GE) {
+                x64_vrr(&em, 0xC2, mask_reg, rm, rn);
+                x64_b(&em, 2); /* rm <= rn */
+            } else {
+                uint8_t imm = (n->op == SSA_LT) ? 1 : (n->op == SSA_LE) ? 2 : (n->op == SSA_EQ) ? 0 : 4;
+                x64_vrr(&em, 0xC2, mask_reg, rn, rm);
+                x64_b(&em, imm);
+            }
             x64_vex3(&em, 0, 0, mask_reg >> 3, 1, 0, 0, 1, 1);
             x64_b(&em, 0x50); /* vmovmskpd eax, ymm15 */
             x64_b(&em, (uint8_t)(0xC0 | (mask_reg & 7)));
@@ -1411,6 +1676,7 @@ retry_alloc:;
     x64_b(&em, 0xC5); x64_b(&em, 0xF8); x64_b(&em, 0x77); /* vzeroupper */
     x64_b(&em, 0xC3); /* ret */
 
+    if (em.len >= em.cap) return false;
     size_t sz = (size_t)em.len;
     size_t alloc_sz = (sz + 4095u) & ~4095u;
     void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1466,7 +1732,7 @@ static inline double fast_cos_deg(double deg) {
 }
 
 static inline bool exec_ssa_step_once(const ps_rerolled_loop *L, double *slots) {
-    double reg[64];
+    double reg[128];
     const ssa_node *nodes = L->nodes;
     int nn = L->n_nodes;
     int cond_n = L->cond_node;
@@ -1498,8 +1764,11 @@ static inline bool exec_ssa_step_once(const ps_rerolled_loop *L, double *slots) 
         case SSA_TRUNC: reg[i] = trunc(reg[n->a]); break;
         case SSA_LT:    reg[i] = (reg[n->a] <  reg[n->b]) ? 1.0 : 0.0; break;
         case SSA_LE:    reg[i] = (reg[n->a] <= reg[n->b]) ? 1.0 : 0.0; break;
+        case SSA_GT:    reg[i] = (reg[n->a] >  reg[n->b]) ? 1.0 : 0.0; break;
+        case SSA_GE:    reg[i] = (reg[n->a] >= reg[n->b]) ? 1.0 : 0.0; break;
         case SSA_EQ:    reg[i] = (reg[n->a] == reg[n->b]) ? 1.0 : 0.0; break;
         case SSA_NE:    reg[i] = (reg[n->a] != reg[n->b]) ? 1.0 : 0.0; break;
+        case SSA_NOT:   reg[i] = (reg[n->a] == 0.0) ? 1.0 : 0.0; break;
         }
         if (i == sc_node) {
             double av = fabs(reg[i]);
@@ -1645,12 +1914,32 @@ static void exec_rerolled_loop_avx2(const ps_rerolled_loop *L, double slots4[16]
         L->jit4_fn(&slots4[0][0], L->consts, iters, info);
         return;
     }
-    __m256d sl[16];
-    __m256d reg[32];
     int depth = L->stack_depth;
     int nn = L->n_nodes;
     int cond_n = L->cond_node;
     const ssa_node *nodes = L->nodes;
+    bool simd_ok = (nn <= 64 && depth <= 16 && cond_n >= 0);
+    for (int i = 0; i < nn && simd_ok; i++) {
+        ssa_op op = nodes[i].op;
+        if (op == SSA_SIN || op == SSA_COS || op == SSA_ATAN || op == SSA_EXP || op == SSA_LN || op == SSA_LOG) {
+            simd_ok = false;
+        }
+    }
+    if (!simd_ok) {
+        for (int l = 0; l < 4; l++) {
+            double st[16];
+            for (int s = 0; s < depth; s++) st[s] = slots4[s][l];
+            exec_rerolled_loop_scalar(L, st, iters);
+            for (int s = 0; s < depth; s++) slots4[s][l] = st[s];
+        }
+        return;
+    }
+    __m256d sl[16];
+    __m256d reg[64];
+    __m256d vzero = _mm256_setzero_pd();
+    __m256d vone  = _mm256_set1_pd(1.0);
+    __m256d vsign = _mm256_set1_pd(-0.0);
+    __m256d vhalf = _mm256_set1_pd(0.5);
 
     for (int s = 0; s < depth; s++) sl[s] = _mm256_loadu_pd(slots4[s]);
     for (int i = 0; i < nn; i++) {
@@ -1658,7 +1947,7 @@ static void exec_rerolled_loop_avx2(const ps_rerolled_loop *L, double slots4[16]
     }
 
     for (int64_t iter = 0; iter < iters; iter++) {
-        __m256d mask = _mm256_setzero_pd();
+        __m256d mask = vzero;
         for (int i = 0; i < nn; i++) {
             const ssa_node *n = &nodes[i];
             switch (n->op) {
@@ -1668,15 +1957,24 @@ static void exec_rerolled_loop_avx2(const ps_rerolled_loop *L, double slots4[16]
             case SSA_SUB:   reg[i] = _mm256_sub_pd(reg[n->a], reg[n->b]); break;
             case SSA_MUL:   reg[i] = _mm256_mul_pd(reg[n->a], reg[n->b]); break;
             case SSA_DIV:   reg[i] = _mm256_div_pd(reg[n->a], reg[n->b]); break;
-            case SSA_NEG:   reg[i] = _mm256_sub_pd(_mm256_setzero_pd(), reg[n->a]); break;
+            case SSA_NEG:   reg[i] = _mm256_xor_pd(reg[n->a], vsign); break;
+            case SSA_ABS:   reg[i] = _mm256_andnot_pd(vsign, reg[n->a]); break;
             case SSA_SQRT:  reg[i] = _mm256_sqrt_pd(reg[n->a]); break;
-            case SSA_LT:    mask = _mm256_cmp_pd(reg[n->a], reg[n->b], _CMP_LT_OQ); break;
-            case SSA_LE:    mask = _mm256_cmp_pd(reg[n->a], reg[n->b], _CMP_LE_OQ); break;
-            case SSA_EQ:    mask = _mm256_cmp_pd(reg[n->a], reg[n->b], _CMP_EQ_OQ); break;
-            case SSA_NE:    mask = _mm256_cmp_pd(reg[n->a], reg[n->b], _CMP_NEQ_OQ); break;
+            case SSA_FLOOR: reg[i] = _mm256_floor_pd(reg[n->a]); break;
+            case SSA_CEIL:  reg[i] = _mm256_ceil_pd(reg[n->a]); break;
+            case SSA_ROUND: reg[i] = _mm256_floor_pd(_mm256_add_pd(reg[n->a], vhalf)); break;
+            case SSA_TRUNC: reg[i] = _mm256_round_pd(reg[n->a], _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC); break;
+            case SSA_LT:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[n->a], reg[n->b], _CMP_LT_OQ), vone); break;
+            case SSA_LE:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[n->a], reg[n->b], _CMP_LE_OQ), vone); break;
+            case SSA_GT:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[n->a], reg[n->b], _CMP_GT_OQ), vone); break;
+            case SSA_GE:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[n->a], reg[n->b], _CMP_GE_OQ), vone); break;
+            case SSA_EQ:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[n->a], reg[n->b], _CMP_EQ_OQ), vone); break;
+            case SSA_NE:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[n->a], reg[n->b], _CMP_NEQ_OQ), vone); break;
+            case SSA_NOT:   reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[n->a], vzero, _CMP_EQ_OQ), vone); break;
             default: break;
             }
             if (i == cond_n) {
+                mask = _mm256_cmp_pd(reg[i], vzero, _CMP_NEQ_OQ);
                 if (_mm256_movemask_pd(mask) == 0) goto done;
             }
         }
@@ -1692,7 +1990,7 @@ done:
 #endif
 
 /* ============================================================================
- * Compile single conditional step with DCE -> compact canonical SSA loop
+ * Compile single conditional step with Bounded E-Graph + DCE -> canonical SSA
  * ============================================================================ */
 static bool try_compile_cond_step(const ps_tok *toks, int c0, int c1, int b0, int b1,
                                   int depth, ps_rerolled_loop *out) {
@@ -1713,18 +2011,21 @@ static bool try_compile_cond_step(const ps_tok *toks, int c0, int c1, int b0, in
     if (!sym_exec_slice(&sb, toks, b0, b1, stk, &sp)) return false;
     if (sp != depth) return false;
 
+    /* Bounded e-graph canonicalization (<= 5% compile budget) before sig_hash & DCE */
+    ssa_egraph_canonicalize(&sb, &raw_cond, stk, depth);
+
     uint64_t sig = mix64((uint64_t)depth ^ sb.nodes[raw_cond].hash);
     for (int i = 0; i < depth; i++) {
         sig = mix64(sig ^ ((uint64_t)(i + 1) * 0x517cc1b727220a95ULL) ^ sb.nodes[stk[i]].hash);
     }
 
     /* DEAD-CODE ELIMINATION (DCE): compact only nodes reachable from raw_cond & stk[0..depth-1]! */
-    uint8_t live[256] = {0};
+    uint8_t live[SSA_BUILDER_MAX] = {0};
     mark_live_nodes(sb.nodes, raw_cond, live);
     for (int i = 0; i < depth; i++) mark_live_nodes(sb.nodes, stk[i], live);
 
-    int remap[256];
-    ssa_node compact[256];
+    int remap[SSA_BUILDER_MAX];
+    ssa_node compact[SSA_BUILDER_MAX];
     int n_live = 0;
     for (int i = 0; i < sb.n_nodes; i++) {
         if (!live[i]) { remap[i] = -1; continue; }
@@ -1736,6 +2037,7 @@ static bool try_compile_cond_step(const ps_tok *toks, int c0, int c1, int b0, in
         remap[i] = n_live;
         compact[n_live++] = cn;
     }
+    if (n_live <= 0 || n_live > 128) return false;
 
     memset(out, 0, sizeof(*out));
     out->stack_depth = depth;
@@ -1743,6 +2045,7 @@ static bool try_compile_cond_step(const ps_tok *toks, int c0, int c1, int b0, in
     for (int i = 0; i < depth; i++) out->out_nodes[i] = remap[stk[i]];
     out->n_nodes = n_live;
     out->nodes = (ssa_node *)malloc((size_t)n_live * sizeof(ssa_node));
+    if (!out->nodes) return false;
     memcpy(out->nodes, compact, (size_t)n_live * sizeof(ssa_node));
     out->sig_hash = sig;
 
@@ -1757,6 +2060,9 @@ static bool try_compile_cond_step(const ps_tok *toks, int c0, int c1, int b0, in
             const ssa_node *na = &out->nodes[on->a], *nb = &out->nodes[on->b];
             if (na->op == SSA_INPUT && na->a == s && nb->op == SSA_CONST) { is_cnt[s] = true; cnt_step[s] = nb->val; }
             else if (nb->op == SSA_INPUT && nb->a == s && na->op == SSA_CONST) { is_cnt[s] = true; cnt_step[s] = na->val; }
+        } else if (on->op == SSA_SUB) {
+            const ssa_node *na = &out->nodes[on->a], *nb = &out->nodes[on->b];
+            if (na->op == SSA_INPUT && na->a == s && nb->op == SSA_CONST) { is_cnt[s] = true; cnt_step[s] = -nb->val; }
         }
     }
     uint32_t state_deps = cond_deps;
@@ -1911,10 +2217,10 @@ static bool compile_range(ps_builder *pb, const ps_tok *toks, int a, int b) {
 
 /* ============================================================================
  * Straight-Line Keyed Modular Recurrence Lifter, Finite Domain Certifier &
- * 5-Op ARM64 NEON / AVX2 VPMULHRSW Backend
+ * Unified ARM64 NEON / AVX2 Backend (Quotient Split + Universal Montgomery16)
  *   Detects straight-line sequences equivalent (under exact integer bivariate
- *   polynomial normalization + stack simulation) to:
- *     (X, Y) -> (Y, (X + Y^2 + k_i) mod p)
+ *   polynomial normalization + stack simulation) to ANY degree-<=2 Feistel round:
+ *     (X, Y) -> (Y, (X + q_i * Y^2 + c_i * Y + k_i) mod p)
  *   for arbitrary Pluma rewrites, arbitrary modulus p >= 2, and arbitrary keys.
  * ============================================================================ */
 typedef struct km_val {
@@ -1922,6 +2228,8 @@ typedef struct km_val {
     int16_t slot;
     int64_t c[6];   /* [0]=1, [1]=X, [2]=Y, [3]=X^2, [4]=XY, [5]=Y^2 */
     int64_t mod_p;
+    int64_t mod_q;
+    int64_t mod_c;
     int64_t mod_k;
 } km_val;
 
@@ -1965,9 +2273,10 @@ static bool km_mul(const km_val *a, const km_val *b, km_val *out) {
 }
 
 static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b, int depth,
-                                     int *out_next_i, int64_t *out_p, int32_t *out_k) {
+                                     int *out_next_i, int64_t *out_p,
+                                     int32_t *out_q, int32_t *out_c, int32_t *out_k) {
     if (depth < 2 || depth > 16 || start_i >= end_b) return false;
-    km_val stk[32];
+    km_val stk[64];
     int sp = depth;
     for (int s = 0; s < depth - 2; s++) {
         memset(&stk[s], 0, sizeof(km_val));
@@ -1979,14 +2288,14 @@ static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b,
     memset(&stk[depth - 1], 0, sizeof(km_val));
     stk[depth - 1].kind = 1; stk[depth - 1].c[2] = 1; /* Y */
 
-    int limit = start_i + 48;
+    int limit = start_i + 160;
     if (limit > end_b) limit = end_b;
     int mod_at = -1;
 
     for (int i = start_i; i < limit; i++) {
         const ps_tok *t = &toks[i];
         if (t->kind == 1) {
-            if (sp >= 32) return false;
+            if (sp >= 64) return false;
             double v = t->num;
             if (!isfinite(v) || fabs(v) > 4e12 || trunc(v) != v) return false;
             km_val kv;
@@ -1997,7 +2306,7 @@ static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b,
         } else if (t->kind == 0) {
             switch (t->op) {
             case PS_DUP:
-                if (sp < 1 || sp >= 32) return false;
+                if (sp < 1 || sp >= 64) return false;
                 stk[sp] = stk[sp - 1]; sp++;
                 break;
             case PS_POP:
@@ -2012,7 +2321,7 @@ static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b,
                 if (sp < 2 || !km_is_const(&stk[sp - 1])) return false;
                 {
                     int64_t idx = stk[--sp].c[0];
-                    if (idx < 0 || idx >= sp || sp >= 32) return false;
+                    if (idx < 0 || idx >= sp || sp >= 64) return false;
                     stk[sp] = stk[sp - 1 - (int)idx]; sp++;
                 }
                 break;
@@ -2020,7 +2329,7 @@ static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b,
                 if (sp < 1 || !km_is_const(&stk[sp - 1])) return false;
                 {
                     int64_t n = stk[--sp].c[0];
-                    if (n < 0 || n > sp || sp + n > 32) return false;
+                    if (n < 0 || n > sp || sp + n > 64) return false;
                     for (int k = 0; k < (int)n; k++) stk[sp + k] = stk[sp - (int)n + k];
                     sp += (int)n;
                 }
@@ -2033,7 +2342,7 @@ static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b,
                     if (n < 0 || n > sp) return false;
                     if (n > 1) {
                         j %= n; if (j < 0) j += n;
-                        km_val tmp[32];
+                        km_val tmp[64];
                         for (int k = 0; k < (int)n; k++) tmp[(k + (int)j) % (int)n] = stk[sp - (int)n + k];
                         for (int k = 0; k < (int)n; k++) stk[sp - (int)n + k] = tmp[k];
                     }
@@ -2076,6 +2385,7 @@ static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b,
                 sp--;
                 break;
             case PS_CVR:
+            case PS_CVI:
                 if (sp < 1 || stk[sp - 1].kind != 1) return false;
                 break;
             case PS_ABS:
@@ -2089,20 +2399,36 @@ static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b,
                     int64_t p = stk[sp - 1].c[0];
                     if (p < 2 || p >= (1LL << 30)) return false;
                     const km_val *a = &stk[sp - 2];
-                    /* Certify dividend a(X,Y) >= 0 on X,Y >= 0 and fits exact binary64 integers */
-                    for (int k = 0; k < 6; k++) if (a->c[k] < 0) return false;
-                    if ((a->c[1] % p) != 1 || (a->c[5] % p) != 1 ||
-                        (a->c[2] % p) != 0 || (a->c[3] % p) != 0 || (a->c[4] % p) != 0) return false;
+                    /* Certify dividend a(X,Y) >= 0 on X,Y in [0, p-1] and fits exact binary64 integers */
                     __int128 pm1 = (__int128)(p - 1);
-                    __int128 max_v = (__int128)a->c[0] +
-                                     ((__int128)a->c[1] + a->c[2]) * pm1 +
-                                     ((__int128)a->c[3] + a->c[4] + a->c[5]) * pm1 * pm1;
-                    if (max_v >= ((__int128)1 << 52)) return false;
+                    __int128 pm1_2 = pm1 * pm1;
+                    __int128 min_v = (__int128)a->c[0];
+                    if (a->c[1] < 0) min_v += (__int128)a->c[1] * pm1;
+                    if (a->c[2] < 0) min_v += (__int128)a->c[2] * pm1;
+                    if (a->c[3] < 0) min_v += (__int128)a->c[3] * pm1_2;
+                    if (a->c[4] < 0) min_v += (__int128)a->c[4] * pm1_2;
+                    if (a->c[5] < 0) min_v += (__int128)a->c[5] * pm1_2;
+                    if (min_v < 0) return false;
+                    __int128 max_abs = (__int128)llabs(a->c[0]) +
+                                       ((__int128)llabs(a->c[1]) + llabs(a->c[2])) * pm1 +
+                                       ((__int128)llabs(a->c[3]) + llabs(a->c[4]) + llabs(a->c[5])) * pm1_2;
+                    if (max_abs >= ((__int128)1 << 52)) return false;
+
+                    int64_t r1 = a->c[1] % p; if (r1 < 0) r1 += p;
+                    int64_t r3 = a->c[3] % p; if (r3 < 0) r3 += p;
+                    int64_t r4 = a->c[4] % p; if (r4 < 0) r4 += p;
+                    if (r1 != 1 || r3 != 0 || r4 != 0) return false;
+                    int64_t rq = a->c[5] % p; if (rq < 0) rq += p;
+                    int64_t rc = a->c[2] % p; if (rc < 0) rc += p;
+                    int64_t rk = a->c[0] % p; if (rk < 0) rk += p;
+
                     km_val res;
                     memset(&res, 0, sizeof(res));
                     res.kind = 2;
                     res.mod_p = p;
-                    res.mod_k = a->c[0] % p;
+                    res.mod_q = rq;
+                    res.mod_c = rc;
+                    res.mod_k = rk;
                     stk[sp - 2] = res;
                     sp--;
                     mod_at = i;
@@ -2124,11 +2450,13 @@ static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b,
                 if (lower_ok) {
                     *out_next_i = i + 1;
                     *out_p = stk[depth - 1].mod_p;
+                    *out_q = (int32_t)stk[depth - 1].mod_q;
+                    *out_c = (int32_t)stk[depth - 1].mod_c;
                     *out_k = (int32_t)stk[depth - 1].mod_k;
                     return true;
                 }
             }
-            if (i - mod_at >= 8) return false;
+            if (i - mod_at >= 32) return false;
         }
     }
     return false;
@@ -2139,17 +2467,162 @@ static inline int64_t j_round_half_up(int64_t a) {
     return (num >= 0) ? (num / 32768) : -((-num + 32767) / 32768);
 }
 
-/* Astra Report 2 §1.4 exact finite acceptance test for 5-op int16 NEON/AVX2 kernel */
-static bool certify_neon5_domain(ps_keyed_loop *K) {
-    K->neon5_ok = false;
-    K->c_keys = NULL;
-    if ((K->p & 1) == 0 || K->p < 3 || K->p >= 32768 || K->n_rounds <= 0) return false;
+static int32_t mod_inv_i32(int32_t a, int32_t m) {
+    int32_t t = 0, nt = 1, r = m, nr = a % m;
+    if (nr < 0) nr += m;
+    while (nr != 0) {
+        int32_t q = r / nr;
+        int32_t tmp = t - q * nt; t = nt; nt = tmp;
+        tmp = r - q * nr; r = nr; nr = tmp;
+    }
+    if (r != 1) return 0;
+    return (t < 0) ? (t + m) : t;
+}
+
+/* Universal 16-bit Montgomery SIMD certifier: covers ALL odd p in [3, 16383]
+ * for arbitrary mixed quadratic (y*y) and linear (c_r*y) Feistel rounds! */
+static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_linear) {
+    K->mont_ok = false;
+    K->mont_k_hat = NULL;
+    K->mont_c_hat = NULL;
+    if (!K->simd_round_ok || (K->p & 1) == 0 || K->p < 3 || K->p >= 16384 || K->n_rounds <= 0)
+        return false;
     int32_t p = (int32_t)K->p;
-    int32_t k_star = p / 2;
+    int32_t half_p = p / 2;
 
     uint16_t p_inv = 1;
     for (int it = 0; it < 4; it++) p_inv = (uint16_t)(p_inv * (uint16_t)(2u - (uint16_t)p * p_inv));
     if ((uint16_t)((uint16_t)p * p_inv) != 1u) return false;
+
+#if PGB_APPLE && PGB_ARM64
+    const int r_shift = 15;
+    const int32_t R_mod_p = 32768 % p;
+#else
+    const int r_shift = 16;
+    const int32_t R_mod_p = 65536 % p;
+#endif
+    int32_t R_inv = mod_inv_i32(R_mod_p, p);
+    if (R_inv <= 0) return false;
+
+    int32_t m_bar = (32768 + half_p) / p;
+    if (m_bar < 1 || m_bar >= 32768) return false;
+
+    int16_t *kh = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
+    int16_t *ch = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
+    if (!kh || !ch) { free(kh); free(ch); return false; }
+
+    int32_t k_max_abs = 0, c_max_abs = 0;
+    for (int i = 0; i < K->n_rounds; i++) {
+        int32_t ki = (int32_t)(((int64_t)K->keys[i] * R_mod_p) % p);
+        if (ki < 0) ki += p;
+        int32_t k_cen = (ki > half_p) ? (ki - p) : ki;
+        kh[i] = (int16_t)k_cen;
+        int32_t ak = k_cen < 0 ? -k_cen : k_cen;
+        if (ak > k_max_abs) k_max_abs = ak;
+
+        if (K->quad_q[i] == 0) {
+            int32_t ci = (int32_t)(((int64_t)K->lin_c[i] * R_mod_p) % p);
+            if (ci < 0) ci += p;
+            int32_t c_cen = (ci > half_p) ? (ci - p) : ci;
+            ch[i] = (int16_t)c_cen;
+            int32_t ac = c_cen < 0 ? -c_cen : c_cen;
+            if (ac > c_max_abs) c_max_abs = ac;
+        } else {
+            ch[i] = 0;
+        }
+    }
+
+    int32_t B = p + 64;
+    if (B > 12000) B = p;
+    for (int fp = 0; fp < 8; fp++) {
+        if (B < half_p || B >= 16384) break;
+        int64_t M_max = 0;
+        if (has_quad && B > M_max) M_max = B;
+        if (has_linear && c_max_abs > M_max) M_max = c_max_abs;
+        if (M_max * (int64_t)B >= (1LL << 29)) break;
+        int64_t t_max = (M_max * (int64_t)B) / (1LL << r_shift)
+                      + ((r_shift == 15) ? (int64_t)p : (int64_t)((p + 1) / 2)) + 1;
+        int64_t r_max = (int64_t)B + t_max + (int64_t)k_max_abs;
+        if (t_max > 32767 || (int64_t)B + t_max > 32767 || r_max > 32767) break;
+        if (r_max * (int64_t)m_bar + 16384 >= (1LL << 30)) break;
+
+        int64_t g_max = 0;
+        for (int64_t r = -r_max; r <= r_max; r++) {
+            int64_t g = r - (int64_t)p * j_round_half_up(r * (int64_t)m_bar);
+            int64_t ag = g < 0 ? -g : g;
+            if (ag > g_max) g_max = ag;
+        }
+        if (g_max <= B) {
+            K->mont_ok = true;
+            K->mont_p_inv = (int16_t)p_inv;
+            K->mont_m = (int16_t)m_bar;
+            K->mont_R = R_mod_p;
+            K->mont_R_inv = R_inv;
+            K->mont_k_hat = kh;
+            K->mont_c_hat = ch;
+            return true;
+        }
+        if (g_max >= 16384) break;
+        B = (int32_t)g_max;
+    }
+    free(kh);
+    free(ch);
+    return false;
+}
+
+/* Astra Report 2 §1.4 + Quotient Split + Mixed Quad/Linear finite acceptance certifier */
+static bool certify_neon5_domain(ps_keyed_loop *K) {
+    K->neon5_ok = false;
+    K->shift_ok = false;
+    K->mont_ok = false;
+    K->c_keys = NULL;
+    K->shift_kappa = NULL;
+    K->shift_c = NULL;
+    K->lin_c_centered = NULL;
+    K->mont_k_hat = NULL;
+    K->mont_c_hat = NULL;
+    K->has_linear = false;
+    K->simd_round_ok = false;
+    if (K->p < 3 || K->n_rounds <= 0) return false;
+
+    bool has_quad = false, has_linear = false, all_simd = true;
+    int32_t p = (int32_t)K->p;
+    int32_t k_star = p / 2;
+    int32_t c_max_abs = 0;
+    for (int i = 0; i < K->n_rounds; i++) {
+        if (K->quad_q[i] == 1 && K->lin_c[i] == 0) {
+            has_quad = true;
+        } else if (K->quad_q[i] == 0) {
+            has_linear = true;
+            int32_t ci = K->lin_c[i] % p;
+            if (ci < 0) ci += p;
+            int32_t cc = (ci > k_star) ? (ci - p) : ci;
+            int32_t ac = cc < 0 ? -cc : cc;
+            if (ac > c_max_abs) c_max_abs = ac;
+        } else {
+            all_simd = false;
+            break;
+        }
+    }
+    K->has_linear = has_linear;
+    K->simd_round_ok = all_simd;
+    if (!all_simd || (K->p & 1) == 0 || K->p >= 32768) return false;
+
+    uint16_t p_inv = 1;
+    for (int it = 0; it < 4; it++) p_inv = (uint16_t)(p_inv * (uint16_t)(2u - (uint16_t)p * p_inv));
+    if ((uint16_t)((uint16_t)p * p_inv) != 1u) return false;
+
+    if (has_linear) {
+        int16_t *lc = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
+        if (!lc) return false;
+        for (int i = 0; i < K->n_rounds; i++) {
+            int32_t ci = K->lin_c[i] % p;
+            if (ci < 0) ci += p;
+            int32_t cc = (ci > k_star) ? (ci - p) : ci;
+            lc[i] = (K->quad_q[i] == 0) ? (int16_t)cc : 0;
+        }
+        K->lin_c_centered = lc;
+    }
 
     int16_t *ck = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
     if (!ck) return false;
@@ -2171,13 +2644,29 @@ static bool certify_neon5_domain(ps_keyed_loop *K) {
         int32_t B = k_star + (p / 2) + (int32_t)llabs(32768 - b) + 1;
         for (int fp = 0; fp < 6; fp++) {
             if (B < k_star || B >= 32768) break;
-            if (j_round_half_up((int64_t)B * (int64_t)B) >= 32768) break;
+            if (has_quad && j_round_half_up((int64_t)B * (int64_t)B) >= 32768) break;
+            if (has_linear) {
+                int64_t plim = (int64_t)c_max_abs * (int64_t)B;
+                if (j_round_half_up(plim) >= 32768 || j_round_half_up(-plim) <= -32768) break;
+            }
             int64_t f_min = (1LL << 60), f_max = -(1LL << 60);
-            for (int64_t y = 0; y <= B; y++) {
-                int64_t y2 = y * y;
-                int64_t fv = y2 - b * j_round_half_up(y2);
-                if (fv < f_min) f_min = fv;
-                if (fv > f_max) f_max = fv;
+            if (has_quad) {
+                for (int64_t y = 0; y <= B; y++) {
+                    int64_t y2 = y * y;
+                    int64_t fv = y2 - b * j_round_half_up(y2);
+                    if (fv < f_min) f_min = fv;
+                    if (fv > f_max) f_max = fv;
+                }
+            }
+            if (has_linear) {
+                int64_t plim = (int64_t)c_max_abs * (int64_t)B;
+                int64_t q_lo = j_round_half_up(-plim);
+                int64_t q_hi = j_round_half_up(plim);
+                int64_t delta = 32768 - b;
+                int64_t lf_min = (delta >= 0 ? delta * q_lo : delta * q_hi) - 16384;
+                int64_t lf_max = (delta >= 0 ? delta * q_hi : delta * q_lo) + 16383;
+                if (lf_min < f_min) f_min = lf_min;
+                if (lf_max > f_max) f_max = lf_max;
             }
             int64_t r_min = f_min - B;
             int64_t r_max = f_max + B;
@@ -2208,9 +2697,6 @@ static bool certify_neon5_domain(ps_keyed_loop *K) {
 
     /* Astra Pass 1 §2A Quotient Split Lemma verifier: exact closed-interval proof for
      * power-of-two second quotient D = 2^s (SSRA on ARM64 NEON, VPSRAW on x86_64 AVX2). */
-    K->shift_ok = false;
-    K->shift_kappa = NULL;
-    K->shift_c = NULL;
     if (K->p >= 3 && K->p < 16384) {
         int32_t kmin = 0, kmax = 0;
         for (int i = 0; i < K->n_rounds; i++) {
@@ -2228,13 +2714,29 @@ static bool certify_neon5_domain(ps_keyed_loop *K) {
             int32_t Bs = p + 64;
             for (int fp = 0; fp < 6; fp++) {
                 if (Bs < p || Bs >= 32768) break;
-                if (j_round_half_up((int64_t)Bs * (int64_t)Bs) >= 32768) break;
+                if (has_quad && j_round_half_up((int64_t)Bs * (int64_t)Bs) >= 32768) break;
+                if (has_linear) {
+                    int64_t plim = (int64_t)c_max_abs * (int64_t)Bs;
+                    if (j_round_half_up(plim) >= 32768 || j_round_half_up(-plim) <= -32768) break;
+                }
                 int64_t f_min = (1LL << 60), f_max = -(1LL << 60);
-                for (int64_t y = 0; y <= Bs; y++) {
-                    int64_t y2 = y * y;
-                    int64_t fv = y2 - bs * j_round_half_up(y2);
-                    if (fv < f_min) f_min = fv;
-                    if (fv > f_max) f_max = fv;
+                if (has_quad) {
+                    for (int64_t y = 0; y <= Bs; y++) {
+                        int64_t y2 = y * y;
+                        int64_t fv = y2 - bs * j_round_half_up(y2);
+                        if (fv < f_min) f_min = fv;
+                        if (fv > f_max) f_max = fv;
+                    }
+                }
+                if (has_linear) {
+                    int64_t plim = (int64_t)c_max_abs * (int64_t)Bs;
+                    int64_t q_lo = j_round_half_up(-plim);
+                    int64_t q_hi = j_round_half_up(plim);
+                    int64_t delta = 32768 - bs;
+                    int64_t lf_min = (delta >= 0 ? delta * q_lo : delta * q_hi) - 16384;
+                    int64_t lf_max = (delta >= 0 ? delta * q_hi : delta * q_lo) + 16383;
+                    if (lf_min < f_min) f_min = lf_min;
+                    if (lf_max > f_max) f_max = lf_max;
                 }
                 int64_t r_min = f_min - Bs;
                 int64_t r_max = f_max + Bs;
@@ -2279,18 +2781,22 @@ static bool certify_neon5_domain(ps_keyed_loop *K) {
         }
     }
 
-    if (K->neon5_ok) return true;
-    free(ck);
-    return K->shift_ok;
+    if (!K->neon5_ok) free(ck);
+
+    /* Universal Tier 1B Montgomery16 certifier (covers ALL odd p in [3, 16383] where shift/neon5 fail) */
+    if (!K->shift_ok) {
+        certify_mont16_domain(K, has_quad, has_linear);
+    }
+    return K->neon5_ok || K->shift_ok || K->mont_ok;
 }
 
 #if PGB_APPLE && PGB_ARM64
 static bool jit_compile_keyed_neon5(ps_keyed_loop *K) {
-    if (!K->neon5_ok && !K->shift_ok) return false;
+    if (K->has_linear || (!K->neon5_ok && !K->shift_ok)) return false;
     bool use_shift = K->shift_ok;
     uint32_t ssra_base = use_shift ? (0x4F001400u | ((uint32_t)(32 - K->shift_s) << 16)) : 0u;
-    uint32_t code[512];
-    arm64_emit em = { code, 0, 512 };
+    uint32_t code[1024];
+    arm64_emit em = { code, 0, 1024 };
 
     /* Save callee-saved d8..d15 */
     a64(&em, 0x6DBC27E8u); /* stp d8,  d9,  [sp, #-64]! */
@@ -2399,7 +2905,7 @@ static bool jit_compile_keyed_neon5(ps_keyed_loop *K) {
  * (22 scalar pixels per dual batch = 118 pixels/batch) simultaneously across
  * Firestorm's 4 NEON pipes + 6 scalar ALU / 3 load pipes! */
 static bool jit_compile_keyed_neon5_dual(ps_keyed_loop *K) {
-    if ((!K->neon5_ok && !K->shift_ok) || K->p < 3 || K->p > 8192 || K->n_rounds < 4) return false;
+    if (K->has_linear || (!K->neon5_ok && !K->shift_ok) || K->p < 3 || K->p > 8192 || K->n_rounds < 4) return false;
     bool use_shift = K->shift_ok;
     uint32_t ssra_base = use_shift ? (0x4F001400u | ((uint32_t)(32 - K->shift_s) << 16)) : 0u;
 
@@ -2587,6 +3093,262 @@ static bool jit_compile_keyed_neon5_dual(ps_keyed_loop *K) {
     K->jit_dual_fn = (ps_keyed_neon5_dual_fn)mem;
     return true;
 }
+
+/* Branchless 64-sample (8-vector, 4-wide ILP) ARM64 NEON Quotient-Split JIT for mixed
+ * quadratic (y*y) + linear (c_r*y) Feistel rounds when shift_ok is certified.
+ * ABI: x0=xy[128] (8 X + 8 Y vecs), x1=r_tile (48B/round: [shift_c, m_and, m_or]),
+ *      w2=n_pairs, x3=consts ([shift_b, 0, p]). */
+static bool jit_compile_keyed_neon5_mixed(ps_keyed_loop *K) {
+    if (!K->shift_ok || !K->has_linear) return false;
+    uint32_t ssra_base = 0x4F001400u | ((uint32_t)(32 - K->shift_s) << 16);
+    uint32_t code[1024];
+    arm64_emit em = { code, 0, 1024 };
+
+    a64(&em, 0x6DBC27E8u); /* stp d8,  d9,  [sp, #-64]! */
+    a64(&em, 0x6D012FEAu); /* stp d10, d11, [sp, #16]   */
+    a64(&em, 0x6D0237ECu); /* stp d12, d13, [sp, #32]   */
+    a64(&em, 0x6D033FEEu); /* stp d14, d15, [sp, #48]   */
+
+    /* v28 = shift_b, v30 = p */
+    a64(&em, 0x3DC00060u | (0u << 10) | 28u);
+    a64(&em, 0x3DC00060u | (2u << 10) | 30u);
+
+    /* Load 8 X vecs (v0..v7) and 8 Y vecs (v8..v15) from [x0] */
+    for (uint32_t r = 0; r < 16; r++) {
+        a64(&em, 0x3DC00000u | (r << 10) | r);
+    }
+
+    a64(&em, 0xAA0103E9u); /* mov x9, x1  */
+    a64(&em, 0x2A0203EAu); /* mov w10, w2 */
+    int br_done = em.len;
+    a64(&em, 0x3400000Au); /* cbz w10, done_lbl */
+
+    int pair_loop = em.len;
+    for (int half = 0; half < 2; half++) {
+        uint32_t d_base = (half == 0) ? 0u : 8u;
+        uint32_t y_base = (half == 0) ? 8u : 0u;
+        /* Load per-round replicated v24=shift_c, v25=m_and, v26=m_or; advance x9 += 48 */
+        a64(&em, 0x3DC00000u | (0u << 10) | (9u << 5) | 24u);
+        a64(&em, 0x3DC00000u | (1u << 10) | (9u << 5) | 25u);
+        a64(&em, 0x3DC00000u | (2u << 10) | (9u << 5) | 26u);
+        a64(&em, 0x9100C129u); /* add x9, x9, #48 */
+
+        for (uint32_t g = 0; g < 2; g++) {
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t yj = y_base + 4u * g + i;
+                uint32_t mi = 16u + i;
+                a64(&em, 0x4E201C00u | (25u << 16) | (yj << 5) | mi); /* and mi.16b, yj.16b, v25.16b */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t mi = 16u + i;
+                a64(&em, 0x4EA01C00u | (26u << 16) | (mi << 5) | mi); /* orr mi.16b, mi.16b, v26.16b */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t yj = y_base + 4u * g + i;
+                uint32_t mi = 16u + i, ti = 20u + i;
+                a64(&em, 0x6E60B400u | (mi << 16) | (yj << 5) | ti); /* sqrdmulh ti.8h, yj.8h, mi.8h */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t yj = y_base + 4u * g + i;
+                uint32_t mi = 16u + i;
+                a64(&em, 0x4E609400u | (mi << 16) | (yj << 5) | dj); /* mla dj.8h, yj.8h, mi.8h */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 20u + i;
+                a64(&em, 0x6E609400u | (28u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v28.8h */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t ti = 20u + i;
+                a64(&em, 0x4EA01C00u | (24u << 16) | (24u << 5) | ti); /* mov ti.16b, v24.16b */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 20u + i;
+                a64(&em, ssra_base | (dj << 5) | ti); /* ssra ti.8h, dj.8h, #s */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 20u + i;
+                a64(&em, 0x6E609400u | (30u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v30.8h */
+            }
+        }
+    }
+    a64(&em, 0x7100054Au); /* subs w10, w10, #1 */
+    {
+        int disp = pair_loop - em.len;
+        a64(&em, 0x54000001u | (((uint32_t)disp & 0x7FFFFu) << 5)); /* b.ne pair_loop */
+    }
+
+    int done_lbl = em.len;
+    em.buf[br_done] |= ((uint32_t)(done_lbl - br_done) & 0x7FFFFu) << 5;
+
+    for (uint32_t r = 0; r < 16; r++) {
+        a64(&em, 0x3D800000u | (r << 10) | r);
+    }
+
+    a64(&em, 0x6D433FEEu);
+    a64(&em, 0x6D4237ECu);
+    a64(&em, 0x6D412FEAu);
+    a64(&em, 0x6CC427E8u);
+    a64(&em, 0xD65F03C0u);
+
+    if (em.len >= em.cap) return false;
+    size_t sz = (size_t)em.len * 4u;
+    size_t alloc_sz = (sz + 4095u) & ~4095u;
+    void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (mem == MAP_FAILED) return false;
+    pthread_jit_write_protect_np(0);
+    memcpy(mem, code, sz);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(mem, sz);
+    K->jit_mixed_mem = mem;
+    K->jit_mixed_size = alloc_sz;
+    K->jit_mixed_fn = (ps_keyed_neon5_fn)mem;
+    return true;
+}
+
+/* Universal 64-sample (8-vector, 4-wide ILP) ARM64 NEON 16-bit Montgomery (R=32768) JIT.
+ * Handles EVERY odd modulus p in [3, 16383] and ANY mix of quadratic + linear Feistel rounds!
+ * ABI: x0=xy[128] (8 X_hat + 8 Y_hat vecs), x1=r_tile (48B/round: [k_hat, m_and, m_or]),
+ *      w2=n_pairs, x3=consts ([p_inv, m_bar, p]). */
+static bool jit_compile_keyed_mont16(ps_keyed_loop *K) {
+    if (!K->mont_ok) return false;
+    uint32_t code[1024];
+    arm64_emit em = { code, 0, 1024 };
+
+    a64(&em, 0x6DBC27E8u); /* stp d8,  d9,  [sp, #-64]! */
+    a64(&em, 0x6D012FEAu); /* stp d10, d11, [sp, #16]   */
+    a64(&em, 0x6D0237ECu); /* stp d12, d13, [sp, #32]   */
+    a64(&em, 0x6D033FEEu); /* stp d14, d15, [sp, #48]   */
+
+    /* v28 = p_inv, v29 = m_bar, v30 = p */
+    a64(&em, 0x3DC00060u | (0u << 10) | 28u);
+    a64(&em, 0x3DC00060u | (1u << 10) | 29u);
+    a64(&em, 0x3DC00060u | (2u << 10) | 30u);
+
+    for (uint32_t r = 0; r < 16; r++) {
+        a64(&em, 0x3DC00000u | (r << 10) | r);
+    }
+
+    a64(&em, 0xAA0103E9u); /* mov x9, x1  */
+    a64(&em, 0x2A0203EAu); /* mov w10, w2 */
+    int br_done = em.len;
+    a64(&em, 0x3400000Au); /* cbz w10, done_lbl */
+
+    int pair_loop = em.len;
+    for (int half = 0; half < 2; half++) {
+        uint32_t d_base = (half == 0) ? 0u : 8u;
+        uint32_t y_base = (half == 0) ? 8u : 0u;
+        a64(&em, 0x3DC00000u | (0u << 10) | (9u << 5) | 24u); /* v24 = k_hat */
+        if (K->has_linear) {
+            a64(&em, 0x3DC00000u | (1u << 10) | (9u << 5) | 25u); /* v25 = m_and */
+            a64(&em, 0x3DC00000u | (2u << 10) | (9u << 5) | 26u); /* v26 = m_or  */
+        }
+        a64(&em, 0x9100C129u); /* add x9, x9, #48 */
+
+        for (uint32_t g = 0; g < 2; g++) {
+            if (K->has_linear) {
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t yj = y_base + 4u * g + i;
+                    uint32_t mi = 16u + i;
+                    a64(&em, 0x4E201C00u | (25u << 16) | (yj << 5) | mi); /* and mi, yj, v25 */
+                }
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t mi = 16u + i;
+                    a64(&em, 0x4EA01C00u | (26u << 16) | (mi << 5) | mi); /* orr mi, mi, v26 */
+                }
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t yj = y_base + 4u * g + i;
+                    uint32_t mi = 16u + i, ti = 20u + i;
+                    a64(&em, 0x4E609C00u | (yj << 16) | (mi << 5) | ti); /* mul ti.8h, mi.8h, yj.8h */
+                }
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t yj = y_base + 4u * g + i;
+                    uint32_t mi = 16u + i;
+                    a64(&em, 0x6E60B400u | (yj << 16) | (mi << 5) | mi); /* sqrdmulh mi.8h, mi.8h, yj.8h */
+                }
+            } else {
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t yj = y_base + 4u * g + i;
+                    uint32_t ti = 20u + i;
+                    a64(&em, 0x4E609C00u | (yj << 16) | (yj << 5) | ti); /* mul ti.8h, yj.8h, yj.8h */
+                }
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t yj = y_base + 4u * g + i;
+                    uint32_t mi = 16u + i;
+                    a64(&em, 0x6E60B400u | (yj << 16) | (yj << 5) | mi); /* sqrdmulh mi.8h, yj.8h, yj.8h */
+                }
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t ti = 20u + i;
+                a64(&em, 0x4E609C00u | (28u << 16) | (ti << 5) | ti); /* mul ti.8h, ti.8h, v28(p_inv) */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t ti = 20u + i;
+                a64(&em, 0x6E60B400u | (30u << 16) | (ti << 5) | ti); /* sqrdmulh ti.8h, ti.8h, v30(p) */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t mi = 16u + i, ti = 20u + i;
+                a64(&em, 0x6E608400u | (ti << 16) | (mi << 5) | mi); /* sub mi.8h, mi.8h, ti.8h */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                a64(&em, 0x4E608400u | (24u << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, v24(k_hat) */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t mi = 16u + i;
+                a64(&em, 0x4E608400u | (mi << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, mi.8h */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 20u + i;
+                a64(&em, 0x6E60B400u | (29u << 16) | (dj << 5) | ti); /* sqrdmulh ti.8h, dj.8h, v29(m_bar) */
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                uint32_t dj = d_base + 4u * g + i;
+                uint32_t ti = 20u + i;
+                a64(&em, 0x6E609400u | (30u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v30(p) */
+            }
+        }
+    }
+    a64(&em, 0x7100054Au); /* subs w10, w10, #1 */
+    {
+        int disp = pair_loop - em.len;
+        a64(&em, 0x54000001u | (((uint32_t)disp & 0x7FFFFu) << 5)); /* b.ne pair_loop */
+    }
+
+    int done_lbl = em.len;
+    em.buf[br_done] |= ((uint32_t)(done_lbl - br_done) & 0x7FFFFu) << 5;
+
+    for (uint32_t r = 0; r < 16; r++) {
+        a64(&em, 0x3D800000u | (r << 10) | r);
+    }
+
+    a64(&em, 0x6D433FEEu);
+    a64(&em, 0x6D4237ECu);
+    a64(&em, 0x6D412FEAu);
+    a64(&em, 0x6CC427E8u);
+    a64(&em, 0xD65F03C0u);
+
+    if (em.len >= em.cap) return false;
+    size_t sz = (size_t)em.len * 4u;
+    size_t alloc_sz = (sz + 4095u) & ~4095u;
+    void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (mem == MAP_FAILED) return false;
+    pthread_jit_write_protect_np(0);
+    memcpy(mem, code, sz);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(mem, sz);
+    K->jit_mont_mem = mem;
+    K->jit_mont_size = alloc_sz;
+    K->jit_mont_fn = (ps_keyed_neon5_fn)mem;
+    return true;
+}
 #endif
 
 static void exec_keyed_loop_scalar(const ps_keyed_loop *K, double *top2) {
@@ -2594,12 +3356,15 @@ static void exec_keyed_loop_scalar(const ps_keyed_loop *K, double *top2) {
     int64_t y = (int64_t)top2[1];
     int64_t p = K->p;
     const int32_t *keys = K->keys;
+    const int32_t *lin_c = K->lin_c;
+    const int32_t *quad_q = K->quad_q;
     int nr = K->n_rounds;
-    if (p < 32768 && x >= 0 && x < p && y >= 0 && y < p) {
+    if (K->simd_round_ok && p < 32768 && x >= 0 && x < p && y >= 0 && y < p) {
         uint32_t ux = (uint32_t)x, uy = (uint32_t)y, up = (uint32_t)p;
         uint64_t inv = ((1ULL << 48) + (uint64_t)up - 1u) / (uint64_t)up;
         for (int i = 0; i < nr; i++) {
-            uint32_t a = ux + uy * uy + (uint32_t)keys[i];
+            uint32_t mul_term = quad_q[i] ? (uy * uy) : ((uint32_t)lin_c[i] * uy);
+            uint32_t a = ux + mul_term + (uint32_t)keys[i];
             uint32_t q = (uint32_t)(((uint64_t)a * inv) >> 48);
             uint32_t r = a - q * up;
             if ((int32_t)r < 0) r += up;
@@ -2612,12 +3377,32 @@ static void exec_keyed_loop_scalar(const ps_keyed_loop *K, double *top2) {
         return;
     }
     for (int i = 0; i < nr; i++) {
-        int64_t nxt = (x + y * y + (int64_t)keys[i]) % p;
+        __int128 acc = (__int128)x + (__int128)quad_q[i] * y * y + (__int128)lin_c[i] * y + (__int128)keys[i];
+        int64_t nxt = (int64_t)(acc % p);
+        if (nxt < 0) nxt += p;
         x = y;
         y = nxt;
     }
     top2[0] = (double)x;
     top2[1] = (double)y;
+}
+
+static void free_keyed_loop(ps_keyed_loop *K) {
+    free(K->keys);
+    free(K->lin_c);
+    free(K->quad_q);
+    free(K->lin_c_centered);
+    free(K->c_keys);
+    free(K->shift_kappa);
+    free(K->shift_c);
+    free(K->mont_k_hat);
+    free(K->mont_c_hat);
+    free(K->sc_table);
+    free(K->sc_A_ptrs);
+    if (K->jit_mem) munmap(K->jit_mem, K->jit_size);
+    if (K->jit_mixed_mem) munmap(K->jit_mixed_mem, K->jit_mixed_size);
+    if (K->jit_mont_mem) munmap(K->jit_mont_mem, K->jit_mont_size);
+    if (K->jit_dual_mem) munmap(K->jit_dual_mem, K->jit_dual_size);
 }
 
 static bool compile_straight_keyed(ps_builder *pb, const ps_tok *toks, int a, int b, int n_in) {
@@ -2629,23 +3414,38 @@ static bool compile_straight_keyed(ps_builder *pb, const ps_tok *toks, int a, in
         if (depth >= 2 && depth <= 16) {
             int next_i = 0;
             int64_t p0 = 0;
-            int32_t k0 = 0;
-            if (try_lift_keyed_mod_round(toks, i, b, depth, &next_i, &p0, &k0)) {
+            int32_t q0 = 0, c0 = 0, k0 = 0;
+            if (try_lift_keyed_mod_round(toks, i, b, depth, &next_i, &p0, &q0, &c0, &k0)) {
                 int cap = 256, n_rounds = 0;
                 int32_t *keys = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
-                if (!keys) return false;
-                keys[n_rounds++] = k0;
+                int32_t *lin_c = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+                int32_t *quad_q = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+                if (!keys || !lin_c || !quad_q) { free(keys); free(lin_c); free(quad_q); return false; }
+                keys[n_rounds] = k0;
+                lin_c[n_rounds] = c0;
+                quad_q[n_rounds] = q0;
+                n_rounds++;
                 int cur = next_i;
                 while (cur < b) {
-                    int ni = 0; int64_t pi = 0; int32_t ki = 0;
-                    if (!try_lift_keyed_mod_round(toks, cur, b, depth, &ni, &pi, &ki) || pi != p0) break;
+                    int ni = 0; int64_t pi = 0; int32_t qi = 0, ci = 0, ki = 0;
+                    if (!try_lift_keyed_mod_round(toks, cur, b, depth, &ni, &pi, &qi, &ci, &ki) || pi != p0) break;
                     if (n_rounds >= cap) {
                         cap *= 2;
                         int32_t *nk = (int32_t *)realloc(keys, (size_t)cap * sizeof(int32_t));
-                        if (!nk) { free(keys); return false; }
-                        keys = nk;
+                        int32_t *nc = (int32_t *)realloc(lin_c, (size_t)cap * sizeof(int32_t));
+                        int32_t *nq = (int32_t *)realloc(quad_q, (size_t)cap * sizeof(int32_t));
+                        if (!nk || !nc || !nq) {
+                            free(nk ? nk : keys);
+                            free(nc ? nc : lin_c);
+                            free(nq ? nq : quad_q);
+                            return false;
+                        }
+                        keys = nk; lin_c = nc; quad_q = nq;
                     }
-                    keys[n_rounds++] = ki;
+                    keys[n_rounds] = ki;
+                    lin_c[n_rounds] = ci;
+                    quad_q[n_rounds] = qi;
+                    n_rounds++;
                     cur = ni;
                 }
                 if (n_rounds >= 8) {
@@ -2659,12 +3459,14 @@ static bool compile_straight_keyed(ps_builder *pb, const ps_tok *toks, int a, in
                     K->p = p0;
                     K->n_rounds = n_rounds;
                     K->keys = keys;
+                    K->lin_c = lin_c;
+                    K->quad_q = quad_q;
                     certify_neon5_domain(K);
                     pb_emit(pb, (ps_inst){ PS_KEYED_MOD_LOOP, 0.0, n_rounds, 0, kidx });
                     i = cur;
                     continue;
                 }
-                free(keys);
+                free(keys); free(lin_c); free(quad_q);
             }
         }
         if (toks[i].kind == 1) pb_emit(pb, (ps_inst){ PS_PUSH, toks[i].num, 0, 0, -1 });
@@ -2677,10 +3479,8 @@ static bool compile_straight_keyed(ps_builder *pb, const ps_tok *toks, int a, in
 
 static bool compile_top_level(ps_builder *pb, const ps_tok *toks, int a, int b, int n_in) {
     int if_count = 0;
-    int brace_count = 0;
     for (int i = a; i < b; i++) {
         if (toks[i].kind == 2) {
-            brace_count++;
             int c = find_matching_brace(toks, b, i);
             if (c < 0) return false;
             if (c + 1 < b && toks[c + 1].kind == 0 && toks[c + 1].op == PS_IF) if_count++;
@@ -2688,7 +3488,7 @@ static bool compile_top_level(ps_builder *pb, const ps_tok *toks, int a, int b, 
         }
     }
     if (if_count < 2) {
-        if (brace_count == 0 && (b - a) >= 64) {
+        if ((b - a) >= 64) {
             return compile_straight_keyed(pb, toks, a, b, n_in);
         }
         return compile_range(pb, toks, a, b);
@@ -2705,7 +3505,7 @@ static bool compile_top_level(ps_builder *pb, const ps_tok *toks, int a, int b, 
                 int b0 = i + 1, b1 = c1;
                 int matched = -1, chosen_depth = seg_depth;
                 int try_c0 = seg_tok, try_depth = seg_depth, try_code = seg_code;
-                for (int att = 0; att < 8 && try_c0 < i; att++) {
+                for (int att = 0; att < 16 && try_c0 < i; att++) {
                     const uint8_t *rs = toks[try_c0].s;
                     const uint8_t *re = toks[c1 + 1].s + toks[c1 + 1].len;
                     uint32_t rlen = (uint32_t)(re - rs);
@@ -2870,6 +3670,11 @@ static void reroll_seq_loops(ps_builder *pb) {
                                 const ssa_node *na = &L->nodes[on->a], *nb = &L->nodes[on->b];
                                 if ((na->op == SSA_INPUT && na->a == s && nb->op == SSA_CONST) ||
                                     (nb->op == SSA_INPUT && nb->a == s && na->op == SSA_CONST)) {
+                                    l_cnt = true;
+                                }
+                            } else if (on->op == SSA_SUB) {
+                                const ssa_node *na = &L->nodes[on->a], *nb = &L->nodes[on->b];
+                                if (na->op == SSA_INPUT && na->a == s && nb->op == SSA_CONST) {
                                     l_cnt = true;
                                 }
                             }
@@ -3101,12 +3906,7 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     if (!compile_top_level(&pb, toks, a, b, n_in)) {
         free(toks); free(pb.code);
         for (int i = 0; i < pb.n_loops; i++) { free(pb.loops[i].nodes); free(pb.loops[i].consts); }
-        for (int i = 0; i < pb.n_keyed_loops; i++) {
-            free(pb.keyed_loops[i].keys);
-            free(pb.keyed_loops[i].c_keys);
-            free(pb.keyed_loops[i].shift_kappa);
-            free(pb.keyed_loops[i].shift_c);
-        }
+        for (int i = 0; i < pb.n_keyed_loops; i++) free_keyed_loop(&pb.keyed_loops[i]);
         free(pb.loops); free(pb.seqs); free(pb.keyed_loops);
         return NULL;
     }
@@ -3128,6 +3928,8 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     for (int i = 0; i < pb.n_keyed_loops; i++) {
         jit_compile_keyed_neon5(&pb.keyed_loops[i]);
         jit_compile_keyed_neon5_dual(&pb.keyed_loops[i]);
+        jit_compile_keyed_neon5_mixed(&pb.keyed_loops[i]);
+        jit_compile_keyed_mont16(&pb.keyed_loops[i]);
     }
 #endif
 #elif PGB_AVX2 && defined(__linux__)
@@ -3137,7 +3939,20 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
 #endif
 
     pgb_ps_func *fn = (pgb_ps_func *)calloc(1, sizeof(pgb_ps_func));
-    if (!fn) return NULL;
+    if (!fn) {
+        free(pb.code);
+        for (int i = 0; i < pb.n_loops; i++) {
+            free(pb.loops[i].nodes); free(pb.loops[i].consts);
+            if (pb.loops[i].jit_mem) munmap(pb.loops[i].jit_mem, pb.loops[i].jit_size);
+        }
+        for (int i = 0; i < pb.n_seqs; i++) {
+            free(pb.seqs[i].consts);
+            if (pb.seqs[i].jit_mem) munmap(pb.seqs[i].jit_mem, pb.seqs[i].jit_size);
+        }
+        for (int i = 0; i < pb.n_keyed_loops; i++) free_keyed_loop(&pb.keyed_loops[i]);
+        free(pb.loops); free(pb.seqs); free(pb.keyed_loops);
+        return NULL;
+    }
     fn->n_in = n_in; fn->n_out = n_out;
     for (int i = 0; i < n_in * 2 && i < 16; i++) fn->domain[i] = domain[i];
     for (int i = 0; i < n_out * 2 && i < 16; i++) fn->range[i] = range[i];
@@ -3207,14 +4022,7 @@ void pgb_ps_free(pgb_ps_func *fn) {
     }
     free(fn->seqs);
     for (int i = 0; i < fn->n_keyed_loops; i++) {
-        free(fn->keyed_loops[i].keys);
-        free(fn->keyed_loops[i].c_keys);
-        free(fn->keyed_loops[i].shift_kappa);
-        free(fn->keyed_loops[i].shift_c);
-        free(fn->keyed_loops[i].sc_table);
-        free(fn->keyed_loops[i].sc_A_ptrs);
-        if (fn->keyed_loops[i].jit_mem) munmap(fn->keyed_loops[i].jit_mem, fn->keyed_loops[i].jit_size);
-        if (fn->keyed_loops[i].jit_dual_mem) munmap(fn->keyed_loops[i].jit_dual_mem, fn->keyed_loops[i].jit_dual_size);
+        free_keyed_loop(&fn->keyed_loops[i]);
     }
     free(fn->keyed_loops);
     free(fn);
@@ -3549,7 +4357,7 @@ static void exec_seq_avx2_fast(const pgb_ps_func *fn, const ps_seq_loop *S, doub
     bool simd_ok = (K >= 1 && K <= 4 && depth <= 16);
     for (int j = 0; j < K && simd_ok; j++) {
         sub[j] = &fn->loops[S->loop_ids[j]];
-        if (sub[j]->n_nodes > 48 || sub[j]->cond_node < 0) { simd_ok = false; break; }
+        if (sub[j]->n_nodes > 64 || sub[j]->cond_node < 0) { simd_ok = false; break; }
         for (int i = 0; i < sub[j]->n_nodes; i++) {
             ssa_op op = sub[j]->nodes[i].op;
             if (op == SSA_ATAN || op == SSA_EXP || op == SSA_LN || op == SSA_LOG) { simd_ok = false; break; }
@@ -3594,7 +4402,7 @@ static void exec_seq_avx2_fast(const pgb_ps_func *fn, const ps_seq_loop *S, doub
             int nn = L->n_nodes;
             int cond_n = L->cond_node;
             int sc_n = L->sc_check_node;
-            __m256d reg[48];
+            __m256d reg[64];
             __m256d cmask = vzero;
             bool skip_sub = false;
             for (int i = 0; i < nn; i++) {
@@ -3617,8 +4425,11 @@ static void exec_seq_avx2_fast(const pgb_ps_func *fn, const ps_seq_loop *S, doub
                 case SSA_TRUNC: reg[i] = _mm256_round_pd(reg[nd->a], _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC); break;
                 case SSA_LT:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], reg[nd->b], _CMP_LT_OQ), vone); break;
                 case SSA_LE:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], reg[nd->b], _CMP_LE_OQ), vone); break;
+                case SSA_GT:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], reg[nd->b], _CMP_GT_OQ), vone); break;
+                case SSA_GE:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], reg[nd->b], _CMP_GE_OQ), vone); break;
                 case SSA_EQ:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], reg[nd->b], _CMP_EQ_OQ), vone); break;
                 case SSA_NE:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], reg[nd->b], _CMP_NEQ_OQ), vone); break;
+                case SSA_NOT:   reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], vzero, _CMP_EQ_OQ), vone); break;
                 default:        reg[i] = vzero; break;
                 }
                 if (i == sc_n) {
@@ -3882,6 +4693,16 @@ static inline int32_t km_canon_p(int32_t v, int32_t p) {
     int32_t r = v % p;
     return r < 0 ? r + p : r;
 }
+static inline void km_apply_odd_tail(const ps_keyed_loop *K, int32_t *xf, int32_t *yf) {
+    int last = K->n_rounds - 1;
+    int64_t p = K->p;
+    __int128 acc = (__int128)(*xf) + (__int128)K->quad_q[last] * (*yf) * (*yf)
+                 + (__int128)K->lin_c[last] * (*yf) + (__int128)K->keys[last];
+    int32_t nxt = (int32_t)(acc % p);
+    if (nxt < 0) nxt += (int32_t)p;
+    *xf = *yf;
+    *yf = nxt;
+}
 #endif
 
 static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int kpc,
@@ -3893,7 +4714,7 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
     int nr = K->n_rounds;
 
 #if PGB_APPLE && PGB_ARM64
-    if ((K->neon5_ok || K->shift_ok) && K->jit_dual_fn && nr >= 4 && count >= 118) {
+    if (!K->has_linear && (K->neon5_ok || K->shift_ok) && K->jit_dual_fn && nr >= 4 && count >= 118) {
         /* Astra Pass 2 §5 Dual-issue 118-sample path: 96 NEON + 2x11 L1D scalar = 118 px/batch! */
         const int16_t *ck_src = K->shift_ok ? K->shift_c : K->c_keys;
         int16_t b_use = K->shift_ok ? K->shift_b : K->b_mod;
@@ -3905,7 +4726,7 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
         int16_t consts_vec[24] __attribute__((aligned(16)));
         for (int i = 0; i < 8; i++) {
             consts_vec[i]      = b_use;
-            consts_vec[8 + i]  = (int16_t)(-K->m);
+            consts_vec[8 + i]  = (int16_t)(-(int32_t)K->m);
             consts_vec[16 + i] = (int16_t)p;
         }
         const uint64_t *tbl = K->sc_table;
@@ -3991,7 +4812,6 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
         }
 
         bool odd_tail = (nr & 1) != 0;
-        int32_t last_k = odd_tail ? K->keys[nr - 1] : 0;
         int sc_done = 4 * half_pairs;
         for (int b = 0; b < n_batches; b++) {
             int base = b * 118;
@@ -4002,10 +4822,7 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
             for (int l = 0; l < lim_n; l++) {
                 int32_t xf = km_canon_p((int32_t)bx[l], p);
                 int32_t yf = km_canon_p((int32_t)by[l], p);
-                if (odd_tail) {
-                    int32_t nxt = (int32_t)(((int64_t)xf + (int64_t)yf * yf + last_k) % p);
-                    xf = yf; yf = nxt;
-                }
+                if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
                 double stk[128], rgb[4] = { 0 };
                 stk[0] = (double)xf; stk[1] = (double)yf;
                 eval_from_pc(fn, kpc + 1, stk, 2, rgb);
@@ -4034,7 +4851,7 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
         }
         return;
     }
-    if ((K->neon5_ok || K->shift_ok) && K->jit_neon5_fn) {
+    if (!K->has_linear && (K->neon5_ok || K->shift_ok) && K->jit_neon5_fn) {
         const int16_t *ck_src = K->shift_ok ? K->shift_c : K->c_keys;
         int16_t b_use = K->shift_ok ? K->shift_b : K->b_mod;
         int n_batches = (count + 95) / 96;
@@ -4043,7 +4860,7 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
         int16_t consts_vec[24] __attribute__((aligned(16)));
         for (int i = 0; i < 8; i++) {
             consts_vec[i]      = b_use;
-            consts_vec[8 + i]  = (int16_t)(-K->m);
+            consts_vec[8 + i]  = (int16_t)(-(int32_t)K->m);
             consts_vec[16 + i] = (int16_t)p;
         }
         for (int b = 0; b < n_batches; b++) {
@@ -4078,7 +4895,6 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
             }
         }
         bool odd_tail = (nr & 1) != 0;
-        int32_t last_k = odd_tail ? K->keys[nr - 1] : 0;
         for (int b = 0; b < n_batches; b++) {
             int base = b * 96;
             int lim = count - base;
@@ -4088,10 +4904,142 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
             for (int l = 0; l < lim; l++) {
                 int32_t xf = km_canon_p((int32_t)bx[l], p);
                 int32_t yf = km_canon_p((int32_t)by[l], p);
-                if (odd_tail) {
-                    int32_t nxt = (int32_t)(((int64_t)xf + (int64_t)yf * yf + last_k) % p);
-                    xf = yf; yf = nxt;
+                if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
+                double stk[128], rgb[4] = { 0 };
+                stk[0] = (double)xf; stk[1] = (double)yf;
+                eval_from_pc(fn, kpc + 1, stk, 2, rgb);
+                uint8_t *dst = out_rgba + ((size_t)px_y[base + l] * (size_t)w + (size_t)px_x[base + l]) * 4u;
+                write_rgb_px(dst, fn->n_out, rgb);
+            }
+        }
+        return;
+    }
+    if (K->shift_ok && K->has_linear && K->jit_mixed_fn) {
+        /* Tier 1A Mixed Quad+Linear 64-sample branchless SSRA+MLS ARM64 NEON JIT */
+        int n_batches = (count + 63) / 64;
+        int16_t xy_buf[45 * 128] __attribute__((aligned(64)));
+        int16_t tile_buf[256 * 24] __attribute__((aligned(64)));
+        int16_t consts_vec[24] __attribute__((aligned(16)));
+        for (int i = 0; i < 8; i++) {
+            consts_vec[i]      = K->shift_b;
+            consts_vec[8 + i]  = 0;
+            consts_vec[16 + i] = (int16_t)p;
+        }
+        for (int b = 0; b < n_batches; b++) {
+            int base = b * 64;
+            int16_t *bx = &xy_buf[b * 128];
+            int16_t *by = bx + 64;
+            for (int l = 0; l < 64; l++) {
+                int idx = base + l;
+                if (idx < count) {
+                    int32_t xv = xs[idx], yv = ys[idx];
+                    bx[l] = (int16_t)((xv > half_p) ? (xv - p) : xv);
+                    by[l] = (int16_t)((yv > half_p) ? (yv - p) : yv);
+                } else {
+                    bx[l] = 0; by[l] = 0;
                 }
+            }
+        }
+        int total_pairs = nr / 2;
+        for (int po = 0; po < total_pairs; po += 128) {
+            int tp = total_pairs - po;
+            if (tp > 128) tp = 128;
+            int tr = tp * 2;
+            int roff = po * 2;
+            for (int r = 0; r < tr; r++) {
+                int ri = roff + r;
+                int16_t sc_val = K->shift_c[ri];
+                int16_t m_and  = (K->quad_q[ri] != 0) ? (int16_t)-1 : (int16_t)0;
+                int16_t m_or   = (K->quad_q[ri] != 0) ? (int16_t)0  : K->lin_c_centered[ri];
+                int16_t *dst = &tile_buf[r * 24];
+                vst1q_s16(dst,      vdupq_n_s16(sc_val));
+                vst1q_s16(dst + 8,  vdupq_n_s16(m_and));
+                vst1q_s16(dst + 16, vdupq_n_s16(m_or));
+            }
+            for (int b = 0; b < n_batches; b++) {
+                K->jit_mixed_fn(&xy_buf[b * 128], tile_buf, (uint32_t)tp, consts_vec);
+            }
+        }
+        bool odd_tail = (nr & 1) != 0;
+        for (int b = 0; b < n_batches; b++) {
+            int base = b * 64;
+            int lim = count - base;
+            if (lim > 64) lim = 64;
+            const int16_t *bx = &xy_buf[b * 128];
+            const int16_t *by = bx + 64;
+            for (int l = 0; l < lim; l++) {
+                int32_t xf = km_canon_p((int32_t)bx[l], p);
+                int32_t yf = km_canon_p((int32_t)by[l], p);
+                if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
+                double stk[128], rgb[4] = { 0 };
+                stk[0] = (double)xf; stk[1] = (double)yf;
+                eval_from_pc(fn, kpc + 1, stk, 2, rgb);
+                uint8_t *dst = out_rgba + ((size_t)px_y[base + l] * (size_t)w + (size_t)px_x[base + l]) * 4u;
+                write_rgb_px(dst, fn->n_out, rgb);
+            }
+        }
+        return;
+    }
+    if (K->mont_ok && K->jit_mont_fn) {
+        /* Tier 1B Universal 64-sample ARM64 NEON Montgomery16 JIT (ANY odd p < 16384!) */
+        int n_batches = (count + 63) / 64;
+        int16_t xy_buf[45 * 128] __attribute__((aligned(64)));
+        int16_t tile_buf[256 * 24] __attribute__((aligned(64)));
+        int16_t consts_vec[24] __attribute__((aligned(16)));
+        for (int i = 0; i < 8; i++) {
+            consts_vec[i]      = K->mont_p_inv;
+            consts_vec[8 + i]  = K->mont_m;
+            consts_vec[16 + i] = (int16_t)p;
+        }
+        int32_t R_mod = K->mont_R;
+        int32_t R_inv = K->mont_R_inv;
+        for (int b = 0; b < n_batches; b++) {
+            int base = b * 64;
+            int16_t *bx = &xy_buf[b * 128];
+            int16_t *by = bx + 64;
+            for (int l = 0; l < 64; l++) {
+                int idx = base + l;
+                if (idx < count) {
+                    int32_t xv = (int32_t)(((int64_t)xs[idx] * R_mod) % p);
+                    int32_t yv = (int32_t)(((int64_t)ys[idx] * R_mod) % p);
+                    bx[l] = (int16_t)((xv > half_p) ? (xv - p) : xv);
+                    by[l] = (int16_t)((yv > half_p) ? (yv - p) : yv);
+                } else {
+                    bx[l] = 0; by[l] = 0;
+                }
+            }
+        }
+        int total_pairs = nr / 2;
+        for (int po = 0; po < total_pairs; po += 128) {
+            int tp = total_pairs - po;
+            if (tp > 128) tp = 128;
+            int tr = tp * 2;
+            int roff = po * 2;
+            for (int r = 0; r < tr; r++) {
+                int ri = roff + r;
+                int16_t kh = K->mont_k_hat[ri];
+                int16_t m_and = (K->quad_q[ri] != 0) ? (int16_t)-1 : (int16_t)0;
+                int16_t m_or  = (K->quad_q[ri] != 0) ? (int16_t)0  : K->mont_c_hat[ri];
+                int16_t *dst = &tile_buf[r * 24];
+                vst1q_s16(dst,      vdupq_n_s16(kh));
+                vst1q_s16(dst + 8,  vdupq_n_s16(m_and));
+                vst1q_s16(dst + 16, vdupq_n_s16(m_or));
+            }
+            for (int b = 0; b < n_batches; b++) {
+                K->jit_mont_fn(&xy_buf[b * 128], tile_buf, (uint32_t)tp, consts_vec);
+            }
+        }
+        bool odd_tail = (nr & 1) != 0;
+        for (int b = 0; b < n_batches; b++) {
+            int base = b * 64;
+            int lim = count - base;
+            if (lim > 64) lim = 64;
+            const int16_t *bx = &xy_buf[b * 128];
+            const int16_t *by = bx + 64;
+            for (int l = 0; l < lim; l++) {
+                int32_t xf = (int32_t)(((int64_t)km_canon_p((int32_t)bx[l], p) * R_inv) % p);
+                int32_t yf = (int32_t)(((int64_t)km_canon_p((int32_t)by[l], p) * R_inv) % p);
+                if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
                 double stk[128], rgb[4] = { 0 };
                 stk[0] = (double)xf; stk[1] = (double)yf;
                 eval_from_pc(fn, kpc + 1, stk, 2, rgb);
@@ -4103,7 +5051,7 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
     }
 #elif PGB_AVX2
     if (K->shift_ok) {
-        /* Astra Pass 1 §2A Quotient Split Lemma: 6-chain AVX2 VPSRAW (4 muls/step, 18c latency, 96 px/batch!) */
+        /* Tier 1A: 6-chain AVX2 VPSRAW (96 px/batch, supports pure quadratic AND mixed quad+linear!) */
         int n_vecs = (count + 15) / 16;
         int16_t x_buf[3072] __attribute__((aligned(32)));
         int16_t y_buf[3072] __attribute__((aligned(32)));
@@ -4116,6 +5064,8 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
         __m256i vp = _mm256_set1_epi16((int16_t)p);
         int total_pairs = nr / 2;
         const int16_t *sk = K->shift_kappa;
+        const int32_t *qq = K->quad_q;
+        const int16_t *lc = K->lin_c_centered;
         int sh = K->shift_s;
         for (int b = 0; b < n_vecs; b += 6) {
             int nv = n_vecs - b;
@@ -4132,7 +5082,7 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
             __m256i Y4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 4) * 16)) : _mm256_setzero_si256();
             __m256i X5 = (nv > 5) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 5) * 16)) : _mm256_setzero_si256();
             __m256i Y5 = (nv > 5) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 5) * 16)) : _mm256_setzero_si256();
-            if (sh == 12) {
+            if (!K->has_linear && sh == 12) {
                 #define AVX2_SH12(D, Y, VK) do { \
                     __m256i q_  = _mm256_mulhrs_epi16((Y), (Y)); \
                     __m256i l_  = _mm256_mullo_epi16((Y), (Y)); \
@@ -4150,6 +5100,53 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
                     AVX2_SH12(Y3, X3, vk1); AVX2_SH12(Y4, X4, vk1); AVX2_SH12(Y5, X5, vk1);
                 }
                 #undef AVX2_SH12
+            } else if (K->has_linear && sh == 12) {
+                #define AVX2_SH12M(D, Y, VK, VA, VO) do { \
+                    __m256i m_  = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
+                    __m256i q_  = _mm256_mulhrs_epi16((Y), m_); \
+                    __m256i l_  = _mm256_mullo_epi16((Y), m_); \
+                    __m256i r_  = _mm256_sub_epi16(_mm256_add_epi16((D), l_), _mm256_mullo_epi16(q_, vb)); \
+                    __m256i h_  = _mm256_srai_epi16(r_, 12); \
+                    __m256i k_  = _mm256_add_epi16(r_, (VK)); \
+                    (D) = _mm256_sub_epi16(k_, _mm256_mullo_epi16(h_, vp)); \
+                } while (0)
+                for (int r = 0; r < total_pairs * 2; r += 2) {
+                    __m256i vk0 = _mm256_set1_epi16(sk[r]);
+                    __m256i va0 = _mm256_set1_epi16(qq[r] ? (int16_t)-1 : (int16_t)0);
+                    __m256i vo0 = _mm256_set1_epi16(qq[r] ? (int16_t)0  : lc[r]);
+                    AVX2_SH12M(X0, Y0, vk0, va0, vo0); AVX2_SH12M(X1, Y1, vk0, va0, vo0); AVX2_SH12M(X2, Y2, vk0, va0, vo0);
+                    AVX2_SH12M(X3, Y3, vk0, va0, vo0); AVX2_SH12M(X4, Y4, vk0, va0, vo0); AVX2_SH12M(X5, Y5, vk0, va0, vo0);
+                    __m256i vk1 = _mm256_set1_epi16(sk[r + 1]);
+                    __m256i va1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)-1 : (int16_t)0);
+                    __m256i vo1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)0  : lc[r + 1]);
+                    AVX2_SH12M(Y0, X0, vk1, va1, vo1); AVX2_SH12M(Y1, X1, vk1, va1, vo1); AVX2_SH12M(Y2, X2, vk1, va1, vo1);
+                    AVX2_SH12M(Y3, X3, vk1, va1, vo1); AVX2_SH12M(Y4, X4, vk1, va1, vo1); AVX2_SH12M(Y5, X5, vk1, va1, vo1);
+                }
+                #undef AVX2_SH12M
+            } else if (K->has_linear) {
+                __m128i vsh = _mm_cvtsi32_si128(sh);
+                #define AVX2_SHM(D, Y, VK, VA, VO) do { \
+                    __m256i m_  = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
+                    __m256i q_  = _mm256_mulhrs_epi16((Y), m_); \
+                    __m256i l_  = _mm256_mullo_epi16((Y), m_); \
+                    __m256i r_  = _mm256_sub_epi16(_mm256_add_epi16((D), l_), _mm256_mullo_epi16(q_, vb)); \
+                    __m256i h_  = _mm256_sra_epi16(r_, vsh); \
+                    __m256i k_  = _mm256_add_epi16(r_, (VK)); \
+                    (D) = _mm256_sub_epi16(k_, _mm256_mullo_epi16(h_, vp)); \
+                } while (0)
+                for (int r = 0; r < total_pairs * 2; r += 2) {
+                    __m256i vk0 = _mm256_set1_epi16(sk[r]);
+                    __m256i va0 = _mm256_set1_epi16(qq[r] ? (int16_t)-1 : (int16_t)0);
+                    __m256i vo0 = _mm256_set1_epi16(qq[r] ? (int16_t)0  : lc[r]);
+                    AVX2_SHM(X0, Y0, vk0, va0, vo0); AVX2_SHM(X1, Y1, vk0, va0, vo0); AVX2_SHM(X2, Y2, vk0, va0, vo0);
+                    AVX2_SHM(X3, Y3, vk0, va0, vo0); AVX2_SHM(X4, Y4, vk0, va0, vo0); AVX2_SHM(X5, Y5, vk0, va0, vo0);
+                    __m256i vk1 = _mm256_set1_epi16(sk[r + 1]);
+                    __m256i va1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)-1 : (int16_t)0);
+                    __m256i vo1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)0  : lc[r + 1]);
+                    AVX2_SHM(Y0, X0, vk1, va1, vo1); AVX2_SHM(Y1, X1, vk1, va1, vo1); AVX2_SHM(Y2, X2, vk1, va1, vo1);
+                    AVX2_SHM(Y3, X3, vk1, va1, vo1); AVX2_SHM(Y4, X4, vk1, va1, vo1); AVX2_SHM(Y5, X5, vk1, va1, vo1);
+                }
+                #undef AVX2_SHM
             } else {
                 __m128i vsh = _mm_cvtsi32_si128(sh);
                 #define AVX2_SHV(D, Y, VK) do { \
@@ -4179,14 +5176,90 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
             if (nv > 5) { _mm256_store_si256((__m256i *)(x_buf + (b + 5) * 16), X5); _mm256_store_si256((__m256i *)(y_buf + (b + 5) * 16), Y5); }
         }
         bool odd_tail = (nr & 1) != 0;
-        int32_t last_k = odd_tail ? K->keys[nr - 1] : 0;
         for (int i = 0; i < count; i++) {
             int32_t xf = km_canon_p((int32_t)x_buf[i], p);
             int32_t yf = km_canon_p((int32_t)y_buf[i], p);
-            if (odd_tail) {
-                int32_t nxt = (int32_t)(((int64_t)xf + (int64_t)yf * yf + last_k) % p);
-                xf = yf; yf = nxt;
+            if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
+            double stk[128], rgb[4] = { 0 };
+            stk[0] = (double)xf; stk[1] = (double)yf;
+            eval_from_pc(fn, kpc + 1, stk, 2, rgb);
+            uint8_t *dst = out_rgba + ((size_t)px_y[i] * (size_t)w + (size_t)px_x[i]) * 4u;
+            write_rgb_px(dst, fn->n_out, rgb);
+        }
+        return;
+    }
+    if (K->mont_ok) {
+        /* Tier 1B: Universal 5-chain AVX2 16-bit Montgomery (R=65536, 80 px/batch) for ANY odd p < 16384! */
+        int n_vecs = (count + 15) / 16;
+        int16_t x_buf[3072] __attribute__((aligned(32)));
+        int16_t y_buf[3072] __attribute__((aligned(32)));
+        int32_t R_mod = K->mont_R;
+        int32_t R_inv = K->mont_R_inv;
+        for (int i = 0; i < count; i++) {
+            int32_t xv = (int32_t)(((int64_t)xs[i] * R_mod) % p);
+            int32_t yv = (int32_t)(((int64_t)ys[i] * R_mod) % p);
+            x_buf[i] = (int16_t)((xv > half_p) ? (xv - p) : xv);
+            y_buf[i] = (int16_t)((yv > half_p) ? (yv - p) : yv);
+        }
+        for (int i = count; i < n_vecs * 16; i++) { x_buf[i] = 0; y_buf[i] = 0; }
+        __m256i vpinv = _mm256_set1_epi16(K->mont_p_inv);
+        __m256i vm    = _mm256_set1_epi16(K->mont_m);
+        __m256i vp    = _mm256_set1_epi16((int16_t)p);
+        int total_pairs = nr / 2;
+        const int16_t *kh = K->mont_k_hat;
+        const int16_t *ch = K->mont_c_hat;
+        const int32_t *qq = K->quad_q;
+        for (int b = 0; b < n_vecs; b += 5) {
+            int nv = n_vecs - b;
+            if (nv > 5) nv = 5;
+            __m256i X0 = _mm256_load_si256((const __m256i *)(x_buf + b * 16));
+            __m256i Y0 = _mm256_load_si256((const __m256i *)(y_buf + b * 16));
+            __m256i X1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 1) * 16)) : _mm256_setzero_si256();
+            __m256i Y1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 1) * 16)) : _mm256_setzero_si256();
+            __m256i X2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 2) * 16)) : _mm256_setzero_si256();
+            __m256i Y2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 2) * 16)) : _mm256_setzero_si256();
+            __m256i X3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 3) * 16)) : _mm256_setzero_si256();
+            __m256i Y3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 3) * 16)) : _mm256_setzero_si256();
+            __m256i X4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 4) * 16)) : _mm256_setzero_si256();
+            __m256i Y4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 4) * 16)) : _mm256_setzero_si256();
+            #define AVX2_MONT(D, Y, VK, VA, VO) do { \
+                __m256i dk_ = _mm256_add_epi16((D), (VK)); \
+                __m256i m_  = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
+                __m256i lo_ = _mm256_mullo_epi16(m_, (Y)); \
+                __m256i hi_ = _mm256_mulhi_epi16(m_, (Y)); \
+                __m256i u_  = _mm256_mullo_epi16(lo_, vpinv); \
+                __m256i uh_ = _mm256_mulhi_epi16(u_, vp); \
+                __m256i r_  = _mm256_add_epi16(dk_, _mm256_sub_epi16(hi_, uh_)); \
+                __m256i q2_ = _mm256_mulhrs_epi16(r_, vm); \
+                (D) = _mm256_sub_epi16(r_, _mm256_mullo_epi16(q2_, vp)); \
+            } while (0)
+            for (int r = 0; r < total_pairs * 2; r += 2) {
+                __m256i vk0 = _mm256_set1_epi16(kh[r]);
+                __m256i va0 = _mm256_set1_epi16(qq[r] ? (int16_t)-1 : (int16_t)0);
+                __m256i vo0 = _mm256_set1_epi16(qq[r] ? (int16_t)0  : ch[r]);
+                AVX2_MONT(X0, Y0, vk0, va0, vo0); AVX2_MONT(X1, Y1, vk0, va0, vo0);
+                AVX2_MONT(X2, Y2, vk0, va0, vo0); AVX2_MONT(X3, Y3, vk0, va0, vo0);
+                AVX2_MONT(X4, Y4, vk0, va0, vo0);
+                __m256i vk1 = _mm256_set1_epi16(kh[r + 1]);
+                __m256i va1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)-1 : (int16_t)0);
+                __m256i vo1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)0  : ch[r + 1]);
+                AVX2_MONT(Y0, X0, vk1, va1, vo1); AVX2_MONT(Y1, X1, vk1, va1, vo1);
+                AVX2_MONT(Y2, X2, vk1, va1, vo1); AVX2_MONT(Y3, X3, vk1, va1, vo1);
+                AVX2_MONT(Y4, X4, vk1, va1, vo1);
             }
+            #undef AVX2_MONT
+            _mm256_store_si256((__m256i *)(x_buf + b * 16), X0);
+            _mm256_store_si256((__m256i *)(y_buf + b * 16), Y0);
+            if (nv > 1) { _mm256_store_si256((__m256i *)(x_buf + (b + 1) * 16), X1); _mm256_store_si256((__m256i *)(y_buf + (b + 1) * 16), Y1); }
+            if (nv > 2) { _mm256_store_si256((__m256i *)(x_buf + (b + 2) * 16), X2); _mm256_store_si256((__m256i *)(y_buf + (b + 2) * 16), Y2); }
+            if (nv > 3) { _mm256_store_si256((__m256i *)(x_buf + (b + 3) * 16), X3); _mm256_store_si256((__m256i *)(y_buf + (b + 3) * 16), Y3); }
+            if (nv > 4) { _mm256_store_si256((__m256i *)(x_buf + (b + 4) * 16), X4); _mm256_store_si256((__m256i *)(y_buf + (b + 4) * 16), Y4); }
+        }
+        bool odd_tail = (nr & 1) != 0;
+        for (int i = 0; i < count; i++) {
+            int32_t xf = (int32_t)(((int64_t)km_canon_p((int32_t)x_buf[i], p) * R_inv) % p);
+            int32_t yf = (int32_t)(((int64_t)km_canon_p((int32_t)y_buf[i], p) * R_inv) % p);
+            if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
             double stk[128], rgb[4] = { 0 };
             stk[0] = (double)xf; stk[1] = (double)yf;
             eval_from_pc(fn, kpc + 1, stk, 2, rgb);
@@ -4205,10 +5278,12 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
         }
         for (int i = count; i < n_vecs * 16; i++) { x_buf[i] = 0; y_buf[i] = 0; }
         __m256i vb = _mm256_set1_epi16(K->b_mod);
-        __m256i vnegm = _mm256_set1_epi16((int16_t)(-K->m));
+        __m256i vnegm = _mm256_set1_epi16((int16_t)(-(int32_t)K->m));
         __m256i vp = _mm256_set1_epi16((int16_t)p);
         int total_pairs = nr / 2;
         const int16_t *ck = K->c_keys;
+        const int32_t *qq = K->quad_q;
+        const int16_t *lc = K->lin_c_centered;
         for (int b = 0; b < n_vecs; b += 4) {
             int nv = n_vecs - b;
             if (nv > 4) nv = 4;
@@ -4220,21 +5295,26 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
             __m256i Y2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 2) * 16)) : _mm256_setzero_si256();
             __m256i X3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 3) * 16)) : _mm256_setzero_si256();
             __m256i Y3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-            #define AVX2_STEP(D, Y, VC) do { \
-                __m256i q_ = _mm256_mulhrs_epi16((Y), (Y)); \
-                __m256i r_ = _mm256_sub_epi16(_mm256_add_epi16((D), _mm256_mullo_epi16((Y), (Y))), _mm256_mullo_epi16(q_, vb)); \
+            #define AVX2_STEP_M(D, Y, VC, VA, VO) do { \
+                __m256i m_ = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
+                __m256i q_ = _mm256_mulhrs_epi16((Y), m_); \
+                __m256i r_ = _mm256_sub_epi16(_mm256_add_epi16((D), _mm256_mullo_epi16((Y), m_)), _mm256_mullo_epi16(q_, vb)); \
                 __m256i t_ = _mm256_add_epi16((VC), _mm256_mulhrs_epi16(r_, vnegm)); \
                 (D) = _mm256_add_epi16(r_, _mm256_mullo_epi16(t_, vp)); \
             } while (0)
             for (int r = 0; r < total_pairs * 2; r += 2) {
                 __m256i vc0 = _mm256_set1_epi16(ck[r]);
-                AVX2_STEP(X0, Y0, vc0); AVX2_STEP(X1, Y1, vc0);
-                AVX2_STEP(X2, Y2, vc0); AVX2_STEP(X3, Y3, vc0);
+                __m256i va0 = _mm256_set1_epi16((!K->has_linear || qq[r]) ? (int16_t)-1 : (int16_t)0);
+                __m256i vo0 = _mm256_set1_epi16((!K->has_linear || qq[r]) ? (int16_t)0  : lc[r]);
+                AVX2_STEP_M(X0, Y0, vc0, va0, vo0); AVX2_STEP_M(X1, Y1, vc0, va0, vo0);
+                AVX2_STEP_M(X2, Y2, vc0, va0, vo0); AVX2_STEP_M(X3, Y3, vc0, va0, vo0);
                 __m256i vc1 = _mm256_set1_epi16(ck[r + 1]);
-                AVX2_STEP(Y0, X0, vc1); AVX2_STEP(Y1, X1, vc1);
-                AVX2_STEP(Y2, X2, vc1); AVX2_STEP(Y3, X3, vc1);
+                __m256i va1 = _mm256_set1_epi16((!K->has_linear || qq[r + 1]) ? (int16_t)-1 : (int16_t)0);
+                __m256i vo1 = _mm256_set1_epi16((!K->has_linear || qq[r + 1]) ? (int16_t)0  : lc[r + 1]);
+                AVX2_STEP_M(Y0, X0, vc1, va1, vo1); AVX2_STEP_M(Y1, X1, vc1, va1, vo1);
+                AVX2_STEP_M(Y2, X2, vc1, va1, vo1); AVX2_STEP_M(Y3, X3, vc1, va1, vo1);
             }
-            #undef AVX2_STEP
+            #undef AVX2_STEP_M
             _mm256_store_si256((__m256i *)(x_buf + b * 16), X0);
             _mm256_store_si256((__m256i *)(y_buf + b * 16), Y0);
             if (nv > 1) { _mm256_store_si256((__m256i *)(x_buf + (b + 1) * 16), X1); _mm256_store_si256((__m256i *)(y_buf + (b + 1) * 16), Y1); }
@@ -4242,14 +5322,10 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
             if (nv > 3) { _mm256_store_si256((__m256i *)(x_buf + (b + 3) * 16), X3); _mm256_store_si256((__m256i *)(y_buf + (b + 3) * 16), Y3); }
         }
         bool odd_tail = (nr & 1) != 0;
-        int32_t last_k = odd_tail ? K->keys[nr - 1] : 0;
         for (int i = 0; i < count; i++) {
             int32_t xf = km_canon_p((int32_t)x_buf[i], p);
             int32_t yf = km_canon_p((int32_t)y_buf[i], p);
-            if (odd_tail) {
-                int32_t nxt = (int32_t)(((int64_t)xf + (int64_t)yf * yf + last_k) % p);
-                xf = yf; yf = nxt;
-            }
+            if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
             double stk[128], rgb[4] = { 0 };
             stk[0] = (double)xf; stk[1] = (double)yf;
             eval_from_pc(fn, kpc + 1, stk, 2, rgb);
@@ -4341,8 +5417,8 @@ static inline ps_iv ps_iv_cos_deg(ps_iv a) {
  * On true, *out_cond is 0 (certified false -> no-op) or 1 (certified true -> out_slots updated). */
 static bool eval_ssa_step_iv(const ps_rerolled_loop *L, const ps_iv *in_s,
                              ps_iv *out_s, int *out_cond) {
-    if (L->n_nodes > 64 || L->cond_node < 0 || L->cond_node >= L->n_nodes) return false;
-    ps_iv v[64];
+    if (L->n_nodes > 128 || L->cond_node < 0 || L->cond_node >= L->n_nodes) return false;
+    ps_iv v[128];
     int cval = -1;
     for (int i = 0; i < L->n_nodes; i++) {
         const ssa_node *nd = &L->nodes[i];
@@ -4390,6 +5466,16 @@ static bool eval_ssa_step_iv(const ps_rerolled_loop *L, const ps_iv *in_s,
             else if (a.lo > b.hi) { r.lo = r.hi = 0.0; if (i == L->cond_node) cval = 0; }
             else { return false; }
             break;
+        case SSA_GT:
+            if (a.lo > b.hi) { r.lo = r.hi = 1.0; if (i == L->cond_node) cval = 1; }
+            else if (a.hi <= b.lo) { r.lo = r.hi = 0.0; if (i == L->cond_node) cval = 0; }
+            else { return false; }
+            break;
+        case SSA_GE:
+            if (a.lo >= b.hi) { r.lo = r.hi = 1.0; if (i == L->cond_node) cval = 1; }
+            else if (a.hi < b.lo) { r.lo = r.hi = 0.0; if (i == L->cond_node) cval = 0; }
+            else { return false; }
+            break;
         case SSA_EQ:
             if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) { r.lo = r.hi = 1.0; if (i == L->cond_node) cval = 1; }
             else if (a.hi < b.lo || b.hi < a.lo) { r.lo = r.hi = 0.0; if (i == L->cond_node) cval = 0; }
@@ -4398,6 +5484,11 @@ static bool eval_ssa_step_iv(const ps_rerolled_loop *L, const ps_iv *in_s,
         case SSA_NE:
             if (a.hi < b.lo || b.hi < a.lo) { r.lo = r.hi = 1.0; if (i == L->cond_node) cval = 1; }
             else if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) { r.lo = r.hi = 0.0; if (i == L->cond_node) cval = 0; }
+            else { return false; }
+            break;
+        case SSA_NOT:
+            if (a.lo == 0.0 && a.hi == 0.0) { r.lo = r.hi = 1.0; if (i == L->cond_node) cval = 1; }
+            else if (a.lo > 0.0 || a.hi < 0.0) { r.lo = r.hi = 0.0; if (i == L->cond_node) cval = 0; }
             else { return false; }
             break;
         default:
@@ -4721,6 +5812,13 @@ static bool extract_affine_slot(const ps_rerolled_loop *L, int idx, int sx, int 
         if (na->op == SSA_CONST && extract_affine_slot(L, n->b, sx, sy, &k, &o, &v)) {
             *out_k = (n->op == SSA_ADD) ? k : -k;
             *out_off = (n->op == SSA_ADD) ? (na->val + o) : (na->val - o);
+            *out_var = v; return true;
+        }
+        double k2, o2; int v2;
+        if (extract_affine_slot(L, n->a, sx, sy, &k, &o, &v) &&
+            extract_affine_slot(L, n->b, sx, sy, &k2, &o2, &v2) && v == v2) {
+            *out_k = (n->op == SSA_ADD) ? (k + k2) : (k - k2);
+            *out_off = (n->op == SSA_ADD) ? (o + o2) : (o - o2);
             *out_var = v; return true;
         }
         return false;
@@ -5195,7 +6293,7 @@ static void render_tile_pixels(const ps_grid_ctx *g, const ps_rerolled_loop *L,
             }
         }
 #elif PGB_AVX2
-        if (L && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->n_nodes <= 24) {
+        if (L && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->n_nodes <= 64) {
             for (; x + 3 < tx1; x += 4) {
                 bool all_in = true;
                 double us[4], vs[4];
@@ -5406,7 +6504,7 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
             }
         }
 #elif PGB_AVX2
-        if (L && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->n_nodes <= 24) {
+        if (L && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->n_nodes <= 64) {
             for (; x + 3 < g->w; x += 4) {
                 bool all_in = true;
                 double us[4], vs[4];

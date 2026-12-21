@@ -43,6 +43,613 @@ static inline int hex_val(uint8_t c) {
 }
 
 /* ============================================================================
+ * Self-Contained ISO 32000-1 §7.6 / ISO 32000-2 §7.6.4 Cryptography
+ * (MD5, RC4, SHA-256, SHA-384/512, AES-128/256-CBC — zero dependencies)
+ * ============================================================================ */
+enum {
+    PGB_CFM_NONE  = 0,
+    PGB_CFM_V2    = 1,
+    PGB_CFM_AESV2 = 2,
+    PGB_CFM_AESV3 = 3
+};
+
+static inline uint32_t crypt_rotl32(uint32_t x, unsigned n) {
+    return (x << n) | (x >> (32u - n));
+}
+static inline uint32_t crypt_rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+static inline uint64_t crypt_rotr64(uint64_t x, unsigned n) {
+    return (x >> n) | (x << (64u - n));
+}
+
+static inline uint32_t crypt_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint32_t crypt_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static inline uint64_t crypt_be64(const uint8_t *p) {
+    return ((uint64_t)crypt_be32(p) << 32) | (uint64_t)crypt_be32(p + 4);
+}
+static inline void crypt_put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static inline void crypt_put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFFu); p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8) & 0xFFu); p[3] = (uint8_t)(v & 0xFFu);
+}
+static inline void crypt_put_be64(uint8_t *p, uint64_t v) {
+    crypt_put_be32(p, (uint32_t)(v >> 32));
+    crypt_put_be32(p + 4, (uint32_t)(v & 0xFFFFFFFFu));
+}
+
+/* --- MD5 (RFC 1321) --- */
+typedef struct pgb_md5_ctx {
+    uint32_t s[4];
+    uint64_t total;
+    uint8_t buf[64];
+    size_t blen;
+} pgb_md5_ctx;
+
+static void pgb_md5_block(uint32_t s[4], const uint8_t blk[64]) {
+    static const uint32_t k[64] = {
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+        0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+        0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+        0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+        0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+        0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+        0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+        0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+        0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+        0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+        0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+        0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+        0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u
+    };
+    static const uint8_t r[64] = {
+        7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+        5, 9,14,20, 5, 9,14,20, 5, 9,14,20, 5, 9,14,20,
+        4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+        6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21
+    };
+    uint32_t m[16];
+    for (int i = 0; i < 16; i++) m[i] = crypt_le32(blk + i * 4);
+    uint32_t a = s[0], b = s[1], c = s[2], d = s[3];
+    for (unsigned i = 0; i < 64u; i++) {
+        uint32_t f, g;
+        if (i < 16u)      { f = (b & c) | ((~b) & d); g = i; }
+        else if (i < 32u) { f = (d & b) | ((~d) & c); g = (5u * i + 1u) & 15u; }
+        else if (i < 48u) { f = b ^ c ^ d;            g = (3u * i + 5u) & 15u; }
+        else              { f = c ^ (b | (~d));       g = (7u * i) & 15u; }
+        uint32_t tmp = d;
+        d = c;
+        c = b;
+        b = b + crypt_rotl32(a + f + k[i] + m[g], r[i]);
+        a = tmp;
+    }
+    s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+}
+
+static void pgb_md5_init(pgb_md5_ctx *c) {
+    c->s[0] = 0x67452301u; c->s[1] = 0xefcdab89u;
+    c->s[2] = 0x98badcfeu; c->s[3] = 0x10325476u;
+    c->total = 0; c->blen = 0;
+}
+
+static void pgb_md5_update(pgb_md5_ctx *c, const uint8_t *data, size_t len) {
+    c->total += (uint64_t)len;
+    size_t i = 0;
+    if (c->blen > 0) {
+        size_t take = 64u - c->blen;
+        if (take > len) take = len;
+        memcpy(c->buf + c->blen, data, take);
+        c->blen += take; i += take;
+        if (c->blen == 64u) { pgb_md5_block(c->s, c->buf); c->blen = 0; }
+    }
+    while (i + 64u <= len) { pgb_md5_block(c->s, data + i); i += 64u; }
+    if (i < len) {
+        c->blen = len - i;
+        memcpy(c->buf, data + i, c->blen);
+    }
+}
+
+static void pgb_md5_final(pgb_md5_ctx *c, uint8_t out[16]) {
+    uint64_t bits = c->total * 8ULL;
+    uint8_t pad = 0x80u;
+    pgb_md5_update(c, &pad, 1);
+    uint8_t zero[64];
+    memset(zero, 0, sizeof(zero));
+    if (c->blen > 56u) pgb_md5_update(c, zero, 64u - c->blen);
+    if (c->blen < 56u) pgb_md5_update(c, zero, 56u - c->blen);
+    uint8_t len8[8];
+    crypt_put_le32(len8, (uint32_t)(bits & 0xFFFFFFFFu));
+    crypt_put_le32(len8 + 4, (uint32_t)(bits >> 32));
+    pgb_md5_update(c, len8, 8);
+    for (int i = 0; i < 4; i++) crypt_put_le32(out + i * 4, c->s[i]);
+}
+
+/* --- RC4 --- */
+static void pgb_rc4(const uint8_t *key, size_t key_len, uint8_t *data, size_t data_len) {
+    if (key_len == 0 || data_len == 0) return;
+    uint8_t s[256];
+    for (int i = 0; i < 256; i++) s[i] = (uint8_t)i;
+    uint8_t j = 0;
+    for (int i = 0; i < 256; i++) {
+        j = (uint8_t)(j + s[i] + key[(size_t)i % key_len]);
+        uint8_t t = s[i]; s[i] = s[j]; s[j] = t;
+    }
+    uint8_t i = 0;
+    j = 0;
+    for (size_t k = 0; k < data_len; k++) {
+        i = (uint8_t)(i + 1u);
+        j = (uint8_t)(j + s[i]);
+        uint8_t t = s[i]; s[i] = s[j]; s[j] = t;
+        data[k] ^= s[(uint8_t)(s[i] + s[j])];
+    }
+}
+
+/* --- SHA-256 (FIPS 180-4) --- */
+typedef struct pgb_sha256_ctx {
+    uint32_t s[8];
+    uint64_t total;
+    uint8_t buf[64];
+    size_t blen;
+} pgb_sha256_ctx;
+
+static void pgb_sha256_block(uint32_t s[8], const uint8_t blk[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) w[i] = crypt_be32(blk + i * 4);
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = crypt_rotr32(w[i - 15], 7) ^ crypt_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = crypt_rotr32(w[i - 2], 17) ^ crypt_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = crypt_rotr32(e, 6) ^ crypt_rotr32(e, 11) ^ crypt_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = crypt_rotr32(a, 2) ^ crypt_rotr32(a, 13) ^ crypt_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+    s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+}
+
+static void pgb_sha256_init(pgb_sha256_ctx *c) {
+    c->s[0] = 0x6a09e667u; c->s[1] = 0xbb67ae85u; c->s[2] = 0x3c6ef372u; c->s[3] = 0xa54ff53au;
+    c->s[4] = 0x510e527fu; c->s[5] = 0x9b05688cu; c->s[6] = 0x1f83d9abu; c->s[7] = 0x5be0cd19u;
+    c->total = 0; c->blen = 0;
+}
+
+static void pgb_sha256_update(pgb_sha256_ctx *c, const uint8_t *data, size_t len) {
+    c->total += (uint64_t)len;
+    size_t i = 0;
+    if (c->blen > 0) {
+        size_t take = 64u - c->blen;
+        if (take > len) take = len;
+        memcpy(c->buf + c->blen, data, take);
+        c->blen += take; i += take;
+        if (c->blen == 64u) { pgb_sha256_block(c->s, c->buf); c->blen = 0; }
+    }
+    while (i + 64u <= len) { pgb_sha256_block(c->s, data + i); i += 64u; }
+    if (i < len) {
+        c->blen = len - i;
+        memcpy(c->buf, data + i, c->blen);
+    }
+}
+
+static void pgb_sha256_final(pgb_sha256_ctx *c, uint8_t out[32]) {
+    uint64_t bits = c->total * 8ULL;
+    uint8_t pad = 0x80u;
+    pgb_sha256_update(c, &pad, 1);
+    uint8_t zero[64];
+    memset(zero, 0, sizeof(zero));
+    if (c->blen > 56u) pgb_sha256_update(c, zero, 64u - c->blen);
+    if (c->blen < 56u) pgb_sha256_update(c, zero, 56u - c->blen);
+    uint8_t len8[8];
+    crypt_put_be64(len8, bits);
+    pgb_sha256_update(c, len8, 8);
+    for (int i = 0; i < 8; i++) crypt_put_be32(out + i * 4, c->s[i]);
+}
+
+/* --- SHA-384 / SHA-512 (FIPS 180-4, used by PDF R=6 Algorithm 2.B) --- */
+static void pgb_sha512_core(const uint8_t *data, size_t len, bool is384, uint8_t *out) {
+    static const uint64_t k[80] = {
+        0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+        0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+        0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+        0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+        0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+        0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+        0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+        0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+        0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+        0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+        0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+        0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+        0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+        0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+        0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+        0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+        0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+        0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+        0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+        0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+    };
+    uint64_t s[8];
+    if (is384) {
+        s[0] = 0xcbbb9d5dc1059ed8ULL; s[1] = 0x629a292a367cd507ULL;
+        s[2] = 0x9159015a3070dd17ULL; s[3] = 0x152fecd8f70e5939ULL;
+        s[4] = 0x67332667ffc00b31ULL; s[5] = 0x8eb44a8768581511ULL;
+        s[6] = 0xdb0c2e0d64f98fa7ULL; s[7] = 0x47b5481dbefa4fa4ULL;
+    } else {
+        s[0] = 0x6a09e667f3bcc908ULL; s[1] = 0xbb67ae8584caa73bULL;
+        s[2] = 0x3c6ef372fe94f82bULL; s[3] = 0xa54ff53a5f1d36f1ULL;
+        s[4] = 0x510e527fade682d1ULL; s[5] = 0x9b05688c2b3e6c1fULL;
+        s[6] = 0x1f83d9abfb41bd6bULL; s[7] = 0x5be0cd19137e2179ULL;
+    }
+    size_t nblocks = (len + 17u + 127u) / 128u;
+    for (size_t bi = 0; bi < nblocks; bi++) {
+        uint8_t blk[128];
+        size_t off = bi * 128u;
+        if (off + 128u <= len) {
+            memcpy(blk, data + off, 128u);
+        } else {
+            memset(blk, 0, sizeof(blk));
+            if (off < len) {
+                memcpy(blk, data + off, len - off);
+                blk[len - off] = 0x80u;
+            } else if (off == len) {
+                blk[0] = 0x80u;
+            }
+            if (bi + 1u == nblocks) {
+                crypt_put_be64(blk + 112, (uint64_t)len >> 61);
+                crypt_put_be64(blk + 120, (uint64_t)len << 3);
+            }
+        }
+        uint64_t w[80];
+        for (int i = 0; i < 16; i++) w[i] = crypt_be64(blk + i * 8);
+        for (int i = 16; i < 80; i++) {
+            uint64_t s0 = crypt_rotr64(w[i - 15], 1) ^ crypt_rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+            uint64_t s1 = crypt_rotr64(w[i - 2], 19) ^ crypt_rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint64_t a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
+        for (int i = 0; i < 80; i++) {
+            uint64_t S1 = crypt_rotr64(e, 14) ^ crypt_rotr64(e, 18) ^ crypt_rotr64(e, 41);
+            uint64_t ch = (e & f) ^ ((~e) & g);
+            uint64_t t1 = h + S1 + ch + k[i] + w[i];
+            uint64_t S0 = crypt_rotr64(a, 28) ^ crypt_rotr64(a, 34) ^ crypt_rotr64(a, 39);
+            uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint64_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+        s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+    }
+    int nwords = is384 ? 6 : 8;
+    for (int i = 0; i < nwords; i++) crypt_put_be64(out + i * 8, s[i]);
+}
+
+/* --- AES-128 / AES-256 (FIPS 197) --- */
+static uint8_t g_aes_sbox[256];
+static uint8_t g_aes_inv_sbox[256];
+static pthread_once_t g_aes_once = PTHREAD_ONCE_INIT;
+
+static inline uint8_t aes_xtime(uint8_t x) {
+    return (uint8_t)((uint8_t)(x << 1) ^ ((x & 0x80u) ? 0x1Bu : 0u));
+}
+
+static void aes_init_tables(void) {
+    uint8_t gf_exp[256], gf_log[256];
+    uint8_t x = 1;
+    for (int i = 0; i < 255; i++) {
+        gf_exp[i] = x;
+        gf_log[x] = (uint8_t)i;
+        x = (uint8_t)(x ^ aes_xtime(x));
+    }
+    gf_exp[255] = 1;
+    gf_log[0] = 0;
+    for (int a = 0; a < 256; a++) {
+        uint8_t inv = (a == 0) ? 0u : gf_exp[255 - gf_log[a]];
+        uint8_t s = inv;
+        s ^= (uint8_t)((inv << 1) | (inv >> 7));
+        s ^= (uint8_t)((inv << 2) | (inv >> 6));
+        s ^= (uint8_t)((inv << 3) | (inv >> 5));
+        s ^= (uint8_t)((inv << 4) | (inv >> 4));
+        s ^= 0x63u;
+        g_aes_sbox[a] = s;
+        g_aes_inv_sbox[s] = (uint8_t)a;
+    }
+}
+
+static void aes_key_expand(const uint8_t *key, int key_len, uint8_t rk[240]) {
+    pthread_once(&g_aes_once, aes_init_tables);
+    int nk = key_len / 4;
+    int nr = nk + 6;
+    int total_words = 4 * (nr + 1);
+    memcpy(rk, key, (size_t)key_len);
+    uint8_t rcon = 1;
+    for (int i = nk; i < total_words; i++) {
+        uint8_t t[4];
+        memcpy(t, rk + (i - 1) * 4, 4);
+        if ((i % nk) == 0) {
+            uint8_t tmp = t[0];
+            t[0] = (uint8_t)(g_aes_sbox[t[1]] ^ rcon);
+            t[1] = g_aes_sbox[t[2]];
+            t[2] = g_aes_sbox[t[3]];
+            t[3] = g_aes_sbox[tmp];
+            rcon = aes_xtime(rcon);
+        } else if (nk > 6 && (i % nk) == 4) {
+            t[0] = g_aes_sbox[t[0]];
+            t[1] = g_aes_sbox[t[1]];
+            t[2] = g_aes_sbox[t[2]];
+            t[3] = g_aes_sbox[t[3]];
+        }
+        for (int j = 0; j < 4; j++) {
+            rk[i * 4 + j] = (uint8_t)(rk[(i - nk) * 4 + j] ^ t[j]);
+        }
+    }
+}
+
+static void aes_encrypt_block(const uint8_t rk[240], int nr, const uint8_t in[16], uint8_t out[16]) {
+    uint8_t s[16];
+    for (int i = 0; i < 16; i++) s[i] = (uint8_t)(in[i] ^ rk[i]);
+    for (int r = 1; r <= nr; r++) {
+        for (int i = 0; i < 16; i++) s[i] = g_aes_sbox[s[i]];
+        uint8_t t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+        t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
+        t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+        if (r < nr) {
+            for (int c = 0; c < 4; c++) {
+                uint8_t a0 = s[4 * c + 0], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
+                uint8_t x0 = aes_xtime(a0), x1 = aes_xtime(a1), x2 = aes_xtime(a2), x3 = aes_xtime(a3);
+                s[4 * c + 0] = (uint8_t)(x0 ^ x1 ^ a1 ^ a2 ^ a3);
+                s[4 * c + 1] = (uint8_t)(a0 ^ x1 ^ x2 ^ a2 ^ a3);
+                s[4 * c + 2] = (uint8_t)(a0 ^ a1 ^ x2 ^ x3 ^ a3);
+                s[4 * c + 3] = (uint8_t)(x0 ^ a0 ^ a1 ^ a2 ^ x3);
+            }
+        }
+        const uint8_t *k = rk + r * 16;
+        for (int i = 0; i < 16; i++) s[i] ^= k[i];
+    }
+    memcpy(out, s, 16);
+}
+
+static void aes_decrypt_block(const uint8_t rk[240], int nr, const uint8_t in[16], uint8_t out[16]) {
+    uint8_t s[16];
+    const uint8_t *k0 = rk + nr * 16;
+    for (int i = 0; i < 16; i++) s[i] = (uint8_t)(in[i] ^ k0[i]);
+    for (int r = nr - 1; r >= 0; r--) {
+        uint8_t t = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t;
+        t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
+        t = s[3]; s[3] = s[7]; s[7] = s[11]; s[11] = s[15]; s[15] = t;
+        for (int i = 0; i < 16; i++) s[i] = g_aes_inv_sbox[s[i]];
+        const uint8_t *kr = rk + r * 16;
+        for (int i = 0; i < 16; i++) s[i] ^= kr[i];
+        if (r > 0) {
+            for (int c = 0; c < 4; c++) {
+                uint8_t a0 = s[4 * c + 0], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
+                uint8_t a0_2 = aes_xtime(a0), a0_4 = aes_xtime(a0_2), a0_8 = aes_xtime(a0_4);
+                uint8_t a1_2 = aes_xtime(a1), a1_4 = aes_xtime(a1_2), a1_8 = aes_xtime(a1_4);
+                uint8_t a2_2 = aes_xtime(a2), a2_4 = aes_xtime(a2_2), a2_8 = aes_xtime(a2_4);
+                uint8_t a3_2 = aes_xtime(a3), a3_4 = aes_xtime(a3_2), a3_8 = aes_xtime(a3_4);
+                s[4 * c + 0] = (uint8_t)((a0_8 ^ a0_4 ^ a0_2) ^ (a1_8 ^ a1_2 ^ a1) ^ (a2_8 ^ a2_4 ^ a2) ^ (a3_8 ^ a3));
+                s[4 * c + 1] = (uint8_t)((a0_8 ^ a0) ^ (a1_8 ^ a1_4 ^ a1_2) ^ (a2_8 ^ a2_2 ^ a2) ^ (a3_8 ^ a3_4 ^ a3));
+                s[4 * c + 2] = (uint8_t)((a0_8 ^ a0_4 ^ a0) ^ (a1_8 ^ a1) ^ (a2_8 ^ a2_4 ^ a2_2) ^ (a3_8 ^ a3_2 ^ a3));
+                s[4 * c + 3] = (uint8_t)((a0_8 ^ a0_2 ^ a0) ^ (a1_8 ^ a1_4 ^ a1) ^ (a2_8 ^ a2) ^ (a3_8 ^ a3_4 ^ a3_2));
+            }
+        }
+    }
+    memcpy(out, s, 16);
+}
+
+static void aes_cbc_encrypt_nopad(const uint8_t *key, int key_len, const uint8_t iv[16],
+                                  const uint8_t *in, uint8_t *out, size_t len) {
+    uint8_t rk[240];
+    aes_key_expand(key, key_len, rk);
+    int nr = key_len / 4 + 6;
+    uint8_t prev[16];
+    memcpy(prev, iv, 16);
+    for (size_t off = 0; off + 16u <= len; off += 16u) {
+        uint8_t x[16];
+        for (int i = 0; i < 16; i++) x[i] = (uint8_t)(in[off + i] ^ prev[i]);
+        aes_encrypt_block(rk, nr, x, out + off);
+        memcpy(prev, out + off, 16);
+    }
+}
+
+static void aes_cbc_decrypt_raw(const uint8_t *key, int key_len, const uint8_t iv[16],
+                                const uint8_t *in, uint8_t *out, size_t len) {
+    uint8_t rk[240];
+    aes_key_expand(key, key_len, rk);
+    int nr = key_len / 4 + 6;
+    const uint8_t *prev = iv;
+    for (size_t off = 0; off + 16u <= len; off += 16u) {
+        uint8_t pt[16];
+        aes_decrypt_block(rk, nr, in + off, pt);
+        for (int i = 0; i < 16; i++) out[off + i] = (uint8_t)(pt[i] ^ prev[i]);
+        prev = in + off;
+    }
+}
+
+/* Decrypt PDF bytes (string or stream) using ISO 32000-1 Algorithm 1 (RC4/AESV2) or AESV3.
+ * Allocates `*out_buf` (null-terminated with +16 slack); never reads OOB on malformed inputs. */
+static bool pgb_crypt_decrypt_bytes(const pgb_crypt *c, int cfm, int obj_num, int gen,
+                                    const uint8_t *in, size_t in_len,
+                                    uint8_t **out_buf, size_t *out_len) {
+    if (!c || !c->active || cfm == PGB_CFM_NONE) return false;
+    if (in_len == 0) {
+        uint8_t *z = (uint8_t *)calloc(16, 1);
+        if (!z) return false;
+        *out_buf = z; *out_len = 0;
+        return true;
+    }
+    if (cfm == PGB_CFM_V2) {
+        int n = c->key_bits / 8;
+        if (n < 5) n = 5;
+        if (n > 16) n = 16;
+        uint8_t ki[32];
+        memcpy(ki, c->file_key, (size_t)n);
+        ki[n + 0] = (uint8_t)(obj_num & 0xFF);
+        ki[n + 1] = (uint8_t)((obj_num >> 8) & 0xFF);
+        ki[n + 2] = (uint8_t)((obj_num >> 16) & 0xFF);
+        ki[n + 3] = (uint8_t)(gen & 0xFF);
+        ki[n + 4] = (uint8_t)((gen >> 8) & 0xFF);
+        uint8_t okey[16];
+        pgb_md5_ctx m;
+        pgb_md5_init(&m);
+        pgb_md5_update(&m, ki, (size_t)(n + 5));
+        pgb_md5_final(&m, okey);
+        size_t okey_len = (size_t)((n + 5 < 16) ? (n + 5) : 16);
+        uint8_t *out = (uint8_t *)malloc(in_len + 16u);
+        if (!out) return false;
+        memcpy(out, in, in_len);
+        pgb_rc4(okey, okey_len, out, in_len);
+        out[in_len] = 0;
+        *out_buf = out; *out_len = in_len;
+        return true;
+    }
+    if (cfm == PGB_CFM_AESV2 || cfm == PGB_CFM_AESV3) {
+        if (in_len <= 16u) {
+            uint8_t *z = (uint8_t *)calloc(16, 1);
+            if (!z) return false;
+            *out_buf = z; *out_len = 0;
+            return true;
+        }
+        size_t ct_len = (in_len - 16u) & ~(size_t)15u;
+        if (ct_len == 0) {
+            uint8_t *z = (uint8_t *)calloc(16, 1);
+            if (!z) return false;
+            *out_buf = z; *out_len = 0;
+            return true;
+        }
+        uint8_t okey[32];
+        int okey_len = 16;
+        if (cfm == PGB_CFM_AESV2) {
+            int n = c->key_bits / 8;
+            if (n < 5) n = 5;
+            if (n > 16) n = 16;
+            uint8_t ki[32];
+            memcpy(ki, c->file_key, (size_t)n);
+            ki[n + 0] = (uint8_t)(obj_num & 0xFF);
+            ki[n + 1] = (uint8_t)((obj_num >> 8) & 0xFF);
+            ki[n + 2] = (uint8_t)((obj_num >> 16) & 0xFF);
+            ki[n + 3] = (uint8_t)(gen & 0xFF);
+            ki[n + 4] = (uint8_t)((gen >> 8) & 0xFF);
+            ki[n + 5] = 's'; ki[n + 6] = 'A'; ki[n + 7] = 'l'; ki[n + 8] = 'T';
+            pgb_md5_ctx m;
+            pgb_md5_init(&m);
+            pgb_md5_update(&m, ki, (size_t)(n + 9));
+            pgb_md5_final(&m, okey);
+            okey_len = 16;
+        } else {
+            memcpy(okey, c->file_key, 32);
+            okey_len = 32;
+        }
+        uint8_t *out = (uint8_t *)malloc(ct_len + 16u);
+        if (!out) return false;
+        aes_cbc_decrypt_raw(okey, okey_len, in, in + 16u, out, ct_len);
+        /* Strict PKCS#5/7 padding validation */
+        size_t plen = ct_len;
+        uint8_t pad = out[ct_len - 1u];
+        if (pad >= 1u && pad <= 16u && (size_t)pad <= ct_len) {
+            bool pad_ok = true;
+            for (size_t i = 0; i < (size_t)pad; i++) {
+                if (out[ct_len - 1u - i] != pad) { pad_ok = false; break; }
+            }
+            if (pad_ok) plen = ct_len - (size_t)pad;
+        }
+        out[plen] = 0;
+        *out_buf = out; *out_len = plen;
+        return true;
+    }
+    return false;
+}
+
+/* ISO 32000-2 Algorithm 2.B (for R=6 empty password hash derivation) */
+static void pdf_r6_hash(const uint8_t *pwd, size_t pwd_len, const uint8_t salt8[8],
+                        const uint8_t *udata, size_t udata_len, uint8_t out32[32]) {
+    uint8_t k[64];
+    size_t k_len = 32;
+    pgb_sha256_ctx sc;
+    pgb_sha256_init(&sc);
+    if (pwd_len) pgb_sha256_update(&sc, pwd, pwd_len);
+    pgb_sha256_update(&sc, salt8, 8);
+    if (udata_len) pgb_sha256_update(&sc, udata, udata_len);
+    pgb_sha256_final(&sc, k);
+
+    uint8_t k1[16384];
+    uint8_t ebuf[16384];
+    for (int round = 0; round < 1024; round++) {
+        size_t seg_len = pwd_len + k_len + udata_len;
+        if (seg_len == 0 || seg_len * 64u > sizeof(k1)) break;
+        for (int rep = 0; rep < 64; rep++) {
+            uint8_t *dst = k1 + (size_t)rep * seg_len;
+            if (pwd_len) memcpy(dst, pwd, pwd_len);
+            memcpy(dst + pwd_len, k, k_len);
+            if (udata_len) memcpy(dst + pwd_len + k_len, udata, udata_len);
+        }
+        size_t total = seg_len * 64u;
+        aes_cbc_encrypt_nopad(k, 16, k + 16, k1, ebuf, total);
+        unsigned rem = 0;
+        for (int i = 0; i < 16; i++) rem += ebuf[i];
+        rem %= 3u;
+        if (rem == 0u) {
+            pgb_sha256_init(&sc);
+            pgb_sha256_update(&sc, ebuf, total);
+            pgb_sha256_final(&sc, k);
+            k_len = 32;
+        } else if (rem == 1u) {
+            pgb_sha512_core(ebuf, total, true, k);
+            k_len = 48;
+        } else {
+            pgb_sha512_core(ebuf, total, false, k);
+            k_len = 64;
+        }
+        if (round >= 63 && (unsigned)ebuf[total - 1u] <= (unsigned)(round - 31)) break;
+    }
+    memcpy(out32, k, 32);
+}
+
+static int parse_cfm_name(const char *name) {
+    if (!name || strcmp(name, "None") == 0 || strcmp(name, "Identity") == 0) return PGB_CFM_NONE;
+    if (strcmp(name, "V2") == 0) return PGB_CFM_V2;
+    if (strcmp(name, "AESV2") == 0) return PGB_CFM_AESV2;
+    if (strcmp(name, "AESV3") == 0) return PGB_CFM_AESV3;
+    return PGB_CFM_NONE;
+}
+
+typedef struct pgb_trailer_crypt {
+    int enc_obj_num;
+    pgb_obj *enc_inline;
+    uint8_t id0[64];
+    size_t id0_len;
+    bool has_id0;
+} pgb_trailer_crypt;
+
+/* ============================================================================
  * Object lifecycle & helpers
  * ============================================================================ */
 static pgb_obj *obj_alloc(pgb_obj_type t) {
@@ -110,7 +717,8 @@ bool pgb_obj_as_int(const pgb_obj *o, int64_t *out) {
     return false;
 }
 
-static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int depth) {
+static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int depth,
+                                const pgb_crypt *crypt, int obj_num, int gen, bool decrypt) {
     if (depth > 128) return NULL;
     skip_ws_comments(buf, len, pos);
     if (*pos >= len) return NULL;
@@ -133,13 +741,13 @@ static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int
                 }
                 if (*pos >= len || d->u.dict.len >= 65536) break;
                 size_t p_before = *pos;
-                pgb_obj *k = parse_obj_depth(buf, len, pos, depth + 1);
+                pgb_obj *k = parse_obj_depth(buf, len, pos, depth + 1, crypt, obj_num, gen, decrypt);
                 if (!k || *pos == p_before) { pgb_obj_free(k); break; }
                 if (k->type != PGB_OBJ_NAME) {
                     pgb_obj_free(k);
                     break;
                 }
-                pgb_obj *v = parse_obj_depth(buf, len, pos, depth + 1);
+                pgb_obj *v = parse_obj_depth(buf, len, pos, depth + 1, crypt, obj_num, gen, decrypt);
                 if (!v) {
                     pgb_obj_free(k);
                     break;
@@ -163,6 +771,7 @@ static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int
             i++;
             size_t cap = 32, slen = 0;
             uint8_t *s = (uint8_t *)malloc(cap);
+            if (!s) return NULL;
             int hi = -1;
             while (i < len && buf[i] != '>') {
                 int hv = hex_val(buf[i++]);
@@ -170,17 +779,36 @@ static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int
                 if (hi < 0) {
                     hi = hv;
                 } else {
-                    if (slen + 1 >= cap) { cap *= 2; s = (uint8_t *)realloc(s, cap); }
+                    if (slen + 1 >= cap) {
+                        cap *= 2;
+                        uint8_t *ns = (uint8_t *)realloc(s, cap);
+                        if (!ns) { free(s); return NULL; }
+                        s = ns;
+                    }
                     s[slen++] = (uint8_t)((hi << 4) | hv);
                     hi = -1;
                 }
             }
             if (hi >= 0) {
-                if (slen + 1 >= cap) { cap *= 2; s = (uint8_t *)realloc(s, cap); }
+                if (slen + 1 >= cap) {
+                    cap *= 2;
+                    uint8_t *ns = (uint8_t *)realloc(s, cap);
+                    if (!ns) { free(s); return NULL; }
+                    s = ns;
+                }
                 s[slen++] = (uint8_t)(hi << 4);
             }
             if (i < len && buf[i] == '>') i++;
             *pos = i;
+            if (decrypt && crypt && crypt->active && crypt->str_cfm != PGB_CFM_NONE && slen > 0) {
+                uint8_t *dec = NULL;
+                size_t dlen = 0;
+                if (pgb_crypt_decrypt_bytes(crypt, crypt->str_cfm, obj_num, gen, s, slen, &dec, &dlen)) {
+                    free(s);
+                    s = dec;
+                    slen = dlen;
+                }
+            }
             pgb_obj *o = obj_alloc(PGB_OBJ_STRING);
             if (!o) { free(s); return NULL; }
             o->u.str.bytes = s;
@@ -199,7 +827,7 @@ static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int
             if (*pos >= len || a->u.arr.len >= 2000000) break;
             if (buf[*pos] == ']') { (*pos)++; break; }
             size_t p_before = *pos;
-            pgb_obj *item = parse_obj_depth(buf, len, pos, depth + 1);
+            pgb_obj *item = parse_obj_depth(buf, len, pos, depth + 1, crypt, obj_num, gen, decrypt);
             if (!item || *pos == p_before) { pgb_obj_free(item); break; }
             if (a->u.arr.len == a->u.arr.cap) {
                 size_t nc = a->u.arr.cap ? a->u.arr.cap * 2 : 8;
@@ -219,6 +847,7 @@ static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int
         int parens = 1;
         size_t cap = 64, slen = 0;
         uint8_t *s = (uint8_t *)malloc(cap);
+        if (!s) return NULL;
         while (i < len && parens > 0) {
             uint8_t ch = buf[i++];
             if (ch == '\\' && i < len) {
@@ -249,10 +878,24 @@ static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int
                 parens--;
                 if (parens == 0) break;
             }
-            if (slen + 1 >= cap) { cap *= 2; s = (uint8_t *)realloc(s, cap); }
+            if (slen + 1 >= cap) {
+                cap *= 2;
+                uint8_t *ns = (uint8_t *)realloc(s, cap);
+                if (!ns) { free(s); return NULL; }
+                s = ns;
+            }
             s[slen++] = ch;
         }
         *pos = i;
+        if (decrypt && crypt && crypt->active && crypt->str_cfm != PGB_CFM_NONE && slen > 0) {
+            uint8_t *dec = NULL;
+            size_t dlen = 0;
+            if (pgb_crypt_decrypt_bytes(crypt, crypt->str_cfm, obj_num, gen, s, slen, &dec, &dlen)) {
+                free(s);
+                s = dec;
+                slen = dlen;
+            }
+        }
         pgb_obj *o = obj_alloc(PGB_OBJ_STRING);
         if (!o) { free(s); return NULL; }
         o->u.str.bytes = s;
@@ -367,7 +1010,7 @@ static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int
 }
 
 pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos) {
-    return parse_obj_depth(buf, len, pos, 0);
+    return parse_obj_depth(buf, len, pos, 0, NULL, 0, 0, false);
 }
 
 /* ============================================================================
@@ -535,8 +1178,39 @@ static int xref_collect_cb(const uint8_t *data, size_t len, uint64_t off, void *
 
 static bool pdf_pread_full(int fd, uint8_t *buf, size_t len, off_t off);
 
+static void capture_trailer_crypt(pgb_obj *dict, pgb_trailer_crypt *tc) {
+    if (!dict || dict->type != PGB_OBJ_DICT || !tc) return;
+    if (tc->enc_obj_num == 0 && !tc->enc_inline) {
+        for (size_t i = 0; i < dict->u.dict.len; i++) {
+            if (strcmp(dict->u.dict.items[i].key, "Encrypt") == 0) {
+                pgb_obj *ev = dict->u.dict.items[i].val;
+                if (ev && ev->type == PGB_OBJ_REF) {
+                    tc->enc_obj_num = ev->u.ref.num;
+                } else if (ev && ev->type == PGB_OBJ_DICT) {
+                    tc->enc_inline = ev;
+                    dict->u.dict.items[i].val = NULL;
+                }
+                break;
+            }
+        }
+    }
+    if (!tc->has_id0) {
+        pgb_obj *id_arr = pgb_dict_get(dict, "ID");
+        if (id_arr && id_arr->type == PGB_OBJ_ARRAY && id_arr->u.arr.len >= 1) {
+            pgb_obj *id0 = id_arr->u.arr.items[0];
+            if (id0 && id0->type == PGB_OBJ_STRING) {
+                size_t n = id0->u.str.len;
+                if (n > sizeof(tc->id0)) n = sizeof(tc->id0);
+                if (n > 0) memcpy(tc->id0, id0->u.str.bytes, n);
+                tc->id0_len = n;
+                tc->has_id0 = true;
+            }
+        }
+    }
+}
+
 static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool override_free,
-                         int depth, size_t *visited, int *n_visited) {
+                         int depth, size_t *visited, int *n_visited, pgb_trailer_crypt *tc) {
     if (depth > 32 || xref_off >= doc->file_size) return -1;
     for (int vi = 0; vi < *n_visited; vi++) {
         if (visited[vi] == xref_off) return 0; /* Cycle broken cleanly (ISO 32000 /Prev <-> /XRefStm) */
@@ -616,6 +1290,7 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
             pgb_obj *root = pgb_dict_get(trailer, "Root");
             if (root && root->type == PGB_OBJ_REF) doc->root_num = root->u.ref.num;
         }
+        capture_trailer_crypt(trailer, tc);
         int64_t xstm_off = 0;
         bool has_xstm = pgb_obj_as_int(pgb_dict_get(trailer, "XRefStm"), &xstm_off);
         int64_t prev_off = 0;
@@ -623,10 +1298,10 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
         pgb_obj_free(trailer);
         /* ISO 32000-1 §7.5.8.4: Hybrid-reference /XRefStm supplements this revision before /Prev */
         if (has_xstm && xstm_off > 0 && (uint64_t)xstm_off < doc->file_size) {
-            parse_xref_at(doc, (size_t)xstm_off, false, true, depth + 1, visited, n_visited);
+            parse_xref_at(doc, (size_t)xstm_off, false, true, depth + 1, visited, n_visited, tc);
         }
         if (has_prev && prev_off > 0 && (uint64_t)prev_off < doc->file_size) {
-            return parse_xref_at(doc, (size_t)prev_off, false, false, depth + 1, visited, n_visited);
+            return parse_xref_at(doc, (size_t)prev_off, false, false, depth + 1, visited, n_visited, tc);
         }
         return 0;
     }
@@ -658,6 +1333,7 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
         pgb_obj *root = pgb_dict_get(dict, "Root");
         if (root && root->type == PGB_OBJ_REF) doc->root_num = root->u.ref.num;
     }
+    capture_trailer_crypt(dict, tc);
 
     pgb_obj *w_arr = pgb_dict_get(dict, "W");
     if (!w_arr || w_arr->type != PGB_OBJ_ARRAY || w_arr->u.arr.len < 3) { pgb_obj_free(dict); return -1; }
@@ -908,7 +1584,7 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
     free(raw);
     pgb_obj_free(dict);
     if (has_prev && prev_off > 0 && (uint64_t)prev_off < doc->file_size) {
-        return parse_xref_at(doc, (size_t)prev_off, false, false, depth + 1, visited, n_visited);
+        return parse_xref_at(doc, (size_t)prev_off, false, false, depth + 1, visited, n_visited, tc);
     }
     return 0;
 }
@@ -916,20 +1592,36 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
 /* ============================================================================
  * Object loading & ObjStm LRU cache
  * ============================================================================ */
-static pgb_obj *load_uncompressed_obj(pgb_doc *doc, size_t off) {
+static pgb_obj *load_uncompressed_obj(pgb_doc *doc, size_t off, int expected_num, int expected_gen) {
     if (off >= doc->file_size) return NULL;
     const uint8_t *buf = doc->map;
     size_t len = doc->file_size;
     size_t pos = off;
     skip_ws_comments(buf, len, &pos);
-    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') pos++;
+    uint64_t parsed_num = 0;
+    bool has_num = false;
+    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
+        if (parsed_num < 1000000000ULL) parsed_num = parsed_num * 10u + (uint64_t)(buf[pos] - '0');
+        has_num = true;
+        pos++;
+    }
     skip_ws_comments(buf, len, &pos);
-    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') pos++;
+    uint64_t parsed_gen = 0;
+    bool has_gen = false;
+    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
+        if (parsed_gen < 100000ULL) parsed_gen = parsed_gen * 10u + (uint64_t)(buf[pos] - '0');
+        has_gen = true;
+        pos++;
+    }
     skip_ws_comments(buf, len, &pos);
     if (pos + 3 > len || memcmp(buf + pos, "obj", 3) != 0) return NULL;
     pos += 3;
 
-    pgb_obj *o = pgb_parse_obj_at(buf, len, &pos);
+    int obj_num = has_num ? (int)parsed_num : expected_num;
+    int gen = has_gen ? (int)parsed_gen : expected_gen;
+    bool do_dec = (doc->crypt && doc->crypt->active && obj_num != doc->crypt->enc_obj_num);
+
+    pgb_obj *o = parse_obj_depth(buf, len, &pos, 0, doc->crypt, obj_num, gen, do_dec);
     if (!o) return NULL;
     if (o->type == PGB_OBJ_DICT) {
         size_t save = pos;
@@ -942,6 +1634,8 @@ static pgb_obj *load_uncompressed_obj(pgb_doc *doc, size_t off) {
             if (!stm) { pgb_obj_free(o); return NULL; }
             stm->u.stm.dict = o;
             stm->u.stm.data_off = save;
+            stm->u.stm.obj_num = obj_num;
+            stm->u.stm.gen = gen;
             /* Resolve /Length (may be direct int or indirect ref!) */
             pgb_obj *lobj = pgb_dict_get(o, "Length");
             int64_t dlen = -1;
@@ -1051,7 +1745,7 @@ pgb_obj *pgb_load_obj(pgb_doc *doc, int obj_num) {
     if (e.type != 1 && e.type != 2) return NULL;
     doc->load_depth++;
     pgb_obj *o = NULL;
-    if (e.type == 1) o = load_uncompressed_obj(doc, (size_t)e.f1);
+    if (e.type == 1) o = load_uncompressed_obj(doc, (size_t)e.f1, obj_num, (int)e.f2);
     else if (e.type == 2 && (int)e.f1 != obj_num) o = load_from_objstm(doc, (int)e.f1, (int)e.f2);
     doc->load_depth--;
     return o;
@@ -1133,6 +1827,53 @@ int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
     }
 
     pgb_obj *flt = pgb_dict_get(stm_obj, "Filter");
+
+    /* ISO 32000-1 §7.6: Decrypt stream bytes BEFORE filter decoding (unless Identity/XRef/unencrypted Metadata) */
+    if (doc->crypt && doc->crypt->active && raw_len > 0 &&
+        stm_obj->u.stm.obj_num != doc->crypt->enc_obj_num) {
+        bool skip_dec = false;
+        pgb_obj *tp = pgb_dict_get(stm_obj, "Type");
+        if (tp && tp->type == PGB_OBJ_NAME) {
+            if (strcmp(tp->u.name, "XRef") == 0) skip_dec = true;
+            else if (strcmp(tp->u.name, "Metadata") == 0 && !doc->crypt->encrypt_metadata) skip_dec = true;
+        }
+        int cfm = doc->crypt->stm_cfm;
+        /* Check if first/sole filter is /Crypt with /Name /Identity */
+        if (!skip_dec && flt) {
+            const char *first_fn = NULL;
+            if (flt->type == PGB_OBJ_NAME) first_fn = flt->u.name;
+            else if (flt->type == PGB_OBJ_ARRAY && flt->u.arr.len > 0 &&
+                     flt->u.arr.items[0]->type == PGB_OBJ_NAME) {
+                first_fn = flt->u.arr.items[0]->u.name;
+            }
+            if (first_fn && strcmp(first_fn, "Crypt") == 0) {
+                pgb_obj *dp0 = pgb_dict_get(stm_obj, "DecodeParms");
+                bool dp0_own = false;
+                dp0 = pgb_resolve(doc, dp0, &dp0_own);
+                const pgb_obj *cdp = NULL;
+                if (dp0 && dp0->type == PGB_OBJ_DICT) cdp = dp0;
+                else if (dp0 && dp0->type == PGB_OBJ_ARRAY && dp0->u.arr.len > 0 &&
+                         dp0->u.arr.items[0]->type == PGB_OBJ_DICT) cdp = dp0->u.arr.items[0];
+                pgb_obj *cname = cdp ? pgb_dict_get(cdp, "Name") : NULL;
+                if (!cname || (cname->type == PGB_OBJ_NAME && strcmp(cname->u.name, "Identity") == 0)) {
+                    skip_dec = true;
+                }
+                if (dp0_own) pgb_obj_free(dp0);
+            }
+        }
+        if (!skip_dec && cfm != PGB_CFM_NONE) {
+            uint8_t *dec_raw = NULL;
+            size_t dec_len = 0;
+            if (pgb_crypt_decrypt_bytes(doc->crypt, cfm, stm_obj->u.stm.obj_num, stm_obj->u.stm.gen,
+                                        raw, raw_len, &dec_raw, &dec_len)) {
+                free(raw_tmp);
+                raw_tmp = dec_raw;
+                raw = dec_raw;
+                raw_len = dec_len;
+            }
+        }
+    }
+
     if (!flt) {
         uint8_t *cp = (uint8_t *)malloc(raw_len + 16);
         if (!cp) { free(raw_tmp); return -1; }
@@ -1280,6 +2021,9 @@ int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
                 free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;
+        } else if (strcmp(fn, "Crypt") == 0) {
+            /* Already decrypted (or skipped for /Identity) prior to filter pipeline */
+            continue;
         } else if (strcmp(fn, "DCTDecode") == 0 || strcmp(fn, "DCT") == 0) {
             int64_t ct = -1;
             if (dp) pgb_obj_as_int(pgb_dict_get(dp, "ColorTransform"), &ct);
@@ -1835,6 +2579,8 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
 static void build_fast_page_index(pgb_doc *doc) {
     if (doc->fast_index_built) return;
     doc->fast_index_built = true;
+    /* Encrypted PDFs route ObjStms through pgb_decode_stream() in load_from_objstm() */
+    if (doc->crypt && doc->crypt->active) return;
 
     int max_obj = (doc->has_raw_xref || doc->compact_xref) ? (doc->xref_index_start + doc->xref_size) : doc->xref_cap;
     if (max_obj <= 0 || max_obj > 20000000) return;
@@ -2356,6 +3102,188 @@ void pgb_page_resolved_free(pgb_page_resolved *pr) {
 }
 
 /* ============================================================================
+ * Standard Security Handler Initialization (ISO 32000-1 §7.6 / ISO 32000-2)
+ * ============================================================================ */
+static const uint8_t k_pdf_pwd_pad[32] = {
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41,
+    0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80,
+    0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A
+};
+
+static void crypt_lookup_cf(pgb_doc *doc, const pgb_obj *cf_dict, const char *name,
+                            int *out_cfm, int *out_bits) {
+    if (!name || strcmp(name, "Identity") == 0) {
+        *out_cfm = PGB_CFM_NONE;
+        return;
+    }
+    if (!cf_dict || cf_dict->type != PGB_OBJ_DICT) return;
+    pgb_obj *entry = pgb_dict_get(cf_dict, name);
+    bool own = false;
+    entry = pgb_resolve(doc, entry, &own);
+    if (entry && entry->type == PGB_OBJ_DICT) {
+        pgb_obj *cfm_o = pgb_dict_get(entry, "CFM");
+        if (cfm_o && cfm_o->type == PGB_OBJ_NAME) {
+            *out_cfm = parse_cfm_name(cfm_o->u.name);
+        }
+        int64_t cflen = 0;
+        if (pgb_obj_as_int(pgb_dict_get(entry, "Length"), &cflen) && cflen > 0) {
+            if (cflen <= 32) *out_bits = (int)(cflen * 8);
+            else if (cflen >= 40 && cflen <= 256) *out_bits = (int)cflen;
+        }
+    }
+    if (own) pgb_obj_free(entry);
+}
+
+static void pgb_init_crypt(pgb_doc *doc, const pgb_trailer_crypt *tc) {
+    if (!doc || !tc || (tc->enc_obj_num <= 0 && !tc->enc_inline)) return;
+
+    pgb_obj *ed = NULL;
+    bool ed_owned = false;
+    if (tc->enc_inline) {
+        ed = tc->enc_inline;
+    } else {
+        ed = pgb_load_obj(doc, tc->enc_obj_num);
+        ed_owned = true;
+    }
+    if (!ed || ed->type != PGB_OBJ_DICT) {
+        if (ed_owned) pgb_obj_free(ed);
+        return;
+    }
+
+    pgb_obj *filt = pgb_dict_get(ed, "Filter");
+    if (filt && filt->type == PGB_OBJ_NAME && strcmp(filt->u.name, "Standard") != 0) {
+        if (ed_owned) pgb_obj_free(ed);
+        return;
+    }
+
+    int64_t v = 0, r = 0, top_len = 0, p_val = 0;
+    pgb_obj_as_int(pgb_dict_get(ed, "V"), &v);
+    pgb_obj_as_int(pgb_dict_get(ed, "R"), &r);
+    pgb_obj_as_int(pgb_dict_get(ed, "Length"), &top_len);
+    pgb_obj_as_int(pgb_dict_get(ed, "P"), &p_val);
+
+    if (v != 1 && v != 2 && v != 4 && v != 5) {
+        if (ed_owned) pgb_obj_free(ed);
+        return;
+    }
+
+    pgb_crypt *c = (pgb_crypt *)calloc(1, sizeof(pgb_crypt));
+    if (!c) {
+        if (ed_owned) pgb_obj_free(ed);
+        return;
+    }
+    c->v = (int)v;
+    c->r = (int)r;
+    c->enc_obj_num = tc->enc_obj_num;
+    c->encrypt_metadata = true;
+    pgb_obj *em = pgb_dict_get(ed, "EncryptMetadata");
+    if (em && em->type == PGB_OBJ_BOOL) c->encrypt_metadata = em->u.b;
+    if (tc->has_id0 && tc->id0_len > 0) {
+        size_t n = tc->id0_len <= sizeof(c->id0) ? tc->id0_len : sizeof(c->id0);
+        memcpy(c->id0, tc->id0, n);
+        c->id0_len = n;
+    }
+
+    if (v == 1) {
+        c->key_bits = 40;
+        c->str_cfm = PGB_CFM_V2;
+        c->stm_cfm = PGB_CFM_V2;
+    } else if (v == 2) {
+        c->key_bits = (top_len >= 40 && top_len <= 128 && (top_len % 8) == 0) ? (int)top_len : 40;
+        c->str_cfm = PGB_CFM_V2;
+        c->stm_cfm = PGB_CFM_V2;
+    } else {
+        c->key_bits = (v == 5) ? 256 : ((top_len >= 40 && top_len <= 128 && (top_len % 8) == 0) ? (int)top_len : 128);
+        c->str_cfm = PGB_CFM_NONE;
+        c->stm_cfm = PGB_CFM_NONE;
+        pgb_obj *cf = pgb_dict_get(ed, "CF");
+        bool cf_own = false;
+        cf = pgb_resolve(doc, cf, &cf_own);
+        pgb_obj *strf = pgb_dict_get(ed, "StrF");
+        pgb_obj *stmf = pgb_dict_get(ed, "StmF");
+        const char *strf_name = (strf && strf->type == PGB_OBJ_NAME) ? strf->u.name : "Identity";
+        const char *stmf_name = (stmf && stmf->type == PGB_OBJ_NAME) ? stmf->u.name : "Identity";
+        int kb = c->key_bits;
+        crypt_lookup_cf(doc, cf, strf_name, &c->str_cfm, &kb);
+        crypt_lookup_cf(doc, cf, stmf_name, &c->stm_cfm, &kb);
+        if (v == 4 && kb >= 40 && kb <= 128 && (kb % 8) == 0) c->key_bits = kb;
+        if (v == 5) {
+            c->key_bits = 256;
+            if (c->str_cfm == PGB_CFM_NONE && strcmp(strf_name, "Identity") != 0) c->str_cfm = PGB_CFM_AESV3;
+            if (c->stm_cfm == PGB_CFM_NONE && strcmp(stmf_name, "Identity") != 0) c->stm_cfm = PGB_CFM_AESV3;
+        }
+        if (cf_own) pgb_obj_free(cf);
+    }
+
+    if (v <= 4) {
+        /* ISO 32000-1 §7.6.3.3 Algorithm 2 with empty user password "" */
+        pgb_obj *o_obj = pgb_dict_get(ed, "O");
+        if (o_obj && o_obj->type == PGB_OBJ_STRING && o_obj->u.str.len > 0) {
+            pgb_md5_ctx m;
+            pgb_md5_init(&m);
+            pgb_md5_update(&m, k_pdf_pwd_pad, 32);
+            pgb_md5_update(&m, o_obj->u.str.bytes, o_obj->u.str.len);
+            uint8_t p4[4];
+            crypt_put_le32(p4, (uint32_t)(int32_t)p_val);
+            pgb_md5_update(&m, p4, 4);
+            if (c->id0_len > 0) pgb_md5_update(&m, c->id0, c->id0_len);
+            if (c->r >= 4 && !c->encrypt_metadata) {
+                static const uint8_t ff4[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+                pgb_md5_update(&m, ff4, 4);
+            }
+            uint8_t dig[16];
+            pgb_md5_final(&m, dig);
+            int n = c->key_bits / 8;
+            if (n < 5) n = 5;
+            if (n > 16) n = 16;
+            if (c->r >= 3) {
+                for (int iter = 0; iter < 50; iter++) {
+                    pgb_md5_init(&m);
+                    pgb_md5_update(&m, dig, (size_t)n);
+                    pgb_md5_final(&m, dig);
+                }
+            }
+            memcpy(c->file_key, dig, (size_t)n);
+            c->active = true;
+        }
+    } else if (v == 5 && (r == 5 || r == 6)) {
+        /* ISO 32000-2 §7.6.4.3.3/4 (V=5 R=5/6 AES-256-CBC unwrap of /UE with zero IV) */
+        pgb_obj *u_obj = pgb_dict_get(ed, "U");
+        pgb_obj *ue_obj = pgb_dict_get(ed, "UE");
+        if (u_obj && u_obj->type == PGB_OBJ_STRING && u_obj->u.str.len >= 48 &&
+            ue_obj && ue_obj->type == PGB_OBJ_STRING && ue_obj->u.str.len >= 32) {
+            uint8_t val_hash[32], key_hash[32];
+            if (r == 5) {
+                pgb_sha256_ctx sc;
+                pgb_sha256_init(&sc);
+                pgb_sha256_update(&sc, u_obj->u.str.bytes + 32, 8);
+                pgb_sha256_final(&sc, val_hash);
+                pgb_sha256_init(&sc);
+                pgb_sha256_update(&sc, u_obj->u.str.bytes + 40, 8);
+                pgb_sha256_final(&sc, key_hash);
+            } else {
+                pdf_r6_hash(NULL, 0, u_obj->u.str.bytes + 32, NULL, 0, val_hash);
+                pdf_r6_hash(NULL, 0, u_obj->u.str.bytes + 40, NULL, 0, key_hash);
+            }
+            if (memcmp(val_hash, u_obj->u.str.bytes, 32) == 0) {
+                uint8_t zero_iv[16];
+                memset(zero_iv, 0, sizeof(zero_iv));
+                aes_cbc_decrypt_raw(key_hash, 32, zero_iv, ue_obj->u.str.bytes, c->file_key, 32);
+                c->active = true;
+            }
+        }
+    }
+
+    if (c->active) {
+        doc->crypt = c;
+    } else {
+        free(c);
+    }
+    if (ed_owned) pgb_obj_free(ed);
+}
+
+/* ============================================================================
  * Document open & close
  * ============================================================================ */
 pgb_doc *pgb_open_file(const char *path, char *err, size_t err_cap) {
@@ -2417,11 +3345,21 @@ pgb_doc *pgb_open_file(const char *path, char *err, size_t err_cap) {
 
     size_t visited_xrefs[64];
     int n_visited_xrefs = 0;
-    if (parse_xref_at(doc, xref_off, true, false, 0, visited_xrefs, &n_visited_xrefs) != 0 || doc->root_num <= 0) {
+    pgb_trailer_crypt tc;
+    memset(&tc, 0, sizeof(tc));
+    if (parse_xref_at(doc, xref_off, true, false, 0, visited_xrefs, &n_visited_xrefs, &tc) != 0 || doc->root_num <= 0) {
+        pgb_obj_free(tc.enc_inline);
         pgb_close(doc);
         if (err && err_cap) snprintf(err, err_cap, "failed to parse xref");
         return NULL;
     }
+
+    /* Derive file encryption key (empty user password) BEFORE loading /Root */
+    if (tc.enc_obj_num > 0 || tc.enc_inline) {
+        pgb_init_crypt(doc, &tc);
+    }
+    pgb_obj_free(tc.enc_inline);
+    tc.enc_inline = NULL;
 
     pgb_obj *cat = pgb_load_obj(doc, doc->root_num);
     if (!cat || cat->type != PGB_OBJ_DICT) {
@@ -2516,8 +3454,169 @@ bool pgb_ocg_is_hidden(const pgb_doc *doc, int ocg_num) {
     return false;
 }
 
+/* ISO 32000-1 §8.11.2.2 Visibility Expression (/VE) recursive evaluator (returns true if VISIBLE) */
+static bool pgb_ocmd_eval_ve(pgb_doc *doc, const pgb_obj *ve, int depth) {
+    if (!doc || !ve || depth > 32) return true;
+    bool owned = false;
+    const pgb_obj *arr = ve;
+    if (ve->type == PGB_OBJ_REF) {
+        arr = pgb_load_obj(doc, ve->u.ref.num);
+        owned = true;
+    }
+    if (!arr || arr->type != PGB_OBJ_ARRAY || arr->u.arr.len < 1) {
+        if (owned) pgb_obj_free((pgb_obj *)arr);
+        return true;
+    }
+    const pgb_obj *op = arr->u.arr.items[0];
+    if (!op || op->type != PGB_OBJ_NAME) {
+        if (owned) pgb_obj_free((pgb_obj *)arr);
+        return true;
+    }
+    bool is_and = (strcmp(op->u.name, "And") == 0);
+    bool is_or  = (strcmp(op->u.name, "Or") == 0);
+    bool is_not = (strcmp(op->u.name, "Not") == 0);
+    if (!is_and && !is_or && !is_not) {
+        if (owned) pgb_obj_free((pgb_obj *)arr);
+        return true;
+    }
+
+    bool res = true;
+    if (is_not) {
+        if (arr->u.arr.len >= 2) {
+            const pgb_obj *elem = arr->u.arr.items[1];
+            bool val = true;
+            if (elem && elem->type == PGB_OBJ_REF) {
+                pgb_obj *sub = pgb_load_obj(doc, elem->u.ref.num);
+                if (sub && sub->type == PGB_OBJ_ARRAY) val = pgb_ocmd_eval_ve(doc, sub, depth + 1);
+                else val = !pgb_ocg_is_hidden(doc, elem->u.ref.num);
+                pgb_obj_free(sub);
+            } else if (elem && elem->type == PGB_OBJ_ARRAY) {
+                val = pgb_ocmd_eval_ve(doc, elem, depth + 1);
+            }
+            res = !val;
+        }
+    } else {
+        int n_eval = 0;
+        res = is_and ? true : false;
+        for (size_t i = 1; i < arr->u.arr.len; i++) {
+            const pgb_obj *elem = arr->u.arr.items[i];
+            if (!elem) continue;
+            bool val = true;
+            if (elem->type == PGB_OBJ_REF) {
+                pgb_obj *sub = pgb_load_obj(doc, elem->u.ref.num);
+                if (sub && sub->type == PGB_OBJ_ARRAY) val = pgb_ocmd_eval_ve(doc, sub, depth + 1);
+                else if (sub && sub->type == PGB_OBJ_DICT) val = !pgb_ocg_is_hidden(doc, elem->u.ref.num);
+                else { pgb_obj_free(sub); continue; }
+                pgb_obj_free(sub);
+            } else if (elem->type == PGB_OBJ_ARRAY) {
+                val = pgb_ocmd_eval_ve(doc, elem, depth + 1);
+            } else {
+                continue;
+            }
+            n_eval++;
+            if (is_and) {
+                if (!val) { res = false; break; }
+            } else {
+                if (val) { res = true; break; }
+            }
+        }
+        if (n_eval == 0) res = true;
+    }
+
+    if (owned) pgb_obj_free((pgb_obj *)arr);
+    return res;
+}
+
+static bool pgb_ocmd_dict_is_hidden(pgb_doc *doc, const pgb_obj *dict) {
+    if (!doc || !dict || dict->type != PGB_OBJ_DICT) return false;
+
+    /* /VE takes precedence over /OCGs and /P per ISO 32000-1 Table 97 */
+    pgb_obj *ve = pgb_dict_get(dict, "VE");
+    if (ve) {
+        return !pgb_ocmd_eval_ve(doc, ve, 0);
+    }
+
+    pgb_obj *ocgs = pgb_dict_get(dict, "OCGs");
+    if (!ocgs || ocgs->type == PGB_OBJ_NULL) return false;
+
+    pgb_obj *pol_obj = pgb_dict_get(dict, "P");
+    const char *pol = (pol_obj && pol_obj->type == PGB_OBJ_NAME) ? pol_obj->u.name : "AnyOn";
+
+    int n_valid = 0, n_on = 0, n_off = 0;
+    if (ocgs->type == PGB_OBJ_REF) {
+        pgb_obj *loaded = pgb_load_obj(doc, ocgs->u.ref.num);
+        if (loaded && loaded->type == PGB_OBJ_ARRAY) {
+            for (size_t i = 0; i < loaded->u.arr.len; i++) {
+                pgb_obj *it = loaded->u.arr.items[i];
+                if (!it || it->type != PGB_OBJ_REF) continue;
+                pgb_obj *g = pgb_load_obj(doc, it->u.ref.num);
+                if (g && g->type == PGB_OBJ_DICT) {
+                    pgb_obj *gt = pgb_dict_get(g, "Type");
+                    if (!gt || (gt->type == PGB_OBJ_NAME && strcmp(gt->u.name, "OCG") == 0)) {
+                        n_valid++;
+                        if (pgb_ocg_is_hidden(doc, it->u.ref.num)) n_off++;
+                        else n_on++;
+                    }
+                }
+                pgb_obj_free(g);
+            }
+        } else if (loaded && loaded->type == PGB_OBJ_DICT) {
+            n_valid = 1;
+            if (pgb_ocg_is_hidden(doc, ocgs->u.ref.num)) n_off = 1;
+            else n_on = 1;
+        }
+        pgb_obj_free(loaded);
+    } else if (ocgs->type == PGB_OBJ_ARRAY) {
+        for (size_t i = 0; i < ocgs->u.arr.len; i++) {
+            pgb_obj *it = ocgs->u.arr.items[i];
+            if (!it || it->type != PGB_OBJ_REF) continue;
+            pgb_obj *g = pgb_load_obj(doc, it->u.ref.num);
+            if (g && g->type == PGB_OBJ_DICT) {
+                n_valid++;
+                if (pgb_ocg_is_hidden(doc, it->u.ref.num)) n_off++;
+                else n_on++;
+            }
+            pgb_obj_free(g);
+        }
+    }
+
+    if (n_valid == 0) return false;
+    bool visible = true;
+    if (strcmp(pol, "AllOn") == 0)       visible = (n_off == 0);
+    else if (strcmp(pol, "AnyOff") == 0) visible = (n_off > 0);
+    else if (strcmp(pol, "AllOff") == 0) visible = (n_on == 0);
+    else                                 visible = (n_on > 0); /* AnyOn (default) */
+    return !visible;
+}
+
+bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj) {
+    if (!doc || !oc_obj) return false;
+    if (oc_obj->type == PGB_OBJ_REF) {
+        int obj_num = oc_obj->u.ref.num;
+        pgb_obj *d = pgb_load_obj(doc, obj_num);
+        if (!d || d->type != PGB_OBJ_DICT) {
+            pgb_obj_free(d);
+            return pgb_ocg_is_hidden(doc, obj_num);
+        }
+        pgb_obj *tp = pgb_dict_get(d, "Type");
+        bool is_ocmd = (tp && tp->type == PGB_OBJ_NAME && strcmp(tp->u.name, "OCMD") == 0) ||
+                       ((!tp || tp->type != PGB_OBJ_NAME || strcmp(tp->u.name, "OCG") != 0) &&
+                        (pgb_dict_get(d, "OCGs") != NULL || pgb_dict_get(d, "VE") != NULL));
+        bool hidden = is_ocmd ? pgb_ocmd_dict_is_hidden(doc, d) : pgb_ocg_is_hidden(doc, obj_num);
+        pgb_obj_free(d);
+        return hidden;
+    }
+    if (oc_obj->type == PGB_OBJ_DICT) {
+        pgb_obj *tp = pgb_dict_get(oc_obj, "Type");
+        if (tp && tp->type == PGB_OBJ_NAME && strcmp(tp->u.name, "OCG") == 0) return false;
+        return pgb_ocmd_dict_is_hidden(doc, oc_obj);
+    }
+    return false;
+}
+
 void pgb_close(pgb_doc *doc) {
     if (!doc) return;
+    free(doc->crypt);
     free(doc->ocg_off);
     free(doc->ocg_on);
     for (int i = 0; i < PGB_OBJSTM_CACHE_SIZE; i++) {

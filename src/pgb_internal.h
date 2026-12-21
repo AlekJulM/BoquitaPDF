@@ -232,6 +232,8 @@ struct pgb_obj {
             pgb_obj *dict;
             size_t data_off; /* offset in file mmap */
             size_t data_len; /* raw encoded length */
+            int obj_num;
+            int gen;
         } stm;
     } u;
 };
@@ -287,17 +289,35 @@ typedef struct pgb_tex_cache_entry {
     bool is_mesh;
     pgb_mat ctm;
     double decode[10];
-    uint8_t *rgba; /* premultiplied RGBA8 */
+    uint32_t use_count;
+    uint8_t *rgba; /* premultiplied RGBA8 (NULL until Theorem 9 reuse threshold reached) */
 } pgb_tex_cache_entry;
 
-/* Cached rendered SMask (8-bit W*H, keyed by exact CTM as well!) */
+/* Cached rendered SMask (8-bit W*H, keyed by exact CTM, /BC, and /TR!) */
 typedef struct pgb_smask_cache_entry {
     int obj_num;
     int w, h;
     bool is_lum;
     pgb_mat ctm;
+    double bc[4];
+    int bc_len;
+    bool has_tr;
+    int tr_obj_num;
+    uint64_t tr_hash;
     uint8_t *mask;
 } pgb_smask_cache_entry;
+
+/* PDF Encryption state (ISO 32000-1 §7.6) */
+typedef struct pgb_crypt {
+    bool active;
+    int v, r, key_bits;
+    uint8_t file_key[32];
+    int str_cfm, stm_cfm;
+    bool encrypt_metadata;
+    uint8_t id0[64];
+    size_t id0_len;
+    int enc_obj_num;
+} pgb_crypt;
 
 #define PGB_OBJSTM_CACHE_SIZE 32
 #define PGB_TEX_CACHE_MAX 256
@@ -374,6 +394,9 @@ struct pgb_doc {
     int *ocg_on;
     int ocg_on_len;
     bool ocg_base_off;
+
+    /* Encryption state (/Encrypt in trailer) */
+    pgb_crypt *crypt;
 };
 
 /* PDF parsing & resolution */
@@ -399,6 +422,7 @@ int pgb_decode_ccitt(const uint8_t *src, size_t len, int k_param,
 int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform,
                    uint8_t **out_data, size_t *out_len);
 bool pgb_ocg_is_hidden(const pgb_doc *doc, int ocg_num);
+bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj);
 bool pgb_stream_is_flate(const pgb_obj *stm_obj, int *predictor, int *colors, int *bpc, int *columns);
 size_t pgb_stream_raw_len(pgb_doc *doc, const pgb_obj *stm_obj);
 
@@ -439,7 +463,14 @@ typedef enum pgb_blend_mode {
     PGB_BM_HUE,
     PGB_BM_DARKEN,
     PGB_BM_LIGHTEN,
-    PGB_BM_OVERLAY
+    PGB_BM_OVERLAY,
+    PGB_BM_HARD_LIGHT,
+    PGB_BM_SOFT_LIGHT,
+    PGB_BM_COLOR_DODGE,
+    PGB_BM_COLOR_BURN,
+    PGB_BM_EXCLUSION,
+    PGB_BM_SATURATION,
+    PGB_BM_COLOR
 } pgb_blend_mode;
 
 pgb_blend_mode pgb_parse_blend_mode(const char *name);
@@ -638,6 +669,7 @@ void pgb_raster_stroke_thin_path(pgb_surface *surf, const pgb_path *path, pgb_ma
 /* Rasterize stroked path (handles sub-pixel strokes & sub-pixel dash duty-cycle!). */
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                        double line_width, int line_cap, int line_join,
+                       double miter_limit,
                        const double *dash, int dash_len, double dash_phase,
                        float r, float g, float b, float alpha,
                        pgb_blend_mode bm, const uint8_t *smask, int nthreads);
@@ -654,6 +686,15 @@ bool pgb_render_font_text(pgb_doc *doc, const pgb_obj *resources, const char *fo
                           const uint8_t *str, size_t len, pgb_mat text_to_dev, double font_size,
                           pgb_surface *surf, float r, float g, float b, float alpha,
                           pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth);
+
+bool pgb_render_font_text_ex(pgb_doc *doc, const pgb_obj *font_dict,
+                             const uint8_t *str, size_t len,
+                             double font_size, double tc, double tw, double tz, double trise,
+                             pgb_mat tm, pgb_mat ctm, pgb_surface *surf,
+                             float fr, float fg, float fb, float fa,
+                             pgb_blend_mode bm, const uint8_t *smask,
+                             int render_mode, pgb_path *clip_out,
+                             double *out_adv_x, double *out_adv_y);
 
 /* Execute a PDF content stream fragment into a surface (used by Type 3 glyph CharProcs). */
 void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
@@ -678,7 +719,9 @@ int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type,
 /* ========================== Tiling Pattern DAG (Type 1) ========================== */
 int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_obj,
                               pgb_mat page_to_dev, pgb_mat ctm,
-                              const pgb_path *clip_path, pgb_surface *dst,
+                              const pgb_path *clip_path, bool even_odd,
+                              float uncol_r, float uncol_g, float uncol_b,
+                              pgb_surface *dst,
                               double alpha, pgb_blend_mode bm, const uint8_t *smask,
                               int nthreads);
 
@@ -711,8 +754,22 @@ static inline const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8
     if (PGB_LIKELY(p + 18 <= end)) {
         const uint8_t *s0 = p;
         uint64_t mant = 0;
-        while ((unsigned)(*p - '0') < 10u && (p - s0) < 15) {
-            mant = mant * 10u + (uint64_t)(*p++ - '0');
+        unsigned d;
+        /* Unrolled integer-part fast path (handles 1..8 digit coordinates with minimal loop overhead) */
+        if ((d = (unsigned)(p[0] - '0')) < 10u) {
+            mant = d; p++;
+            if ((d = (unsigned)(p[0] - '0')) < 10u) {
+                mant = mant * 10u + d; p++;
+                if ((d = (unsigned)(p[0] - '0')) < 10u) {
+                    mant = mant * 10u + d; p++;
+                    if ((d = (unsigned)(p[0] - '0')) < 10u) {
+                        mant = mant * 10u + d; p++;
+                        while ((d = (unsigned)(*p - '0')) < 10u && (p - s0) < 15) {
+                            mant = mant * 10u + d; p++;
+                        }
+                    }
+                }
+            }
         }
         int idig = (int)(p - s0);
         if (PGB_LIKELY(idig < 15)) {
@@ -721,8 +778,24 @@ static inline const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8
                 p++;
                 const uint8_t *f0 = p;
                 int rem = 15 - idig;
-                while ((unsigned)(*p - '0') < 10u && (p - f0) < rem) {
-                    mant = mant * 10u + (uint64_t)(*p++ - '0');
+                if (rem >= 4 && (d = (unsigned)(p[0] - '0')) < 10u) {
+                    mant = mant * 10u + d; p++;
+                    if ((d = (unsigned)(p[0] - '0')) < 10u) {
+                        mant = mant * 10u + d; p++;
+                        if ((d = (unsigned)(p[0] - '0')) < 10u) {
+                            mant = mant * 10u + d; p++;
+                            if ((d = (unsigned)(p[0] - '0')) < 10u) {
+                                mant = mant * 10u + d; p++;
+                                while ((d = (unsigned)(*p - '0')) < 10u && (p - f0) < rem) {
+                                    mant = mant * 10u + d; p++;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    while ((d = (unsigned)(*p - '0')) < 10u && (p - f0) < rem) {
+                        mant = mant * 10u + d; p++;
+                    }
                 }
                 fdig = (int)(p - f0);
             }

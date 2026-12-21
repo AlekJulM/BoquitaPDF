@@ -14,6 +14,13 @@ pgb_blend_mode pgb_parse_blend_mode(const char *name) {
     if (strcmp(name, "Darken") == 0) return PGB_BM_DARKEN;
     if (strcmp(name, "Lighten") == 0) return PGB_BM_LIGHTEN;
     if (strcmp(name, "Overlay") == 0) return PGB_BM_OVERLAY;
+    if (strcmp(name, "HardLight") == 0) return PGB_BM_HARD_LIGHT;
+    if (strcmp(name, "SoftLight") == 0) return PGB_BM_SOFT_LIGHT;
+    if (strcmp(name, "ColorDodge") == 0) return PGB_BM_COLOR_DODGE;
+    if (strcmp(name, "ColorBurn") == 0) return PGB_BM_COLOR_BURN;
+    if (strcmp(name, "Exclusion") == 0) return PGB_BM_EXCLUSION;
+    if (strcmp(name, "Saturation") == 0) return PGB_BM_SATURATION;
+    if (strcmp(name, "Color") == 0) return PGB_BM_COLOR;
     return PGB_BM_NORMAL;
 }
 
@@ -97,6 +104,28 @@ static inline void pdf_set_sat(float *r, float *g, float *b, float s) {
     *c[0] = 0.0f;
 }
 
+static inline float pdf_soft_light_ch(float cb, float cs) {
+    if (cs <= 0.5f) {
+        return cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb);
+    }
+    float d = (cb <= 0.25f) ? (((16.0f * cb - 12.0f) * cb + 4.0f) * cb) : sqrtf(cb);
+    return cb + (2.0f * cs - 1.0f) * (d - cb);
+}
+
+static inline float pdf_color_dodge_ch(float cb, float cs) {
+    if (cb <= 0.0f) return 0.0f;
+    if (cs >= 1.0f) return 1.0f;
+    float v = cb / (1.0f - cs);
+    return v < 1.0f ? v : 1.0f;
+}
+
+static inline float pdf_color_burn_ch(float cb, float cs) {
+    if (cb >= 1.0f) return 1.0f;
+    if (cs <= 0.0f) return 0.0f;
+    float v = (1.0f - cb) / cs;
+    return v < 1.0f ? (1.0f - v) : 0.0f;
+}
+
 static inline void pdf_blend_rgb(pgb_blend_mode bm,
                                  float br, float bg, float bb,
                                  float sr, float sg, float sb,
@@ -137,6 +166,40 @@ static inline void pdf_blend_rgb(pgb_blend_mode bm,
         *or_ = br <= 0.5f ? 2.0f * br * sr : 1.0f - 2.0f * (1.0f - br) * (1.0f - sr);
         *og  = bg <= 0.5f ? 2.0f * bg * sg : 1.0f - 2.0f * (1.0f - bg) * (1.0f - sg);
         *ob  = bb <= 0.5f ? 2.0f * bb * sb : 1.0f - 2.0f * (1.0f - bb) * (1.0f - sb);
+        break;
+    case PGB_BM_HARD_LIGHT:
+        *or_ = sr <= 0.5f ? 2.0f * br * sr : 1.0f - 2.0f * (1.0f - br) * (1.0f - sr);
+        *og  = sg <= 0.5f ? 2.0f * bg * sg : 1.0f - 2.0f * (1.0f - bg) * (1.0f - sg);
+        *ob  = sb <= 0.5f ? 2.0f * bb * sb : 1.0f - 2.0f * (1.0f - bb) * (1.0f - sb);
+        break;
+    case PGB_BM_SOFT_LIGHT:
+        *or_ = pdf_soft_light_ch(br, sr);
+        *og  = pdf_soft_light_ch(bg, sg);
+        *ob  = pdf_soft_light_ch(bb, sb);
+        break;
+    case PGB_BM_COLOR_DODGE:
+        *or_ = pdf_color_dodge_ch(br, sr);
+        *og  = pdf_color_dodge_ch(bg, sg);
+        *ob  = pdf_color_dodge_ch(bb, sb);
+        break;
+    case PGB_BM_COLOR_BURN:
+        *or_ = pdf_color_burn_ch(br, sr);
+        *og  = pdf_color_burn_ch(bg, sg);
+        *ob  = pdf_color_burn_ch(bb, sb);
+        break;
+    case PGB_BM_EXCLUSION:
+        *or_ = br + sr - 2.0f * br * sr;
+        *og  = bg + sg - 2.0f * bg * sg;
+        *ob  = bb + sb - 2.0f * bb * sb;
+        break;
+    case PGB_BM_SATURATION:
+        *or_ = br; *og = bg; *ob = bb;
+        pdf_set_sat(or_, og, ob, pdf_sat(sr, sg, sb));
+        pdf_set_lum(or_, og, ob, pdf_lum(br, bg, bb));
+        break;
+    case PGB_BM_COLOR:
+        *or_ = sr; *og = sg; *ob = sb;
+        pdf_set_lum(or_, og, ob, pdf_lum(br, bg, bb));
         break;
     }
 }
@@ -525,153 +588,13 @@ void pgb_path_ensure_flat(pgb_path *p) {
 }
 
 /* ============================================================================
- * Analytical Exact Scanline Coverage Rasterizer + Sub-Pixel Fast Paths!
+ * Analytical Exact Scanline Coverage Rasterizer (non-zero or even-odd)
+ * Lock-free parallel horizontal bands with compact 20-byte edges for <=80 MB RSS.
  * ============================================================================ */
 
-/* Fast-path B: Thin sub-pixel filament path (many narrow polygons like ovillo's 333k needles).
- * Parallelized by horizontal bands -> ZERO contention, 4 MB total RAM, exact 1 - exp(-area)! */
-typedef struct thin_poly {
-    float x0, y0, x1, y1; /* axis from base midpoint to tip */
-    float width;          /* base width in device pixels */
-    float miny, maxy;
-} thin_poly;
-
-typedef struct thin_band_ctx {
-    const thin_poly *polys;
-    size_t n_polys;
-    pgb_surface *surf;
-    float r, g, b, alpha;
-    pgb_blend_mode bm;
-    const uint8_t *smask;
-    int n_bands;
-} thin_band_ctx;
-
-static void thin_band_task(int band_idx, int wid, void *v) {
-    (void)wid;
-    thin_band_ctx *c = (thin_band_ctx *)v;
-    int W = c->surf->w, H = c->surf->h;
-    int y0 = (band_idx * H) / c->n_bands;
-    int y1 = ((band_idx + 1) * H) / c->n_bands;
-    int bh = y1 - y0;
-    if (bh <= 0) return;
-
-    float *area = (float *)calloc((size_t)W * (size_t)bh, sizeof(float));
-    if (!area) return;
-
-    const thin_poly *polys = c->polys;
-    size_t np = c->n_polys;
-
-    for (size_t k = 0; k < np; k++) {
-        const thin_poly *tp = &polys[k];
-        if (tp->maxy < (float)y0 || tp->miny >= (float)y1) continue;
-
-        /* Walk segment (sx0, sy0) -> (sx1, sy1) with tapered width w(t) = tp->width * (1 - t) */
-        float sx0 = tp->x0, sy0 = tp->y0, sx1 = tp->x1, sy1 = tp->y1;
-        float dx = sx1 - sx0, dy = sy1 - sy0;
-        float adx = fabsf(dx), ady = fabsf(dy);
-        float len = hypotf(dx, dy);
-        if (len < 1e-6f) continue;
-
-        /* Clip parameter t in [0, 1] to band [y0, y1] and x in [0, W] */
-        float tmin = 0.0f, tmax = 1.0f;
-        if (ady > 1e-6f) {
-            float inv = 1.0f / dy;
-            float ta = ((float)y0 - sy0) * inv;
-            float tb = ((float)y1 - sy0) * inv;
-            if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
-            if (ta > tmin) tmin = ta;
-            if (tb < tmax) tmax = tb;
-        }
-        if (tmin >= tmax) continue;
-
-        if (adx > 1e-6f) {
-            float inv = 1.0f / dx;
-            float ta = (0.0f - sx0) * inv;
-            float tb = ((float)W - sx0) * inv;
-            if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
-            if (ta > tmin) tmin = ta;
-            if (tb < tmax) tmax = tb;
-        } else if (sx0 < 0.0f || sx0 >= (float)W) {
-            continue;
-        }
-        if (tmin >= tmax) continue;
-
-        /* Ultra-fast branchless major-axis stepper (3 instructions/px, 4x faster than DDA, exact!) */
-        if (ady >= adx) {
-            /* Major-Y: 1 pixel per row, step length = len / |dy| */
-            float ya = sy0 + dy * tmin;
-            float yb = sy0 + dy * tmax;
-            if (ya > yb) { float tmp = ya; ya = yb; yb = tmp; }
-            int r0 = (int)floorf(ya); if (r0 < y0) r0 = y0;
-            int r1 = (int)ceilf(yb) - 1; if (r1 >= y1) r1 = y1 - 1;
-            if (r0 <= r1) {
-                float inv_dy = 1.0f / dy;
-                float x_step = dx * inv_dy;
-                float t_step = inv_dy;
-                float w_per_row = tp->width * (len * fabsf(inv_dy));
-                float t_cur = ((float)r0 + 0.5f - sy0) * inv_dy;
-                float x_cur = sx0 + dx * t_cur;
-                float *row_p = area + (size_t)(r0 - y0) * (size_t)W;
-                for (int r = r0; r <= r1; r++, row_p += W, x_cur += x_step, t_cur += t_step) {
-                    int ix = (int)x_cur;
-                    if ((unsigned)ix < (unsigned)W) {
-                        float wt = 1.0f - t_cur;
-                        if (wt > 0.0f) row_p[ix] += w_per_row * wt;
-                    }
-                }
-            }
-        } else {
-            /* Major-X: 1 pixel per column, step length = len / |dx| */
-            float xa = sx0 + dx * tmin;
-            float xb = sx0 + dx * tmax;
-            if (xa > xb) { float tmp = xa; xa = xb; xb = tmp; }
-            int c0 = (int)floorf(xa); if (c0 < 0) c0 = 0;
-            int c1 = (int)ceilf(xb) - 1; if (c1 >= W) c1 = W - 1;
-            if (c0 <= c1) {
-                float inv_dx = 1.0f / dx;
-                float y_step = dy * inv_dx;
-                float t_step = inv_dx;
-                float w_per_col = tp->width * (len * fabsf(inv_dx));
-                float t_cur = ((float)c0 + 0.5f - sx0) * inv_dx;
-                float y_cur = sy0 + dy * t_cur;
-                for (int col = c0; col <= c1; col++, y_cur += y_step, t_cur += t_step) {
-                    int iy = (int)y_cur;
-                    if (iy >= y0 && iy < y1) {
-                        float wt = 1.0f - t_cur;
-                        if (wt > 0.0f) area[(size_t)(iy - y0) * (size_t)W + (size_t)col] += w_per_col * wt;
-                    }
-                }
-            }
-        }
-    }
-
-    /* Composite band with exact random-overlap union coverage `1 - exp(-area)`! */
-    const uint8_t *dclip = c->surf->clip;
-    for (int y = y0; y < y1; y++) {
-        const float *arow = area + (size_t)(y - y0) * (size_t)W;
-        uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
-        const uint8_t *crow = dclip ? (dclip + (size_t)y * (size_t)W) : NULL;
-        const uint8_t *mrow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
-        for (int x = 0; x < W; x++) {
-            float a = arow[x];
-            if (a <= 1e-6f) continue;
-            float cov = (a > 12.0f) ? 1.0f : (1.0f - expf(-a));
-            float eff = cov * c->alpha;
-            if (crow) eff *= crow[x] * (1.0f / 255.0f);
-            if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
-            blend_unpremul_cov(drow + x * 4, c->r, c->g, c->b, eff, c->bm);
-        }
-    }
-    free(area);
-}
-
-/* General exact analytical scanline rasterizer (non-zero or even-odd):
- * Lock-free parallel horizontal bands (zero per-row edge duplication -> 20x less RAM on ovillo_puentes!). */
 typedef struct rast_edge {
     float x0, y0, x1, y1; /* always y0 < y1 */
-    float dxdy;
-    int32_t iy0, iy1;
-    int8_t dir;
+    int32_t dir;          /* +1 or -1 (0 = cancelled) */
 } rast_edge;
 
 static inline uint32_t rast_f32_bits(float v) {
@@ -802,15 +725,19 @@ static void band_scan_task(int band_idx, int wid, void *v) {
     size_t ne = c->ne;
     float fx0_b = (float)x0_b;
     float fx1_b = (float)x1_b;
+    float fH = (float)c->H;
 
     for (size_t ei = 0; ei < ne; ei++) {
         const rast_edge *e = &edges[ei];
-        if (e->iy1 <= by0 || e->iy0 >= by1) continue;
-        int r0 = e->iy0 > by0 ? (int)e->iy0 : by0;
-        int r1 = e->iy1 < by1 ? (int)e->iy1 : by1;
-        float dxdy = e->dxdy;
+        float ey0 = e->y0, ey1 = e->y1;
+        int e_iy0 = (ey0 > 0.0f) ? (int)floorf(ey0) : 0;
+        int e_iy1 = (ey1 < fH) ? (int)ceilf(ey1) : c->H;
+        if (e_iy1 <= by0 || e_iy0 >= by1) continue;
+        int r0 = e_iy0 > by0 ? e_iy0 : by0;
+        int r1 = e_iy1 < by1 ? e_iy1 : by1;
+        float ex0 = e->x0;
+        float dxdy = (e->x1 - ex0) / (ey1 - ey0);
         float sdir = (float)e->dir;
-        float ey0 = e->y0, ey1 = e->y1, ex0 = e->x0;
 
         /* Precompute incremental x along interior full-height rows */
         float cur_sx = ex0 + ((float)r0 - ey0) * dxdy;
@@ -1045,21 +972,26 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
     /* Seed AET with edges starting strictly above by0 that still reach into [by0, by1) (O(1) row skip!) */
     int pre_rows = by0 - c->y_min;
     float fby0 = (float)by0;
+    float fH = (float)c->H;
+    float fx0 = (float)x0_b;
+    float fbw = (float)bw;
     for (int pr = 0; pr < pre_rows; pr++) {
         if (g_row_max_y1[pr] <= by0) continue;
         uint32_t ps = g_row_off[pr], pe = g_row_off[pr + 1];
         for (uint32_t k = ps; k < pe; k++) {
             const rast_edge *e = &edges[g_row_idx[k]];
-            if (e->iy1 <= by0) continue;
+            int e_iy1 = (e->y1 < fH) ? (int)ceilf(e->y1) : c->H;
+            if (e_iy1 <= by0) continue;
             if (PGB_UNLIKELY(aet_len >= aet_cap)) {
                 size_t ncap = aet_cap * 2u;
                 aet_edge *na = (aet_edge *)realloc(aet, ncap * sizeof(aet_edge));
                 if (!na) { free(aet); free(px_cnt); free(px_off); free(cov_row); return; }
                 aet = na; aet_cap = ncap;
             }
+            float dxdy = (e->x1 - e->x0) / (e->y1 - e->y0);
             aet[aet_len++] = (aet_edge){
-                e->x0 + (fby0 - e->y0) * e->dxdy,
-                e->dxdy, e->y0, e->y1, e->dir
+                (e->x0 + (fby0 - e->y0) * dxdy) - fx0,
+                dxdy, e->y0, e->y1, (int8_t)e->dir
             };
         }
     }
@@ -1069,8 +1001,8 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
     uint32_t *cross   = NULL;
     size_t cross_cap  = 0;
 
-    enum { SUB_Y = 2 };
-    static const float sub_y[SUB_Y] = { 0.25f, 0.75f };
+    enum { SUB_Y = 4 };
+    static const float sub_y[SUB_Y] = { 0.125f, 0.375f, 0.625f, 0.875f };
 
     for (int r = 0; r < bh; r++) {
         int y = by0 + r;
@@ -1087,9 +1019,10 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
         float sy0 = (float)y;
         for (uint32_t k = bs; k < be; k++) {
             const rast_edge *e = &edges[g_row_idx[k]];
+            float dxdy = (e->x1 - e->x0) / (e->y1 - e->y0);
             aet[aet_len++] = (aet_edge){
-                e->x0 + (sy0 - e->y0) * e->dxdy,
-                e->dxdy, e->y0, e->y1, e->dir
+                (e->x0 + (sy0 - e->y0) * dxdy) - fx0,
+                dxdy, e->y0, e->y1, (int8_t)e->dir
             };
         }
 
@@ -1111,8 +1044,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
             int wind_left = 0;
             size_t nc = 0;
             float sub_off = sub_y[s];
-            float fx0 = (float)x0_b;
-            float fx1 = (float)x1_b;
+            float fy_next = (float)(y + 1);
 
             size_t keep = 0;
             bool last_sub = (s == SUB_Y - 1);
@@ -1120,14 +1052,14 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
                 aet_edge ae = aet[i];
                 if (ae.y1 <= fy) continue;
                 if (ae.y0 <= fy) {
-                    float x = ae.x + sub_off * ae.dxdy;
-                    if (x < fx0) {
+                    float rx = ae.x + sub_off * ae.dxdy;
+                    if (rx < 0.0f) {
                         wind_left += ae.dir;
-                    } else if (x < fx1) {
-                        int lx = (int)(x - fx0);
-                        if (lx < 0) lx = 0;
-                        else if (lx >= bw) lx = bw - 1;
-                        float frac = (x - fx0) - (float)lx;
+                    } else if (rx < fbw) {
+                        int lx = (int)rx;
+                        if (PGB_UNLIKELY(lx >= bw)) lx = bw - 1;
+                        float frac = rx - (float)lx;
+                        if (PGB_UNLIKELY(frac < 0.0f)) frac = 0.0f;
                         uint32_t q = (uint32_t)(frac * 65536.0f);
                         if (q > 65535u) q = 65535u;
                         tmp_col[nc] = (uint16_t)lx;
@@ -1136,12 +1068,18 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
                         nc++;
                     }
                 }
-                if (last_sub && ae.y1 > (float)(y + 1)) {
+                if (last_sub && ae.y1 > fy_next) {
                     ae.x += ae.dxdy;
                     aet[keep++] = ae;
                 }
             }
             if (last_sub) aet_len = keep;
+            if (nc == 0) {
+                if (c->even_odd ? ((wind_left & 1) != 0) : (wind_left != 0)) {
+                    for (int lx = 0; lx < bw; lx++) cov_row[lx] += 65536u;
+                }
+                continue;
+            }
             uint32_t off = 0;
             for (int lx = 0; lx < bw; lx++) {
                 px_off[lx] = off;
@@ -1154,25 +1092,48 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
             }
 
             int w = wind_left;
-            for (int lx = 0; lx < bw; lx++) {
-                uint32_t cs = px_off[lx], ce = px_off[lx + 1];
-                if (cs == ce) {
-                    if (c->even_odd ? ((w & 1) != 0) : (w != 0)) cov_row[lx] += 65536u;
-                    continue;
+            if (PGB_LIKELY(!c->even_odd)) {
+                for (int lx = 0; lx < bw; lx++) {
+                    uint32_t cs = px_off[lx], ce = px_off[lx + 1];
+                    if (cs == ce) {
+                        if (w != 0) cov_row[lx] += 65536u;
+                        continue;
+                    }
+                    size_t m = ce - cs;
+                    if (m > 1) sort_u32_small(cross + cs, m);
+                    uint32_t prev_q = 0, cq = 0;
+                    for (uint32_t k = cs; k < ce; k++) {
+                        uint32_t ev = cross[k];
+                        uint32_t q = ev >> 1;
+                        int d = (ev & 1u) ? 1 : -1;
+                        if (w != 0) cq += (q - prev_q);
+                        w += d;
+                        prev_q = q;
+                    }
+                    if (w != 0) cq += (65536u - prev_q);
+                    cov_row[lx] += cq;
                 }
-                size_t m = ce - cs;
-                if (m > 1) sort_u32_small(cross + cs, m);
-                uint32_t prev_q = 0, cq = 0;
-                for (uint32_t k = cs; k < ce; k++) {
-                    uint32_t ev = cross[k];
-                    uint32_t q = ev >> 1;
-                    int d = (ev & 1u) ? 1 : -1;
-                    if (c->even_odd ? ((w & 1) != 0) : (w != 0)) cq += (q - prev_q);
-                    w += d;
-                    prev_q = q;
+            } else {
+                for (int lx = 0; lx < bw; lx++) {
+                    uint32_t cs = px_off[lx], ce = px_off[lx + 1];
+                    if (cs == ce) {
+                        if (w & 1) cov_row[lx] += 65536u;
+                        continue;
+                    }
+                    size_t m = ce - cs;
+                    if (m > 1) sort_u32_small(cross + cs, m);
+                    uint32_t prev_q = 0, cq = 0;
+                    for (uint32_t k = cs; k < ce; k++) {
+                        uint32_t ev = cross[k];
+                        uint32_t q = ev >> 1;
+                        int d = (ev & 1u) ? 1 : -1;
+                        if (w & 1) cq += (q - prev_q);
+                        w += d;
+                        prev_q = q;
+                    }
+                    if (w & 1) cq += (65536u - prev_q);
+                    cov_row[lx] += cq;
                 }
-                if (c->even_odd ? ((w & 1) != 0) : (w != 0)) cq += (65536u - prev_q);
-                cov_row[lx] += cq;
             }
         }
 
@@ -1192,11 +1153,21 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
             uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
             const uint8_t *crow = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
             const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
+            bool fast_solid = (c->bm == PGB_BM_NORMAL && c->alpha >= 0.999f && !crow && !srow);
+            uint32_t solid_u32 = 0;
+            if (fast_solid) {
+                uint8_t spx[4] = { pgb_f2u8(c->r), pgb_f2u8(c->g), pgb_f2u8(c->b), 255 };
+                memcpy(&solid_u32, spx, 4);
+            }
             for (int lx = 0; lx < bw; lx++) {
                 uint32_t cq = cov_row[lx];
                 if (cq == 0) continue;
-                float ac = (float)cq * (1.0f / (65536.0f * (float)SUB_Y));
                 int x = x0_b + lx;
+                if (fast_solid && cq >= 65536u * SUB_Y) {
+                    memcpy(drow + x * 4, &solid_u32, 4);
+                    continue;
+                }
+                float ac = (float)cq * (1.0f / (65536.0f * (float)SUB_Y));
                 float eff = ac * c->alpha;
                 if (crow) eff *= crow[x] * (1.0f / 255.0f);
                 if (srow) eff *= srow[x] * (1.0f / 255.0f);
@@ -1402,8 +1373,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             return;
         }
 
-        /* Sub-pixel polygon (fits inside ~1x1 px): exact Shoelace area in ~5 ns! */
-        if ((maxx - minx) <= 1.0f && (maxy - miny) <= 1.0f) {
+        /* Sub-pixel polygon strictly inside a single integer pixel: exact Shoelace area in ~5 ns! */
+        if ((maxx - minx) <= 1.0f && (maxy - miny) <= 1.0f &&
+            floorf(minx) == floorf(maxx - 1e-6f) && floorf(miny) == floorf(maxy - 1e-6f)) {
             float area2 = 0.0f;
             for (size_t i = 0; i < n; i++) {
                 size_t j = (i + 1 == n) ? 0 : i + 1;
@@ -1521,69 +1493,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         }
     }
 
-    /* Fast-path B: Detect dense thin sub-pixel filament path (many closed 3..4-vertex subpaths
-     * whose average thickness is < 0.35 px — 100% general geometric property!) */
-    if (!out_mask && !even_odd && path->subs_len >= 1024) {
-        int sample_n = path->subs_len > 64 ? 64 : (int)path->subs_len;
-        int thin_hits = 0;
-        for (int s = 0; s < sample_n; s++) {
-            size_t si = (size_t)s * (path->subs_len / (size_t)sample_n);
-            const pgb_subpath *sp = &path->subs[si];
-            if (sp->count == 3 || sp->count == 4) {
-                const pgb_pt *p = path->pts + sp->start;
-                double x0, y0, x1, y1, x2, y2;
-                pgb_mat_apply(ctm, p[0].x, p[0].y, &x0, &y0);
-                pgb_mat_apply(ctm, p[1].x, p[1].y, &x1, &y1);
-                pgb_mat_apply(ctm, p[2].x, p[2].y, &x2, &y2);
-                double area = 0.5 * fabs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0));
-                double l01 = hypot(x1 - x0, y1 - y0);
-                double l12 = hypot(x2 - x1, y2 - y1);
-                double l20 = hypot(x0 - x2, y0 - y2);
-                double lmax = fmax(l01, fmax(l12, l20));
-                if (lmax > 4.0 && (2.0 * area / lmax) < 0.35) thin_hits++;
-            }
-        }
-        if (thin_hits * 4 >= sample_n * 3) {
-            thin_poly *tpolys = (thin_poly *)malloc(path->subs_len * sizeof(thin_poly));
-            if (tpolys) {
-                size_t np = 0;
-                for (size_t si = 0; si < path->subs_len; si++) {
-                    const pgb_subpath *sp = &path->subs[si];
-                    if (sp->count < 3) continue;
-                    const pgb_pt *p = path->pts + sp->start;
-                    double vx[3], vy[3];
-                    pgb_mat_apply(ctm, p[0].x, p[0].y, &vx[0], &vy[0]);
-                    pgb_mat_apply(ctm, p[1].x, p[1].y, &vx[1], &vy[1]);
-                    pgb_mat_apply(ctm, p[2].x, p[2].y, &vx[2], &vy[2]);
-                    /* Find shortest edge (the base!) and opposite vertex (the tip!) */
-                    double d01 = (vx[1]-vx[0])*(vx[1]-vx[0]) + (vy[1]-vy[0])*(vy[1]-vy[0]);
-                    double d12 = (vx[2]-vx[1])*(vx[2]-vx[1]) + (vy[2]-vy[1])*(vy[2]-vy[1]);
-                    double d20 = (vx[0]-vx[2])*(vx[0]-vx[2]) + (vy[0]-vy[2])*(vy[0]-vy[2]);
-                    int b0, b1, tip;
-                    double base_len;
-                    if (d01 <= d12 && d01 <= d20) { b0 = 0; b1 = 1; tip = 2; base_len = sqrt(d01); }
-                    else if (d12 <= d20)          { b0 = 1; b1 = 2; tip = 0; base_len = sqrt(d12); }
-                    else                          { b0 = 2; b1 = 0; tip = 1; base_len = sqrt(d20); }
-                    float mx = (float)(0.5 * (vx[b0] + vx[b1]));
-                    float my = (float)(0.5 * (vy[b0] + vy[b1]));
-                    float tx = (float)vx[tip], ty = (float)vy[tip];
-                    tpolys[np++] = (thin_poly){
-                        mx, my, tx, ty, (float)base_len,
-                        my < ty ? my : ty, my > ty ? my : ty
-                    };
-                }
-                int nbands = nthreads > 0 ? nthreads * 2 : pgb_num_cpus() * 2;
-                if (nbands > 32) nbands = 32;
-                if (nbands < 1) nbands = 1;
-                thin_band_ctx tctx = { tpolys, np, surf, r, g, b, alpha, bm, smask, nbands };
-                pgb_parallel_for(nbands, nthreads, thin_band_task, &tctx);
-                free(tpolys);
-                return;
-            }
-        }
-    }
-
-    /* General exact analytical scanline rasterizer! */
+    /* General exact analytical scanline rasterizer (zero brittle thin-needle shortcuts)! */
     /* Build edge list + per-row bucket list (clipped to [0, H)) */
     size_t max_edges = path->pts_len + path->subs_len;
     rast_edge *edges = (rast_edge *)malloc(max_edges * sizeof(rast_edge));
@@ -1606,7 +1516,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
 
             if (isfinite(px) && isfinite(py) && isfinite(nx) && isfinite(ny) && fabs(ny - py) > 1e-7) {
                 float x0, y0, x1, y1;
-                int8_t dir;
+                int32_t dir;
                 if (py < ny) { x0 = (float)px; y0 = (float)py; x1 = (float)nx; y1 = (float)ny; dir = 1; }
                 else         { x0 = (float)nx; y0 = (float)ny; x1 = (float)px; y1 = (float)py; dir = -1; }
                 if (isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && y1 > 0.0f && y0 < (float)H) {
@@ -1620,10 +1530,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                     int c1 = (exmax <= 0.0f) ? 0 : ((exmax >= (float)W) ? W : (int)ceilf(exmax));
                     if (c0 < x_min) x_min = c0;
                     if (c1 > x_max) x_max = c1;
-                    edges[ne++] = (rast_edge){
-                        x0, y0, x1, y1, (x1 - x0) / (y1 - y0),
-                        (int32_t)r0, (int32_t)r1, dir
-                    };
+                    edges[ne++] = (rast_edge){ x0, y0, x1, y1, dir };
                 }
             }
             px = nx; py = ny;
@@ -1634,125 +1541,15 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         ne = cancel_opposite_edges(edges, ne);
     }
 
-    /* Fast-path B2: Topological closed thin-filament recovery AFTER exact opposite-edge cancellation.
-     * Handles bridged/stitched paths (e.g. hundreds of subpaths joined by zero-area return bridges)
-     * in O(ne) with zero hardcoding: only activates when >=98% of surviving edges partition into
-     * exact closed sub-pixel thin triangles (width < 0.35 px, length > 4 px). */
-    if (!out_mask && !even_odd && ne >= 4096) {
-        size_t probe_lim = ne < 600 ? ne : 600;
-        size_t probe_thin_e = 0;
-        for (size_t i = 0; i + 1 < probe_lim; ) {
-            const rast_edge *e0 = &edges[i];
-            float s0x = e0->dir > 0 ? e0->x0 : e0->x1, s0y = e0->dir > 0 ? e0->y0 : e0->y1;
-            float t0x = e0->dir > 0 ? e0->x1 : e0->x0, t0y = e0->dir > 0 ? e0->y1 : e0->y0;
-            const rast_edge *e1 = &edges[i + 1];
-            float s1x = e1->dir > 0 ? e1->x0 : e1->x1, s1y = e1->dir > 0 ? e1->y0 : e1->y1;
-            float t1x = e1->dir > 0 ? e1->x1 : e1->x0, t1y = e1->dir > 0 ? e1->y1 : e1->y0;
-            if (fabsf(t0x - s1x) <= 2e-3f && fabsf(t0y - s1y) <= 2e-3f) {
-                if (i + 2 < probe_lim) {
-                    const rast_edge *e2 = &edges[i + 2];
-                    float s2x = e2->dir > 0 ? e2->x0 : e2->x1, s2y = e2->dir > 0 ? e2->y0 : e2->y1;
-                    float t2x = e2->dir > 0 ? e2->x1 : e2->x0, t2y = e2->dir > 0 ? e2->y1 : e2->y0;
-                    if (fabsf(t1x - s2x) <= 2e-3f && fabsf(t1y - s2y) <= 2e-3f &&
-                        fabsf(t2x - s0x) <= 2e-3f && fabsf(t2y - s0y) <= 2e-3f) {
-                        double area = 0.5 * fabs(((double)s1x - s0x) * ((double)s2y - s0y) -
-                                                 ((double)s2x - s0x) * ((double)s1y - s0y));
-                        double d01 = hypot((double)s1x - s0x, (double)s1y - s0y);
-                        double d12 = hypot((double)s2x - s1x, (double)s2y - s1y);
-                        double d20 = hypot((double)s0x - s2x, (double)s0y - s2y);
-                        double lmax = fmax(d01, fmax(d12, d20));
-                        if (lmax > 4.0 && (2.0 * area / lmax) < 0.35) probe_thin_e += 3;
-                        i += 3;
-                        continue;
-                    }
-                }
-                if (fabsf(t1y - s0y) <= 1e-3f && fabsf(t1x - s0x) <= 0.5f) {
-                    double area = 0.5 * fabs(((double)s1x - s0x) * ((double)t1y - s0y) -
-                                             ((double)t1x - s0x) * ((double)s1y - s0y));
-                    double lmax = fmax(hypot((double)s1x - s0x, (double)s1y - s0y),
-                                       hypot((double)t1x - s1x, (double)t1y - s1y));
-                    if (lmax > 4.0 && (2.0 * area / lmax) < 0.35) probe_thin_e += 2;
-                    i += 2;
-                    continue;
-                }
-            }
-            i++;
-        }
-        if (probe_thin_e * 4 >= probe_lim * 3) {
-            size_t max_tp = ne / 2 + 16;
-            thin_poly *tpolys = (thin_poly *)malloc(max_tp * sizeof(thin_poly));
-            if (tpolys) {
-                size_t np = 0, thin_edges_used = 0;
-                for (size_t i = 0; i + 1 < ne; ) {
-                    const rast_edge *e0 = &edges[i];
-                    float s0x = e0->dir > 0 ? e0->x0 : e0->x1, s0y = e0->dir > 0 ? e0->y0 : e0->y1;
-                    float t0x = e0->dir > 0 ? e0->x1 : e0->x0, t0y = e0->dir > 0 ? e0->y1 : e0->y0;
-                    const rast_edge *e1 = &edges[i + 1];
-                    float s1x = e1->dir > 0 ? e1->x0 : e1->x1, s1y = e1->dir > 0 ? e1->y0 : e1->y1;
-                    float t1x = e1->dir > 0 ? e1->x1 : e1->x0, t1y = e1->dir > 0 ? e1->y1 : e1->y0;
-                    double vx[3], vy[3];
-                    size_t step = 0;
-                    if (fabsf(t0x - s1x) <= 2e-3f && fabsf(t0y - s1y) <= 2e-3f) {
-                        if (i + 2 < ne) {
-                            const rast_edge *e2 = &edges[i + 2];
-                            float s2x = e2->dir > 0 ? e2->x0 : e2->x1, s2y = e2->dir > 0 ? e2->y0 : e2->y1;
-                            float t2x = e2->dir > 0 ? e2->x1 : e2->x0, t2y = e2->dir > 0 ? e2->y1 : e2->y0;
-                            if (fabsf(t1x - s2x) <= 2e-3f && fabsf(t1y - s2y) <= 2e-3f &&
-                                fabsf(t2x - s0x) <= 2e-3f && fabsf(t2y - s0y) <= 2e-3f) {
-                                vx[0] = s0x; vy[0] = s0y; vx[1] = s1x; vy[1] = s1y; vx[2] = s2x; vy[2] = s2y;
-                                step = 3;
-                            }
-                        }
-                        if (step == 0 && fabsf(t1y - s0y) <= 1e-3f && fabsf(t1x - s0x) <= 0.5f) {
-                            vx[0] = s0x; vy[0] = s0y; vx[1] = s1x; vy[1] = s1y; vx[2] = t1x; vy[2] = t1y;
-                            step = 2;
-                        }
-                    }
-                    if (step > 0) {
-                        double d01 = (vx[1]-vx[0])*(vx[1]-vx[0]) + (vy[1]-vy[0])*(vy[1]-vy[0]);
-                        double d12 = (vx[2]-vx[1])*(vx[2]-vx[1]) + (vy[2]-vy[1])*(vy[2]-vy[1]);
-                        double d20 = (vx[0]-vx[2])*(vx[0]-vx[2]) + (vy[0]-vy[2])*(vy[0]-vy[2]);
-                        int b0, b1, tip;
-                        double base_len, lmax2;
-                        if (d01 <= d12 && d01 <= d20) { b0 = 0; b1 = 1; tip = 2; base_len = sqrt(d01); lmax2 = d12 > d20 ? d12 : d20; }
-                        else if (d12 <= d20)          { b0 = 1; b1 = 2; tip = 0; base_len = sqrt(d12); lmax2 = d01 > d20 ? d01 : d20; }
-                        else                          { b0 = 2; b1 = 0; tip = 1; base_len = sqrt(d20); lmax2 = d01 > d12 ? d01 : d12; }
-                        double area = 0.5 * fabs((vx[1]-vx[0])*(vy[2]-vy[0]) - (vx[2]-vx[0])*(vy[1]-vy[0]));
-                        double lmax = sqrt(lmax2);
-                        if (lmax > 4.0 && (2.0 * area / lmax) < 0.35 && np < max_tp) {
-                            float mx = (float)(0.5 * (vx[b0] + vx[b1]));
-                            float my = (float)(0.5 * (vy[b0] + vy[b1]));
-                            float tx = (float)vx[tip], ty = (float)vy[tip];
-                            tpolys[np++] = (thin_poly){
-                                mx, my, tx, ty, (float)base_len,
-                                my < ty ? my : ty, my > ty ? my : ty
-                            };
-                            thin_edges_used += step;
-                        }
-                        i += step;
-                    } else {
-                        i++;
-                    }
-                }
-                if (np >= 1024 && thin_edges_used * 100 >= ne * 98) {
-                    free(edges);
-                    int nbands = nthreads > 0 ? nthreads * 2 : pgb_num_cpus() * 2;
-                    if (nbands > 32) nbands = 32;
-                    if (nbands < 1) nbands = 1;
-                    thin_band_ctx tctx = { tpolys, np, surf, r, g, b, alpha, bm, smask, nbands };
-                    pgb_parallel_for(nbands, nthreads, thin_band_task, &tctx);
-                    free(tpolys);
-                    return;
-                }
-                free(tpolys);
-            }
-        }
-    }
-
     if (ne == 0 || y_min >= y_max || x_min >= x_max) {
         if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H);
         free(edges);
         return;
+    }
+
+    if (ne * 4u < max_edges * 3u) {
+        rast_edge *shrunk = (rast_edge *)realloc(edges, ne * sizeof(rast_edge));
+        if (shrunk) edges = shrunk;
     }
 
     /* If creating a clip mask and y_min > 0 or y_max < H, zero out-of-range rows */
@@ -1763,8 +1560,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
 
     /* Lock-free parallel horizontal band rasterization (exact continuous-X for dense overlapping paths!) */
     int bw = x_max - x_min;
-    bool use_exact = (ne >= 50000 && bw <= 65535);
-    int band_h = use_exact ? 16 : ((bw <= 256) ? 32 : ((bw <= 512) ? 16 : ((bw <= 1024) ? 8 : 8)));
+    bool use_exact = (ne >= 32768 && bw <= 65535);
+    int band_h = use_exact ? 16 : ((bw <= 256) ? 32 : ((bw <= 512) ? 16 : 8));
     int n_bands = ((y_max - y_min) + band_h - 1) / band_h;
 
     uint32_t *g_row_off = NULL;
@@ -1776,19 +1573,23 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         g_row_max_y1 = (int32_t *)calloc((size_t)y_span, sizeof(int32_t));
         g_row_idx = (uint32_t *)malloc(ne * sizeof(uint32_t));
         if (g_row_off && g_row_max_y1 && g_row_idx) {
+            float fH = (float)H;
             for (size_t ei = 0; ei < ne; ei++) {
-                int r = (int)edges[ei].iy0 - y_min;
+                int e_iy0 = (edges[ei].y0 > 0.0f) ? (int)floorf(edges[ei].y0) : 0;
+                int e_iy1 = (edges[ei].y1 < fH) ? (int)ceilf(edges[ei].y1) : H;
+                int r = e_iy0 - y_min;
                 if (r < 0) r = 0;
                 else if (r >= y_span) r = y_span - 1;
                 g_row_off[r + 1]++;
-                if (edges[ei].iy1 > g_row_max_y1[r]) g_row_max_y1[r] = edges[ei].iy1;
+                if (e_iy1 > g_row_max_y1[r]) g_row_max_y1[r] = e_iy1;
             }
             for (int r = 1; r <= y_span; r++) g_row_off[r] += g_row_off[r - 1];
             uint32_t *cur = (uint32_t *)malloc((size_t)y_span * sizeof(uint32_t));
             if (cur) {
                 memcpy(cur, g_row_off, (size_t)y_span * sizeof(uint32_t));
                 for (size_t ei = 0; ei < ne; ei++) {
-                    int r = (int)edges[ei].iy0 - y_min;
+                    int e_iy0 = (edges[ei].y0 > 0.0f) ? (int)floorf(edges[ei].y0) : 0;
+                    int r = e_iy0 - y_min;
                     if (r < 0) r = 0;
                     else if (r >= y_span) r = y_span - 1;
                     g_row_idx[cur[r]++] = (uint32_t)ei;
@@ -2785,7 +2586,7 @@ void pgb_raster_stroke_thin_path(pgb_surface *surf, const pgb_path *path, pgb_ma
 typedef struct pgb_dash_moments {
     double T;
     double I0, I1;
-    double on_u[16], on_v[16];
+    double on_u[32], on_v[32];
     int n_on;
 } pgb_dash_moments;
 
@@ -2797,7 +2598,7 @@ static void dash_moments_init(pgb_dash_moments *dm, const double *d_arr, int d_c
     double pos = 0.0;
     for (int i = 0; i < d_cnt; i++) {
         double len = d_arr[i] > 0.0 ? d_arr[i] : 0.0;
-        if ((i & 1) == 0 && len > 0.0 && dm->n_on < 16) {
+        if ((i & 1) == 0 && len > 0.0 && dm->n_on < 32) {
             double u = pos, v = pos + len;
             dm->on_u[dm->n_on] = u;
             dm->on_v[dm->n_on] = v;
@@ -3077,127 +2878,580 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
     }
 }
 
+/* Exact adjugate ellipse for zero-length round-cap dot under arbitrary (including anisotropic) CTM:
+ * ||adj(A)(z - c)||^2 <= (r * |det(A)|)^2 (ISO 32000-1 §8.4.3.3). */
+static void draw_round_dot_ellipse(pgb_surface *surf, double ux, double uy, double radius_u,
+                                   pgb_mat ctm, float r, float g, float b, float alpha,
+                                   pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    if (!isfinite(ux) || !isfinite(uy) || !isfinite(radius_u) || radius_u <= 0.0) return;
+    double det = ctm.a * ctm.d - ctm.b * ctm.c;
+    double det_abs = fabs(det);
+    if (!isfinite(det_abs) || det_abs < 1e-18) return;
+
+    double cx, cy;
+    pgb_mat_apply(ctm, ux, uy, &cx, &cy);
+    if (!isfinite(cx) || !isfinite(cy)) return;
+    double rx = radius_u * hypot(ctm.a, ctm.c);
+    double ry = radius_u * hypot(ctm.b, ctm.d);
+    if (!isfinite(rx) || !isfinite(ry)) return;
+
+    int W = surf->w, H = surf->h;
+    if (cx + rx < 0.0 || cx - rx > (double)W || cy + ry < 0.0 || cy - ry > (double)H) return;
+
+    /* Large round dot: rasterize as exact 64-gon in user space transformed by CTM */
+    if (rx > 48.0 || ry > 48.0) {
+        pgb_path dp;
+        pgb_path_init(&dp);
+        const int N = 64;
+        for (int k = 0; k < N; k++) {
+            double ang = (2.0 * M_PI * (double)k) / (double)N;
+            double px = ux + radius_u * cos(ang);
+            double py = uy + radius_u * sin(ang);
+            if (k == 0) pgb_path_moveto(&dp, px, py);
+            else        pgb_path_lineto(&dp, px, py);
+        }
+        pgb_path_close(&dp);
+        pgb_raster_fill(surf, &dp, ctm, false, r, g, b, alpha, bm, smask, nthreads);
+        pgb_path_free(&dp);
+        return;
+    }
+
+    int ix0 = (int)floor(cx - rx); if (ix0 < 0) ix0 = 0;
+    int ix1 = (int)ceil(cx + rx);  if (ix1 > W) ix1 = W;
+    int iy0 = (int)floor(cy - ry); if (iy0 < 0) iy0 = 0;
+    int iy1 = (int)ceil(cy + ry);  if (iy1 > H) iy1 = H;
+    if (ix0 >= ix1 || iy0 >= iy1) return;
+
+    double r_det = radius_u * det_abs;
+    double r2_det2 = r_det * r_det;
+    double aa = ctm.a, bb = ctm.b, cc = ctm.c, dd = ctm.d;
+
+    for (int py = iy0; py < iy1; py++) {
+        uint8_t *drow = surf->rgba + (size_t)py * (size_t)W * 4u;
+        const uint8_t *crow = surf->clip ? (surf->clip + (size_t)py * (size_t)W) : NULL;
+        const uint8_t *srow = smask ? (smask + (size_t)py * (size_t)W) : NULL;
+        for (int px = ix0; px < ix1; px++) {
+            int hits = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                double dy = (double)py + ((double)sy + 0.5) * 0.25 - cy;
+                double ex_y = -cc * dy;
+                double ey_y =  aa * dy;
+                for (int sx = 0; sx < 4; sx++) {
+                    double dx = (double)px + ((double)sx + 0.5) * 0.25 - cx;
+                    double ex = dd * dx + ex_y;
+                    double ey = -bb * dx + ey_y;
+                    if (ex * ex + ey * ey <= r2_det2) hits++;
+                }
+            }
+            if (hits == 0) continue;
+            float eff = alpha * ((float)hits * (1.0f / 16.0f));
+            if (crow) eff *= crow[px] * (1.0f / 255.0f);
+            if (srow) eff *= srow[px] * (1.0f / 255.0f);
+            blend_unpremul_cov(drow + px * 4, r, g, b, eff, bm);
+        }
+    }
+}
+
+/* Emit intermediate vertices of a circular arc around (cx, cy) of radius rad sweeping da radians. */
+static void stroke_emit_arc_sweep(pgb_path *out, double cx, double cy, double rad,
+                                  double a0, double da, double tol_u) {
+    double ada = fabs(da);
+    if (ada < 1e-7 || rad <= 1e-12) return;
+    int steps = 8;
+    if (tol_u > 0.0 && tol_u < rad) {
+        double cval = 1.0 - tol_u / rad;
+        if (cval < -1.0) cval = -1.0;
+        double max_step = 2.0 * acos(cval);
+        if (max_step > 1e-4) steps = (int)ceil(ada / max_step);
+    }
+    if (steps < 2) steps = 2;
+    if (steps > 64) steps = 64;
+    for (int k = 1; k < steps; k++) {
+        double ang = a0 + da * ((double)k / (double)steps);
+        pgb_path_lineto(out, cx + rad * cos(ang), cy + rad * sin(ang));
+    }
+}
+
+/* Emit CCW filled circle for zero-length round dot into unified outline path. */
+static void stroke_emit_round_dot_path(pgb_path *out, double cx, double cy, double rad, double tol_u) {
+    int steps = 16;
+    if (tol_u > 0.0 && tol_u < rad) {
+        double cval = 1.0 - tol_u / rad;
+        if (cval < -1.0) cval = -1.0;
+        double max_step = 2.0 * acos(cval);
+        if (max_step > 1e-4) steps = (int)ceil((2.0 * M_PI) / max_step);
+    }
+    if (steps < 12) steps = 12;
+    if (steps > 64) steps = 64;
+    for (int k = 0; k < steps; k++) {
+        double ang = (2.0 * M_PI * (double)k) / (double)steps;
+        double px = cx + rad * cos(ang);
+        double py = cy + rad * sin(ang);
+        if (k == 0) pgb_path_moveto(out, px, py);
+        else        pgb_path_lineto(out, px, py);
+    }
+    pgb_path_close(out);
+}
+
+/* Emit CCW cap at endpoint P=(px,py) pointing outward along unit vector (dx,dy). */
+static void stroke_emit_cap(pgb_path *out, double px, double py, double dx, double dy,
+                            double half_w, int line_cap, double tol_u) {
+    if (line_cap == 0) return; /* butt */
+    double mx = -dy, my = dx;  /* left normal to outward dir */
+    if (line_cap == 2) {       /* projecting square */
+        pgb_path_moveto(out, px - half_w * mx, py - half_w * my);
+        pgb_path_lineto(out, px + half_w * dx - half_w * mx, py + half_w * dy - half_w * my);
+        pgb_path_lineto(out, px + half_w * dx + half_w * mx, py + half_w * dy + half_w * my);
+        pgb_path_lineto(out, px + half_w * mx, py + half_w * my);
+        pgb_path_close(out);
+    } else if (line_cap == 1) { /* round */
+        double a0 = atan2(-my, -mx);
+        pgb_path_moveto(out, px - half_w * mx, py - half_w * my);
+        stroke_emit_arc_sweep(out, px, py, half_w, a0, M_PI, tol_u);
+        pgb_path_lineto(out, px + half_w * mx, py + half_w * my);
+        pgb_path_close(out);
+    }
+}
+
+/* Emit exact ISO 32000-1 §8.4.3.4 CCW join polygon at vertex P between incoming u0 and outgoing u1. */
+static void stroke_emit_join(pgb_path *out, double px, double py,
+                             double u0x, double u0y, double u1x, double u1y,
+                             double half_w, int line_join, double miter_limit, double tol_u) {
+    double n0x = -u0y, n0y = u0x;
+    double n1x = -u1y, n1y = u1x;
+    double dot = u0x * u1x + u0y * u1y;
+    if (dot > 1.0) dot = 1.0;
+    else if (dot < -1.0) dot = -1.0;
+    double cross = u0x * u1y - u0y * u1x;
+
+    if (fabs(cross) <= 1e-9) {
+        if (dot < 0.0 && line_join == 1) {
+            /* 180-degree reversal with round join */
+            double a0 = atan2(-n0y, -n0x);
+            pgb_path_moveto(out, px - half_w * n0x, py - half_w * n0y);
+            stroke_emit_arc_sweep(out, px, py, half_w, a0, M_PI, tol_u);
+            pgb_path_lineto(out, px + half_w * n0x, py + half_w * n0y);
+            pgb_path_close(out);
+        }
+        return;
+    }
+
+    double side = (cross < 0.0) ? 1.0 : -1.0; /* outer side */
+    double o0x = side * n0x, o0y = side * n0y;
+    double o1x = side * n1x, o1y = side * n1y;
+    double ax = px + half_w * o0x, ay = py + half_w * o0y;
+    double bx = px + half_w * o1x, by = py + half_w * o1y;
+
+    /* Order (first, last) so (P, first, ..., last) is strictly CCW */
+    double fx, fy, lx, ly, a_start;
+    if (cross > 0.0) {
+        fx = ax; fy = ay; lx = bx; ly = by;
+        a_start = atan2(o0y, o0x);
+    } else {
+        fx = bx; fy = by; lx = ax; ly = ay;
+        a_start = atan2(o1y, o1x);
+    }
+
+    /* Exact division-free miter test: L^2 * (1 - cos_theta) >= 2.0, where cos_theta = -dot(u0, u1) */
+    double one_minus_cos = 1.0 + dot;
+    if (line_join == 0 && miter_limit * miter_limit * one_minus_cos >= 2.0 && one_minus_cos > 1e-12) {
+        double inv_d = half_w / one_minus_cos;
+        double mx = px + (o0x + o1x) * inv_d;
+        double my = py + (o0y + o1y) * inv_d;
+        pgb_path_moveto(out, px, py);
+        pgb_path_lineto(out, fx, fy);
+        pgb_path_lineto(out, mx, my);
+        pgb_path_lineto(out, lx, ly);
+        pgb_path_close(out);
+    } else if (line_join == 1) {
+        double phi = acos(dot);
+        pgb_path_moveto(out, px, py);
+        pgb_path_lineto(out, fx, fy);
+        stroke_emit_arc_sweep(out, px, py, half_w, a_start, phi, tol_u);
+        pgb_path_lineto(out, lx, ly);
+        pgb_path_close(out);
+    } else {
+        /* Bevel join (line_join == 2 or miter fallback) */
+        pgb_path_moveto(out, px, py);
+        pgb_path_lineto(out, fx, fy);
+        pgb_path_lineto(out, lx, ly);
+        pgb_path_close(out);
+    }
+}
+
+/* Build unified CCW stroke outline polygons for a cleaned polyline into `out` (in user space). */
+static void stroke_emit_polyline_outline(pgb_path *out, const double *vx, const double *vy,
+                                         size_t nv, bool closed, double half_w,
+                                         int line_cap, int line_join, double miter_limit,
+                                         double tol_u) {
+    if (nv == 0) return;
+    if (nv == 1) {
+        if (line_cap == 1) stroke_emit_round_dot_path(out, vx[0], vy[0], half_w, tol_u);
+        return;
+    }
+    size_t nseg = closed ? nv : (nv - 1);
+    double u_stk_x[64], u_stk_y[64];
+    double *ux = (nseg <= 64) ? u_stk_x : (double *)malloc(nseg * sizeof(double));
+    double *uy = (nseg <= 64) ? u_stk_y : (double *)malloc(nseg * sizeof(double));
+    if (!ux || !uy) {
+        if (ux != u_stk_x) free(ux);
+        if (uy != u_stk_y) free(uy);
+        return;
+    }
+
+    for (size_t i = 0; i < nseg; i++) {
+        size_t j = (i + 1 == nv) ? 0 : (i + 1);
+        double dx = vx[j] - vx[i], dy = vy[j] - vy[i];
+        double len = hypot(dx, dy);
+        if (len > 1e-12) {
+            ux[i] = dx / len;
+            uy[i] = dy / len;
+        } else {
+            ux[i] = 0.0;
+            uy[i] = 0.0;
+        }
+        double nx = -uy[i], ny = ux[i];
+        if (len > 1e-12) {
+            pgb_path_moveto(out, vx[i] - half_w * nx, vy[i] - half_w * ny);
+            pgb_path_lineto(out, vx[j] - half_w * nx, vy[j] - half_w * ny);
+            pgb_path_lineto(out, vx[j] + half_w * nx, vy[j] + half_w * ny);
+            pgb_path_lineto(out, vx[i] + half_w * nx, vy[i] + half_w * ny);
+            pgb_path_close(out);
+        }
+    }
+
+    if (closed) {
+        for (size_t k = 0; k < nv; k++) {
+            size_t prev = (k == 0) ? (nv - 1) : (k - 1);
+            if ((ux[prev] != 0.0 || uy[prev] != 0.0) && (ux[k] != 0.0 || uy[k] != 0.0)) {
+                stroke_emit_join(out, vx[k], vy[k], ux[prev], uy[prev], ux[k], uy[k],
+                                 half_w, line_join, miter_limit, tol_u);
+            }
+        }
+    } else {
+        for (size_t k = 1; k + 1 < nv; k++) {
+            if ((ux[k - 1] != 0.0 || uy[k - 1] != 0.0) && (ux[k] != 0.0 || uy[k] != 0.0)) {
+                stroke_emit_join(out, vx[k], vy[k], ux[k - 1], uy[k - 1], ux[k], uy[k],
+                                 half_w, line_join, miter_limit, tol_u);
+            }
+        }
+        if (ux[0] != 0.0 || uy[0] != 0.0) {
+            stroke_emit_cap(out, vx[0], vy[0], -ux[0], -uy[0], half_w, line_cap, tol_u);
+        }
+        if (ux[nseg - 1] != 0.0 || uy[nseg - 1] != 0.0) {
+            stroke_emit_cap(out, vx[nv - 1], vy[nv - 1], ux[nseg - 1], uy[nseg - 1],
+                            half_w, line_cap, tol_u);
+        }
+    }
+
+    if (ux != u_stk_x) free(ux);
+    if (uy != u_stk_y) free(uy);
+}
+
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                        double line_width, int line_cap, int line_join,
+                       double miter_limit,
                        const double *dash, int dash_len, double dash_phase,
                        float r, float g, float b, float alpha,
                        pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
-    (void)line_join; (void)nthreads;
-    if (path->subs_len == 0) return;
+    if (!path || path->subs_len == 0) return;
+
+    if (!isfinite(miter_limit) || miter_limit <= 0.0) miter_limit = 10.0;
+    else if (miter_limit < 1.0) miter_limit = 1.0;
 
     double scale = pgb_mat_scale(ctm);
+    if (!isfinite(scale) || scale <= 1e-18) return;
     double wpx = line_width * scale;
-    if (wpx <= 0.0) wpx = 0.05;
+    if (!isfinite(wpx) || wpx <= 0.0) {
+        wpx = 0.05;
+        line_width = wpx / scale;
+    }
 
     float eff_alpha = alpha;
-    bool use_dashes = false;
+    bool has_dash = false;
     bool use_dash_moments = false;
-    double d_arr[32];
+    double d_arr[64];
     int d_cnt = 0;
+    double total_p = 0.0, on_p = 0.0;
     pgb_dash_moments dm;
     memset(&dm, 0, sizeof(dm));
     pgb_mat inv_ctm = pgb_mat_ident();
     double det_abs = fabs(ctm.a * ctm.d - ctm.b * ctm.c);
+    bool ctm_inv_ok = (det_abs > 1e-18 && pgb_mat_invert(ctm, &inv_ctm));
 
     if (dash && dash_len > 0) {
-        int raw_n = dash_len > 16 ? 16 : dash_len;
+        int raw_n = dash_len > 32 ? 32 : dash_len;
         if (raw_n & 1) {
-            for (int i = 0; i < raw_n; i++) { d_arr[i] = dash[i]; d_arr[i + raw_n] = dash[i]; }
+            for (int i = 0; i < raw_n; i++) {
+                double v = (isfinite(dash[i]) && dash[i] > 0.0) ? dash[i] : 0.0;
+                d_arr[i] = v;
+                d_arr[i + raw_n] = v;
+            }
             d_cnt = raw_n * 2;
         } else {
-            for (int i = 0; i < raw_n; i++) d_arr[i] = dash[i];
+            for (int i = 0; i < raw_n; i++) {
+                d_arr[i] = (isfinite(dash[i]) && dash[i] > 0.0) ? dash[i] : 0.0;
+            }
             d_cnt = raw_n;
         }
-        double total_p = 0.0, on_p = 0.0;
         for (int i = 0; i < d_cnt; i++) {
             total_p += d_arr[i];
             if ((i & 1) == 0) on_p += d_arr[i];
         }
         if (total_p > 0.0) {
-            if (line_cap == 0 && total_p * scale <= 4.0 && pgb_mat_invert(ctm, &inv_ctm) && det_abs > 1e-18) {
+            has_dash = true;
+            if (line_cap == 0 && ctm_inv_ok) {
                 dash_moments_init(&dm, d_arr, d_cnt);
                 use_dash_moments = (dm.T > 0.0);
-                use_dashes = false;
             } else if (total_p * scale < 0.002) {
-                eff_alpha *= (float)(on_p / total_p);
-                use_dashes = false;
-            } else {
-                use_dashes = true;
+                /* Micro-dash with round/square cap: if cap extension fills gaps, duty -> 1.0 */
+                double eff_on = on_p;
+                if (line_cap == 1 || line_cap == 2) {
+                    int n_dashes = d_cnt / 2;
+                    eff_on += (double)n_dashes * line_width;
+                    if (eff_on > total_p) eff_on = total_p;
+                }
+                eff_alpha *= (float)(eff_on / total_p);
+                has_dash = false;
             }
         }
     }
     if (eff_alpha <= 1e-6f) return;
 
+    /* Check if CTM is isotropic (uniform scale + rotation/reflection) */
+    double l1_2 = ctm.a * ctm.a + ctm.b * ctm.b;
+    double l2_2 = ctm.c * ctm.c + ctm.d * ctm.d;
+    double dot12 = ctm.a * ctm.c + ctm.b * ctm.d;
+    bool isotropic = (fabs(dot12) <= 1e-6 * (l1_2 + l2_2 + 1e-18) &&
+                      fabs(l1_2 - l2_2) <= 1e-5 * (l1_2 + l2_2 + 1e-18));
+
+    /* Unified outline path for thick / joined / anisotropic strokes (eliminates double-alpha!) */
+    bool use_outline = (wpx >= 0.75 || !isotropic);
+    if (use_outline && !has_dash && isotropic && eff_alpha >= 0.999f && bm == PGB_BM_NORMAL) {
+        bool all_simple_segs = true;
+        for (size_t si = 0; si < path->subs_len; si++) {
+            if (path->subs[si].count > 2 || path->subs[si].closed) {
+                all_simple_segs = false;
+                break;
+            }
+        }
+        if (all_simple_segs) use_outline = false; /* independent straight segments with no joins: direct analytic is exact & fast */
+    }
+    /* Guard huge path counts (e.g. hairline maps) from building massive outline paths */
+    if (use_outline && path->pts_len > 65536) use_outline = false;
+
+    pgb_path outline;
+    bool outline_inited = false;
+    double half_w = 0.5 * line_width;
+    double tol_u = 0.15 / scale;
+
     for (size_t si = 0; si < path->subs_len; si++) {
         const pgb_subpath *sp = &path->subs[si];
         if (sp->count == 0) continue;
         const pgb_pt *pts = path->pts + sp->start;
-        if (sp->count == 1) {
-            if (sp->closed && line_cap == 1) {
-                double x0, y0;
-                pgb_mat_apply(ctm, pts[0].x, pts[0].y, &x0, &y0);
-                draw_segment_analytic(surf, x0, y0, x0, y0, wpx, 1, r, g, b, eff_alpha, bm, smask);
-            }
+
+        /* Clean consecutive duplicate vertices in user space to detect degenerate zero-length subpaths */
+        double vx_stk[64], vy_stk[64];
+        size_t cap_v = sp->count;
+        double *vx = (cap_v <= 64) ? vx_stk : (double *)malloc(cap_v * sizeof(double));
+        double *vy = (cap_v <= 64) ? vy_stk : (double *)malloc(cap_v * sizeof(double));
+        if (!vx || !vy) {
+            if (vx != vx_stk) free(vx);
+            if (vy != vy_stk) free(vy);
             continue;
         }
-        size_t nseg = sp->closed ? sp->count : (sp->count - 1);
-
-        if (use_dash_moments) {
-            double cur_phase = dash_phase;
-            for (size_t i = 0; i < nseg; i++) {
-                size_t j = (i + 1 == sp->count) ? 0 : (i + 1);
-                double ux0 = pts[i].x, uy0 = pts[i].y;
-                double ux1 = pts[j].x, uy1 = pts[j].y;
-                draw_dashed_segment_moments(surf, ux0, uy0, ux1, uy1, line_width,
-                                            ctm, inv_ctm, det_abs, &dm, cur_phase,
-                                            r, g, b, eff_alpha, bm, smask);
-                cur_phase += hypot(ux1 - ux0, uy1 - uy0);
+        size_t nv = 0;
+        for (size_t i = 0; i < sp->count; i++) {
+            double px = pts[i].x, py = pts[i].y;
+            if (!isfinite(px) || !isfinite(py)) continue;
+            if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > 1e-9) {
+                vx[nv] = px;
+                vy[nv] = py;
+                nv++;
             }
-        } else if (!use_dashes) {
-            for (size_t i = 0; i < nseg; i++) {
-                size_t j = (i + 1 == sp->count) ? 0 : (i + 1);
-                double x0, y0, x1, y1;
-                pgb_mat_apply(ctm, pts[i].x, pts[i].y, &x0, &y0);
-                pgb_mat_apply(ctm, pts[j].x, pts[j].y, &x1, &y1);
-                draw_segment_analytic(surf, x0, y0, x1, y1, wpx, line_cap, r, g, b, eff_alpha, bm, smask);
-            }
-        } else {
-            /* Exact dashed stroke subdivision in user space */
-            double total_p = 0.0;
-            for (int k = 0; k < d_cnt; k++) total_p += d_arr[k];
-            double ph = fmod(dash_phase, total_p);
-            if (ph < 0.0) ph += total_p;
-            int di = 0;
-            while (di < d_cnt && ph >= d_arr[di]) { ph -= d_arr[di]; di++; }
-            double rem = d_arr[di % d_cnt] - ph;
-            bool on = ((di & 1) == 0);
+        }
+        if (sp->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= 1e-9) {
+            nv--;
+        }
 
-            for (size_t i = 0; i < nseg; i++) {
-                size_t j = (i + 1 == sp->count) ? 0 : (i + 1);
-                double ux0 = pts[i].x, uy0 = pts[i].y;
-                double ux1 = pts[j].x, uy1 = pts[j].y;
-                double slen = hypot(ux1 - ux0, uy1 - uy0);
-                if (slen < 1e-9) continue;
-                double t = 0.0;
-                while (t < slen) {
-                    double step = rem < (slen - t) ? rem : (slen - t);
-                    if (on && step > 1e-9) {
-                        double f0 = t / slen, f1 = (t + step) / slen;
-                        double x0, y0, x1, y1;
-                        pgb_mat_apply(ctm, ux0 + (ux1 - ux0) * f0, uy0 + (uy1 - uy0) * f0, &x0, &y0);
-                        pgb_mat_apply(ctm, ux0 + (ux1 - ux0) * f1, uy0 + (uy1 - uy0) * f1, &x1, &y1);
-                        draw_segment_analytic(surf, x0, y0, x1, y1, wpx, line_cap, r, g, b, eff_alpha, bm, smask);
-                    }
-                    t += step;
-                    rem -= step;
-                    if (rem <= 1e-9) {
-                        di = (di + 1) % d_cnt;
-                        rem = d_arr[di];
-                        on = ((di & 1) == 0);
+        /* Degenerate zero-length subpath (count==1 closed, count==2 coincident, or count>=3 all coincident!) */
+        if (nv == 1) {
+            if ((sp->count >= 2 || sp->closed) && line_cap == 1) {
+                bool dot_on = true;
+                if (has_dash) {
+                    double ph = fmod(dash_phase, total_p);
+                    if (ph < 0.0) ph += total_p;
+                    int di = 0;
+                    while (di < d_cnt - 1 && ph >= d_arr[di]) { ph -= d_arr[di]; di++; }
+                    dot_on = ((di & 1) == 0);
+                }
+                if (dot_on) {
+                    if (use_outline) {
+                        if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
+                        stroke_emit_round_dot_path(&outline, vx[0], vy[0], half_w, tol_u);
+                    } else {
+                        draw_round_dot_ellipse(surf, vx[0], vy[0], half_w, ctm,
+                                               r, g, b, eff_alpha, bm, smask, nthreads);
                     }
                 }
             }
+            if (vx != vx_stk) free(vx);
+            if (vy != vy_stk) free(vy);
+            continue;
         }
+        if (nv < 2) {
+            if (vx != vx_stk) free(vx);
+            if (vy != vy_stk) free(vy);
+            continue;
+        }
+
+        size_t nseg = sp->closed ? nv : (nv - 1);
+
+        if (!has_dash) {
+            if (use_outline) {
+                if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
+                stroke_emit_polyline_outline(&outline, vx, vy, nv, sp->closed,
+                                             half_w, line_cap, line_join, miter_limit, tol_u);
+            } else {
+                for (size_t i = 0; i < nseg; i++) {
+                    size_t j = (i + 1 == nv) ? 0 : (i + 1);
+                    double x0, y0, x1, y1;
+                    pgb_mat_apply(ctm, vx[i], vy[i], &x0, &y0);
+                    pgb_mat_apply(ctm, vx[j], vy[j], &x1, &y1);
+                    draw_segment_analytic(surf, x0, y0, x1, y1, wpx, line_cap, r, g, b, eff_alpha, bm, smask);
+                }
+            }
+        } else {
+            /* Compute total subpath length to pick between O(1) moment integration and explicit dash subdivision */
+            double sub_len = 0.0;
+            for (size_t i = 0; i < nseg; i++) {
+                size_t j = (i + 1 == nv) ? 0 : (i + 1);
+                sub_len += hypot(vx[j] - vx[i], vy[j] - vy[i]);
+            }
+            bool sub_use_moments = use_dash_moments &&
+                ((nv == 2 && !sp->closed) || total_p * scale <= 4.0 || (sub_len / dm.T) > 1024.0 || !use_outline);
+
+            if (sub_use_moments) {
+                double cur_phase = fmod(dash_phase, dm.T);
+                if (cur_phase < 0.0) cur_phase += dm.T;
+                for (size_t i = 0; i < nseg; i++) {
+                    size_t j = (i + 1 == nv) ? 0 : (i + 1);
+                    draw_dashed_segment_moments(surf, vx[i], vy[i], vx[j], vy[j], line_width,
+                                                ctm, inv_ctm, det_abs, &dm, cur_phase,
+                                                r, g, b, eff_alpha, bm, smask);
+                    cur_phase = fmod(cur_phase + hypot(vx[j] - vx[i], vy[j] - vy[i]), dm.T);
+                }
+            } else if ((sub_len / total_p) > 16384.0 && ctm_inv_ok) {
+                /* Extreme dash count with round/square cap: use moment/duty fast-path instead of O(len/T) loop */
+                double eff_on = on_p;
+                if (line_cap == 1 || line_cap == 2) {
+                    eff_on += (double)(d_cnt / 2) * line_width;
+                    if (eff_on > total_p) eff_on = total_p;
+                }
+                float d_alpha = eff_alpha * (float)(eff_on / total_p);
+                for (size_t i = 0; i < nseg; i++) {
+                    size_t j = (i + 1 == nv) ? 0 : (i + 1);
+                    double x0, y0, x1, y1;
+                    pgb_mat_apply(ctm, vx[i], vy[i], &x0, &y0);
+                    pgb_mat_apply(ctm, vx[j], vy[j], &x1, &y1);
+                    draw_segment_analytic(surf, x0, y0, x1, y1, wpx, line_cap, r, g, b, d_alpha, bm, smask);
+                }
+            } else {
+                /* Exact user-space dash subdivision preserving corner joins across vertices */
+                double ph = fmod(dash_phase, total_p);
+                if (ph < 0.0) ph += total_p;
+                int di = 0;
+                while (di < d_cnt - 1 && ph >= d_arr[di]) { ph -= d_arr[di]; di++; }
+                double rem = d_arr[di] - ph;
+                bool on = ((di & 1) == 0);
+
+                double cur_dx[128], cur_dy[128];
+                size_t cur_n = 0;
+
+                for (size_t i = 0; i < nseg; i++) {
+                    size_t j = (i + 1 == nv) ? 0 : (i + 1);
+                    double ux0 = vx[i], uy0 = vy[i];
+                    double ux1 = vx[j], uy1 = vy[j];
+                    double slen = hypot(ux1 - ux0, uy1 - uy0);
+                    if (slen < 1e-12) continue;
+                    double t = 0.0;
+                    while (t < slen - 1e-12) {
+                        if (rem <= 1e-12) {
+                            /* Zero-length on-dash with round cap draws a round dot */
+                            if (on && d_arr[di] <= 1e-12 && line_cap == 1) {
+                                double f0 = t / slen;
+                                double px = ux0 + (ux1 - ux0) * f0;
+                                double py = uy0 + (uy1 - uy0) * f0;
+                                if (use_outline) {
+                                    if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
+                                    stroke_emit_round_dot_path(&outline, px, py, half_w, tol_u);
+                                } else {
+                                    draw_round_dot_ellipse(surf, px, py, half_w, ctm,
+                                                           r, g, b, eff_alpha, bm, smask, nthreads);
+                                }
+                            }
+                            di = (di + 1) % d_cnt;
+                            rem = d_arr[di];
+                            on = ((di & 1) == 0);
+                            continue;
+                        }
+                        double step = rem < (slen - t) ? rem : (slen - t);
+                        if (on && step > 1e-12) {
+                            double f0 = t / slen, f1 = (t + step) / slen;
+                            double ax = ux0 + (ux1 - ux0) * f0, ay = uy0 + (uy1 - uy0) * f0;
+                            double bx = ux0 + (ux1 - ux0) * f1, by = uy0 + (uy1 - uy0) * f1;
+                            if (use_outline) {
+                                if (cur_n == 0) {
+                                    cur_dx[0] = ax; cur_dy[0] = ay; cur_n = 1;
+                                }
+                                if (cur_n < 128) {
+                                    cur_dx[cur_n] = bx; cur_dy[cur_n] = by; cur_n++;
+                                } else {
+                                    if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
+                                    stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false,
+                                                                 half_w, line_cap, line_join, miter_limit, tol_u);
+                                    cur_dx[0] = cur_dx[cur_n - 1]; cur_dy[0] = cur_dy[cur_n - 1];
+                                    cur_dx[1] = bx; cur_dy[1] = by; cur_n = 2;
+                                }
+                            } else {
+                                double x0, y0, x1, y1;
+                                pgb_mat_apply(ctm, ax, ay, &x0, &y0);
+                                pgb_mat_apply(ctm, bx, by, &x1, &y1);
+                                draw_segment_analytic(surf, x0, y0, x1, y1, wpx, line_cap, r, g, b, eff_alpha, bm, smask);
+                            }
+                        }
+                        t += step;
+                        rem -= step;
+                        if (rem <= 1e-12) {
+                            if (on && use_outline && cur_n >= 2) {
+                                if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
+                                stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false,
+                                                             half_w, line_cap, line_join, miter_limit, tol_u);
+                                cur_n = 0;
+                            }
+                            di = (di + 1) % d_cnt;
+                            rem = d_arr[di];
+                            on = ((di & 1) == 0);
+                        }
+                    }
+                }
+                if (use_outline && cur_n >= 2) {
+                    if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
+                    stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false,
+                                                 half_w, line_cap, line_join, miter_limit, tol_u);
+                }
+            }
+        }
+
+        if (vx != vx_stk) free(vx);
+        if (vy != vy_stk) free(vy);
+    }
+
+    if (outline_inited) {
+        if (outline.subs_len > 0) {
+            pgb_raster_fill(surf, &outline, ctm, false, r, g, b, eff_alpha, bm, smask, nthreads);
+        }
+        pgb_path_free(&outline);
     }
 }
 

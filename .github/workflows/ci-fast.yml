@@ -2,7 +2,7 @@ name: Cloud Fast CI & Verify
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, v5-wip ]
   workflow_dispatch:
 
 jobs:
@@ -29,7 +29,7 @@ jobs:
           cmake -S /tmp/pdf-arena/medir/adaptadores/kret-pdf-engine -B /tmp/kret-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/kret-bin -DCMAKE_C_FLAGS="-D_POSIX_C_SOURCE=200809L"
           cmake --build /tmp/kret-build --parallel || true
 
-      - name: Verify Conformidad (33/33 ISO 32000-1)
+      - name: Verify Conformidad (52/52 ISO 32000-1)
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q numpy
@@ -46,10 +46,10 @@ jobs:
           print(f"Conformidad boquitapdf: {len(rows) - len(bad)}/{len(rows)} bien")
           for r in bad:
               print("  FAIL:", r["prueba"], r["clase"], "dif=", r["dif"], "medio=", r["medio"], "obj=", r["objetivo"], r.get("stderr"))
-          assert len(rows) >= 33 and len(bad) == 0, f"{len(bad)} conformidad failures"
+          assert len(rows) >= 52 and len(bad) == 0, f"{len(bad)} conformidad failures (total={len(rows)})"
           PY
 
-      - name: Verify Estabilidad (18 hostile + 150 fuzz under ASan + UBSan)
+      - name: Verify Estabilidad (26 hostile + 150 fuzz under ASan + UBSan)
         run: |
           mkdir -p /tmp/pdf-arena/lectores/bin-asan
           cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-asan-build \
@@ -72,7 +72,7 @@ jobs:
           print(f"Estabilidad ASan/UBSan structural: {len(struct_rows) - len(bad_s)}/{len(struct_rows)} clean")
           for r in bad_s:
               print("  FAIL STRUCT:", r["caso"], r.get("estado"), "san=", r.get("sanitizer"), r.get("stderr"))
-          assert len(struct_rows) >= 18 and len(bad_s) == 0, f"{len(bad_s)} structural failures"
+          assert len(struct_rows) >= 26 and len(bad_s) == 0, f"{len(bad_s)} structural failures (total={len(struct_rows)})"
           assert len(fuzz_rows) >= 1, "missing fuzz result"
           f = fuzz_rows[-1]
           c = f["cuenta"]
@@ -90,94 +90,121 @@ jobs:
           /tmp/venv/bin/python3 - <<'PY'
           import json
           rows = [json.loads(l) for l in open("/tmp/pdf-arena/medir/interactividad.jsonl") if l.strip()]
-          for r in rows:
-              if r["lector"] == "boquitapdf":
-                  print("Interactividad:", r)
+          mine = [r for r in rows if r["lector"] == "boquitapdf"]
+          assert len(mine) >= 1, "missing interactividad result"
+          r = mine[-1]
+          print("Interactividad:", r)
+          assert r.get("scroll_estado") == "ok", f"scroll_estado={r.get('scroll_estado')}"
+          assert r.get("zoom_estado") == "ok", f"zoom_estado={r.get('zoom_estado')}"
           PY
 
       - name: Generate seeded monsters (fast suite) + reference PPMs
         run: |
           SEED=$RANDOM
+          echo "SEED=$SEED" >> "$GITHUB_ENV"
           echo "Using random seed: $SEED"
-          mkdir -p /tmp/pdfs
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py fractal   --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py babel     --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py oraculo   --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py firmamento --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py enigma    --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py guiones   --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py ovillo    --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py cebolla   --out /tmp/pdfs --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo    --out /tmp/pdfs --niveles 8 --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py malla     --out /tmp/pdfs --rejilla 1000 --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py infinito  --out /tmp/pdfs --paginas 50000 --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py gigapixel --out /tmp/pdfs --lado 6000 --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py
+          mkdir -p /tmp/pdf-arena/out
+          ln -sfn /tmp/pdf-arena/out /tmp/pdfs
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py fractal    --out /tmp/pdf-arena/out --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py babel      --out /tmp/pdf-arena/out --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py oraculo    --out /tmp/pdf-arena/out --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py firmamento --out /tmp/pdf-arena/out --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py enigma     --out /tmp/pdf-arena/out --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py guiones    --out /tmp/pdf-arena/out --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py ovillo     --out /tmp/pdf-arena/out --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py cebolla    --out /tmp/pdf-arena/out --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo     --out /tmp/pdf-arena/out --niveles 8 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py malla      --out /tmp/pdf-arena/out --rejilla 1000 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py infinito   --out /tmp/pdf-arena/out --paginas 50000 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py gigapixel  --out /tmp/pdf-arena/out --lado 6000 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py babel oraculo firmamento enigma cebolla guiones ovillo
 
-      - name: Verify accuracy & head-to-head benchmark vs kret-pdf-engine
+      - name: Verify accuracy, witnesses & head-to-head benchmark vs kret-pdf-engine
         run: |
           /tmp/venv/bin/python3 tests/verify.py \
             --pgb /tmp/boquita-bin/boquitapdf \
             --kret /tmp/kret-bin/kret-pdf-engine \
-            --pdfs /tmp/pdfs \
-            --refs /tmp/pdf-arena/out/medidas \
+            --pdfs /tmp/pdf-arena/out \
+            --refs /tmp/pdf-arena/out/medidas/referencias/$SEED \
+            --seed $SEED \
+            --arena-dir /tmp/pdf-arena \
             --infinito-pages 50000 \
             --kret-skip firmamento,enigma,cebolla
 
-      - name: Verify full-scale malla (3000x3000), abismo (L10), helipuerto (22.5M) & gigapixel margin
+      - name: Verify full-scale malla (3000x3000), abismo (L10), helipuerto (22.5M) & gigapixel witness
         run: |
           mkdir -p /tmp/pdfs_full
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py malla --out /tmp/pdfs_full --rejilla 3000 --semilla 42
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/pdfs_full --niveles 10 --semilla 42
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py helipuerto --out /tmp/pdfs_full --semilla 42
           /tmp/venv/bin/python3 - <<'PY'
-          import os, resource, subprocess, sys, time
+          import os, subprocess, sys, threading, time
           import numpy as np
           sys.path.insert(0, "/tmp/pdf-arena/medir")
-          import arena
+          import arena, referencia
+
+          seed_fast = int(os.environ["SEED"])
 
           def load_ppm(path):
               with open(path, "rb") as f:
-                  hdr = b""
                   toks = []
                   while len(toks) < 4:
                       line = f.readline()
-                      if line.startswith(b"#"): continue
+                      if line.startswith(b"#"):
+                          continue
                       toks.extend(line.split())
                   w, h = int(toks[1]), int(toks[2])
                   data = f.read(w * h * 3)
               return np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3)
 
+          def run_rusage(cmd):
+              t0 = time.perf_counter()
+              proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              out_b, err_b = [], []
+              t1 = threading.Thread(target=lambda: out_b.append(proc.stdout.read()))
+              t2 = threading.Thread(target=lambda: err_b.append(proc.stderr.read()))
+              t1.start(); t2.start()
+              _, status, usage = os.wait4(proc.pid, 0)
+              dt = (time.perf_counter() - t0) * 1000.0
+              t1.join(); t2.join()
+              rc = os.waitstatus_to_exitcode(status)
+              cpu = (usage.ru_utime + usage.ru_stime) * 1000.0
+              rss_mb = usage.ru_maxrss / (1024 * 1024) if sys.platform == "darwin" else usage.ru_maxrss / 1024.0
+              out_s = (out_b[0] if out_b else b"").decode("utf-8", "replace")
+              err_s = (err_b[0] if err_b else b"").decode("utf-8", "replace")
+              if rc != 0:
+                  raise RuntimeError(f"cmd failed rc={rc}: {err_s}")
+              return dt, cpu, rss_mb, out_s, err_s
+
           for name, pdf in [("malla_3000", "/tmp/pdfs_full/singularidad_malla.pdf"),
                             ("abismo_L10", "/tmp/pdfs_full/singularidad_abismo.pdf"),
                             ("helipuerto_22M", "/tmp/pdfs_full/singularidad_helipuerto.pdf"),
-                            ("gigapixel_margin", "/tmp/pdfs/singularidad_gigapixel.pdf")]:
+                            ("gigapixel_margin", "/tmp/pdf-arena/out/singularidad_gigapixel.pdf")]:
               pref = f"/tmp/full_{name}"
-              t0 = time.perf_counter()
-              r = subprocess.run(["/tmp/boquita-bin/boquitapdf", pdf, "1000", pref, "1"],
-                                 capture_output=True, text=True, check=True)
-              dt = (time.perf_counter() - t0) * 1000.0
+              dt, cpu, rss_mb, out_s, err_s = run_rusage(["/tmp/boquita-bin/boquitapdf", pdf, "1000", pref, "1"])
               ppm = f"{pref}_p1.ppm"
               sz = os.path.getsize(ppm)
               assert sz > 2900000, f"{name}: unexpected PPM size {sz}"
               img = load_ppm(ppm)
+              assert not (img == img[0, 0]).all(), f"{name}: output is uniform!"
               extra = ""
               if name == "abismo_L10":
-                  err = arena.testigo_abismo(img)
-                  assert err is None, f"testigo_abismo FAILED: {err}"
-                  extra = " [testigo_abismo OK]"
+                  err = arena.testigo_abismo(img, 42)
+                  assert err is None, f"testigo_abismo(42) FAILED: {err}"
+                  extra = " [testigo_abismo(42) OK]"
               elif name == "gigapixel_margin":
+                  err = arena.testigo_gigapixel(img, seed_fast)
+                  assert err is None, f"testigo_gigapixel({seed_fast}) FAILED: {err}"
                   inner = img[100:900, 100:900]
                   assert float(inner.std()) > 5.0, f"gigapixel inner blank! std={inner.std():.3f}"
-                  extra = f" [inner_std={inner.std():.1f} OK]"
+                  extra = f" [testigo_gigapixel({seed_fast}) OK, inner_std={inner.std():.1f}]"
               elif name == "helipuerto_22M":
-                  ref = load_ppm("/tmp/pdf-arena/out/medidas/referencia_helipuerto_p1.ppm")
+                  ref_f = referencia.ref_helipuerto(semilla=42)
+                  ref = (np.clip(ref_f, 0, 1) * 255 + 0.5).astype(np.uint8)
                   mae = float(np.abs(img.astype(np.int16) - ref.astype(np.int16)).mean())
-                  assert mae < 0.25, f"helipuerto MAE too high: {mae:.3f}"
+                  assert mae < 0.25, f"helipuerto(42) MAE too high: {mae:.3f}"
                   extra = f" [MAE={mae:.3f} OK]"
-              ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-              rss_mb = ru.ru_maxrss / (1024 * 1024) if sys.platform == "darwin" else ru.ru_maxrss / 1024
-              print(f"FULL-SCALE {name} OK: wall={dt:.1f} ms, max_rss~{rss_mb:.1f} MB, PPM={sz} B{extra}")
-              for line in r.stdout.strip().splitlines():
+              print(f"FULL-SCALE {name} OK: wall={dt:.1f} ms, cpu={cpu:.0f} ms, rss={rss_mb:.1f} MB, PPM={sz} B{extra}", flush=True)
+              for line in out_s.strip().splitlines():
                   print("  ", line)
           PY

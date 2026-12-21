@@ -1333,12 +1333,25 @@ static inline bool pre_tail_is_clean(const uint16_t *p) {
         if ((vmaxvq_u16(vorrq_u16(acc0, acc1)) & 0x8000u) != 0) return false;
     }
     return true;
+#elif PGB_AVX2
+    for (int blk = 32768 - 256; blk >= 0; blk -= 256) {
+        __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
+        const uint16_t *q = p + blk;
+        for (size_t i = 0; i < 256; i += 32) {
+            acc0 = _mm256_or_si256(acc0, _mm256_loadu_si256((const __m256i *)(q + i)));
+            acc1 = _mm256_or_si256(acc1, _mm256_loadu_si256((const __m256i *)(q + i + 16)));
+        }
+        if (((uint32_t)_mm256_movemask_epi8(_mm256_or_si256(acc0, acc1)) & 0xAAAAAAAAu) != 0u) return false;
+    }
+    return true;
 #else
     for (int blk = 32768 - 256; blk >= 0; blk -= 256) {
-        uint16_t acc = 0;
-        const uint16_t *q = p + blk;
-        for (size_t i = 0; i < 256; i++) acc |= q[i];
-        if (acc & 0x8000u) return false;
+        uint64_t acc = 0;
+        const uint8_t *q = (const uint8_t *)(p + blk);
+        for (size_t i = 0; i < 256 * 2; i += 8) {
+            acc |= load_le64(q + i);
+        }
+        if (acc & 0x8000800080008000ULL) return false;
     }
     return true;
 #endif
@@ -2222,10 +2235,11 @@ static void decode_chunk_task(int idx, int wid, void *v) {
                              &w->results[idx]);
 }
 
-/* SIMD ZERO-LUT fast-path + 64 KiB LUT fallback resolver:
- * On sparse-taint streams (e.g. 98.5% clean uint16_t!), narrows 16 clean bytes in ONE SIMD cycle! */
-static inline void resolve_u16_with_lut(const uint16_t *pre, size_t plen,
-                                        const uint8_t *lut, uint8_t *dst) {
+/* ZERO-LUT SIMD + branchless L1-resident 32 KiB window resolver:
+ * Eliminates the 64 KiB stack LUT allocation and 33,024-byte setup per chunk!
+ * Clean 16/32-byte vectors narrow in 1 SIMD cycle; tainted elements resolve branchlessly via win[(~x)&0x7FFF]. */
+static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
+                                     const uint8_t *win, uint8_t *dst) {
     size_t k = 0;
 #if PGB_ARM64
     for (; k + 16 <= plen; k += 16) {
@@ -2235,51 +2249,56 @@ static inline void resolve_u16_with_lut(const uint16_t *pre, size_t plen,
         if (PGB_LIKELY(vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vor, 8)), 0) == 0ULL)) {
             vst1q_u8(dst + k, vcombine_u8(vmovn_u16(v0), vmovn_u16(v1)));
         } else {
-            for (size_t j = 0; j < 16; j++) dst[k + j] = lut[pre[k + j]];
+            for (size_t j = 0; j < 16; j++) {
+                uint16_t x = pre[k + j];
+                uint8_t wv = win[(~x) & 0x7FFFu];
+                dst[k + j] = (x & 0x8000u) ? wv : (uint8_t)x;
+            }
         }
     }
 #elif PGB_AVX2
-    for (; k + 16 <= plen; k += 16) {
-        __m128i v0 = _mm_loadu_si128((const __m128i *)(pre + k));
-        __m128i v1 = _mm_loadu_si128((const __m128i *)(pre + k + 8));
-        __m128i vor = _mm_or_si128(v0, v1);
-        if (PGB_LIKELY((_mm_movemask_epi8(vor) & 0xAAAA) == 0)) {
-            _mm_storeu_si128((__m128i *)(dst + k), _mm_packus_epi16(v0, v1));
+    for (; k + 32 <= plen; k += 32) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(pre + k));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(pre + k + 16));
+        __m256i vor = _mm256_or_si256(v0, v1);
+        if (PGB_LIKELY(((uint32_t)_mm256_movemask_epi8(vor) & 0xAAAAAAAAu) == 0u)) {
+            __m256i pk = _mm256_packus_epi16(v0, v1);
+            _mm256_storeu_si256((__m256i *)(dst + k), _mm256_permute4x64_epi64(pk, 0xD8));
         } else {
-            for (size_t j = 0; j < 16; j++) dst[k + j] = lut[pre[k + j]];
+            for (size_t j = 0; j < 32; j++) {
+                uint16_t x = pre[k + j];
+                uint8_t wv = win[(~x) & 0x7FFFu];
+                dst[k + j] = (x & 0x8000u) ? wv : (uint8_t)x;
+            }
+        }
+    }
+#else
+    for (; k + 8 <= plen; k += 8) {
+        uint64_t w0 = load_le64((const uint8_t *)(pre + k));
+        uint64_t w1 = load_le64((const uint8_t *)(pre + k + 4));
+        if (PGB_LIKELY(((w0 | w1) & 0x8000800080008000ULL) == 0ULL)) {
+            dst[k + 0] = (uint8_t)pre[k + 0];
+            dst[k + 1] = (uint8_t)pre[k + 1];
+            dst[k + 2] = (uint8_t)pre[k + 2];
+            dst[k + 3] = (uint8_t)pre[k + 3];
+            dst[k + 4] = (uint8_t)pre[k + 4];
+            dst[k + 5] = (uint8_t)pre[k + 5];
+            dst[k + 6] = (uint8_t)pre[k + 6];
+            dst[k + 7] = (uint8_t)pre[k + 7];
+        } else {
+            for (size_t j = 0; j < 8; j++) {
+                uint16_t x = pre[k + j];
+                uint8_t wv = win[(~x) & 0x7FFFu];
+                dst[k + j] = (x & 0x8000u) ? wv : (uint8_t)x;
+            }
         }
     }
 #endif
-    for (; k + 8 <= plen; k += 8) {
-        dst[k + 0] = lut[pre[k + 0]];
-        dst[k + 1] = lut[pre[k + 1]];
-        dst[k + 2] = lut[pre[k + 2]];
-        dst[k + 3] = lut[pre[k + 3]];
-        dst[k + 4] = lut[pre[k + 4]];
-        dst[k + 5] = lut[pre[k + 5]];
-        dst[k + 6] = lut[pre[k + 6]];
-        dst[k + 7] = lut[pre[k + 7]];
+    for (; k < plen; k++) {
+        uint16_t x = pre[k];
+        uint8_t wv = win[(~x) & 0x7FFFu];
+        dst[k] = (x & 0x8000u) ? wv : (uint8_t)x;
     }
-    for (; k < plen; k++) dst[k] = lut[pre[k]];
-}
-
-static inline void build_resolve_lut(const uint8_t *win, uint8_t *lut) {
-    for (int i = 0; i < 256; i++) lut[i] = (uint8_t)i;
-    for (int i = 0; i < 32768; i++) lut[0x8000 + i] = win[32767 - i];
-}
-
-static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
-                                     const uint8_t *win, uint8_t *dst) {
-    if (plen < 4096) {
-        for (size_t k = 0; k < plen; k++) {
-            uint16_t x = pre[k];
-            dst[k] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
-        }
-        return;
-    }
-    uint8_t lut[65536];
-    build_resolve_lut(win, lut);
-    resolve_u16_with_lut(pre, plen, lut, dst);
 }
 
 typedef struct pgb_resolve_ctx {
@@ -2325,20 +2344,12 @@ static void resolve_chunk_task(int idx, int wid, void *v) {
 #endif
         if (r->pre_len > 0) {
             uint8_t l1_strip[32768];
-            if (r->pre_len < 4096) {
-                resolve_u16_slice(r->pre, r->pre_len, rc->wins[idx], l1_strip);
-                int crc = rc->par_cb(l1_strip, r->pre_len, base_off, idx, rc->cb_ctx);
+            for (size_t off = 0; off < r->pre_len; off += sizeof(l1_strip)) {
+                size_t n = r->pre_len - off;
+                if (n > sizeof(l1_strip)) n = sizeof(l1_strip);
+                resolve_u16_slice(r->pre + off, n, rc->wins[idx], l1_strip);
+                int crc = rc->par_cb(l1_strip, n, base_off + off, idx, rc->cb_ctx);
                 if (crc != 0) { rc->chunk_rc[idx] = crc; return; }
-            } else {
-                uint8_t lut[65536];
-                build_resolve_lut(rc->wins[idx], lut);
-                for (size_t off = 0; off < r->pre_len; off += sizeof(l1_strip)) {
-                    size_t n = r->pre_len - off;
-                    if (n > sizeof(l1_strip)) n = sizeof(l1_strip);
-                    resolve_u16_with_lut(r->pre + off, n, lut, l1_strip);
-                    int crc = rc->par_cb(l1_strip, n, base_off + off, idx, rc->cb_ctx);
-                    if (crc != 0) { rc->chunk_rc[idx] = crc; return; }
-                }
             }
         }
         if (r->clean_len > 0) {
@@ -2503,11 +2514,13 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     size_t cbytes = (raw_len * c0_den) / total_num;
     size_t max_cbytes;
     if (raw_len >= 200 * 1024 * 1024) max_cbytes = 768 * 1024;
+    else if (wave_cb && raw_len >= 32 * 1024 * 1024) max_cbytes = 896 * 1024;
     else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 640 * 1024;
     else max_cbytes = 512 * 1024;
     size_t max_wave_in = (nt >= 6 && raw_len >= 128 * 1024 * 1024) ? (5 * 1024 * 1024)
-                       : ((wave_cb && nt >= 6 && raw_len >= 64 * 1024 * 1024) ? (4 * 1024 * 1024)
-                                                                              : (3 * 1024 * 1024));
+                       : ((wave_cb && nt >= 6 && raw_len >= 64 * 1024 * 1024) ? (4608 * 1024)
+                       : ((wave_cb && raw_len >= 32 * 1024 * 1024) ? (3584 * 1024)
+                                                                   : (3 * 1024 * 1024)));
     if ((max_cbytes * total_num) / c0_den > max_wave_in) {
         max_cbytes = (max_wave_in * c0_den) / total_num;
     }
