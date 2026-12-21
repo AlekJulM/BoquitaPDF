@@ -266,14 +266,19 @@ typedef struct pgb_pnode_attr {
     uint8_t has_rot;
 } pgb_pnode_attr;
 
-/* Compact 16-byte indexed /Pages node for deep trees (4x less RAM -> ~16-32 MB RSS for 1M pages!)
+/* Compact 20-byte indexed /Pages node stored in zero-copy 64K slabs (eliminates 75% empty sparse array!)
  * attr_idx: 0 = invalid, 1 = valid with no attrs, >= 2 = valid with doc->fast_attrs[attr_idx - 2]. */
 typedef struct pgb_pnode_fast {
+    int32_t onum;
     int32_t page_kid;     /* direct /Page kid if leaf-like or first kid */
     int32_t next_node;    /* next /Pages kid if binary/chain */
     int32_t count;
     int32_t attr_idx;
 } pgb_pnode_fast;
+
+#define PGB_PNODE_SLAB_SHIFT 16
+#define PGB_PNODE_SLAB_SIZE  (1u << PGB_PNODE_SLAB_SHIFT)
+#define PGB_PNODE_SLAB_MASK  (PGB_PNODE_SLAB_SIZE - 1u)
 
 /* Cached rendered Form XObject or Shading (exact CTM + Decode key, zero hash collisions!) */
 typedef struct pgb_tex_cache_entry {
@@ -303,7 +308,7 @@ struct pgb_doc {
     size_t file_size;
     int fd;
 
-    /* Raw XRef stream (zero-copy O(1) lookup!) OR classic xref table */
+    /* Raw XRef stream (zero-copy O(1) lookup!) OR Astra §4 4-byte compact locators OR classic xref table */
     bool has_raw_xref;
     uint8_t *raw_xref;
     size_t raw_xref_len;
@@ -311,6 +316,12 @@ struct pgb_doc {
     int xref_stride;
     int xref_index_start;
     int xref_size;
+
+    uint32_t *compact_xref;      /* 4B/entry: [31:30]=tag (0=free,1=off<1GiB,2=ord<<11|slot,3=esc) */
+    uint32_t *xref_objstm_nums;  /* ord -> ObjStm object number */
+    int xref_objstm_len;
+    pgb_xref_entry *xref_esc;    /* lossless overflow escape table */
+    int xref_esc_len;
 
     /* Classic XRef table fallback (and merged /Prev tables) */
     pgb_xref_entry *xref;
@@ -325,9 +336,13 @@ struct pgb_doc {
     pgb_objstm_cache_slot objstm_cache[PGB_OBJSTM_CACHE_SIZE];
     uint64_t cache_clock;
 
-    /* Fast deep page-tree index (built lazily in parallel if depth > 8) */
-    pgb_pnode_fast *fast_nodes;
-    int fast_nodes_cap;
+    /* Fast deep page-tree index: zero-copy 64K-node slabs + 4-byte open-addressing hash table */
+    pgb_pnode_fast **fast_slabs;
+    int fast_slabs_len;
+    int fast_slabs_cap;
+    int *fast_slab_used;
+    uint32_t *fast_ht;
+    uint32_t fast_ht_mask;
     int *fast_count_uniq;
     int fast_count_cap;
     pgb_pnode_attr *fast_attrs;

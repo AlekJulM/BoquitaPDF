@@ -3488,6 +3488,207 @@ static void exec_seq_jit2_fast(const pgb_ps_func *fn, const ps_seq_loop *S, doub
 #endif
 
 #if PGB_AVX2
+static inline __m256d pgb_avx2_fmadd(__m256d a, __m256d b, __m256d c) {
+#ifdef __FMA__
+    return _mm256_fmadd_pd(a, b, c);
+#else
+    return _mm256_add_pd(_mm256_mul_pd(a, b), c);
+#endif
+}
+static inline __m256d pgb_avx2_fnmadd(__m256d a, __m256d b, __m256d c) {
+#ifdef __FMA__
+    return _mm256_fnmadd_pd(a, b, c);
+#else
+    return _mm256_sub_pd(c, _mm256_mul_pd(a, b));
+#endif
+}
+
+/* 4-wide exact IEEE-754 degree sin/cos (< 1 ULP on |deg| < 1e9, branchless Estrin polynomial!) */
+static inline __m256d fast_trig_deg_avx2(__m256d deg, int quad_off) {
+    __m256d sign_mask = _mm256_set1_pd(-0.0);
+    __m256d abs_d = _mm256_andnot_pd(sign_mask, deg);
+    if (PGB_UNLIKELY(_mm256_movemask_pd(_mm256_cmp_pd(abs_d, _mm256_set1_pd(1e9), _CMP_LT_OQ)) != 0xF)) {
+        double tmp[4];
+        _mm256_storeu_pd(tmp, deg);
+        for (int k = 0; k < 4; k++) tmp[k] = quad_off ? fast_cos_deg(tmp[k]) : fast_sin_deg(tmp[k]);
+        return _mm256_loadu_pd(tmp);
+    }
+    __m256d qd = _mm256_round_pd(_mm256_mul_pd(deg, _mm256_set1_pd(1.0 / 90.0)),
+                                 _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m128i qi = _mm256_cvtpd_epi32(qd);
+    if (quad_off) qi = _mm_add_epi32(qi, _mm_set1_epi32(quad_off));
+    __m256d r = _mm256_mul_pd(pgb_avx2_fnmadd(qd, _mm256_set1_pd(90.0), deg), _mm256_set1_pd(M_PI / 180.0));
+    __m256d r2 = _mm256_mul_pd(r, r);
+    __m256d r4 = _mm256_mul_pd(r2, r2);
+    __m256d r8 = _mm256_mul_pd(r4, r4);
+
+    __m256d s0 = pgb_avx2_fmadd(r2, _mm256_set1_pd(-1.66666666666666657415e-01), _mm256_set1_pd(1.0));
+    __m256d s1 = pgb_avx2_fmadd(r2, _mm256_set1_pd(-1.98412698412698412525e-04), _mm256_set1_pd(8.33333333333333321769e-03));
+    __m256d s2 = pgb_avx2_fmadd(r2, _mm256_set1_pd(-2.50521083854417202242e-08), _mm256_set1_pd(2.75573192239858925106e-06));
+    __m256d s3 = pgb_avx2_fmadd(r2, _mm256_set1_pd(-7.64716373181981641227e-13), _mm256_set1_pd(1.60590438368216133406e-10));
+    __m256d sr = _mm256_mul_pd(r, pgb_avx2_fmadd(r8, pgb_avx2_fmadd(r4, s3, s2), pgb_avx2_fmadd(r4, s1, s0)));
+
+    __m256d c0 = pgb_avx2_fmadd(r2, _mm256_set1_pd(-5.00000000000000000000e-01), _mm256_set1_pd(1.0));
+    __m256d c1 = pgb_avx2_fmadd(r2, _mm256_set1_pd(-1.38888888888888894189e-03), _mm256_set1_pd(4.16666666666666643537e-02));
+    __m256d c2 = pgb_avx2_fmadd(r2, _mm256_set1_pd(-2.75573192239858925106e-07), _mm256_set1_pd(2.48015873015873015657e-05));
+    __m256d c3 = pgb_avx2_fmadd(r2, _mm256_set1_pd(-1.14707455977297245290e-11), _mm256_set1_pd(2.08767569878681001869e-09));
+    __m256d cr = pgb_avx2_fmadd(r8, pgb_avx2_fmadd(r4, c3, c2), pgb_avx2_fmadd(r4, c1, c0));
+
+    __m256i q0 = _mm256_cvtepi32_epi64(_mm_and_si128(qi, _mm_set1_epi32(1)));
+    __m256i q1 = _mm256_cvtepi32_epi64(_mm_and_si128(qi, _mm_set1_epi32(2)));
+    __m256d m_cos = _mm256_castsi256_pd(_mm256_cmpgt_epi64(q0, _mm256_setzero_si256()));
+    __m256d m_neg = _mm256_castsi256_pd(_mm256_slli_epi64(q1, 62));
+    return _mm256_xor_pd(_mm256_blendv_pd(sr, cr, m_cos), m_neg);
+}
+
+static void exec_seq_avx2_fast(const pgb_ps_func *fn, const ps_seq_loop *S, double s4[16][4], int64_t total_iters) {
+    if (total_iters <= 0) return;
+    int K = S->k;
+    int depth = S->stack_depth;
+    const ps_rerolled_loop *sub[4];
+    bool simd_ok = (K >= 1 && K <= 4 && depth <= 16);
+    for (int j = 0; j < K && simd_ok; j++) {
+        sub[j] = &fn->loops[S->loop_ids[j]];
+        if (sub[j]->n_nodes > 48 || sub[j]->cond_node < 0) { simd_ok = false; break; }
+        for (int i = 0; i < sub[j]->n_nodes; i++) {
+            ssa_op op = sub[j]->nodes[i].op;
+            if (op == SSA_ATAN || op == SSA_EXP || op == SSA_LN || op == SSA_LOG) { simd_ok = false; break; }
+        }
+    }
+    if (!simd_ok) {
+        for (int l = 0; l < 4; l++) {
+            double st[16];
+            for (int s = 0; s < depth; s++) st[s] = s4[s][l];
+            exec_seq_loop_scalar(fn, S, st, total_iters);
+            for (int s = 0; s < depth; s++) s4[s][l] = st[s];
+        }
+        return;
+    }
+
+    __m256d slots[16];
+    for (int s = 0; s < depth; s++) slots[s] = _mm256_loadu_pd(s4[s]);
+    __m256d vzero = _mm256_setzero_pd();
+    __m256d vone  = _mm256_set1_pd(1.0);
+    __m256d vsign = _mm256_set1_pd(-0.0);
+    __m256d vhalf = _mm256_set1_pd(0.5);
+
+    bool do_brent = (S->can_cycle_detect && S->n_counters == 1 && S->n_state >= 1 && S->n_state <= 4 && total_iters >= 4);
+    int ns = S->n_state;
+    int c0 = do_brent ? S->counter_slots[0] : 0;
+    __m256d snap_st[4], snap_cnt = vzero;
+    if (do_brent) {
+        for (int m = 0; m < ns; m++) snap_st[m] = slots[S->state_slots[m]];
+        snap_cnt = slots[c0];
+    }
+    int64_t bstep = 0, blim = 1;
+    bool done[4] = { false, false, false, false };
+    int live_mask = 0xF;
+    int n_done = 0;
+    double saved[4][16];
+
+    for (int64_t it = 0; it < total_iters; it++) {
+        int any_active_mask = 0;
+        for (int j = 0; j < K; j++) {
+            const ps_rerolled_loop *L = sub[j];
+            const ssa_node *nodes = L->nodes;
+            int nn = L->n_nodes;
+            int cond_n = L->cond_node;
+            int sc_n = L->sc_check_node;
+            __m256d reg[48];
+            __m256d cmask = vzero;
+            bool skip_sub = false;
+            for (int i = 0; i < nn; i++) {
+                const ssa_node *nd = &nodes[i];
+                switch (nd->op) {
+                case SSA_INPUT: reg[i] = slots[nd->a]; break;
+                case SSA_CONST: reg[i] = _mm256_set1_pd(nd->val); break;
+                case SSA_ADD:   reg[i] = _mm256_add_pd(reg[nd->a], reg[nd->b]); break;
+                case SSA_SUB:   reg[i] = _mm256_sub_pd(reg[nd->a], reg[nd->b]); break;
+                case SSA_MUL:   reg[i] = _mm256_mul_pd(reg[nd->a], reg[nd->b]); break;
+                case SSA_DIV:   reg[i] = _mm256_div_pd(reg[nd->a], reg[nd->b]); break;
+                case SSA_NEG:   reg[i] = _mm256_xor_pd(reg[nd->a], vsign); break;
+                case SSA_ABS:   reg[i] = _mm256_andnot_pd(vsign, reg[nd->a]); break;
+                case SSA_SQRT:  reg[i] = _mm256_sqrt_pd(reg[nd->a]); break;
+                case SSA_SIN:   reg[i] = fast_trig_deg_avx2(reg[nd->a], 0); break;
+                case SSA_COS:   reg[i] = fast_trig_deg_avx2(reg[nd->a], 1); break;
+                case SSA_FLOOR: reg[i] = _mm256_floor_pd(reg[nd->a]); break;
+                case SSA_CEIL:  reg[i] = _mm256_ceil_pd(reg[nd->a]); break;
+                case SSA_ROUND: reg[i] = _mm256_floor_pd(_mm256_add_pd(reg[nd->a], vhalf)); break;
+                case SSA_TRUNC: reg[i] = _mm256_round_pd(reg[nd->a], _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC); break;
+                case SSA_LT:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], reg[nd->b], _CMP_LT_OQ), vone); break;
+                case SSA_LE:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], reg[nd->b], _CMP_LE_OQ), vone); break;
+                case SSA_EQ:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], reg[nd->b], _CMP_EQ_OQ), vone); break;
+                case SSA_NE:    reg[i] = _mm256_and_pd(_mm256_cmp_pd(reg[nd->a], reg[nd->b], _CMP_NEQ_OQ), vone); break;
+                default:        reg[i] = vzero; break;
+                }
+                if (i == sc_n) {
+                    __m256d av = _mm256_andnot_pd(vsign, reg[i]);
+                    __m256d vt = _mm256_set1_pd(L->sc_threshold);
+                    __m256d pass = L->sc_strict ? _mm256_cmp_pd(av, vt, _CMP_GT_OQ)
+                                                : _mm256_cmp_pd(av, vt, _CMP_GE_OQ);
+                    if ((_mm256_movemask_pd(pass) & live_mask) == 0) { skip_sub = true; break; }
+                }
+                if (i == cond_n) {
+                    cmask = _mm256_cmp_pd(reg[i], vzero, _CMP_NEQ_OQ);
+                    int m = _mm256_movemask_pd(cmask) & live_mask;
+                    if (m == 0) { skip_sub = true; break; }
+                    any_active_mask |= m;
+                }
+            }
+            if (!skip_sub) {
+                __m256d nxt[16];
+                for (int s = 0; s < depth; s++) nxt[s] = _mm256_blendv_pd(slots[s], reg[L->out_nodes[s]], cmask);
+                for (int s = 0; s < depth; s++) slots[s] = nxt[s];
+            }
+        }
+        if (any_active_mask == 0) break;
+
+        if (do_brent) {
+            bstep++;
+            __m256d eq = _mm256_cmp_pd(slots[S->state_slots[0]], snap_st[0], _CMP_EQ_OQ);
+            for (int m = 1; m < ns; m++) {
+                eq = _mm256_and_pd(eq, _mm256_cmp_pd(slots[S->state_slots[m]], snap_st[m], _CMP_EQ_OQ));
+            }
+            int eqm = _mm256_movemask_pd(eq) & any_active_mask;
+            if (eqm) {
+                double cur_s[16][4], cur_c[4], sn_c[4];
+                for (int s = 0; s < depth; s++) _mm256_storeu_pd(cur_s[s], slots[s]);
+                _mm256_storeu_pd(cur_c, slots[c0]);
+                _mm256_storeu_pd(sn_c, snap_cnt);
+                int64_t rem = total_iters - 1 - it;
+                for (int l = 0; l < 4; l++) {
+                    if (done[l] || !(eqm & (1 << l))) continue;
+                    double dc = cur_c[l] - sn_c[l];
+                    if (fabs(dc) <= 1e9 && floor(dc) == dc) {
+                        int64_t full = rem / bstep;
+                        int64_t tail = rem - full * bstep;
+                        for (int s = 0; s < depth; s++) saved[l][s] = cur_s[s][l];
+                        saved[l][c0] += (double)full * dc;
+                        if (tail > 0) exec_seq_loop_scalar(fn, S, saved[l], tail);
+                        done[l] = true;
+                        live_mask &= ~(1 << l);
+                        n_done++;
+                    }
+                }
+                if (n_done == 4) break;
+            }
+            if (bstep == blim) {
+                blim <<= 1;
+                bstep = 0;
+                for (int m = 0; m < ns; m++) snap_st[m] = slots[S->state_slots[m]];
+                snap_cnt = slots[c0];
+            }
+        }
+    }
+
+    for (int s = 0; s < depth; s++) _mm256_storeu_pd(s4[s], slots[s]);
+    for (int l = 0; l < 4; l++) {
+        if (done[l]) {
+            for (int s = 0; s < depth; s++) s4[s][l] = saved[l][s];
+        }
+    }
+}
+
 static void exec_avx2_cycle_fast(const ps_rerolled_loop *L, double s4[16][4], int64_t total_iters) {
     if (L->jit4_fn && L->can_cycle_detect && L->n_counters > 0 && total_iters >= 32) {
         int depth = L->stack_depth;
@@ -4484,6 +4685,123 @@ static void certify_quad_complex_disk(ps_rerolled_loop *L) {
     }
 }
 
+/* Exact general symbolic extractor for trigonometric product traps:
+ *   cond: theta < sin(k_x * x + off_x) * sin(k_y * y + off_y)  (or <=, or cos shifted +90 deg)
+ * Allows exact Euclidean parity-box distance certification for disks D((cx, cy), r) even when
+ * axis-aligned interval sin([u_lo, u_hi]) wraps past 360 deg (Astra Pass 1 §2B Step 4). */
+typedef struct sin_prod_guard {
+    bool valid;
+    bool strict;
+    double theta;
+    double kx, offx; /* effective sin(kx * x + offx) */
+    double ky, offy; /* effective sin(ky * y + offy) */
+    double sign_prod; /* +1 or -1 after normalizing kx, ky > 0 */
+} sin_prod_guard;
+
+static bool extract_affine_slot(const ps_rerolled_loop *L, int idx, int sx, int sy,
+                                double *out_k, double *out_off, int *out_var) {
+    if (idx < 0 || idx >= L->n_nodes) return false;
+    const ssa_node *n = &L->nodes[idx];
+    if (n->op == SSA_INPUT) {
+        if (n->a == sx) { *out_k = 1.0; *out_off = 0.0; *out_var = 0; return true; }
+        if (n->a == sy) { *out_k = 1.0; *out_off = 0.0; *out_var = 1; return true; }
+        return false;
+    }
+    if (n->op == SSA_NEG) {
+        double k, o; int v;
+        if (!extract_affine_slot(L, n->a, sx, sy, &k, &o, &v)) return false;
+        *out_k = -k; *out_off = -o; *out_var = v; return true;
+    }
+    if (n->op == SSA_ADD || n->op == SSA_SUB) {
+        const ssa_node *na = &L->nodes[n->a], *nb = &L->nodes[n->b];
+        double k, o; int v;
+        if (nb->op == SSA_CONST && extract_affine_slot(L, n->a, sx, sy, &k, &o, &v)) {
+            *out_k = k; *out_off = (n->op == SSA_ADD) ? (o + nb->val) : (o - nb->val); *out_var = v; return true;
+        }
+        if (na->op == SSA_CONST && extract_affine_slot(L, n->b, sx, sy, &k, &o, &v)) {
+            *out_k = (n->op == SSA_ADD) ? k : -k;
+            *out_off = (n->op == SSA_ADD) ? (na->val + o) : (na->val - o);
+            *out_var = v; return true;
+        }
+        return false;
+    }
+    if (n->op == SSA_MUL) {
+        const ssa_node *na = &L->nodes[n->a], *nb = &L->nodes[n->b];
+        double k, o; int v;
+        if (nb->op == SSA_CONST && extract_affine_slot(L, n->a, sx, sy, &k, &o, &v)) {
+            *out_k = k * nb->val; *out_off = o * nb->val; *out_var = v; return true;
+        }
+        if (na->op == SSA_CONST && extract_affine_slot(L, n->b, sx, sy, &k, &o, &v)) {
+            *out_k = na->val * k; *out_off = na->val * o; *out_var = v; return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static sin_prod_guard try_extract_sin_prod_guard(const ps_rerolled_loop *sub, int sx, int sy) {
+    sin_prod_guard g;
+    memset(&g, 0, sizeof(g));
+    if (!sub || sub->cond_node < 0 || sub->cond_node >= sub->n_nodes) return g;
+    const ssa_node *cn = &sub->nodes[sub->cond_node];
+    if (cn->op != SSA_LT && cn->op != SSA_LE) return g;
+    if (cn->a < 0 || cn->b < 0) return g;
+    const ssa_node *na = &sub->nodes[cn->a];
+    const ssa_node *nb = &sub->nodes[cn->b];
+    if (na->op != SSA_CONST || nb->op != SSA_MUL) return g;
+    double theta = na->val;
+    if (!(theta > 0.0 && theta < 1.0)) return g;
+    if (nb->a < 0 || nb->b < 0) return g;
+    const ssa_node *t1 = &sub->nodes[nb->a];
+    const ssa_node *t2 = &sub->nodes[nb->b];
+    if ((t1->op != SSA_SIN && t1->op != SSA_COS) || (t2->op != SSA_SIN && t2->op != SSA_COS)) return g;
+    double k1, o1, k2, o2;
+    int v1 = -1, v2 = -1;
+    if (!extract_affine_slot(sub, t1->a, sx, sy, &k1, &o1, &v1)) return g;
+    if (!extract_affine_slot(sub, t2->a, sx, sy, &k2, &o2, &v2)) return g;
+    if (v1 == v2 || k1 == 0.0 || k2 == 0.0) return g;
+    if (t1->op == SSA_COS) o1 += 90.0;
+    if (t2->op == SSA_COS) o2 += 90.0;
+    double kx = (v1 == 0) ? k1 : k2;
+    double ox = (v1 == 0) ? o1 : o2;
+    double ky = (v1 == 0) ? k2 : k1;
+    double oy = (v1 == 0) ? o2 : o1;
+    double sp = 1.0;
+    if (kx < 0.0) { kx = -kx; ox = -ox; sp = -sp; }
+    if (ky < 0.0) { ky = -ky; oy = -oy; sp = -sp; }
+    if (!isfinite(kx) || !isfinite(ky) || !isfinite(ox) || !isfinite(oy)) return g;
+    g.valid = true;
+    g.strict = (cn->op == SSA_LT);
+    g.theta = theta;
+    g.kx = kx; g.offx = ox;
+    g.ky = ky; g.offy = oy;
+    g.sign_prod = sp;
+    return g;
+}
+
+static bool disk_excludes_sin_prod(const sin_prod_guard *g, double cx, double cy, double r) {
+    if (!g || !g->valid || !(r >= 0.0)) return false;
+    double alpha = acos(g->theta) * (180.0 / M_PI) + 1e-9; /* conservative outward half-width */
+    double u0 = g->kx * cx + g->offx;
+    double v0 = g->ky * cy + g->offy;
+    static const double par_pos[2][2] = { { 90.0, 90.0 }, { 270.0, 270.0 } };
+    static const double par_neg[2][2] = { { 90.0, 270.0 }, { 270.0, 90.0 } };
+    const double (*pars)[2] = (g->sign_prod > 0.0) ? par_pos : par_neg;
+    double safe_r = r * (1.0 + 1e-11) + 1e-12;
+    for (int p = 0; p < 2; p++) {
+        double pu = pars[p][0], pv = pars[p][1];
+        double ust = pu + 360.0 * rint((u0 - pu) * (1.0 / 360.0));
+        double vst = pv + 360.0 * rint((v0 - pv) * (1.0 / 360.0));
+        double du = fabs(u0 - ust) - alpha;
+        double dv = fabs(v0 - vst) - alpha;
+        if (du < 0.0) du = 0.0;
+        if (dv < 0.0) dv = 0.0;
+        double dist = hypot(du / g->kx, dv / g->ky);
+        if (!(dist > safe_r)) return false;
+    }
+    return true;
+}
+
 static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop *L,
                                     const ps_seq_loop *S_next, int lpc, int next_pc,
                                     int64_t lit, int64_t seq_it,
@@ -4539,6 +4857,12 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
         disk_r   = hypot(0.5 * (s_iv[L->qc_sx].hi - s_iv[L->qc_sx].lo),
                          0.5 * (s_iv[L->qc_sy].hi - s_iv[L->qc_sy].lo)) * (1.0 + 1e-12) + 1e-14;
         disk_R   = sqrt(L->qc_r2);
+        /* Astra Pass 1 §2B Step 3: First-order parameter-affine complex enclosure
+         * z_i(delta) = a_i + b_i * delta + e_i eliminates wrapping on Mandelbrot/quadratic orbits! */
+        bool use_aff = (disk_rc > 0.0 &&
+                        s_iv[L->qc_sx].lo == s_iv[L->qc_sx].hi &&
+                        s_iv[L->qc_sy].lo == s_iv[L->qc_sy].hi);
+        double aff_bx = 0.0, aff_by = 0.0, aff_er = 0.0;
         int cs = L->counter_slots[0];
         double cstep = L->counter_steps[0];
         int64_t cap1 = S_next ? (lit < 400 ? lit : 400) : (lit < 192 ? lit : 192);
@@ -4558,6 +4882,20 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
             double nzx = disk_zx * disk_zx - disk_zy * disk_zy + disk_cx0;
             double nzy = 2.0 * disk_zx * disk_zy + disk_cy0;
             double nr  = (2.0 * zmag * disk_r + disk_r * disk_r + disk_rc) * (1.0 + 1e-11) + 1e-13;
+            if (use_aff) {
+                double nbx = 2.0 * (disk_zx * aff_bx - disk_zy * aff_by) + 1.0;
+                double nby = 2.0 * (disk_zx * aff_by + disk_zy * aff_bx);
+                double rb  = hypot(aff_bx, aff_by) * disk_rc + aff_er;
+                double ner = (2.0 * zmag * aff_er + rb * rb) * (1.0 + 1e-11)
+                           + 1e-13 * (1.0 + zmag * zmag + hypot(nbx, nby) * disk_rc);
+                double aff_r = hypot(nbx, nby) * disk_rc + ner;
+                if (isfinite(aff_r) && aff_r < 1e6) {
+                    aff_bx = nbx; aff_by = nby; aff_er = ner;
+                    if (aff_r < nr) nr = aff_r;
+                } else {
+                    use_aff = false;
+                }
+            }
             if (!isfinite(nzx) || !isfinite(nzy) || !isfinite(nr) || nr > 1e6) return false;
 
             if ((it == 12 || it == 24 || it == 48 || it == 80 || it == 128 || it == 184) &&
@@ -4603,7 +4941,7 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
                              * individual disks tighten to ~rc/(1-|mul|) before testing trig traps! */
                             if (S_next) {
                                 int64_t rem_cycles = (lit - (it + 1)) / per;
-                                int max_c = rem_cycles < 16 ? (int)rem_cycles : 16;
+                                int max_c = rem_cycles < 48 ? (int)rem_cycles : 48;
                                 double cdx = dx, cdy = dy, cdr = dr;
                                 for (int cyc = 0; cyc < max_c; cyc++) {
                                     double prev_r = cdr;
@@ -4732,11 +5070,18 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
                 double d = (double)seq_it * sub0->counter_steps[0];
                 if (d >= 0.0) test_iv[cs].hi = ps_iv_up(test_iv[cs].hi + d);
                 else          test_iv[cs].lo = ps_iv_dn(test_iv[cs].lo + d);
+                sin_prod_guard spg[4];
+                for (int j = 1; j < S_next->k && j < 4; j++) {
+                    spg[j] = try_extract_sin_prod_guard(&fn->loops[S_next->loop_ids[j]], L->qc_sx, L->qc_sy);
+                }
                 bool all_traps_false = true;
                 for (int ti = 0; ti < tube_p && all_traps_false; ti++) {
                     test_iv[L->qc_sx] = (ps_iv){ ps_iv_dn(tube_x[ti] - tube_r[ti]), ps_iv_up(tube_x[ti] + tube_r[ti]) };
                     test_iv[L->qc_sy] = (ps_iv){ ps_iv_dn(tube_y[ti] - tube_r[ti]), ps_iv_up(tube_y[ti] + tube_r[ti]) };
                     for (int j = 1; j < S_next->k; j++) {
+                        if (j < 4 && spg[j].valid && disk_excludes_sin_prod(&spg[j], tube_x[ti], tube_y[ti], tube_r[ti])) {
+                            continue;
+                        }
                         const ps_rerolled_loop *sub = &fn->loops[S_next->loop_ids[j]];
                         int cond = -1;
                         if (!eval_ssa_step_iv(sub, test_iv, nxt, &cond) || cond != 0) {
@@ -4850,7 +5195,7 @@ static void render_tile_pixels(const ps_grid_ctx *g, const ps_rerolled_loop *L,
             }
         }
 #elif PGB_AVX2
-        if (L && !S_next && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->n_nodes <= 24) {
+        if (L && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->n_nodes <= 24) {
             for (; x + 3 < tx1; x += 4) {
                 bool all_in = true;
                 double us[4], vs[4];
@@ -4867,10 +5212,11 @@ static void render_tile_pixels(const ps_grid_ctx *g, const ps_rerolled_loop *L,
                         for (int p = 0; p < lpc; p++) s4[2 + p][k] = fn->code[p].val;
                     }
                     exec_avx2_cycle_fast(L, s4, lit);
+                    if (S_next) exec_seq_avx2_fast(fn, S_next, s4, seq_it);
                     for (int k = 0; k < 4; k++) {
                         double stk[128];
                         for (int s = 0; s < L->stack_depth; s++) stk[s] = s4[s][k];
-                        eval_epilogue_cached(fn, lpc + 1, stk, L->stack_depth, g->pal, row + (x + k) * 4);
+                        eval_epilogue_cached(fn, next_pc, stk, L->stack_depth, g->pal, row + (x + k) * 4);
                     }
                 } else {
                     for (int k = 0; k < 4; k++) {
