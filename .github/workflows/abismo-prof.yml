@@ -1,0 +1,57 @@
+name: Abismo Fast X-Ray Profile
+
+on:
+  push:
+    branches: [ abismo-wip ]
+
+jobs:
+  prof:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-latest, ubuntu-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build BoquitaPDF & adapter
+        run: |
+          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          cp -r adapters/pdf-arena /tmp/pdf-arena/medir/adaptadores/boquitapdf
+          cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-adapter-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/boquita-bin -DBOQUITAPDF_FUENTE="$PWD"
+          cmake --build /tmp/boquita-adapter-build --parallel
+      - name: Generate abismo L10 (with Pluma!) & profile
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q numpy
+          mkdir -p /tmp/pdfs_ab
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/pdfs_ab --niveles 10 --semilla 42
+          /tmp/venv/bin/python3 - <<'PY'
+          import os, resource, subprocess, sys, time
+          import numpy as np
+          sys.path.insert(0, "/tmp/pdf-arena/medir")
+          import arena
+          def load_ppm(path):
+              with open(path, "rb") as f:
+                  toks = []
+                  while len(toks) < 4:
+                      line = f.readline()
+                      if line.startswith(b"#"): continue
+                      toks.extend(line.split())
+                  w, h = int(toks[1]), int(toks[2])
+                  data = f.read(w * h * 3)
+              return np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3)
+          env = os.environ.copy()
+          env["PGB_PROF"] = "1"
+          for run in range(2):
+              t0 = time.perf_counter()
+              r = subprocess.run(["/tmp/boquita-bin/boquitapdf", "/tmp/pdfs_ab/singularidad_abismo.pdf", "1000", "/tmp/ab_out", "1"],
+                                 capture_output=True, text=True, check=True, env=env)
+              dt = (time.perf_counter() - t0) * 1000.0
+              print(f"=== RUN {run+1}: wall={dt:.1f} ms ===")
+              print(r.stdout.strip())
+              print(r.stderr.strip())
+          img = load_ppm("/tmp/ab_out_p1.ppm")
+          err = arena.testigo_abismo(img)
+          print("testigo_abismo:", "OK" if err is None else f"FAIL: {err}")
+          assert err is None
+          PY

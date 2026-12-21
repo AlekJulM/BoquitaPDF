@@ -1,4 +1,10 @@
 #include "pgb_internal.h"
+#include <time.h>
+static inline double pgb_prof_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
 #include <unistd.h>
 #if PGB_APPLE
 #include <pthread/qos.h>
@@ -2548,9 +2554,16 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     memset(results, 0, sizeof(results));
     uint8_t (*wave_wins)[32768] = (uint8_t (*)[32768])malloc((size_t)max_wave * 32768u);
 
+    bool prof = (getenv("PGB_PROF") != NULL);
+    double pf_t0 = prof ? pgb_prof_now_ms() : 0.0;
+    double pf_io = 0, pf_p1 = 0, pf_p2 = 0, pf_p3a = 0, pf_p3b = 0, pf_cb = 0, pf_fb = 0;
+    int pf_waves = 0, pf_fb_waves = 0, pf_tp_waves = 0, pf_tp_misses_tot = 0;
+
     size_t full_wave_span = c0_bytes + cbytes * (size_t)(max_wave - 1);
 
     while (!finished) {
+        pf_waves++;
+        double wt0 = prof ? pgb_prof_now_ms() : 0.0;
         size_t wave_byte_base = (fd >= 0) ? (size_t)(cur_bit >> 3) : 0;
         size_t rem_bytes = raw_len - (size_t)(cur_bit >> 3);
 
@@ -2658,9 +2671,13 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                               window, true, wave_use_tp, wave_pred_win, results };
 
         /* Phase 1: Find real DEFLATE block boundaries in parallel */
+        double wt1 = prof ? pgb_prof_now_ms() : 0.0;
+        if (prof) pf_io += wt1 - wt0;
         if (n_find > 0) {
             pgb_parallel_for(n_find, nt, find_boundary_task, &wctx);
         }
+        double wt2 = prof ? pgb_prof_now_ms() : 0.0;
+        if (prof) pf_p1 += wt2 - wt1;
 
         int valid_chunks = 0;
         uint64_t prev_b = boundaries[0];
@@ -2719,7 +2736,10 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         }
 
         /* Phase 2: Speculatively decode all chunks of the wave in parallel into persistent buffers! */
+        double wt3 = prof ? pgb_prof_now_ms() : 0.0;
         pgb_parallel_for(valid_chunks, nt, decode_chunk_task, &wctx);
+        double wt4 = prof ? pgb_prof_now_ms() : 0.0;
+        if (prof) pf_p2 += wt4 - wt3;
 
         /* Fast check: did every chunk align cleanly? (99.9%+ of waves!) */
         bool all_ok = (wave_wins != NULL);
@@ -2907,8 +2927,12 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
             } else if (tp_tested > 0) {
                 tp_miss_streak = 0;
             }
+            if (wave_use_tp) pf_tp_waves++;
+            pf_tp_misses_tot += tp_misses;
 #endif
         }
+        double wt5 = prof ? pgb_prof_now_ms() : 0.0;
+        if (prof) pf_p3a += wt5 - wt4;
 
         if (all_ok && active_chunks > 0) {
             /* Phase 3b (PARALLEL!):
@@ -2969,6 +2993,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                     c0_rc = rctx.chunk_rc[0];
                 }
             }
+            double wt6 = prof ? pgb_prof_now_ms() : 0.0;
+            if (prof) pf_p3b += wt6 - wt5;
 
             /* Phase 3c: emit remaining resolved & clean bytes in exact stream order */
             if (wave_cb) {
@@ -2998,6 +3024,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 }
                 if (nw > 0) {
                     int rc = wave_cb(wbufs, wlens, nw, ctx);
+                    if (prof) pf_cb += pgb_prof_now_ms() - wt6;
                     if (rc != 0) { final_rc = rc; goto cleanup; }
                 }
             } else {
@@ -3043,6 +3070,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         }
 
         /* Rare fallback path if any boundary misaligned */
+        pf_fb_waves++;
+        double wfb0 = prof ? pgb_prof_now_ms() : 0.0;
         uint64_t local_cur = local_start_bit;
         for (int i = 0; i < valid_chunks; i++) {
             pgb_chunk_res *r = &results[i];
@@ -3110,9 +3139,16 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 break;
             }
         }
+        if (prof) pf_fb += pgb_prof_now_ms() - wfb0;
     }
 
 cleanup:
+    if (prof) {
+        fprintf(stderr, "[PGB_PROF DEFLATE] nt=%d raw=%.1fMB out=%.1fMB total=%.1fms (io=%.1f p1=%.1f p2=%.1f p3a=%.1f p3b=%.1f cb=%.1f fb=%.1f) waves=%d fb_waves=%d tp_waves=%d tp_miss=%d\n",
+                nt, (double)raw_len / 1e6, (double)out_offset / 1e6,
+                pgb_prof_now_ms() - pf_t0, pf_io, pf_p1, pf_p2, pf_p3a, pf_p3b, pf_cb, pf_fb,
+                pf_waves, pf_fb_waves, pf_tp_waves, pf_tp_misses_tot);
+    }
     io_prefetch_destroy(&pf);
     for (int j = 0; j < max_wave; j++) chunk_res_free(&results[j]);
     free(wave_wins);

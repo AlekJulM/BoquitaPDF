@@ -1,4 +1,13 @@
 #include "pgb_internal.h"
+#include <time.h>
+static inline double pgb_rprof_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+static double g_rp_ir_par = 0, g_rp_ir_commit = 0, g_rp_ir_fb = 0, g_rp_wave_fb = 0, g_rp_stroke = 0;
+static int g_rp_waves = 0, g_rp_wave_fb_cnt = 0, g_rp_sl_ok = 0, g_rp_sl_fail = 0, g_rp_sl_dash = 0;
+static size_t g_rp_fb_bytes = 0, g_rp_ok_bytes = 0;
 
 /* ============================================================================
  * Content Stream Interpreter, Form XObject Cache, Type 1/2/3 Shadings,
@@ -2410,8 +2419,10 @@ static void end_path(render_ctx *rc, path_end_op op) {
                     if (eff_a > 1e-6f) {
                         if (wpx < 1.0 && rc->path.subs_len >= 4096) {
                             flush_stroke_batch(rc);
+                            double st0 = getenv("PGB_PROF") ? pgb_rprof_ms() : 0.0;
                             pgb_raster_stroke_thin_path(rc->surf, &rc->path, g->ctm, (float)wpx,
                                                         cr, cg, cb, ca, rc->nthreads);
+                            if (st0 > 0.0) g_rp_stroke += pgb_rprof_ms() - st0;
                             /* Reclaim massive transient path buffers (e.g. abismo L10 1M rects = 64 MB) */
                             if (rc->path.pts_cap > 1048576) {
                                 pgb_path_free(&rc->path);
@@ -4570,11 +4581,15 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
         !clip_ok || g0->smask || g0->bm != PGB_BM_NORMAL || g0->ca < 0.999f ||
         g0->fill_is_pat || g0->dash_len != 0 ||
         g0->fill_cs_name[0] != '\0' || g0->stroke_cs_name[0] != '\0') {
+        double ft0 = getenv("PGB_PROF") ? pgb_rprof_ms() : 0.0;
+        if (ft0 > 0.0) { g_rp_wave_fb_cnt++; if (g0->dash_len != 0) g_rp_sl_dash++; g_rp_fb_bytes += rem_total; }
         for (int i = s0; i < m; i++) {
             if (seg_l[i] > 0) exec_content_bytes(rc, seg_p[i], seg_l[i], false);
         }
+        if (ft0 > 0.0) g_rp_wave_fb += pgb_rprof_ms() - ft0;
         return;
     }
+    if (getenv("PGB_PROF")) g_rp_waves++;
 
     if (!rc->ir_pool) {
         rc->ir_pool = (ir_slice *)calloc(IR_MAX_SLICES, sizeof(ir_slice));
@@ -4748,11 +4763,14 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     }
 
     /* 3. Parse & pre-reduce ALL slices across the entire wave in ONE parallel barrier! */
+    bool rprof = (getenv("PGB_PROF") != NULL);
+    double pt0 = rprof ? pgb_rprof_ms() : 0.0;
     if (n_slices == 1) {
         content_ir_slice_task(0, 0, &wctx);
     } else {
         pgb_parallel_for(n_slices, rc->nthreads, content_ir_slice_task, &wctx);
     }
+    if (rprof) g_rp_ir_par += pgb_rprof_ms() - pt0;
 
     /* 4. Commit all items (parallel slices + tiny boundary bridges) in exact stream order */
     int W = rc->surf->w, H = rc->surf->h;
@@ -4787,6 +4805,8 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                       (!sl->needs_empty_path_at_entry || rc->path.subs_len == 0) &&
                       (!sl->has_cont || (rc->path.has_cur && rc->path.subs_len > 0));
         if (!cur_ok) {
+            double fb0 = rprof ? pgb_rprof_ms() : 0.0;
+            if (rprof) { g_rp_sl_fail++; g_rp_fb_bytes += items[ii].len; }
             if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
                 int cy0 = sl->dot_y0 < 0 ? 0 : sl->dot_y0;
                 int cy1 = sl->dot_y1 > H ? H : sl->dot_y1;
@@ -4797,7 +4817,10 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             }
             bool ws_end = (items[ii].len > 0 && ir_is_ws(items[ii].ptr[items[ii].len - 1]));
             exec_content_bytes(rc, items[ii].ptr, items[ii].len, ws_end);
+            if (rprof) g_rp_ir_fb += pgb_rprof_ms() - fb0;
         } else {
+            double cm0 = rprof ? pgb_rprof_ms() : 0.0;
+            if (rprof) { g_rp_sl_ok++; g_rp_ok_bytes += items[ii].len; }
             if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
                 if (rc->stroke_len > 0) flush_stroke_batch(rc);
                 uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb);
@@ -4957,6 +4980,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 }
                 }
             }
+            if (rprof) g_rp_ir_commit += pgb_rprof_ms() - cm0;
         }
         if (sl->pts_cap > 131072) { free(sl->pts); sl->pts = NULL; sl->pts_cap = 0; }
         if (sl->subs_cap > 32768) { free(sl->subs); sl->subs = NULL; sl->subs_cap = 0; }
@@ -5129,5 +5153,11 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
     pgb_path_free(&rc.path);
     free(surf.clip);
     pgb_page_resolved_free(&pr);
+    if (getenv("PGB_PROF")) {
+        fprintf(stderr, "[PGB_PROF RENDER] waves=%d wave_fb=%d(dash=%d) sl_ok=%d(%.1fMB) sl_fail=%d(%.1fMB) ir_par=%.1fms ir_commit=%.1fms ir_fb=%.1fms wave_fb=%.1fms stroke_thin=%.1fms\n",
+                g_rp_waves, g_rp_wave_fb_cnt, g_rp_sl_dash, g_rp_sl_ok, (double)g_rp_ok_bytes / 1e6,
+                g_rp_sl_fail, (double)g_rp_fb_bytes / 1e6,
+                g_rp_ir_par, g_rp_ir_commit, g_rp_ir_fb, g_rp_wave_fb, g_rp_stroke);
+    }
     return 0;
 }
