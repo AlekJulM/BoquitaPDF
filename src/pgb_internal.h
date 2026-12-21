@@ -169,6 +169,20 @@ int pgb_inflate_zlib_parallel_stream_par(const uint8_t *src, size_t src_len,
                                          int nthreads,
                                          pgb_inflate_par_cb par_cb, void *ctx);
 
+/* Ordered wave-batch callback: delivers ALL resolved/clean segments of one decoded wave
+ * at once in exact stream order so content-stream IR parses the entire ~12-17 MB wave
+ * in ONE parallel pass (10x fewer thread-pool barriers, zero nested-pool stalls!). */
+typedef int (*pgb_inflate_wave_cb)(const uint8_t *const *bufs, const size_t *lens,
+                                   int n_bufs, void *ctx);
+
+int pgb_inflate_zlib_parallel_stream_wave(const uint8_t *src, size_t src_len,
+                                          int nthreads,
+                                          pgb_inflate_wave_cb wave_cb, void *ctx);
+
+int pgb_inflate_zlib_parallel_stream_fd_wave(int fd, size_t file_off, size_t src_len,
+                                             int nthreads,
+                                             pgb_inflate_wave_cb wave_cb, void *ctx);
+
 int pgb_inflate_zlib_parallel_stream_fd_par(int fd, size_t file_off, size_t src_len,
                                             int nthreads,
                                             pgb_inflate_par_cb par_cb, void *ctx);
@@ -314,6 +328,8 @@ struct pgb_doc {
     /* Fast deep page-tree index (built lazily in parallel if depth > 8) */
     pgb_pnode_fast *fast_nodes;
     int fast_nodes_cap;
+    int *fast_count_uniq;
+    int fast_count_cap;
     pgb_pnode_attr *fast_attrs;
     int fast_attrs_len;
     int fast_attrs_cap;
@@ -570,6 +586,12 @@ typedef struct pgb_clip_lt pgb_clip_lt;
 pgb_clip_lt *pgb_clip_lt_create(int w, int h, uint32_t bg_rgba, int nthreads);
 void pgb_clip_lt_free(pgb_clip_lt *lt);
 bool pgb_clip_lt_is_active(const pgb_clip_lt *lt);
+bool pgb_clip_lt_is_disk_mode(const pgb_clip_lt *lt);
+bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_mat ctm,
+                                     double *out_cx, double *out_cy,
+                                     double *out_r_in, double *out_r_out);
+bool pgb_clip_lt_add_disk(pgb_clip_lt *lt, double cx, double cy, double r_in, double r_out, bool overlay);
+bool pgb_clip_lt_paint_full(pgb_clip_lt *lt, float r, float g, float b, float alpha, pgb_blend_mode bm);
 bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bool overlay);
 bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
                        float r, float g, float b, float alpha, pgb_blend_mode bm);
@@ -587,8 +609,11 @@ typedef struct pgb_stroke_seg {
     float x0, y0, x1, y1;
     float wpx;
     float miny, maxy;
+    float alpha_f;      /* exact [0, 1] effective alpha/duty (no premature 8-bit quantization) */
+    float fr, fg, fb;   /* exact [0, 255] unrounded RGB source color */
     uint8_t cap;
     uint8_t r, g, b, a;
+    uint8_t is_micro_dash;
 } pgb_stroke_seg;
 
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads);

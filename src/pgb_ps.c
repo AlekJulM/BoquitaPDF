@@ -3187,6 +3187,7 @@ void pgb_ps_eval_scalar(const pgb_ps_func *fn, const double *in, double *out) {
 typedef struct ps_grid_ctx {
     const pgb_ps_func *fn;
     int w, h;
+    int rows_per_task;
     uint8_t *out_rgba;
     double d0, d1, d2, d3;
     pgb_mat dev_to_dom;
@@ -4292,13 +4293,15 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
     bool phase1_done = false;
     bool phase1_escaped = false;
     bool phase1_inv_disk = false;
+    int tube_p = 0;
+    double tube_x[8], tube_y[8], tube_r[8];
     double disk_zx = 0.0, disk_zy = 0.0, disk_r = 0.0;
     double disk_cx0 = 0.0, disk_cy0 = 0.0, disk_rc = 0.0;
     double disk_R = 0.0;
 
     if (L->is_quad_complex) {
-        /* Zero-wrapping Euclidean disk enclosure (Astra Pass 1 §4 C2):
-         * r' = 2*|z0|*r + r^2 + rc + eps contracts exponentially across the entire cardioid & bulbs! */
+        /* Zero-wrapping Euclidean disk enclosure + Astra P3 Period-p Forward-Invariant Tube Certificate:
+         * Contracts exponentially across the main cardioid (p=1) AND period-2,3,4,6,8 hyperbolic bulbs! */
         double c_xlo = (L->qc_cx_slot >= 0) ? (s_iv[L->qc_cx_slot].lo + L->qc_cx_const) : L->qc_cx_const;
         double c_xhi = (L->qc_cx_slot >= 0) ? (s_iv[L->qc_cx_slot].hi + L->qc_cx_const) : L->qc_cx_const;
         double c_ylo = (L->qc_cy_slot >= 0) ? (s_iv[L->qc_cy_slot].lo + L->qc_cy_const) : L->qc_cy_const;
@@ -4313,7 +4316,7 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
         disk_R   = sqrt(L->qc_r2);
         int cs = L->counter_slots[0];
         double cstep = L->counter_steps[0];
-        int64_t cap1 = lit < 256 ? lit : 256;
+        int64_t cap1 = S_next ? (lit < 400 ? lit : 400) : (lit < 192 ? lit : 192);
 
         for (int64_t it = 0; it < cap1; it++) {
             double zmag = hypot(disk_zx, disk_zy);
@@ -4332,26 +4335,85 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
             double nr  = (2.0 * zmag * disk_r + disk_r * disk_r + disk_rc) * (1.0 + 1e-11) + 1e-13;
             if (!isfinite(nzx) || !isfinite(nzy) || !isfinite(nr) || nr > 1e6) return false;
 
-            if ((it == 12 || it == 24 || it == 48 || it == 96 || it == 192) && (lit - it) > 6 && nr < 0.25) {
-                /* Center candidate disk at next iterate with step-delta margin when orbit is settling */
-                double step_d = hypot(nzx - disk_zx, nzy - disk_zy);
-                if (step_d < 0.25) {
-                    double rad = nr * 1.35 + 2.0 * step_d + 1e-7;
-                    double cx_d = nzx, cy_d = nzy;
-                    double dx = cx_d, dy = cy_d, dr = rad;
-                    double xlo = dx - dr, xhi = dx + dr, ylo = dy - dr, yhi = dy + dr;
-                    for (int per = 1; per <= 4; per++) {
-                        double dm = hypot(dx, dy);
-                        if (dm + dr >= disk_R - 1e-11) break;
-                        double ndx = dx * dx - dy * dy + disk_cx0;
-                        double ndy = 2.0 * dx * dy + disk_cy0;
-                        double ndr = (2.0 * dm * dr + dr * dr + disk_rc) * (1.0 + 1e-11) + 1e-13;
-                        dx = ndx; dy = ndy; dr = ndr;
-                        if (dx - dr < xlo) xlo = dx - dr;
-                        if (dx + dr > xhi) xhi = dx + dr;
-                        if (dy - dr < ylo) ylo = dy - dr;
-                        if (dy + dr > yhi) yhi = dy + dr;
-                        if (hypot(dx - cx_d, dy - cy_d) + dr <= rad) {
+            if ((it == 12 || it == 24 || it == 48 || it == 80 || it == 128 || it == 184) &&
+                (lit - it) > 6 && nr < 0.35) {
+                /* Probe center orbit for candidate period p in {1, 2, 3, 4, 6, 8} (zero step_d gate!) */
+                static const int k_periods[6] = { 1, 2, 3, 4, 6, 8 };
+                double ox[9], oy[9];
+                ox[0] = nzx; oy[0] = nzy;
+                bool orb_ok = true;
+                for (int k = 1; k <= 8; k++) {
+                    double px = ox[k - 1], py = oy[k - 1];
+                    ox[k] = px * px - py * py + disk_cx0;
+                    oy[k] = 2.0 * px * py + disk_cy0;
+                    if (!isfinite(ox[k]) || !isfinite(oy[k]) || ox[k] * ox[k] + oy[k] * oy[k] > L->qc_r2) {
+                        orb_ok = false; break;
+                    }
+                }
+                if (orb_ok) {
+                    for (int pi = 0; pi < 6; pi++) {
+                        int per = k_periods[pi];
+                        double step_d = hypot(ox[per] - ox[0], oy[per] - oy[0]);
+                        if (step_d >= 0.25) continue;
+                        /* Center candidate disk D_0 at f^p(nz) (already closer to periodic point z*)
+                         * with tight triangle-inequality radius (nr + step_d)*1.15 enclosing D(nz, nr)! */
+                        double cx_d = ox[per], cy_d = oy[per];
+                        double rad = (nr + step_d) * 1.15 + 1e-7;
+                        double dx = cx_d, dy = cy_d, dr = rad;
+                        double tx[8], ty[8], tr[8];
+                        bool tube_ok = true;
+                        for (int step = 0; step < per; step++) {
+                            double dm = hypot(dx, dy);
+                            if (dm + dr >= disk_R - 1e-11) { tube_ok = false; break; }
+                            tx[step] = dx; ty[step] = dy; tr[step] = dr;
+                            double ndx = dx * dx - dy * dy + disk_cx0;
+                            double ndy = 2.0 * dx * dy + disk_cy0;
+                            double ndr = (2.0 * dm * dr + dr * dr + disk_rc) * (1.0 + 1e-11) + 1e-13;
+                            if (!isfinite(ndr) || ndr > 1e6) { tube_ok = false; break; }
+                            dx = ndx; dy = ndy; dr = ndr;
+                        }
+                        if (tube_ok && hypot(dx - cx_d, dy - cy_d) + dr <= rad) {
+                            /* Certified forward-invariant Period-p Tube!
+                             * When S_next != NULL, contract tube over remaining Phase-1 cycles so
+                             * individual disks tighten to ~rc/(1-|mul|) before testing trig traps! */
+                            if (S_next) {
+                                int64_t rem_cycles = (lit - (it + 1)) / per;
+                                int max_c = rem_cycles < 16 ? (int)rem_cycles : 16;
+                                double cdx = dx, cdy = dy, cdr = dr;
+                                for (int cyc = 0; cyc < max_c; cyc++) {
+                                    double prev_r = cdr;
+                                    double ntx[8], nty[8], ntr[8];
+                                    bool cok = true;
+                                    double sx = cdx, sy = cdy, sr = cdr;
+                                    for (int step = 0; step < per; step++) {
+                                        double dm = hypot(sx, sy);
+                                        if (dm + sr >= disk_R - 1e-11) { cok = false; break; }
+                                        ntx[step] = sx; nty[step] = sy; ntr[step] = sr;
+                                        double nsx = sx * sx - sy * sy + disk_cx0;
+                                        double nsy = 2.0 * sx * sy + disk_cy0;
+                                        double nsr = (2.0 * dm * sr + sr * sr + disk_rc) * (1.0 + 1e-11) + 1e-13;
+                                        if (!isfinite(nsr) || nsr > 1e6) { cok = false; break; }
+                                        sx = nsx; sy = nsy; sr = nsr;
+                                    }
+                                    if (!cok) break;
+                                    memcpy(tx, ntx, (size_t)per * sizeof(double));
+                                    memcpy(ty, nty, (size_t)per * sizeof(double));
+                                    memcpy(tr, ntr, (size_t)per * sizeof(double));
+                                    cdx = sx; cdy = sy; cdr = sr;
+                                    if (cdr >= prev_r * 0.995 || cdr <= disk_rc * 1.5 + 1e-9) break;
+                                }
+                            }
+                            double xlo = 1e300, xhi = -1e300, ylo = 1e300, yhi = -1e300;
+                            for (int step = 0; step < per; step++) {
+                                tube_x[step] = tx[step];
+                                tube_y[step] = ty[step];
+                                tube_r[step] = tr[step];
+                                if (tx[step] - tr[step] < xlo) xlo = tx[step] - tr[step];
+                                if (tx[step] + tr[step] > xhi) xhi = tx[step] + tr[step];
+                                if (ty[step] - tr[step] < ylo) ylo = ty[step] - tr[step];
+                                if (ty[step] + tr[step] > yhi) yhi = ty[step] + tr[step];
+                            }
+                            tube_p = per;
                             double rem_d = (double)(lit - it) * cstep;
                             s_iv[cs].lo += rem_d;
                             s_iv[cs].hi += rem_d;
@@ -4430,9 +4492,9 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
                 if (traps_safe) phase2_done = true;
             }
         }
-        /* Fast certified interior check: if Phase 1 proved an invariant disk & S_next's step 0 is the
-         * same complex quadratic step while ALL trap substeps evaluate to CERTIFIED FALSE on the hull! */
-        if (!phase2_done && phase1_inv_disk && L->is_quad_complex && S_next->k >= 2) {
+        /* Fast certified interior check: test ALL trap substeps individually on EACH contracted
+         * disk (tube_x[ti], tube_y[ti], tube_r[ti]) of the certified Period-p invariant tube! */
+        if (!phase2_done && phase1_inv_disk && tube_p > 0 && L->is_quad_complex && S_next->k >= 2) {
             const ps_rerolled_loop *sub0 = &fn->loops[S_next->loop_ids[0]];
             if (sub0->is_quad_complex && sub0->qc_sx == L->qc_sx && sub0->qc_sy == L->qc_sy &&
                 sub0->qc_cx_slot == L->qc_cx_slot && sub0->qc_cy_slot == L->qc_cy_slot &&
@@ -4446,11 +4508,15 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
                 if (d >= 0.0) test_iv[cs].hi = ps_iv_up(test_iv[cs].hi + d);
                 else          test_iv[cs].lo = ps_iv_dn(test_iv[cs].lo + d);
                 bool all_traps_false = true;
-                for (int j = 1; j < S_next->k; j++) {
-                    const ps_rerolled_loop *sub = &fn->loops[S_next->loop_ids[j]];
-                    int cond = -1;
-                    if (!eval_ssa_step_iv(sub, test_iv, nxt, &cond) || cond != 0) {
-                        all_traps_false = false; break;
+                for (int ti = 0; ti < tube_p && all_traps_false; ti++) {
+                    test_iv[L->qc_sx] = (ps_iv){ ps_iv_dn(tube_x[ti] - tube_r[ti]), ps_iv_up(tube_x[ti] + tube_r[ti]) };
+                    test_iv[L->qc_sy] = (ps_iv){ ps_iv_dn(tube_y[ti] - tube_r[ti]), ps_iv_up(tube_y[ti] + tube_r[ti]) };
+                    for (int j = 1; j < S_next->k; j++) {
+                        const ps_rerolled_loop *sub = &fn->loops[S_next->loop_ids[j]];
+                        int cond = -1;
+                        if (!eval_ssa_step_iv(sub, test_iv, nxt, &cond) || cond != 0) {
+                            all_traps_false = false; break;
+                        }
                     }
                 }
                 if (all_traps_false) {
@@ -4635,7 +4701,7 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
     (void)wid;
     ps_grid_ctx *g = (ps_grid_ctx *)v;
     const pgb_ps_func *fn = g->fn;
-    int rows_per_task = (fn->main_keyed_pc >= 0) ? 2 : ((fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0) ? 8 : 4);
+    int rows_per_task = g->rows_per_task;
     int y0 = tile_idx * rows_per_task;
     int y1 = y0 + rows_per_task;
     if (y1 > g->h) y1 = g->h;
@@ -4835,12 +4901,9 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
     ctx.pal = (fn->epilogue_slot >= 0) ? (_Atomic uint32_t *)calloc(PS_PALETTE_MAX, sizeof(_Atomic uint32_t)) : NULL;
-    int rows_per_task = (fn->main_keyed_pc >= 0) ? 2 : ((fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0) ? 8 : 4);
+    int rows_per_task = (fn->main_keyed_pc >= 0) ? 4 : ((fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0) ? 8 : 4);
+    ctx.rows_per_task = rows_per_task;
     int ntasks = (h + rows_per_task - 1) / rows_per_task;
-    if (fn->main_keyed_pc >= 0 || (fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0)) {
-        pgb_parallel_for_all_cpus(ntasks, ps_grid_row_task, &ctx);
-    } else {
-        pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
-    }
+    pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
     free(ctx.pal);
 }

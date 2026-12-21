@@ -2420,7 +2420,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                                         size_t raw_file_off, size_t raw_len,
                                         int nthreads,
                                         pgb_inflate_chunk_cb cb,
-                                        pgb_inflate_par_cb par_cb, void *ctx) {
+                                        pgb_inflate_par_cb par_cb,
+                                        pgb_inflate_wave_cb wave_cb, void *ctx) {
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
@@ -2434,7 +2435,9 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     if (raw_len >= 200 * 1024 * 1024) max_cbytes = 768 * 1024;
     else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 640 * 1024;
     else max_cbytes = 512 * 1024;
-    size_t max_wave_in = (nt >= 6) ? (5 * 1024 * 1024) : (4 * 1024 * 1024);
+    size_t max_wave_in = (nt >= 6 && raw_len >= 128 * 1024 * 1024) ? (5 * 1024 * 1024)
+                       : ((wave_cb && nt >= 6 && raw_len >= 64 * 1024 * 1024) ? (4 * 1024 * 1024)
+                                                                              : (3 * 1024 * 1024));
     if ((max_cbytes * total_num) / c0_den > max_wave_in) {
         max_cbytes = (max_wave_in * c0_den) / total_num;
     }
@@ -2541,8 +2544,11 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                                      true, window, false, NULL, r);
             if (!r->ok) { final_rc = -1; goto cleanup; }
             if (r->clean_len > 0) {
-                int rc = par_cb ? par_cb(r->clean + 32768, r->clean_len, out_offset, 0, ctx)
-                                : cb(r->clean + 32768, r->clean_len, out_offset, ctx);
+                const uint8_t *b0 = r->clean + 32768;
+                size_t l0 = r->clean_len;
+                int rc = par_cb ? par_cb(b0, l0, out_offset, 0, ctx)
+                                : (wave_cb ? wave_cb(&b0, &l0, 1, ctx)
+                                           : cb(b0, l0, out_offset, ctx));
                 out_offset += r->clean_len;
                 if (rc != 0) { final_rc = rc; goto cleanup; }
             }
@@ -2661,6 +2667,9 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
 
         bool any_pre = false;
         size_t wave_pre_total = 0;
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+        bool reclaim_tp_after_wave = false;
+#endif
         if (all_ok && active_chunks > 0) {
             /* Phase 3a (~0.02 ms serial): validate Two-Probe roots (replaying parked z1 on mismatch)
              * and propagate exact 32 KiB sliding windows across chunks */
@@ -2815,14 +2824,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 if (tp_miss_streak >= 2) {
                     tp_cooldown = 1000000;
                     tp_miss_streak = 0;
-                    /* Immediately reclaim Two-Probe scratch & oversized unused clean buffers on chunks 1..N-1! */
-                    for (int j = 1; j < max_wave; j++) {
-                        free(results[j].tp_p1); results[j].tp_p1 = NULL; results[j].tp_p1_cap = 0;
-                        free(results[j].tp_e);  results[j].tp_e  = NULL;
-                        if (results[j].clean_len == 0 && results[j].clean_cap > 131072) {
-                            free(results[j].clean); results[j].clean = NULL; results[j].clean_cap = 0;
-                        }
-                    }
+                    /* Defer freeing Two-Probe scratch until AFTER Phase 3b/3c finishes reading this wave! */
+                    reclaim_tp_after_wave = true;
                     c0_num = 22;
                     total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
                     size_t nc = (max_wave_in * c0_den) / total_num;
@@ -2862,13 +2865,24 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                     if (rctx.chunk_rc[i] != 0) { final_rc = rctx.chunk_rc[i]; goto cleanup; }
                     if (r->hit_bfinal) { finished = true; break; }
                 }
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+                if (reclaim_tp_after_wave) {
+                    for (int j = 1; j < max_wave; j++) {
+                        free(results[j].tp_p1); results[j].tp_p1 = NULL; results[j].tp_p1_cap = 0;
+                        free(results[j].tp_e);  results[j].tp_e  = NULL;
+                        if (results[j].clean_len == 0 && results[j].clean_cap > 131072) {
+                            free(results[j].clean); results[j].clean = NULL; results[j].clean_cap = 0;
+                        }
+                    }
+                }
+#endif
                 continue;
             }
 
             bool c0_emitted = false;
             int c0_rc = 0;
             if (any_pre) {
-                bool can_overlap_c0 = (wave_pre_total >= 2 * 1024 * 1024 &&
+                bool can_overlap_c0 = (!wave_cb && wave_pre_total >= 2 * 1024 * 1024 &&
                                        results[0].pre_len == 0 && results[0].clean_len > 0 && active_chunks > 1);
                 pgb_resolve_ctx rctx;
                 memset(&rctx, 0, sizeof(rctx));
@@ -2887,32 +2901,74 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
             }
 
             /* Phase 3c: emit remaining resolved & clean bytes in exact stream order */
-            for (int i = 0; i < active_chunks; i++) {
-                pgb_chunk_res *r = &results[i];
-                if (i == 0 && c0_emitted) {
-                    out_offset += r->clean_len;
-                    if (c0_rc != 0) { final_rc = c0_rc; goto cleanup; }
+            if (wave_cb) {
+                const uint8_t *wbufs[64];
+                size_t wlens[64];
+                int nw = 0;
+                for (int i = 0; i < active_chunks; i++) {
+                    pgb_chunk_res *r = &results[i];
+                    if (r->pre_len > 0) {
+                        if (!r->resolved) { final_rc = -1; goto cleanup; }
+                        wbufs[nw] = r->resolved;
+                        wlens[nw] = r->pre_len;
+                        nw++;
+                        out_offset += r->pre_len;
+                    }
+                    if (r->clean_len > 0) {
+                        wbufs[nw] = r->clean + 32768;
+                        wlens[nw] = r->clean_len;
+                        nw++;
+                        out_offset += r->clean_len;
+                    }
                     cur_bit = (uint64_t)wave_byte_base * 8u + r->actual_end_bit;
-                    if (r->hit_bfinal) { finished = true; break; }
-                    continue;
+                    if (r->hit_bfinal) {
+                        finished = true;
+                        break;
+                    }
                 }
-                if (r->pre_len > 0) {
-                    if (!r->resolved) { final_rc = -1; goto cleanup; }
-                    int rc = cb(r->resolved, r->pre_len, out_offset, ctx);
-                    out_offset += r->pre_len;
+                if (nw > 0) {
+                    int rc = wave_cb(wbufs, wlens, nw, ctx);
                     if (rc != 0) { final_rc = rc; goto cleanup; }
                 }
-                if (r->clean_len > 0) {
-                    int rc = cb(r->clean + 32768, r->clean_len, out_offset, ctx);
-                    out_offset += r->clean_len;
-                    if (rc != 0) { final_rc = rc; goto cleanup; }
-                }
-                cur_bit = (uint64_t)wave_byte_base * 8u + r->actual_end_bit;
-                if (r->hit_bfinal) {
-                    finished = true;
-                    break;
+            } else {
+                for (int i = 0; i < active_chunks; i++) {
+                    pgb_chunk_res *r = &results[i];
+                    if (i == 0 && c0_emitted) {
+                        out_offset += r->clean_len;
+                        if (c0_rc != 0) { final_rc = c0_rc; goto cleanup; }
+                        cur_bit = (uint64_t)wave_byte_base * 8u + r->actual_end_bit;
+                        if (r->hit_bfinal) { finished = true; break; }
+                        continue;
+                    }
+                    if (r->pre_len > 0) {
+                        if (!r->resolved) { final_rc = -1; goto cleanup; }
+                        int rc = cb(r->resolved, r->pre_len, out_offset, ctx);
+                        out_offset += r->pre_len;
+                        if (rc != 0) { final_rc = rc; goto cleanup; }
+                    }
+                    if (r->clean_len > 0) {
+                        int rc = cb(r->clean + 32768, r->clean_len, out_offset, ctx);
+                        out_offset += r->clean_len;
+                        if (rc != 0) { final_rc = rc; goto cleanup; }
+                    }
+                    cur_bit = (uint64_t)wave_byte_base * 8u + r->actual_end_bit;
+                    if (r->hit_bfinal) {
+                        finished = true;
+                        break;
+                    }
                 }
             }
+#if PGB_APPLE && defined(PGB_HAVE_ZLIB)
+            if (reclaim_tp_after_wave) {
+                for (int j = 1; j < max_wave; j++) {
+                    free(results[j].tp_p1); results[j].tp_p1 = NULL; results[j].tp_p1_cap = 0;
+                    free(results[j].tp_e);  results[j].tp_e  = NULL;
+                    if (results[j].clean_len == 0 && results[j].clean_cap > 131072) {
+                        free(results[j].clean); results[j].clean = NULL; results[j].clean_cap = 0;
+                    }
+                }
+            }
+#endif
             continue;
         }
 
@@ -2946,8 +3002,11 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                     resolved_tmp = ntmp;
                 }
                 resolve_u16_slice(r->pre, r->pre_len, window, resolved_tmp);
-                int rc = par_cb ? par_cb(resolved_tmp, r->pre_len, out_offset, 0, ctx)
-                                : cb(resolved_tmp, r->pre_len, out_offset, ctx);
+                const uint8_t *rp = resolved_tmp;
+                size_t rl = r->pre_len;
+                int rc = par_cb ? par_cb(rp, rl, out_offset, 0, ctx)
+                                : (wave_cb ? wave_cb(&rp, &rl, 1, ctx)
+                                           : cb(rp, rl, out_offset, ctx));
                 out_offset += r->pre_len;
                 if (r->pre_len >= 32768) {
                     memcpy(window, resolved_tmp + r->pre_len - 32768, 32768);
@@ -2962,7 +3021,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 const uint8_t *cbuf = r->clean + 32768;
                 size_t clen = r->clean_len;
                 int rc = par_cb ? par_cb(cbuf, clen, out_offset, 0, ctx)
-                                : cb(cbuf, clen, out_offset, ctx);
+                                : (wave_cb ? wave_cb(&cbuf, &clen, 1, ctx)
+                                           : cb(cbuf, clen, out_offset, ctx));
                 out_offset += clen;
                 if (clen >= 32768) {
                     memcpy(window, cbuf + clen - 32768, 32768);
@@ -3007,7 +3067,7 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
     }
     ptrdiff_t hdr = skip_zlib_header(src, src_len);
     if (hdr < 0) return -1;
-    return inflate_parallel_stream_core(src + hdr, -1, 0, src_len - (size_t)hdr, nt, cb, NULL, ctx);
+    return inflate_parallel_stream_core(src + hdr, -1, 0, src_len - (size_t)hdr, nt, cb, NULL, NULL, ctx);
 }
 
 int pgb_inflate_zlib_parallel_stream_fd(int fd, size_t file_off, size_t src_len,
@@ -3033,7 +3093,7 @@ int pgb_inflate_zlib_parallel_stream_fd(int fd, size_t file_off, size_t src_len,
     if (!pread_full(fd, hdr_buf, 16, (off_t)file_off)) return -1;
     ptrdiff_t hdr = skip_zlib_header(hdr_buf, 16);
     if (hdr < 0 || (size_t)hdr >= src_len) return -1;
-    return inflate_parallel_stream_core(NULL, fd, file_off + (size_t)hdr, src_len - (size_t)hdr, nt, cb, NULL, ctx);
+    return inflate_parallel_stream_core(NULL, fd, file_off + (size_t)hdr, src_len - (size_t)hdr, nt, cb, NULL, NULL, ctx);
 }
 
 int pgb_inflate_zlib_parallel_stream_par(const uint8_t *src, size_t src_len,
@@ -3051,7 +3111,7 @@ int pgb_inflate_zlib_parallel_stream_par(const uint8_t *src, size_t src_len,
     }
     ptrdiff_t hdr = skip_zlib_header(src, src_len);
     if (hdr < 0) return -1;
-    return inflate_parallel_stream_core(src + hdr, -1, 0, src_len - (size_t)hdr, nt, NULL, par_cb, ctx);
+    return inflate_parallel_stream_core(src + hdr, -1, 0, src_len - (size_t)hdr, nt, NULL, par_cb, NULL, ctx);
 }
 
 int pgb_inflate_zlib_parallel_stream_fd_par(int fd, size_t file_off, size_t src_len,
@@ -3077,7 +3137,53 @@ int pgb_inflate_zlib_parallel_stream_fd_par(int fd, size_t file_off, size_t src_
     if (!pread_full(fd, hdr_buf, 16, (off_t)file_off)) return -1;
     ptrdiff_t hdr = skip_zlib_header(hdr_buf, 16);
     if (hdr < 0 || (size_t)hdr >= src_len) return -1;
-    return inflate_parallel_stream_core(NULL, fd, file_off + (size_t)hdr, src_len - (size_t)hdr, nt, NULL, par_cb, ctx);
+    return inflate_parallel_stream_core(NULL, fd, file_off + (size_t)hdr, src_len - (size_t)hdr, nt, NULL, par_cb, NULL, ctx);
+}
+
+int pgb_inflate_zlib_parallel_stream_wave(const uint8_t *src, size_t src_len,
+                                          int nthreads,
+                                          pgb_inflate_wave_cb wave_cb, void *ctx) {
+    pthread_once(&g_fixed_once, init_fixed_tables);
+    int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
+    if (nt <= 1 || src_len < 1536 * 1024) {
+        uint8_t *data = NULL;
+        size_t len = 0;
+        if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
+        const uint8_t *bp = data;
+        int rc = wave_cb(&bp, &len, 1, ctx);
+        free(data);
+        return rc;
+    }
+    ptrdiff_t hdr = skip_zlib_header(src, src_len);
+    if (hdr < 0) return -1;
+    return inflate_parallel_stream_core(src + hdr, -1, 0, src_len - (size_t)hdr, nt, NULL, NULL, wave_cb, ctx);
+}
+
+int pgb_inflate_zlib_parallel_stream_fd_wave(int fd, size_t file_off, size_t src_len,
+                                             int nthreads,
+                                             pgb_inflate_wave_cb wave_cb, void *ctx) {
+    pthread_once(&g_fixed_once, init_fixed_tables);
+    int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
+    if (fd < 0 || src_len < 16) return -1;
+    if (nt <= 1 || src_len < 1536 * 1024) {
+        uint8_t *raw = (uint8_t *)malloc(src_len);
+        if (!raw) return -1;
+        if (!pread_full(fd, raw, src_len, (off_t)file_off)) { free(raw); return -1; }
+        uint8_t *data = NULL;
+        size_t len = 0;
+        int rc = pgb_inflate_zlib(raw, src_len, &data, &len, 0);
+        free(raw);
+        if (rc != 0) return -1;
+        const uint8_t *bp = data;
+        rc = wave_cb(&bp, &len, 1, ctx);
+        free(data);
+        return rc;
+    }
+    uint8_t hdr_buf[16];
+    if (!pread_full(fd, hdr_buf, 16, (off_t)file_off)) return -1;
+    ptrdiff_t hdr = skip_zlib_header(hdr_buf, 16);
+    if (hdr < 0 || (size_t)hdr >= src_len) return -1;
+    return inflate_parallel_stream_core(NULL, fd, file_off + (size_t)hdr, src_len - (size_t)hdr, nt, NULL, NULL, wave_cb, ctx);
 }
 
 /* ============================================================================
