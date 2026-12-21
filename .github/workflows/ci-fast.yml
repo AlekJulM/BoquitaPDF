@@ -2,7 +2,7 @@ name: Cloud Fast CI & Verify
 
 on:
   push:
-    branches: [ main, v4-wip ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
