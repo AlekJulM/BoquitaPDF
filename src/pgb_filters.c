@@ -773,16 +773,19 @@ static void jpeg_write_mcu(uint8_t *out, int w, int h, int ncomp,
                 dst[1] = (uint8_t)(G < 0 ? 0 : (G > 255 ? 255 : G));
                 dst[2] = (uint8_t)(B < 0 ? 0 : (B > 255 ? 255 : B));
             } else if (transform_mode == 2) {
-                /* 4-component Adobe YCCK -> inverted CMYK (ISO 32000-1 §7.4.8 / Adobe Tech Note 5116):
-                 * YCbCr -> RGB gives (255-C, 255-M, 255-Y); K passes through unchanged.
-                 * Caller applies PDF /Decode (e.g. [1 0 1 0 1 0 1 0]) for final inversion! */
+                /* 4-component Adobe YCCK -> CMYK (ISO 32000-1 §7.4.8 / libjpeg):
+                 * Invert YCbCr->RGB back to the encoded CMYK channel values (255-R, 255-G, 255-B, K).
+                 * Any PDF Adobe inversion is handled by the image's /Decode array! */
                 double Y = sv[0], Cb = sv[1] - 128.0, Cr = sv[2] - 128.0;
                 int R = (int)llround(Y + 1.402 * Cr);
                 int G = (int)llround(Y - 0.344136 * Cb - 0.714136 * Cr);
                 int B = (int)llround(Y + 1.772 * Cb);
-                dst[0] = (uint8_t)(R < 0 ? 0 : (R > 255 ? 255 : R));
-                dst[1] = (uint8_t)(G < 0 ? 0 : (G > 255 ? 255 : G));
-                dst[2] = (uint8_t)(B < 0 ? 0 : (B > 255 ? 255 : B));
+                R = R < 0 ? 0 : (R > 255 ? 255 : R);
+                G = G < 0 ? 0 : (G > 255 ? 255 : G);
+                B = B < 0 ? 0 : (B > 255 ? 255 : B);
+                dst[0] = (uint8_t)(255 - R);
+                dst[1] = (uint8_t)(255 - G);
+                dst[2] = (uint8_t)(255 - B);
                 dst[3] = sv[3];
             } else {
                 for (int c = 0; c < ncomp; c++) dst[c] = sv[c];
