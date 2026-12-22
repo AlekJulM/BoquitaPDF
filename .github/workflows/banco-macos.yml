@@ -10,43 +10,77 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ macos-26, macos-15 ]
+        os: [ macos-15, macos-14, macos-26 ]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Banco
         run: |
-          sysctl -n machdep.cpu.brand_string hw.ncpu; sysctl hw.perflevel0.logicalcpu || true
+          sysctl -n machdep.cpu.brand_string hw.ncpu
           git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
+          cat > /tmp/knob.py <<'PY'
+          import sys
+          p=sys.argv[1]+'/src/pgb_deflate.c';s=open(p).read()
+          def r(a,b):
+              global s
+              assert a in s,a; s=s.replace(a,b,1)
+          r("    int max_wave = nt;\n    if (max_wave > 16) max_wave = 16;","    int KK=atoi(getenv(\"KK\")?getenv(\"KK\"):\"1\");\n    int max_wave = nt*KK;\n    if (max_wave > (KK>1?32:16)) max_wave = KK>1?32:16;")
+          r("min_chunk = 384 * 1024;","min_chunk = (size_t)atoi(getenv(\"MC\")?getenv(\"MC\"):\"384\") * 1024;")
+          r("c0_num = 22;","c0_num = (size_t)atoi(getenv(\"C0\")?getenv(\"C0\"):\"22\");")
+          open(p,'w').write(s)
+          if len(sys.argv)>2:
+              p=sys.argv[1]+'/src/pgb_threads.c';s=open(p).read()
+              s=s.replace("\n#if PGB_APPLE\n","\n#if PGB_APPLE && 0\n")
+              r("static void *pgb_pool_worker_main(void *arg) {","static void *pgb_pool_worker_main(void *arg) {\n    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);")
+              open(p,'w').write(s)
+          PY
+          cat > /tmp/esp.py <<'PY'
+          import sys
+          p=sys.argv[1];s=open(p).read()
+          s+='''
+          /* medida */
+          #include <stdio.h>
+          #include <time.h>
+          #undef pgb_parallel_for
+          static double nw_(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1e3+t.tv_nsec*1e-6;}
+          typedef struct{pgb_parallel_fn f;const char*n;double wall,busy;long c;int nt;}ph;static ph P[64];static int np;static double T0;
+          typedef struct{pgb_parallel_fn f;void*c;_Atomic long us;}wr;
+          static void tr(int i,int w,void*v){wr*x=v;double a=nw_();x->f(i,w,x->c);atomic_fetch_add(&x->us,(long)((nw_()-a)*1e3));}
+          void pf_named(int count,int mt,pgb_parallel_fn fn,void*ctx,const char*n){
+           if(!T0)T0=nw_(); int i=0; if(tls_in_pool){real_pf(count,mt,fn,ctx);return;}
+           while(i<np&&P[i].f!=fn)i++; if(i==np){P[np].f=fn;P[np++].n=n;}
+           wr x={fn,ctx,0};double a=nw_();real_pf(count,mt,tr,&x);P[i].wall+=nw_()-a;P[i].busy+=x.us*1e-3;P[i].c++;}
+          __attribute__((destructor))static void fin(void){double T=nw_()-T0,s=0;int nt=pgb_num_cpus();for(int i=0;i<np;i++){s+=P[i].wall;if(P[i].wall>4)fprintf(stderr,"%-34s x%-5ld reloj %6.1f  ocupados %.2f de %d\\n",P[i].n,P[i].c,P[i].wall,P[i].busy/P[i].wall,nt);}fprintf(stderr,"total %.0f ms, en serie %.0f\\n",T,T-s);}
+          '''
+          s=s.replace("void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx) {\n    if (count <= 0) return;\n    int nt = max_threads > 0 ? max_threads : pgb_num_cpus();\n    pgb_job","void real_pf(int count, int max_threads, pgb_parallel_fn fn, void *ctx) {\n    if (count <= 0) return;\n    int nt = max_threads > 0 ? max_threads : pgb_num_cpus();\n    pgb_job")
+          s=s.replace("    pgb_parallel_for(count, pgb_num_all_cpus(), fn, ctx);","    pf_named(count, pgb_num_all_cpus(), fn, ctx, \"all\");")
+          s=s.replace('#include "pgb_internal.h"\n','#include "pgb_internal.h"\n#undef pgb_parallel_for\nvoid real_pf(int,int,pgb_parallel_fn,void*);void pf_named(int,int,pgb_parallel_fn,void*,const char*);\n',1)
+          open(p,'w').write(s)
+          h=sys.argv[2];t=open(h).read();k=t.rindex('#endif');t=t[:k]+'void pf_named(int,int,pgb_parallel_fn,void*,const char*);\n#define pgb_parallel_for(a,b,f,d) pf_named(a,b,f,d,#f)\n'+t[k:];open(h,'w').write(t)
+          PY
           AD=/tmp/pdf-arena/medir/adaptadores/boquitapdf
-          for v in A B C D; do
+          for v in G P Q; do
             rm -rf /tmp/src$v; cp -R "$PWD" /tmp/src$v
-            case $v in B|D) sed -i '' 's/PGB_HAVE_ZLIB=1/PGB_SIN_ZLIB=1/' /tmp/src$v/CMakeLists.txt;; esac
-            case $v in C|D)
-              sed -i '' 's/^#if PGB_APPLE$/#if PGB_APPLE \&\& !defined(PGB_POOL)/' /tmp/src$v/src/pgb_threads.c
-              sed -i '' '1s/^/#define PGB_POOL 1\n/' /tmp/src$v/src/pgb_threads.c
-              sed -i '' 's/^#include <unistd.h>$/#include <unistd.h>\n#include <sys\/sysctl.h>/' /tmp/src$v/src/pgb_threads.c
-              sed -i '' 's/^    tls_in_pool = 1;\n    pthread_mutex_lock/&/; s/^    int wid_unused;//; s/^static void \*pgb_pool_worker_main(void \*arg) {$/&\n    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);/' /tmp/src$v/src/pgb_threads.c;;
-            esac
+            case $v in G) python3 /tmp/knob.py /tmp/src$v;; *) python3 /tmp/knob.py /tmp/src$v pool;; esac
+            case $v in Q) python3 /tmp/esp.py /tmp/src$v/src/pgb_threads.c /tmp/src$v/src/pgb_internal.h;; esac
             cmake -S $AD -B /tmp/b$v -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/bin$v -DBOQUITAPDF_FUENTE=/tmp/src$v > /tmp/c$v.log 2>&1 || tail -20 /tmp/c$v.log
             cmake --build /tmp/b$v --parallel > /tmp/m$v.log 2>&1 || grep -E "error" /tmp/m$v.log | head
           done
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/full --niveles 10 --semilla 42
           cat > /tmp/alt.py <<'PY'
           import subprocess,json,os,statistics as st,hashlib
-          F='/tmp/full/singularidad_abismo.pdf';V='ABCD';r={v:[[],[],[]] for v in V};h={}
-          for i in range(12):
+          F='/tmp/full/singularidad_abismo.pdf'
+          V=[('G','1','384','22'),('G','1','384','14'),('G','1','384','10'),('G','2','384','22'),('G','2','384','14'),('G','2','384','10'),('G','3','192','10'),('P','1','384','22'),('P','2','384','14'),('P','2','384','10'),('P','3','192','10')]
+          r={v:[[],[]] for v in V};h={}
+          for i in range(11):
               for v in (V if i%2 else V[::-1]):
-                  p=subprocess.Popen([f'/tmp/bin{v}/boquitapdf',F,'1000','/tmp/o'+v,'1'],stdout=subprocess.PIPE,text=True)
+                  e=dict(os.environ,KK=v[1],MC=v[2],C0=v[3])
+                  p=subprocess.Popen([f'/tmp/bin{v[0]}/boquitapdf',F,'1000','/tmp/o','1'],stdout=subprocess.PIPE,text=True,env=e)
                   o=p.stdout.read();_,_,u=os.wait4(p.pid,0);p.returncode=0
-                  if i==0: h[v]=hashlib.md5(open(f'/tmp/o{v}_p1.ppm','rb').read()).hexdigest()[:8];continue
-                  r[v][0].append([json.loads(l)['s'] for l in o.splitlines() if '"pagina"' in l][0]*1000);r[v][1].append(u.ru_utime*1000);r[v][2].append(u.ru_stime*1000)
-          for v in V: print('BANCO',v,h[v],'reloj med %.0f min %.0f | usuario %.0f | sistema %.0f'%(st.median(r[v][0]),min(r[v][0]),st.median(r[v][1]),st.median(r[v][2])),flush=True)
+                  if i==0: h[v]=hashlib.md5(open('/tmp/o_p1.ppm','rb').read()).hexdigest()[:8];continue
+                  r[v][0].append([json.loads(l)['s'] for l in o.splitlines() if '"pagina"' in l][0]*1000);r[v][1].append(u.ru_utime*1000)
+          for v in V: print('BANCO %s trozos=%s min=%s c0=%s'%v,h[v],'reloj med %.0f min %.0f | usuario %.0f'%(st.median(r[v][0]),min(r[v][0]),st.median(r[v][1])),flush=True)
           PY
           /tmp/venv/bin/python3 /tmp/alt.py
-          for v in A D; do
-            (for i in 1 2 3; do /tmp/bin$v/boquitapdf /tmp/full/singularidad_abismo.pdf 1000 /tmp/s 1 > /dev/null; done) & sleep 0.2
-            sample boquitapdf 1 1 -file /tmp/s$v.txt > /dev/null 2>&1 || true; wait
-            echo "PERFIL $v"; sed -n '/Sort by top of stack/,/Binary Images/p' /tmp/s$v.txt | head -28
-          done
+          for k in "1 22" "2 10"; do set -- $k; echo "FASES trozos=$1 c0=$2"; KK=$1 C0=$2 /tmp/binQ/boquitapdf /tmp/full/singularidad_abismo.pdf 1000 /tmp/s 1 2>&1 >/dev/null | sed 's/^/FASES /'; done
