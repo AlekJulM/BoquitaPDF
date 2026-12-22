@@ -185,10 +185,12 @@ typedef struct ps_inst {
     int32_t loop_idx;
 } ps_inst;
 
+#define PS_MAX_IO 16
+
 struct pgb_ps_func {
     int n_in, n_out;
-    double domain[16];
-    double range[16];
+    double domain[32]; /* [min, max] for up to PS_MAX_IO inputs */
+    double range[32];
     ps_inst *code;
     int code_len;
     ps_rerolled_loop *loops;
@@ -4098,6 +4100,7 @@ static void certify_quad_complex_disk(ps_rerolled_loop *L);
 pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
                             int n_in, int n_out,
                             const double *domain, const double *range) {
+    if (n_in < 0 || n_in > PS_MAX_IO || n_out < 0 || n_out > PS_MAX_IO) return NULL;
     int ntoks = 0;
     ps_tok *toks = lex_ps(code, len, &ntoks);
     if (!toks || ntoks < 2) { free(toks); return NULL; }
@@ -4157,8 +4160,8 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
         return NULL;
     }
     fn->n_in = n_in; fn->n_out = n_out;
-    for (int i = 0; i < n_in * 2 && i < 16; i++) fn->domain[i] = domain[i];
-    for (int i = 0; i < n_out * 2 && i < 16; i++) fn->range[i] = range[i];
+    for (int i = 0; i < n_in * 2; i++) fn->domain[i] = domain[i];
+    for (int i = 0; i < n_out * 2; i++) fn->range[i] = range[i];
     fn->code = pb.code; fn->code_len = pb.len;
     fn->loops = pb.loops; fn->n_loops = pb.n_loops;
     fn->seqs = pb.seqs; fn->n_seqs = pb.n_seqs;
