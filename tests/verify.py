@@ -42,7 +42,8 @@ def run_one_rusage(exe, pdf_path, side, prefix, page):
     t1.join(); t2.join()
     rc = os.waitstatus_to_exitcode(status)
     cpu = usage.ru_utime + usage.ru_stime
-    # macOS ru_maxrss is in bytes; Linux is in KiB
+    # Note: os.wait4 returns process maxrss (Linux ru_maxrss is peak across forked child lifetimes too);
+    # read VmHWM via subprocess helper if accurate per-process RSS is needed, else fall back to ru_maxrss.
     rss_mb = usage.ru_maxrss / (1024 * 1024) if sys.platform == "darwin" else usage.ru_maxrss / 1024.0
     out_s = (out_bytes[0] if out_bytes else b"").decode("utf-8", "replace")
     err_s = (err_bytes[0] if err_bytes else b"").decode("utf-8", "replace")
@@ -103,6 +104,7 @@ def main():
     ap.add_argument("--infinito-pages", type=int, default=1000000)
     ap.add_argument("--side", type=int, default=1000)
     ap.add_argument("--only", default="", help="Optional comma-separated pdf names to include")
+    ap.add_argument("--use-round-side", action="store_true", help="Use generar.lado_ronda(seed) (992/1008) when available")
     args = ap.parse_args()
 
     base_exe = args.baseline or args.kret
@@ -116,6 +118,13 @@ def main():
                                  {"babel", "oraculo", "firmamento", "enigma", "cebolla", "helipuerto"}))
     umbral_ref = float(getattr(arena, "UMBRAL_REF", 16.0))
     testigos = getattr(arena, "TESTIGOS", {}) if arena is not None else {}
+
+    side = args.side
+    if args.use_round_side and args.seed is not None and arena is not None and hasattr(arena, "_generar"):
+        gen = arena._generar()
+        if hasattr(gen, "lado_ronda"):
+            side = int(gen.lado_ronda(args.seed))
+            print(f"Using pdf-arena round side: {side}x{side} (seed={args.seed})")
 
     os.makedirs(args.out, exist_ok=True)
     inf_rand = 982335 if args.infinito_pages >= 1000000 else max(2, int(args.infinito_pages * 0.87))
@@ -161,7 +170,7 @@ def main():
 
         # Run BoquitaPDF (v5-wip)
         rc1, w1, c1, r1, out1, err1, ppm1 = run_one_rusage(
-            args.pgb, pdf_path, args.side, os.path.join(args.out, f"pgb_{pdf}_{sess}"), page
+            args.pgb, pdf_path, side, os.path.join(args.out, f"pgb_{pdf}_{sess}"), page
         )
         ok1 = (rc1 == 0 and os.path.exists(ppm1))
         img1 = read_ppm(ppm1) if ok1 else None
@@ -177,7 +186,7 @@ def main():
         w2 = c2 = r2 = 0.0
         if base_exe and os.path.exists(base_exe) and pdf not in base_skip:
             rc2, w2, c2, r2, out2, err2, ppm2 = run_one_rusage(
-                base_exe, pdf_path, args.side, os.path.join(args.out, f"base_{pdf}_{sess}"), page
+                base_exe, pdf_path, side, os.path.join(args.out, f"base_{pdf}_{sess}"), page
             )
             if rc2 == 0 and os.path.exists(ppm2):
                 img2 = read_ppm(ppm2)
@@ -193,6 +202,7 @@ def main():
                 failures += 1
                 print(
                     f"HIGH MAE vs ref on {label}: {m:.2f} (limit < {umbral_ref:.1f}) "
+                    f"pgb_shape={img1.shape} ref_shape={ref_img.shape} "
                     f"pgb_mean={img1.mean((0,1)).round(1)} ref_mean={ref_img.mean((0,1)).round(1)}"
                 )
 
