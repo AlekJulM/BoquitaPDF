@@ -623,7 +623,7 @@ static bool render_type3_text(pgb_doc *doc, const pgb_obj *page_res, const pgb_o
                 if (gs_o) pgb_obj_free(gstm);
             }
         }
-        double gw = lookup_pdf_width(doc, font_dict, str[i], 600.0);
+        double gw = lookup_pdf_width(doc, font_dict, str[i], 0.0);
         pen_x += ((gw * fm.a + tj_take(&tj, i + 1u)) * font_size + tc + (str[i] == 0x20 ? tw : 0.0)) * th;
     }
     if (out_adv_x) *out_adv_x = pen_x;
@@ -1783,6 +1783,83 @@ static void cff_unwrap_otf(const uint8_t **data, size_t *len) {
     }
 }
 
+/* A parsed CFF program */
+typedef struct cff_face {
+    const uint8_t *cff;
+    size_t len;
+    cff_index str_ix, gsubr_ix, cs_ix, lsubr_ix, fd_ix;
+    cff_dict_vals dv;
+} cff_face;
+
+static bool cff_face_open(cff_face *f, const uint8_t *cff, size_t len) {
+    memset(f, 0, sizeof(*f));
+    cff_unwrap_otf(&cff, &len);
+    if (len < 4 || cff[2] < 4 || cff[2] >= len) return false;
+    f->cff = cff;
+    f->len = len;
+    cff_index name_ix, top_ix;
+    const uint8_t *td; size_t tl;
+    if (!cff_parse_index(cff, len, cff[2], &name_ix) || !cff_parse_index(cff, len, name_ix.end_off, &top_ix) ||
+        !cff_parse_index(cff, len, top_ix.end_off, &f->str_ix) || !cff_parse_index(cff, len, f->str_ix.end_off, &f->gsubr_ix) ||
+        !cff_index_item(&top_ix, 0, &td, &tl)) return false;
+    cff_dict_vals *dv = &f->dv;
+    dv->font_mat[0] = dv->font_mat[3] = 0.001;
+    cff_parse_dict(td, tl, dv, false);
+    if (dv->charstrings_off <= 0 || (size_t)dv->charstrings_off >= len ||
+        !cff_parse_index(cff, len, (size_t)dv->charstrings_off, &f->cs_ix)) return false;
+    if (dv->priv_off > 0 && dv->priv_size > 0 && (uint64_t)dv->priv_off + (uint64_t)dv->priv_size <= len) {
+        cff_parse_dict(cff + dv->priv_off, (size_t)dv->priv_size, dv, true);
+        if (dv->subrs_off > 0 && (size_t)(dv->priv_off + dv->subrs_off) < len) {
+            cff_parse_index(cff, len, (size_t)(dv->priv_off + dv->subrs_off), &f->lsubr_ix);
+        }
+    }
+    if (dv->fdarray_off > 0 && (size_t)dv->fdarray_off < len) cff_parse_index(cff, len, (size_t)dv->fdarray_off, &f->fd_ix);
+    return true;
+}
+
+/* Adds the outline of a glyph, with the matrix it needs. Returns its width in font units */
+static double cff_face_glyph(const cff_face *f, uint16_t gid, pgb_path *path, pgb_mat *mat) {
+    const cff_dict_vals *dv = &f->dv;
+    const double *q = dv->font_mat;
+    *mat = (pgb_mat){ q[0], q[1], q[2], q[3], q[4], q[5] };
+    const uint8_t *csp, *fdp; size_t csl, fdl;
+    if (!cff_index_item(&f->cs_ix, gid, &csp, &csl)) return 0.0;
+    cff_index lsubr = f->lsubr_ix;
+    double def_w = dv->def_width, nom_w = dv->nom_width;
+    int fdi = f->fd_ix.count > 0 ? cff_fdselect_lookup(f->cff, f->len, dv->fdselect_off, gid) : -1;
+    if (fdi >= 0 && fdi < f->fd_ix.count && cff_index_item(&f->fd_ix, (uint16_t)fdi, &fdp, &fdl)) {
+        cff_dict_vals fdv;
+        memset(&fdv, 0, sizeof(fdv));
+        cff_parse_dict(fdp, fdl, &fdv, false);
+        if (fdv.has_fm) {
+            /* Each font of the FDArray may bring its own matrix, on top of the general one */
+            const double *o = fdv.font_mat;
+            pgb_mat own = { o[0], o[1], o[2], o[3], o[4], o[5] };
+            *mat = dv->has_fm ? pgb_mat_mul(own, *mat) : own;
+        }
+        if (fdv.priv_off > 0 && fdv.priv_size > 0 && (uint64_t)fdv.priv_off + (uint64_t)fdv.priv_size <= f->len) {
+            cff_parse_dict(f->cff + fdv.priv_off, (size_t)fdv.priv_size, &fdv, true);
+            def_w = fdv.def_width;
+            nom_w = fdv.nom_width;
+            if (fdv.subrs_off > 0 && (size_t)(fdv.priv_off + fdv.subrs_off) < f->len) {
+                cff_parse_index(f->cff, f->len, (size_t)(fdv.priv_off + fdv.subrs_off), &lsubr);
+            }
+        }
+    }
+    cs2_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.gsubr = &f->gsubr_ix;
+    ctx.lsubr = &lsubr;
+    ctx.path = path;
+    ctx.cff = f->cff;
+    ctx.cff_len = f->len;
+    ctx.str_ix = &f->str_ix;
+    ctx.cs_ix = dv->is_cid ? NULL : &f->cs_ix;
+    ctx.charset_off = dv->charset_off;
+    cs2_exec(&ctx, csp, csl, 0);
+    return ctx.has_width ? nom_w + ctx.width_delta : def_w;
+}
+
 static bool render_cff_run(const uint8_t *cff, size_t cff_len,
                            const glyph_run_item *items, size_t n_glyphs, bool cid_mode,
                            double font_size, double tz, double trise,
@@ -1791,39 +1868,9 @@ static bool render_cff_run(const uint8_t *cff, size_t cff_len,
                            pgb_blend_mode bm, const uint8_t *smask,
                            int render_mode, pgb_path *clip_out,
                            double *out_adv_x, double *out_adv_y, int nthreads) {
-    cff_unwrap_otf(&cff, &cff_len);
-    if (cff_len < 4) return false;
-    uint8_t hdr_sz = cff[2];
-    if (hdr_sz < 4 || hdr_sz >= cff_len) return false;
-
-    cff_index name_ix, top_ix, str_ix, gsubr_ix, cs_ix, lsubr_ix, fd_ix;
-    memset(&lsubr_ix, 0, sizeof(lsubr_ix));
-    memset(&fd_ix, 0, sizeof(fd_ix));
-    if (!cff_parse_index(cff, cff_len, hdr_sz, &name_ix)) return false;
-    if (!cff_parse_index(cff, cff_len, name_ix.end_off, &top_ix) || top_ix.count == 0) return false;
-    if (!cff_parse_index(cff, cff_len, top_ix.end_off, &str_ix)) return false;
-    if (!cff_parse_index(cff, cff_len, str_ix.end_off, &gsubr_ix)) return false;
-
-    const uint8_t *td_p; size_t td_l;
-    if (!cff_index_item(&top_ix, 0, &td_p, &td_l)) return false;
-    cff_dict_vals dv;
-    memset(&dv, 0, sizeof(dv));
-    dv.font_mat[0] = 0.001; dv.font_mat[3] = 0.001;
-    cff_parse_dict(td_p, td_l, &dv, false);
-    if (dv.charstrings_off <= 0 || (size_t)dv.charstrings_off >= cff_len) return false;
-    if (!cff_parse_index(cff, cff_len, (size_t)dv.charstrings_off, &cs_ix)) return false;
-
-    if (dv.priv_off > 0 && dv.priv_size > 0 && (uint64_t)dv.priv_off + (uint64_t)dv.priv_size <= cff_len) {
-        cff_parse_dict(cff + dv.priv_off, (size_t)dv.priv_size, &dv, true);
-        if (dv.subrs_off > 0 && (size_t)(dv.priv_off + dv.subrs_off) < cff_len) {
-            cff_parse_index(cff, cff_len, (size_t)(dv.priv_off + dv.subrs_off), &lsubr_ix);
-        }
-    }
-    if (dv.fdarray_off > 0 && (size_t)dv.fdarray_off < cff_len) {
-        cff_parse_index(cff, cff_len, (size_t)dv.fdarray_off, &fd_ix);
-    }
-
-    pgb_mat fm = { dv.font_mat[0], dv.font_mat[1], dv.font_mat[2], dv.font_mat[3], dv.font_mat[4], dv.font_mat[5] };
+    cff_face face;
+    if (!cff_face_open(&face, cff, cff_len)) return false;
+    const cff_dict_vals *dv = &face.dv;
     double th = tz * 0.01;
     pgb_mat t2d = pgb_mat_mul(tm, ctm);
     double pen_x = 0.0, pen_y = 0.0;
@@ -1832,54 +1879,19 @@ static bool render_cff_run(const uint8_t *cff, size_t cff_len,
     pgb_path_init(&dev_path);
     for (size_t i = 0; i < n_glyphs; i++) {
         uint16_t gid = items[i].gid;
-        if (cid_mode && dv.is_cid) {
-            gid = cff_find_gid_by_sid_or_cid(cff, cff_len, dv.charset_off, cs_ix.count, items[i].gid);
+        if (cid_mode && dv->is_cid) {
+            gid = cff_find_gid_by_sid_or_cid(face.cff, face.len, dv->charset_off, face.cs_ix.count, items[i].gid);
         }
-        const uint8_t *csp; size_t csl;
-        if (render_mode != 3 && cff_index_item(&cs_ix, gid, &csp, &csl)) {
-            cff_index fd_lsubr = lsubr_ix;
-            pgb_mat gfm = fm;
-            if (fd_ix.count > 0) {
-                int fdi = cff_fdselect_lookup(cff, cff_len, dv.fdselect_off, gid);
-                const uint8_t *fdp; size_t fdl;
-                if (fdi >= 0 && fdi < fd_ix.count && cff_index_item(&fd_ix, (uint16_t)fdi, &fdp, &fdl)) {
-                    cff_dict_vals fdv;
-                    memset(&fdv, 0, sizeof(fdv));
-                    cff_parse_dict(fdp, fdl, &fdv, false);
-                    if (fdv.has_fm) {
-                        /* Each font of the FDArray may bring its own matrix, on top of the general one */
-                        const double *q = fdv.font_mat;
-                        pgb_mat own = { q[0], q[1], q[2], q[3], q[4], q[5] };
-                        gfm = dv.has_fm ? pgb_mat_mul(own, fm) : own;
-                    }
-                    if (fdv.priv_off > 0 && fdv.priv_size > 0 &&
-                        (uint64_t)fdv.priv_off + (uint64_t)fdv.priv_size <= cff_len) {
-                        cff_parse_dict(cff + fdv.priv_off, (size_t)fdv.priv_size, &fdv, true);
-                        if (fdv.subrs_off > 0 && (size_t)(fdv.priv_off + fdv.subrs_off) < cff_len) {
-                            cff_parse_index(cff, cff_len, (size_t)(fdv.priv_off + fdv.subrs_off), &fd_lsubr);
-                        }
-                    }
-                }
-            }
+        if (render_mode != 3 && gid < face.cs_ix.count) {
+            pgb_mat gfm;
             pgb_path gpath;
             pgb_path_init(&gpath);
-            cs2_ctx ctx;
-            memset(&ctx, 0, sizeof(ctx));
-            ctx.gsubr = &gsubr_ix;
-            ctx.lsubr = &fd_lsubr;
-            ctx.path = &gpath;
-            ctx.cff = cff;
-            ctx.cff_len = cff_len;
-            ctx.str_ix = &str_ix;
-            ctx.cs_ix = dv.is_cid ? NULL : &cs_ix;
-            ctx.charset_off = dv.charset_off;
-            cs2_exec(&ctx, csp, csl, 0);
+            cff_face_glyph(&face, gid, &gpath, &gfm);
             pgb_path_ensure_flat(&gpath);
             if (gpath.subs_len > 0) {
                 pgb_mat sc = { font_size * th, 0.0, 0.0, font_size,
                                pen_x + items[i].off_x, pen_y + items[i].off_y + trise };
-                pgb_mat g2d = pgb_mat_mul(pgb_mat_mul(gfm, sc), t2d);
-                append_transformed_path(&dev_path, &gpath, g2d);
+                append_transformed_path(&dev_path, &gpath, pgb_mat_mul(pgb_mat_mul(gfm, sc), t2d));
             }
             pgb_path_free(&gpath);
         }
@@ -1887,8 +1899,8 @@ static bool render_cff_run(const uint8_t *cff, size_t cff_len,
             pen_x += items[i].adv_x;
             pen_y += items[i].adv_y;
         } else {
-            double gw = dv.def_width > 0.0 ? dv.def_width : 600.0;
-            pen_x += gw * fm.a * font_size * th;
+            double gw = dv->def_width > 0.0 ? dv->def_width : 600.0;
+            pen_x += gw * dv->font_mat[0] * font_size * th;
         }
     }
     if (out_adv_x) *out_adv_x = pen_x;
@@ -2104,6 +2116,158 @@ static bool sub_font_load(sub_font *f, const uint8_t *cff, size_t len) {
     return true;
 }
 
+/* ============================================================================
+ * 3c. Installed fonts: for the characters that the built-in substitutes do not draw (Greek, Cyrillic, CJK...)
+ * ============================================================================ */
+enum { SYS_BOLD = 1, SYS_SERIF = 2 };
+
+typedef struct sys_face {
+    const char *file;
+    int style;
+    bool tried, ok, is_cff;
+    uint8_t *data;
+    size_t len;
+    ttf_font tf; /* with a CFF program, only its cmap */
+    cff_face cff;
+} sys_face;
+
+/* In order of preference. Those that do not exist here cost one failed fopen, once */
+static sys_face g_sys_faces[] = {
+    /* Linux */
+    { .file = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf" },
+    { .file = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", .style = SYS_BOLD },
+    { .file = "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf", .style = SYS_SERIF },
+    { .file = "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf", .style = SYS_SERIF | SYS_BOLD },
+    { .file = "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf" },
+    { .file = "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf", .style = SYS_BOLD },
+    { .file = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf" },
+    { .file = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", .style = SYS_BOLD },
+    { .file = "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", .style = SYS_SERIF },
+    { .file = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", .style = SYS_SERIF | SYS_BOLD },
+    { .file = "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf" },
+    { .file = "/usr/share/fonts/TTF/DejaVuSans.ttf" },
+    { .file = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" },
+    { .file = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", .style = SYS_BOLD },
+    { .file = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc" },
+    { .file = "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc" },
+    { .file = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf" },
+    { .file = "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc" },
+    { .file = "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf" },
+    { .file = "/usr/share/fonts/truetype/freefont/FreeSans.ttf" },
+    { .file = "/usr/share/fonts/opentype/unifont/unifont.otf" },
+    /* macOS */
+    { .file = "/System/Library/Fonts/Supplemental/Arial.ttf" },
+    { .file = "/System/Library/Fonts/Supplemental/Arial Bold.ttf", .style = SYS_BOLD },
+    { .file = "/System/Library/Fonts/Supplemental/Times New Roman.ttf", .style = SYS_SERIF },
+    { .file = "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf", .style = SYS_SERIF | SYS_BOLD },
+    { .file = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf" },
+    { .file = "/Library/Fonts/Arial Unicode.ttf" },
+    { .file = "/System/Library/Fonts/Hiragino Sans GB.ttc" },
+    { .file = "/System/Library/Fonts/STHeiti Light.ttc" },
+    { .file = "/System/Library/Fonts/AppleSDGothicNeo.ttc" },
+    /* Windows */
+    { .file = "C:/Windows/Fonts/arial.ttf" },
+    { .file = "C:/Windows/Fonts/arialbd.ttf", .style = SYS_BOLD },
+    { .file = "C:/Windows/Fonts/times.ttf", .style = SYS_SERIF },
+    { .file = "C:/Windows/Fonts/timesbd.ttf", .style = SYS_SERIF | SYS_BOLD },
+    { .file = "C:/Windows/Fonts/msgothic.ttc" },
+    { .file = "C:/Windows/Fonts/msyh.ttc" },
+    { .file = "C:/Windows/Fonts/simsun.ttc" },
+    { .file = "C:/Windows/Fonts/malgun.ttf" },
+};
+
+static bool sys_face_open(sys_face *f) {
+    if (f->tried) return f->ok;
+    f->tried = true;
+    FILE *fp = fopen(f->file, "rb");
+    if (!fp) return false;
+    long n = fseek(fp, 0, SEEK_END) == 0 ? ftell(fp) : -1;
+    if (n > 0 && n < (256L << 20) && fseek(fp, 0, SEEK_SET) == 0) {
+        f->data = (uint8_t *)malloc((size_t)n);
+        if (f->data) f->len = fread(f->data, 1, (size_t)n, fp);
+    }
+    fclose(fp);
+    if (!f->data) return false;
+    if (ttf_init(&f->tf, f->data, f->len)) {
+        f->ok = true;
+    } else {
+        uint32_t off, tl;
+        memset(&f->tf, 0, sizeof(f->tf));
+        f->tf.data = f->data;
+        f->tf.len = f->len;
+        f->is_cff = true;
+        f->ok = ttf_find_table(f->data, f->len, "cmap", &f->tf.cmap_off, &f->tf.cmap_len) &&
+                ttf_find_table(f->data, f->len, "CFF ", &off, &tl) && cff_face_open(&f->cff, f->data + off, tl);
+    }
+    if (!f->ok) {
+        free(f->data);
+        f->data = NULL;
+    }
+    return f->ok;
+}
+
+typedef struct sys_entry {
+    uint32_t key; /* style << 24 | character, 0 when free */
+    double width;
+    pgb_path *path; /* NULL: no installed font has it */
+} sys_entry;
+
+static sys_entry *g_sys_map;
+static size_t g_sys_cap, g_sys_len;
+
+static sys_entry *sys_slot(sys_entry *map, size_t cap, uint32_t key) {
+    size_t i = (key * 2654435761u) & (cap - 1);
+    while (map[i].key && map[i].key != key) i = (i + 1) & (cap - 1);
+    return &map[i];
+}
+
+/* Called with g_sub_mu held. Outlines are in thousandths, like those of the built-in fonts */
+static bool sys_font_glyph(uint32_t uni, int style, sub_glyph *out) {
+    if (uni < 0x80 || uni > 0x10FFFFu) return false;
+    if (g_sys_len * 2 >= g_sys_cap) {
+        size_t cap = g_sys_cap ? g_sys_cap * 2 : 512;
+        sys_entry *n = (sys_entry *)calloc(cap, sizeof(*n));
+        if (!n) return false;
+        for (size_t i = 0; i < g_sys_cap; i++) if (g_sys_map[i].key) *sys_slot(n, cap, g_sys_map[i].key) = g_sys_map[i];
+        free(g_sys_map);
+        g_sys_map = n;
+        g_sys_cap = cap;
+    }
+    uint32_t key = (uint32_t)(style + 1) << 24 | uni;
+    sys_entry *e = sys_slot(g_sys_map, g_sys_cap, key);
+    if (!e->key) {
+        e->key = key;
+        g_sys_len++;
+        const size_t nf = sizeof(g_sys_faces) / sizeof(g_sys_faces[0]);
+        for (size_t k = 0; k < 2 * nf && !e->path; k++) { /* first the ones of the wanted style, then any */
+            sys_face *f = &g_sys_faces[k % nf];
+            if ((k < nf) != (f->style == style) || !sys_face_open(f)) continue;
+            uint16_t gid = ttf_cmap_lookup(&f->tf, uni);
+            pgb_path *p = gid ? (pgb_path *)malloc(sizeof(pgb_path)) : NULL;
+            if (!p) continue;
+            pgb_path_init(p);
+            if (f->is_cff) {
+                pgb_mat m;
+                pgb_path raw;
+                pgb_path_init(&raw);
+                e->width = cff_face_glyph(&f->cff, gid, &raw, &m) * m.a * 1000.0;
+                pgb_path_ensure_flat(&raw);
+                append_transformed_path(p, &raw, pgb_mat_mul(m, (pgb_mat){ 1000, 0, 0, 1000, 0, 0 }));
+                pgb_path_free(&raw);
+            } else {
+                double s = 1000.0 / f->tf.units_per_em;
+                e->width = ttf_advance_width(&f->tf, gid) * s;
+                ttf_build_glyph_path(&f->tf, gid, (pgb_mat){ s, 0, 0, s, 0, 0 }, p, 0);
+                pgb_path_ensure_flat(p);
+            }
+            e->path = p;
+        }
+    }
+    out->path = e->path;
+    out->width = e->width;
+    return e->path != NULL;
+}
+
 static bool sub_font_glyph(std14_id sid, const char *name, uint32_t uni, int code, sub_glyph *out) {
     int fi = sub_font_index(sid);
     const pgb_std_cff *src = &pgb_std_cff_fonts[fi];
@@ -2149,6 +2313,12 @@ static bool sub_font_glyph(std14_id sid, const char *name, uint32_t uni, int cod
             out->width = f->widths[gid];
             found = true;
         }
+    }
+    if (!found && sid != STD14_SYMBOL && sid != STD14_ZAPF) {
+        bool bold = sid == STD14_HELV_BOLD || sid == STD14_HELV_BOLDOBL || sid == STD14_TIMES_BOLD ||
+                    sid == STD14_TIMES_BOLDITAL || sid == STD14_COURIER_BOLD || sid == STD14_COURIER_BOLDOBL;
+        bool serif = sid == STD14_TIMES || sid == STD14_TIMES_BOLD || sid == STD14_TIMES_ITAL || sid == STD14_TIMES_BOLDITAL;
+        found = sys_font_glyph(uni, (bold ? SYS_BOLD : 0) | (serif ? SYS_SERIF : 0), out);
     }
     pthread_mutex_unlock(&g_sub_mu);
     return found;
@@ -2697,8 +2867,12 @@ typedef struct pgb_cid_range {
     uint8_t nbytes;
 } pgb_cid_range;
 
+/* Character sets of the predefined CMaps, in the order of pgb_cjk_unicode */
+enum { CJK_NONE, CJK_SJIS, CJK_GBK, CJK_BIG5, CJK_UHC, CJK_EUC_JP, CJK_JIS };
+
 typedef struct pgb_cmap {
     bool is_identity;
+    int charset; /* CJK_*: codes come out as Unicode */
     int wmode; /* 0 = horizontal, 1 = vertical */
     pgb_cs_range cs[256];
     int n_cs;
@@ -2907,9 +3081,66 @@ static void cmap_parse_stream(pgb_cmap *cm, const uint8_t *data, size_t len) {
     }
 }
 
+static int cjk_charset(const char *cmap) {
+    static const struct { const char *part; int set; } k[] = {
+        { "RKSJ", CJK_SJIS }, { "GB", CJK_GBK }, { "B5", CJK_BIG5 }, { "KSC", CJK_UHC },
+    };
+    if (strncmp(cmap, "Uni", 3) == 0 || strncmp(cmap, "Identity", 8) == 0) return CJK_NONE;
+    if (strcmp(cmap, "EUC-H") == 0 || strcmp(cmap, "EUC-V") == 0) return CJK_EUC_JP;
+    if (strcmp(cmap, "H") == 0 || strcmp(cmap, "V") == 0) return CJK_JIS;
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (strstr(cmap, k[i].part)) return k[i].set;
+    return CJK_NONE;
+}
+
+/* CID of the space, which printable ASCII follows: 1 for the proportional letters, more for the half width ones */
+static uint32_t cjk_ascii_cid(const char *cmap) {
+    static const struct { const char *start; uint32_t cid; } k[] = {
+        { "90ms-RKSJ", 231 }, { "Add-RKSJ", 231 }, { "Ext-RKSJ", 231 }, { "EUC-", 231 }, { "UniJIS-UCS2-HW", 231 },
+        { "GBK-EUC", 814 }, { "GB-EUC", 814 }, { "GBT-EUC", 814 }, { "ETen-B5", 13648 }, { "KSC-EUC", 8094 },
+        { "KSCms-UHC-HW", 8094 },
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (strncmp(cmap, k[i].start, strlen(k[i].start)) == 0) return k[i].cid;
+    return 1;
+}
+
+/* One character of a multibyte string. Returns the bytes it takes */
+static int cjk_next(int set, const uint8_t *s, size_t n, uint32_t *uni) {
+    uint32_t a = s[0], b = n > 1 ? s[1] : 0;
+    *uni = a < 0x80 ? a : 0;
+    if (set == CJK_JIS) {
+        a |= 0x80;
+        b |= 0x80;
+        set = CJK_EUC_JP;
+    }
+    if (a <= 0x80 || (set == CJK_SJIS && a >= 0xA0 && a <= 0xDF)) {
+        if (a > 0xA0) *uni = 0xFF61u + (a - 0xA1u); /* half width katakana */
+        return 1;
+    }
+    if (n < 2) return 1;
+    if (set == CJK_EUC_JP) {
+        if (a == 0x8E) {
+            *uni = b > 0xA0 && b < 0xE0 ? 0xFF61u + (b - 0xA1u) : 0;
+            return 2;
+        }
+        if (a < 0xA1 || b < 0xA1) return 2;
+        uint32_t row = a - 0xA1u, col = b - 0xA1u; /* the same 94x94 square, laid out as in Shift-JIS */
+        a = row / 2u + (row < 62u ? 0x81u : 0xC1u);
+        b = row & 1u ? col + 0x9Fu : col + 0x40u + (col >= 63u);
+        set = CJK_SJIS;
+    }
+    if (a <= 0xFE && b >= 0x40 && b <= 0xFE) *uni = pgb_cjk_unicode[set - 1][(a - 0x81u) * 191u + (b - 0x40u)];
+    return 2;
+}
+
 static bool cmap_decode_next(const pgb_cmap *cm, const uint8_t *str, size_t len, size_t *pos,
                              uint32_t *out_cid, uint8_t *out_nbytes, uint32_t *out_code) {
     if (*pos >= len) return false;
+    if (cm->charset) {
+        *out_nbytes = (uint8_t)cjk_next(cm->charset, str + *pos, len - *pos, out_code);
+        *pos += *out_nbytes;
+        *out_cid = *out_code;
+        return true;
+    }
     if (cm->is_identity) {
         if (*pos + 2u > len) { *pos = len; return false; }
         uint32_t code = ((uint32_t)str[*pos] << 8) | (uint32_t)str[*pos + 1];
@@ -3131,12 +3362,16 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
     cm.wmode = 0;
 
     bool enc_is_unicode = false;
+    uint32_t ascii_cid = 1;
     pgb_obj *enc_raw = pgb_dict_get(font_dict, "Encoding");
     bool enc_o = false;
     pgb_obj *enc = pgb_resolve(doc, enc_raw, &enc_o);
     if (enc && enc->type == PGB_OBJ_NAME) {
         size_t enlen = strlen(enc->u.name);
-        enc_is_unicode = strstr(enc->u.name, "UCS2") != NULL || strstr(enc->u.name, "UTF16") != NULL;
+        cm.charset = cjk_charset(enc->u.name);
+        enc_is_unicode = cm.charset || strstr(enc->u.name, "UCS2") != NULL || strstr(enc->u.name, "UTF16") != NULL;
+        if (strcmp(enc->u.name, "V") == 0) cm.wmode = 1;
+        ascii_cid = cjk_ascii_cid(enc->u.name);
         if (strcmp(enc->u.name, "Identity-V") == 0 ||
             (enlen >= 2 && enc->u.name[enlen - 2] == '-' && enc->u.name[enlen - 1] == 'V')) {
             cm.wmode = 1;
@@ -3237,6 +3472,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
                 if ((size_t)cid * 2u + 2u <= c2g_len) gid = rd_u16be(c2g + (size_t)cid * 2u);
                 else gid = 0;
             }
+            if (enc_is_unicode && code >= 0x20 && code <= 0x7E) cid = ascii_cid + code - 0x20u;
             double w0 = cid_lookup_w(doc, w_arr, cid, dw);
             bool is_sp = (nb == 1 && code == 0x20u); /* ISO §9.3.3: Tw applies ONLY to 1-byte 0x20 */
             double shift = tj_take(&tj, pos);
@@ -3244,6 +3480,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
             items[ng].has_adv = true;
             items[ng].uni = 0;
             items[ng].width = w0;
+            if (enc_is_unicode) items[ng].uni = code;
             if (!embedded) {
                 items[ng].uni = codes_are_unicode ? code : cmap_find(&tu, code, nb);
                 if (!items[ng].uni && cm.is_identity) items[ng].uni = system_glyph_unicode(cid);
@@ -3275,6 +3512,11 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
             if (ff2 && ff2->type == PGB_OBJ_STREAM) {
                 ttf_cache_slot *cslot = ttf_cache_get(doc, ff2);
                 if (cslot) {
+                    /* With a CMap that starts from Unicode, the font itself knows the glyph of each character */
+                    for (size_t i = 0; enc_is_unicode && !c2g && i < ng; i++) {
+                        uint16_t gid = ttf_cmap_lookup(&cslot->tf, items[i].uni);
+                        if (gid) items[i].gid = gid;
+                    }
                     handled = render_truetype_run_cached(cslot, cslot->data, cslot->len, items, ng,
                                                          font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                          r, g, b, alpha, bm, smask,

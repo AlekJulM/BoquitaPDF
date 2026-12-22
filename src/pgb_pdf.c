@@ -2088,13 +2088,13 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                 if (b == 128) break;
                 if (b < 128) {
                     size_t n = (size_t)b + 1;
-                    if (o + n > 64ULL * 1024ULL * 1024ULL) break;
+                    if (o + n > PGB_FILTER_MAX_OUT) break;
                     if (o + n > cap) { cap = (o + n) * 2; uint8_t *nb = (uint8_t *)realloc(nxt, cap); if (!nb) break; nxt = nb; }
                     if (i + n > cur_len) n = cur_len - i;
                     memcpy(nxt + o, cur + i, n); o += n; i += n;
                 } else {
                     size_t n = 257u - b;
-                    if (i >= cur_len || o + n > 64ULL * 1024ULL * 1024ULL) break;
+                    if (i >= cur_len || o + n > PGB_FILTER_MAX_OUT) break;
                     if (o + n > cap) { cap = (o + n) * 2; uint8_t *nb = (uint8_t *)realloc(nxt, cap); if (!nb) break; nxt = nb; }
                     memset(nxt + o, cur[i++], n); o += n;
                 }

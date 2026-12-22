@@ -1608,6 +1608,46 @@ static void paint_alpha_with_pattern(render_ctx *rc, const pgb_surface *obj) {
     free(mask);
 }
 
+/* By how much a soft mask has to be reduced to stay under 16 million samples */
+static int64_t mask_reduction(int64_t w, int64_t h) {
+    int64_t k = 1;
+    while (w / k > 0 && h / k > 0 && (w / k) * (h / k) > 16777216) k++;
+    return k;
+}
+
+/* Averages k by k boxes of a mask into 8 bit samples */
+static bool mask_shrink(uint8_t **data, size_t *len, size_t row, int64_t w, int64_t h, int bits, size_t step, int64_t k) {
+    int64_t nw = w / k, nh = h / k;
+    if (nw < 1 || nh < 1) return false;
+    uint8_t *out = (uint8_t *)malloc((size_t)(nw * nh));
+    uint32_t *sum = (uint32_t *)malloc((size_t)nw * sizeof(uint32_t));
+    if (!out || !sum) {
+        free(out);
+        free(sum);
+        return false;
+    }
+    const uint32_t top = (1u << bits) - 1u;
+    for (int64_t y = 0; y < nh; y++) {
+        memset(sum, 0, (size_t)nw * sizeof(uint32_t));
+        for (int64_t j = y * k; j < (y + 1) * k; j++) {
+            size_t at = (size_t)j * row * 8u;
+            for (int64_t x = 0; x < nw; x++) {
+                for (int64_t i = 0; i < k; i++, at += (size_t)bits * step) {
+                    if ((at >> 3) < *len) sum[x] += ((uint32_t)(*data)[at >> 3] >> (8u - (uint32_t)bits - (at & 7u))) & top;
+                }
+            }
+        }
+        for (int64_t x = 0; x < nw; x++) {
+            out[y * nw + x] = (uint8_t)(((uint64_t)sum[x] * 255u + (uint64_t)(k * k) * top / 2u) / ((uint64_t)(k * k) * top));
+        }
+    }
+    free(sum);
+    free(*data);
+    *data = out;
+    *len = (size_t)(nw * nh);
+    return true;
+}
+
 static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int64_t iw = 0, ih = 0, bpc = 8;
     pgb_obj_as_int(pgb_dict_get(img_obj, "Width"), &iw);
@@ -1896,6 +1936,9 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         int64_t fw = 0, fh = 0;
         pgb_obj_as_int(pgb_dict_get(fine, "Width"), &fw);
         pgb_obj_as_int(pgb_dict_get(fine, "Height"), &fh);
+        int64_t cut = mask_reduction(fw, fh);
+        fw /= cut;
+        fh /= cut;
         if (fw < iw) fw = iw;
         if (fh < ih) fh = ih;
         if ((fw > iw || fh > ih) && fw <= 100000 && fh <= 100000 && fw * fh <= 16777216) {
@@ -1920,7 +1963,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         pgb_obj_as_int(pgb_dict_get(img_sm, "Width"), &smw);
         pgb_obj_as_int(pgb_dict_get(img_sm, "Height"), &smh);
         pgb_obj_as_int(pgb_dict_get(img_sm, "BitsPerComponent"), &smbpc);
-        if (smw > 0 && smh > 0 && (uint64_t)smw * (uint64_t)smh <= 16777216ULL &&
+        if (smw > 0 && smh > 0 && smw <= 1000000 && smh <= 1000000 &&
             (smbpc == 1 || smbpc == 2 || smbpc == 4 || smbpc == 8 || smbpc == 16)) {
             double sm_d0 = 0.0, sm_d1 = 1.0;
             bool smdo = false;
@@ -1964,6 +2007,14 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
                 size_t sstep = 1;
                 if (si.w > 0) { smw = si.w; smh = si.h; smbpc = 8; sstep = (size_t)si.ncomp; }
                 size_t srb = ((size_t)smw * (size_t)smbpc * sstep + 7u) / 8u;
+                int64_t cut = mask_reduction(smw, smh);
+                if (cut > 1 && smbpc <= 8 && mask_shrink(&sdata, &slen, srb, smw, smh, (int)smbpc, sstep, cut)) {
+                    smw /= cut;
+                    smh /= cut;
+                    smbpc = 8;
+                    sstep = 1;
+                    srb = (size_t)smw;
+                }
                 uint32_t smask_bits = (1u << smbpc) - 1u;
                 double sinv = 1.0 / (double)smask_bits;
                 for (int64_t y = 0; y < ih; y++) {
@@ -3089,6 +3140,22 @@ static inline void clear_cached_font(render_ctx *rc) {
     rc->cached_font_is_t3 = false;
 }
 
+/* A name that is not among the resources: the text still has to be legible, so Helvetica takes its place */
+static pgb_obj *missing_font(pgb_obj *dict, pgb_kv items[2], pgb_obj *type, pgb_obj *name) {
+    memset(dict, 0, sizeof(*dict));
+    memset(type, 0, sizeof(*type));
+    memset(name, 0, sizeof(*name));
+    type->type = name->type = PGB_OBJ_NAME;
+    type->u.name = (char *)"Type1";
+    name->u.name = (char *)"Helvetica";
+    items[0].key = (char *)"Subtype"; items[0].val = type;
+    items[1].key = (char *)"BaseFont"; items[1].val = name;
+    dict->type = PGB_OBJ_DICT;
+    dict->u.dict.items = items;
+    dict->u.dict.len = 2;
+    return dict;
+}
+
 static pgb_obj *resolve_cached_font(render_ctx *rc, bool *out_is_t3) {
     if (!rc->resources || !rc->font_name[0]) {
         if (out_is_t3) *out_is_t3 = false;
@@ -3130,6 +3197,30 @@ static pgb_obj *resolve_cached_font(render_ctx *rc, bool *out_is_t3) {
     }
     if (out_is_t3) *out_is_t3 = rc->cached_font_is_t3;
     return rc->cached_font_obj;
+}
+
+/* Text under a third of a pixel is not drawn. (a, b): text space x axis on the device. In a Type 3 font it is
+ * /FontMatrix that sets the scale, so its size alone says nothing */
+static bool text_is_tiny(render_ctx *rc, double a, double b) {
+    double px2 = rc->font_size * rc->font_size * (a * a + b * b);
+    if (px2 >= 0.1225) return false;
+    bool t3 = false;
+    if (px2 > 0.0) resolve_cached_font(rc, &t3);
+    return !t3;
+}
+
+static bool resources_have_type3(render_ctx *rc) {
+    bool fo = false, found = false;
+    pgb_obj *fonts = rc->resources ? pgb_resolve(rc->doc, pgb_dict_get(rc->resources, "Font"), &fo) : NULL;
+    for (size_t i = 0; fonts && fonts->type == PGB_OBJ_DICT && i < fonts->u.dict.len && !found; i++) {
+        bool o = false;
+        pgb_obj *f = pgb_resolve(rc->doc, fonts->u.dict.items[i].val, &o);
+        pgb_obj *st = f && f->type == PGB_OBJ_DICT ? pgb_dict_get(f, "Subtype") : NULL;
+        found = st && st->type == PGB_OBJ_NAME && strcmp(st->u.name, "Type3") == 0;
+        if (o) pgb_obj_free(f);
+    }
+    if (fo) pgb_obj_free(fonts);
+    return found;
 }
 
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
@@ -4734,11 +4825,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         } else if ((memcmp(os, "Tj", 2) == 0 || memcmp(os, "TJ", 2) == 0) && rc->has_str) {
             if (rc->oc_hidden_depth == 0) {
                 pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
-                double fpx2 = rc->font_size * rc->font_size * (t2d.a * t2d.a + t2d.b * t2d.b);
                 int trm = g->text_render_mode;
-                bool t3 = false;
-                if (fpx2 < 0.1225 && fpx2 > 0.0) resolve_cached_font(rc, &t3); /* its /FontMatrix sets the scale */
-                if (trm >= 4 || fpx2 >= 0.1225 || t3) {
+                if (trm >= 4 || !text_is_tiny(rc, t2d.a, t2d.b)) {
                     bool paints = (trm != 3 && trm != 7);
                     if (paints) {
                         materialize_lt_if_active(rc, true);
@@ -4751,6 +4839,10 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     /* Resolve font_dict from /Resources /Font via per-context O(1) cache */
                     bool is_type3 = false;
                     pgb_obj *font_obj = resolve_cached_font(rc, &is_type3);
+
+                    pgb_kv miss_items[2];
+                    pgb_obj miss_type, miss_name, miss;
+                    if (!font_obj) font_obj = missing_font(&miss, miss_items, &miss_type, &miss_name);
 
                     double adv_x = 0.0, adv_y = 0.0;
                     bool handled = false;
@@ -5302,7 +5394,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             if (rc->in_text && g_cur->text_render_mode < 4) {
                 double a = rc->tm.a * g_cur->ctm.a + rc->tm.b * g_cur->ctm.c;
                 double b = rc->tm.a * g_cur->ctm.b + rc->tm.b * g_cur->ctm.d;
-                if (rc->font_size * rc->font_size * (a * a + b * b) < 0.1225) skip_tiny = true;
+                if (text_is_tiny(rc, a, b)) skip_tiny = true;
             }
             if (skip_tiny) {
                 while (p < end && parens > 0) {
@@ -5360,7 +5452,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             if (rc->in_text && g_cur->text_render_mode < 4) {
                 double a = rc->tm.a * g_cur->ctm.a + rc->tm.b * g_cur->ctm.c;
                 double b = rc->tm.a * g_cur->ctm.b + rc->tm.b * g_cur->ctm.d;
-                if (rc->font_size * rc->font_size * (a * a + b * b) < 0.1225) {
+                if (text_is_tiny(rc, a, b)) {
                     const uint8_t *gt = (const uint8_t *)memchr(p, '>', (size_t)(end - p));
                     p = gt ? (gt + 1) : end;
                     continue;
@@ -5578,7 +5670,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     if (g->text_render_mode < 4) {
                         double a = rc->tm.a * g->ctm.a + rc->tm.b * g->ctm.c;
                         double b = rc->tm.a * g->ctm.b + rc->tm.b * g->ctm.d;
-                        if (rc->font_size * rc->font_size * (a * a + b * b) < 0.1225) {
+                        if (text_is_tiny(rc, a, b)) {
                             rc->has_str = false;
                             rc->n_nums = 0;
                             continue;
@@ -5709,6 +5801,7 @@ typedef struct ir_wave_ctx {
     float clip_x0, clip_y0, clip_x1, clip_y1;
     char neutral_gs[8][32];
     int n_neutral_gs;
+    bool has_type3; /* some font has its scale in /FontMatrix: the text size alone says nothing */
 } ir_wave_ctx;
 
 static inline bool ir_push_op(ir_slice *sl, ir_op op) {
@@ -6122,7 +6215,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     }
                     if (op2 == (('T' << 8) | 'f') && n_nums >= 1) {
                         cur_fs = nums[n_nums - 1];
-                        tiny_text = (cur_fs * cur_fs * tm_scale2 < 0.1225);
+                        tiny_text = !ctx->has_type3 && cur_fs * cur_fs * tm_scale2 < 0.1225;
                         bt_saw_tf = true;
                         n_nums = 0;
                         continue;
@@ -6131,7 +6224,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         double ta = nums[n_nums - 6] * ctx->ctm.a + nums[n_nums - 5] * ctx->ctm.c;
                         double tb = nums[n_nums - 6] * ctx->ctm.b + nums[n_nums - 5] * ctx->ctm.d;
                         tm_scale2 = ta * ta + tb * tb;
-                        tiny_text = (cur_fs * cur_fs * tm_scale2 < 0.1225);
+                        tiny_text = !ctx->has_type3 && cur_fs * cur_fs * tm_scale2 < 0.1225;
                         n_nums = 0;
                         continue;
                     }
@@ -7026,6 +7119,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     memset(&wctx, 0, sizeof(wctx));
     wctx.slices = rc->ir_pool;
     wctx.ctm = g0->ctm;
+    wctx.has_type3 = resources_have_type3(rc);
     wctx.ctm_scale = g0->ctm_scale;
     wctx.ctm_scale2 = g0->ctm_scale * g0->ctm_scale;
     wctx.flat_tol_u = 0.04 / (g0->ctm_scale + 1e-9);
@@ -7641,8 +7735,8 @@ static void draw_bare_annotation(render_ctx *rc, const pgb_obj *ann, const doubl
 /* ============================================================================
  * Top-level Page Render Entry Point
  * ============================================================================ */
-int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
-                             uint32_t bg_rgba, int nthreads, uint8_t *out_rgba) {
+static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
+                          uint32_t bg_rgba, int nthreads, uint8_t *out_rgba) {
     pgb_page_resolved pr;
     if (pgb_resolve_page(doc, page_index, &pr) != 0) return -1;
 
@@ -7839,4 +7933,51 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
     pgb_path_free(&rc.text_clip_path);
     pgb_page_resolved_free(&pr);
     return 0;
+}
+
+/* The page is an isolated group (§11.4.7): its objects blend among themselves and only the result goes over the paper.
+ * It shows with the modes that give something else than the source over white, so only those pay for the extra layer. */
+static bool page_blends_with_paper(pgb_doc *doc, int page_index) {
+    pgb_page_resolved pr;
+    if (pgb_resolve_page(doc, page_index, &pr) != 0) return false;
+    const pgb_obj *res = pr.resources ? pr.resources : pgb_dict_get(pr.page_dict, "Resources");
+    bool go = false, ro = false, eo = false;
+    pgb_obj *group = pgb_resolve(doc, pgb_dict_get(pr.page_dict, "Group"), &go);
+    pgb_obj *r = pgb_resolve(doc, (pgb_obj *)res, &ro);
+    pgb_obj *egs = r && r->type == PGB_OBJ_DICT ? pgb_resolve(doc, pgb_dict_get(r, "ExtGState"), &eo) : NULL;
+    bool found = false;
+    for (size_t i = 0; group && egs && egs->type == PGB_OBJ_DICT && i < egs->u.dict.len && !found; i++) {
+        bool o = false, bo = false;
+        pgb_obj *gs = pgb_resolve(doc, egs->u.dict.items[i].val, &o);
+        pgb_obj *bm = gs && gs->type == PGB_OBJ_DICT ? pgb_resolve(doc, pgb_dict_get(gs, "BM"), &bo) : NULL;
+        const pgb_obj *name = bm && bm->type == PGB_OBJ_ARRAY && bm->u.arr.len ? bm->u.arr.items[0] : bm;
+        if (name && name->type == PGB_OBJ_NAME) {
+            const char *n = name->u.name;
+            found = strcmp(n, "Normal") && strcmp(n, "Compatible") && strcmp(n, "Multiply") && strcmp(n, "Darken");
+        }
+        if (bo) pgb_obj_free(bm);
+        if (o) pgb_obj_free(gs);
+    }
+    if (eo) pgb_obj_free(egs);
+    if (ro) pgb_obj_free(r);
+    if (go) pgb_obj_free(group);
+    pgb_page_resolved_free(&pr);
+    return found;
+}
+
+int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
+                             uint32_t bg_rgba, int nthreads, uint8_t *out_rgba) {
+    bool layer = (bg_rgba & 0xFFu) != 0 && page_blends_with_paper(doc, page_index);
+    int rc = render_page_on(doc, page_index, w, h, layer ? 0u : bg_rgba, nthreads, out_rgba);
+    if (!layer) return rc;
+    const uint32_t paper[4] = { bg_rgba >> 24, (bg_rgba >> 16) & 0xFFu, (bg_rgba >> 8) & 0xFFu, bg_rgba & 0xFFu };
+    uint8_t *p = out_rgba;
+    for (size_t i = (size_t)w * (size_t)h; i > 0; i--, p += 4) {
+        uint32_t inv = 255u - p[3];
+        for (int c = 0; inv && c < 4; c++) {
+            uint32_t v = p[c] + (paper[c] * inv + 127u) / 255u;
+            p[c] = (uint8_t)(v > 255u ? 255u : v);
+        }
+    }
+    return rc;
 }

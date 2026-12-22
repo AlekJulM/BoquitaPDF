@@ -805,7 +805,9 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_imag
      *   2 = YCCK->CMYK' (4-comp, Adobe APP14 transform == 2 or ColorTransform == 1) */
     int transform_mode = 0;
     if (ncomp == 3) {
-        if (color_transform == 1 || (color_transform < 0 && adobe_transform != 0)) transform_mode = 1;
+        /* Without an Adobe marker, components called R, G and B are just that (as libjpeg reads them) */
+        bool named_rgb = adobe_transform < 0 && comps[0].id == 'R' && comps[1].id == 'G' && comps[2].id == 'B';
+        if (color_transform == 1 || (color_transform < 0 && adobe_transform != 0 && !named_rgb)) transform_mode = 1;
     } else if (ncomp == 4) {
         if (color_transform == 1 || (color_transform < 0 && adobe_transform == 2)) transform_mode = 2;
     }

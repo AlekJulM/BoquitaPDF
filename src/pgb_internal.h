@@ -441,11 +441,12 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                      uint8_t **out_data, size_t *out_len);
 bool pgb_image_self_described(pgb_doc *doc, const pgb_obj *stm_obj); /* last filter is DCT or JPX */
 int pgb_decode_ascii85(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len);
+extern const uint16_t pgb_cjk_unicode[4][126 * 191];
 int pgb_decode_brotli(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len);
 extern const uint8_t pgb_brotli_utf8_ctx[512], pgb_brotli_affixes[217], pgb_brotli_transforms[363], pgb_brotli_words[122784];
 int pgb_decode_lzw(const uint8_t *src, size_t len, int early_change,
                    uint8_t **out_data, size_t *out_len);
-#define PGB_FILTER_MAX_OUT (64ULL * 1024ULL * 1024ULL) /* bytes one image or text filter may produce */
+#define PGB_FILTER_MAX_OUT (256ULL * 1024ULL * 1024ULL) /* bytes one image or text filter may produce */
 
 typedef struct pgb_ccitt_params {
     int k;                  /* < 0 Group 4, 0 Group 3 1-D, > 0 Group 3 2-D */
