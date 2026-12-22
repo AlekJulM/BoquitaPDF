@@ -1922,7 +1922,7 @@ static inline double sq_proj_cdf(double t, double a, double b, double h) {
 static void stroke_batch_band_task(int bidx, int wid, void *v) {
     (void)wid;
     stroke_batch_ctx *c = (stroke_batch_ctx *)v;
-    int W = c->surf->w;
+    int W = c->surf->w, H = c->surf->h;
     int span = c->y_max - c->y_min;
     int by0 = c->y_min + (bidx * span) / c->n_bands;
     int by1 = c->y_min + ((bidx + 1) * span) / c->n_bands;
@@ -2189,7 +2189,7 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
 static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
     (void)wid;
     stroke_batch_ctx *c = (stroke_batch_ctx *)v;
-    int W = c->surf->w;
+    int W = c->surf->w, H = c->surf->h;
     int span = c->y_max - c->y_min;
     int by0 = c->y_min + (bidx * span) / c->n_bands;
     int by1 = c->y_min + ((bidx + 1) * span) / c->n_bands;
