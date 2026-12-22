@@ -978,8 +978,8 @@ static inline uint32_t pat_pack_rgba(float r, float g, float b) {
 
 /* Consecutive Fibonacci numbers */
 #ifndef PAT_LATTICE_N
-#define PAT_LATTICE_N 55
-#define PAT_LATTICE_STEP 34
+#define PAT_LATTICE_N 144
+#define PAT_LATTICE_STEP 89
 #endif
 
 typedef struct pat_quad_ctx {

@@ -2894,35 +2894,14 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
  * ============================================================================ */
 #define PGB_GROUP_OVERSAMPLE 2
 
-static int quantize_res_bucket(const pgb_doc *doc, double px, int max_dim) {
-    /* Groups are drawn finer than the page, once: what they nest already lands on a fine surface */
-    int fine = doc->tex_nesting == 0 ? PGB_GROUP_OVERSAMPLE : 1;
+static int quantize_res_bucket(double px, int max_dim, int fine) {
     int target = (int)ceil(px * (fine > 1 ? (double)fine : 1.05));
     max_dim *= fine;
-    if (target < 48) target = 48;
-    if (target > max_dim) target = max_dim;
-    if (target <= 64) return 64;
-    if (target <= 96) return 96;
-    if (target <= 128) return 128;
-    if (target <= 192) return 192;
-    if (target <= 256) return 256;
-    if (target <= 384) return 384;
-    if (target <= 512) return 512;
-    if (target <= 768) return 768;
-    if (target <= 1024 && max_dim > 1024) return 1024;
-    if (target <= 1536 && max_dim > 1536) return 1536;
-    return max_dim;
-}
-
-/* Whether a texture of this size may be kept for later: one is limited to 8 Mpx and all of them to 512 MiB */
-static bool group_texture_fits(const pgb_doc *doc, int w, int h) {
-    uint64_t px = (uint64_t)w * (uint64_t)h, held = 0;
-    if (px > 8000000ULL) return false;
-    for (int i = 0; i < doc->tex_cache_len; i++) {
-        const pgb_tex_cache_entry *e = &doc->tex_cache[i];
-        if (e->rgba) held += (uint64_t)e->w * (uint64_t)e->h;
-    }
-    return px + held <= 128ULL * 1024 * 1024;
+    if (target >= max_dim) return max_dim;
+    /* 64, 96, 128, 192, 256... so that uses of similar size share one texture */
+    int size = 64;
+    while (size < target) size = (size & (size - 1)) == 0 ? size / 2 * 3 : size / 3 * 4;
+    return size < max_dim ? size : max_dim;
 }
 
 static void parse_form_bbox_matrix(pgb_doc *doc, const pgb_obj *form_obj, double bbox[4], pgb_mat *fmat) {
@@ -2944,6 +2923,35 @@ static pgb_tex_cache_entry *find_tex_cache_entry(pgb_doc *doc, int form_obj_num,
         }
     }
     return NULL;
+}
+
+/* Whether the textures kept, all of them together, leave room for this one: 512 MiB */
+static bool group_texture_fits(const pgb_doc *doc, int w, int h) {
+    uint64_t held = (uint64_t)w * (uint64_t)h;
+    for (int i = 0; i < doc->tex_cache_len; i++) {
+        const pgb_tex_cache_entry *e = &doc->tex_cache[i];
+        if (e->rgba) held += (uint64_t)e->w * (uint64_t)e->h;
+    }
+    return held <= 128ULL * 1024 * 1024;
+}
+
+/* Size of the texture for a group that measures proj_w x proj_h on its destination. Groups are drawn finer than the
+ * page, once: what they nest already lands on a fine surface. A group that cannot be kept is drawn again wherever it
+ * appears, and nested ones multiply, so when room runs out the texture gets smaller instead. */
+static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, double proj_h, int max_dim, int *w, int *h) {
+    int fine = doc->tex_nesting == 0 ? PGB_GROUP_OVERSAMPLE : 1;
+    *w = quantize_res_bucket(proj_w, max_dim, fine);
+    *h = quantize_res_bucket(proj_h, max_dim, fine);
+    if (fine > 1 && (uint64_t)*w * (uint64_t)*h > 8000000ULL) {
+        *w = quantize_res_bucket(proj_w, max_dim, 1);
+        *h = quantize_res_bucket(proj_h, max_dim, 1);
+    }
+    while (*w > 64 && *h > 64) {
+        const pgb_tex_cache_entry *e = find_tex_cache_entry(doc, obj_num, *w, *h);
+        if ((e && e->rgba) || group_texture_fits(doc, *w, *h)) break;
+        *w /= 2;
+        *h /= 2;
+    }
 }
 
 static bool extgstate_dict_has_non_normal_bm(pgb_doc *doc, const pgb_obj *res) {
@@ -3282,8 +3290,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         cw = dst->w;
         ch = dst->h;
     } else {
-        cw = quantize_res_bucket(doc, proj_w, max_dim);
-        ch = quantize_res_bucket(doc, proj_h, max_dim);
+        pick_group_texture_size(doc, form_obj_num, proj_w, proj_h, max_dim, &cw, &ch);
     }
 
     bool bbox_covers_dst = (bminx <= 0.5 && bminy <= 0.5 &&
@@ -3303,7 +3310,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     bool direct_ok = sees_page || (!is_group && !parent_grp && !force_isolated &&
                       bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask &&
                       !cached_rgba &&
-                      ((depth <= 1 && too_big_for_cache && bbox_covers_dst) ||
+                      ((depth <= 1 && (uint64_t)cw * (uint64_t)ch > 8000000ULL && bbox_covers_dst) ||
                        (depth == 0 && (!ce || ce->use_count < 2) && bbox_covers_dst)));
     if (direct_ok) {
         if (!sees_page && !ce && form_obj_num > 0 && !too_big_for_cache && doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
@@ -4692,10 +4699,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                             fabs(proj_h - (double)rc->surf->h) < 1.5) {
                                             cw = rc->surf->w; ch = rc->surf->h;
                                         } else {
-                                            cw = quantize_res_bucket(rc->doc, proj_w, max_dim);
-                                            ch = quantize_res_bucket(rc->doc, proj_h, max_dim);
+                                            pick_group_texture_size(rc->doc, xnum, proj_w, proj_h, max_dim, &cw, &ch);
                                         }
-                                        bool too_big = !group_texture_fits(rc->doc, cw, ch);
+                                        bool too_big = (uint64_t)cw * (uint64_t)ch > 8000000ULL;
                                         pgb_tex_cache_entry *ce = find_tex_cache_entry(rc->doc, xnum, cw, ch);
                                         bool has_cached = (ce && ce->rgba != NULL);
                                         bool can_inline = (rc->grp != NULL ||

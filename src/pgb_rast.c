@@ -1031,7 +1031,7 @@ static inline void sort_u32_small(uint32_t *a, size_t n) {
 }
 
 typedef struct aet_edge {
-    float x;
+    float x; /* at y0: every row starts from the vertex, so no error builds up on the way down */
     float dxdy;
     float y0;
     float y1;
@@ -1071,7 +1071,6 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
     size_t aet_len = 0;
     /* Seed AET with edges starting strictly above by0 that still reach into [by0, by1) (O(1) row skip!) */
     int pre_rows = by0 - c->y_min;
-    float fby0 = (float)by0;
     float fH = (float)c->H;
     float fx0 = (float)x0_b;
     float fbw = (float)bw;
@@ -1090,7 +1089,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
             }
             float dxdy = (e->x1 - e->x0) / (e->y1 - e->y0);
             aet[aet_len++] = (aet_edge){
-                (e->x0 + (fby0 - e->y0) * dxdy) - fx0,
+                e->x0 - fx0,
                 dxdy, e->y0, e->y1, (int8_t)e->dir
             };
         }
@@ -1102,10 +1101,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
     size_t cross_cap  = 0;
 
     /* Fast exact AET-direct crossing pass: compute px_cnt and pack events without redundant branch! */
-    static const float sub_y2[2] = { 0.25f, 0.75f };
-    static const float sub_y4[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
-    int sub_y_cnt = (c->sub_y_cnt == 4) ? 4 : 2;
-    const float *sub_y = (sub_y_cnt == 4) ? sub_y4 : sub_y2;
+    int sub_y_cnt = c->sub_y_cnt;
     uint32_t full_cq = 65536u * (uint32_t)sub_y_cnt;
     float inv_full_cq = 1.0f / (65536.0f * (float)sub_y_cnt);
 
@@ -1121,12 +1117,11 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
             if (!na) break;
             aet = na; aet_cap = ncap;
         }
-        float sy0 = (float)y;
         for (uint32_t k = bs; k < be; k++) {
             const rast_edge *e = &edges[g_row_idx[k]];
             float dxdy = (e->x1 - e->x0) / (e->y1 - e->y0);
             aet[aet_len++] = (aet_edge){
-                (e->x0 + (sy0 - e->y0) * dxdy) - fx0,
+                e->x0 - fx0,
                 dxdy, e->y0, e->y1, (int8_t)e->dir
             };
         }
@@ -1137,7 +1132,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
         memset(cov_row, 0, (size_t)bw * sizeof(uint32_t));
 
         for (int s = 0; s < sub_y_cnt; s++) {
-            float fy = (float)y + sub_y[s];
+            float fy = (float)y + ((float)s + 0.5f) / (float)sub_y_cnt;
             if (aet_len > cross_cap) {
                 size_t ncap = aet_len + (aet_len >> 2) + 1024u;
                 free(tmp_col); free(tmp_ev); free(cross);
@@ -1151,7 +1146,6 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
             memset(px_cnt, 0, (size_t)bw * sizeof(uint32_t));
             int wind_left = 0;
             size_t nc = 0;
-            float sub_off = sub_y[s];
             float fy_next = (float)(y + 1);
 
             size_t keep = 0;
@@ -1160,7 +1154,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
                 aet_edge ae = aet[i];
                 if (ae.y1 <= fy) continue;
                 if (ae.y0 <= fy) {
-                    float rx = ae.x + sub_off * ae.dxdy;
+                    float rx = ae.x + (fy - ae.y0) * ae.dxdy;
                     if (rx < 0.0f) {
                         wind_left += ae.dir;
                     } else if (rx < fbw) {
@@ -1177,7 +1171,6 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
                     }
                 }
                 if (last_sub && ae.y1 > fy_next) {
-                    ae.x += ae.dxdy;
                     aet[keep++] = ae;
                 }
             }
