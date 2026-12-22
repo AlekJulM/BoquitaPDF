@@ -105,6 +105,7 @@ def main():
     ap.add_argument("--side", type=int, default=1000)
     ap.add_argument("--only", default="", help="Optional comma-separated pdf names to include")
     ap.add_argument("--use-round-side", action="store_true", help="Use generar.lado_ronda(seed) (992/1008) when available")
+    ap.add_argument("--ref-side-1000", default="", help="Comma-separated pdf names whose referencia.py must be checked at side=1000")
     args = ap.parse_args()
 
     base_exe = args.baseline or args.kret
@@ -112,6 +113,7 @@ def main():
     skip_str = args.baseline_skip if args.baseline else args.kret_skip
     base_skip = {x.strip() for x in skip_str.split(",") if x.strip()}
     only_set = {x.strip() for x in args.only.split(",") if x.strip()}
+    ref_1000_set = {x.strip() for x in args.ref_side_1000.split(",") if x.strip()}
 
     arena = load_arena_module(args.arena_dir, args.refs)
     con_umbral_ref = set(getattr(arena, "CON_UMBRAL_REF",
@@ -169,8 +171,9 @@ def main():
         label = f"{pdf}/{sess}"
 
         # Run BoquitaPDF (v5-wip)
+        eff_side = 1000 if pdf in ref_1000_set else side
         rc1, w1, c1, r1, out1, err1, ppm1 = run_one_rusage(
-            args.pgb, pdf_path, side, os.path.join(args.out, f"pgb_{pdf}_{sess}"), page
+            args.pgb, pdf_path, eff_side, os.path.join(args.out, f"pgb_{pdf}_{sess}"), page
         )
         ok1 = (rc1 == 0 and os.path.exists(ppm1))
         img1 = read_ppm(ppm1) if ok1 else None
@@ -186,7 +189,7 @@ def main():
         w2 = c2 = r2 = 0.0
         if base_exe and os.path.exists(base_exe) and pdf not in base_skip:
             rc2, w2, c2, r2, out2, err2, ppm2 = run_one_rusage(
-                base_exe, pdf_path, side, os.path.join(args.out, f"base_{pdf}_{sess}"), page
+                base_exe, pdf_path, eff_side, os.path.join(args.out, f"base_{pdf}_{sess}"), page
             )
             if rc2 == 0 and os.path.exists(ppm2):
                 img2 = read_ppm(ppm2)

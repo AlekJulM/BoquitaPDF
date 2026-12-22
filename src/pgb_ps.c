@@ -4557,6 +4557,17 @@ static inline __m256d fast_trig_deg_avx2(__m256d deg, int quad_off) {
     return _mm256_xor_pd(_mm256_blendv_pd(sr, cr, m_cos), m_neg);
 }
 
+typedef struct sin_prod_guard {
+    bool valid;
+    bool strict;
+    double theta;
+    double kx, offx; /* effective sin(kx * x + offx) */
+    double ky, offy; /* effective sin(ky * y + offy) */
+    double sign_prod; /* +1 or -1 after normalizing kx, ky > 0 */
+} sin_prod_guard;
+
+static sin_prod_guard try_extract_sin_prod_guard(const ps_rerolled_loop *sub, int sx, int sy);
+
 static void exec_seq_avx2_fast(const pgb_ps_func *fn, const ps_seq_loop *S, double s4[16][4], int64_t total_iters) {
     if (total_iters <= 0) return;
     int K = S->k;
@@ -4579,6 +4590,150 @@ static void exec_seq_avx2_fast(const pgb_ps_func *fn, const ps_seq_loop *S, doub
             for (int s = 0; s < depth; s++) s4[s][l] = st[s];
         }
         return;
+    }
+
+    /* Register-resident 4-wide AVX2 fast path for certified 2-step complex-quadratic + sin-product-guard loops
+     * (eliminates all per-iteration SSA switch dispatches, stack reg[64] traffic, and 16-slot blend loops!). */
+    if (K == 2 && S->can_cycle_detect && S->n_counters == 1 && total_iters >= 4 &&
+        sub[0]->is_quad_complex && sub[0]->n_counters == 1 && sub[0]->n_state == 2) {
+        const ps_rerolled_loop *L0 = sub[0];
+        const ps_rerolled_loop *L1 = sub[1];
+        int sx = L0->qc_sx, sy = L0->qc_sy, cs = L0->counter_slots[0];
+        ssa_op cop0 = L0->nodes[L0->cond_node].op;
+        if (sx >= 0 && sy >= 0 && cs >= 0 && sx != sy && sx != cs && sy != cs &&
+            cs == S->counter_slots[0] && (cop0 == SSA_LT || cop0 == SSA_LE)) {
+            bool l0_clean = true;
+            for (int s = 0; s < depth; s++) {
+                if (s == sx || s == sy || s == cs) continue;
+                const ssa_node *on = &L0->nodes[L0->out_nodes[s]];
+                if (!(on->op == SSA_INPUT && on->a == s)) { l0_clean = false; break; }
+            }
+            sin_prod_guard spg = l0_clean ? try_extract_sin_prod_guard(L1, sx, sy) : (sin_prod_guard){0};
+            if (l0_clean && spg.valid) {
+                bool l1_clean = true, set_x = false, set_y = false;
+                double c_x = 0.0, c_y = 0.0;
+                for (int s = 0; s < depth; s++) {
+                    const ssa_node *on = &L1->nodes[L1->out_nodes[s]];
+                    if (on->op == SSA_INPUT && on->a == s) continue;
+                    if (s == sx && on->op == SSA_CONST) { set_x = true; c_x = on->val; continue; }
+                    if (s == sy && on->op == SSA_CONST) { set_y = true; c_y = on->val; continue; }
+                    l1_clean = false; break;
+                }
+                if (l1_clean && (set_x || set_y)) {
+                    __m256d zx  = _mm256_loadu_pd(s4[sx]);
+                    __m256d zy  = _mm256_loadu_pd(s4[sy]);
+                    __m256d cnt = _mm256_loadu_pd(s4[cs]);
+                    __m256d cx  = (L0->qc_cx_slot >= 0)
+                                ? _mm256_add_pd(_mm256_loadu_pd(s4[L0->qc_cx_slot]), _mm256_set1_pd(L0->qc_cx_const))
+                                : _mm256_set1_pd(L0->qc_cx_const);
+                    __m256d cy  = (L0->qc_cy_slot >= 0)
+                                ? _mm256_add_pd(_mm256_loadu_pd(s4[L0->qc_cy_slot]), _mm256_set1_pd(L0->qc_cy_const))
+                                : _mm256_set1_pd(L0->qc_cy_const);
+                    __m256d vr2    = _mm256_set1_pd(L0->qc_r2);
+                    __m256d vcstep = _mm256_set1_pd(L0->counter_steps[0]);
+                    __m256d vtwo   = _mm256_set1_pd(2.0);
+                    __m256d vkx    = _mm256_set1_pd(spg.kx);
+                    __m256d vox    = _mm256_set1_pd(spg.offx);
+                    __m256d vky    = _mm256_set1_pd(spg.ky);
+                    __m256d voy    = _mm256_set1_pd(spg.offy);
+                    __m256d vtheta = _mm256_set1_pd(spg.theta);
+                    __m256d vsp    = _mm256_set1_pd(spg.sign_prod);
+                    __m256d vsign  = _mm256_set1_pd(-0.0);
+                    __m256d vc_x   = _mm256_set1_pd(c_x);
+                    __m256d vc_y   = _mm256_set1_pd(c_y);
+                    bool strict0   = (cop0 == SSA_LT);
+                    bool strict1   = spg.strict;
+
+                    __m256d snap_zx = zx, snap_zy = zy, snap_cnt = cnt;
+                    int64_t bstep = 0, blim = 1;
+                    bool done[4] = { false, false, false, false };
+                    int live_mask = 0xF, n_done = 0;
+                    double saved[4][16];
+
+                    for (int64_t it = 0; it < total_iters; it++) {
+                        __m256d zx2 = _mm256_mul_pd(zx, zx);
+                        __m256d zy2 = _mm256_mul_pd(zy, zy);
+                        __m256d z2  = _mm256_add_pd(zx2, zy2);
+                        __m256d m0v = strict0 ? _mm256_cmp_pd(z2, vr2, _CMP_LT_OQ)
+                                              : _mm256_cmp_pd(z2, vr2, _CMP_LE_OQ);
+                        int m0 = _mm256_movemask_pd(m0v) & live_mask;
+                        if (m0 != 0) {
+                            __m256d nzx = _mm256_add_pd(_mm256_sub_pd(zx2, zy2), cx);
+                            __m256d nzy = _mm256_add_pd(_mm256_mul_pd(_mm256_mul_pd(vtwo, zx), zy), cy);
+                            __m256d nct = _mm256_add_pd(cnt, vcstep);
+                            zx  = _mm256_blendv_pd(zx,  nzx, m0v);
+                            zy  = _mm256_blendv_pd(zy,  nzy, m0v);
+                            cnt = _mm256_blendv_pd(cnt, nct, m0v);
+                        }
+
+                        __m256d ax = _mm256_add_pd(_mm256_mul_pd(vkx, zx), vox);
+                        __m256d s1 = fast_trig_deg_avx2(ax, 0);
+                        __m256d as1 = _mm256_andnot_pd(vsign, s1);
+                        __m256d pass = strict1 ? _mm256_cmp_pd(as1, vtheta, _CMP_GT_OQ)
+                                               : _mm256_cmp_pd(as1, vtheta, _CMP_GE_OQ);
+                        int m1 = 0;
+                        if ((_mm256_movemask_pd(pass) & live_mask) != 0) {
+                            __m256d ay = _mm256_add_pd(_mm256_mul_pd(vky, zy), voy);
+                            __m256d s2 = fast_trig_deg_avx2(ay, 0);
+                            __m256d prod = _mm256_mul_pd(vsp, _mm256_mul_pd(s1, s2));
+                            __m256d m1v = strict1 ? _mm256_cmp_pd(prod, vtheta, _CMP_GT_OQ)
+                                                  : _mm256_cmp_pd(prod, vtheta, _CMP_GE_OQ);
+                            m1 = _mm256_movemask_pd(m1v) & live_mask;
+                            if (m1 != 0) {
+                                if (set_x) zx = _mm256_blendv_pd(zx, vc_x, m1v);
+                                if (set_y) zy = _mm256_blendv_pd(zy, vc_y, m1v);
+                            }
+                        }
+                        if ((m0 | m1) == 0) break;
+
+                        bstep++;
+                        __m256d eq = _mm256_and_pd(_mm256_cmp_pd(zx, snap_zx, _CMP_EQ_OQ),
+                                                   _mm256_cmp_pd(zy, snap_zy, _CMP_EQ_OQ));
+                        int eqm = _mm256_movemask_pd(eq) & live_mask;
+                        if (eqm) {
+                            double czx[4], czy[4], cct[4], sct[4];
+                            _mm256_storeu_pd(czx, zx);
+                            _mm256_storeu_pd(czy, zy);
+                            _mm256_storeu_pd(cct, cnt);
+                            _mm256_storeu_pd(sct, snap_cnt);
+                            int64_t rem = total_iters - 1 - it;
+                            for (int l = 0; l < 4; l++) {
+                                if (done[l] || !(eqm & (1 << l))) continue;
+                                double dc = cct[l] - sct[l];
+                                if (fabs(dc) <= 1e9 && floor(dc) == dc) {
+                                    int64_t full = rem / bstep;
+                                    int64_t tail = rem - full * bstep;
+                                    for (int s = 0; s < depth; s++) saved[l][s] = s4[s][l];
+                                    saved[l][sx] = czx[l];
+                                    saved[l][sy] = czy[l];
+                                    saved[l][cs] = cct[l] + (double)full * dc;
+                                    if (tail > 0) exec_seq_loop_scalar(fn, S, saved[l], tail);
+                                    done[l] = true;
+                                    live_mask &= ~(1 << l);
+                                    n_done++;
+                                }
+                            }
+                            if (n_done == 4) break;
+                        }
+                        if (bstep == blim) {
+                            blim <<= 1;
+                            bstep = 0;
+                            snap_zx = zx; snap_zy = zy; snap_cnt = cnt;
+                        }
+                    }
+
+                    _mm256_storeu_pd(s4[sx], zx);
+                    _mm256_storeu_pd(s4[sy], zy);
+                    _mm256_storeu_pd(s4[cs], cnt);
+                    for (int l = 0; l < 4; l++) {
+                        if (done[l]) {
+                            for (int s = 0; s < depth; s++) s4[s][l] = saved[l][s];
+                        }
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     __m256d slots[16];
@@ -4668,7 +4823,7 @@ static void exec_seq_avx2_fast(const pgb_ps_func *fn, const ps_seq_loop *S, doub
             for (int m = 1; m < ns; m++) {
                 eq = _mm256_and_pd(eq, _mm256_cmp_pd(slots[S->state_slots[m]], snap_st[m], _CMP_EQ_OQ));
             }
-            int eqm = _mm256_movemask_pd(eq) & any_active_mask;
+            int eqm = _mm256_movemask_pd(eq) & live_mask;
             if (eqm) {
                 double cur_s[16][4], cur_c[4], sn_c[4];
                 for (int s = 0; s < depth; s++) _mm256_storeu_pd(cur_s[s], slots[s]);
@@ -6176,6 +6331,7 @@ static void certify_quad_complex_disk(ps_rerolled_loop *L) {
  *   cond: theta < sin(k_x * x + off_x) * sin(k_y * y + off_y)  (or <=, or cos shifted +90 deg)
  * Allows exact Euclidean parity-box distance certification for disks D((cx, cy), r) even when
  * axis-aligned interval sin([u_lo, u_hi]) wraps past 360 deg (Astra Pass 1 §2B Step 4). */
+#if !PGB_AVX2
 typedef struct sin_prod_guard {
     bool valid;
     bool strict;
@@ -6184,6 +6340,7 @@ typedef struct sin_prod_guard {
     double ky, offy; /* effective sin(ky * y + offy) */
     double sign_prod; /* +1 or -1 after normalizing kx, ky > 0 */
 } sin_prod_guard;
+#endif
 
 static bool extract_affine_slot(const ps_rerolled_loop *L, int idx, int sx, int sy,
                                 double *out_k, double *out_off, int *out_var) {

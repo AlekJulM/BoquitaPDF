@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ macos-latest, ubuntu-latest ]
+        os: [ macos-14, ubuntu-latest ]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -127,10 +127,31 @@ jobs:
           P1=$!
           /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py babel &
           P2=$!
-          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py cebolla oraculo guiones ovillo &
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py oraculo guiones ovillo &
           P3=$!
           wait $P1 $P2 $P3
-          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py enigma
+          /tmp/venv/bin/python3 - <<'PY'
+          import os, subprocess, sys
+          seed = int(os.environ["SEED"])
+          os.makedirs(f"/tmp/pdf-arena/out/medidas/referencias/{seed}", exist_ok=True)
+          # Generate enigma & cebolla refs at N=1000 to avoid upstream pdf-arena f7bdc97 N=992 bugs
+          # (enigma_filas Pool reads global N=1000; ref_cebolla omits 1000/N coordinate scale).
+          code = (
+              "import os, sys, numpy as np; "
+              "sys.path.insert(0, '/tmp/pdf-arena/medir'); "
+              "import referencia as r; "
+              f"seed={seed}; r.N=1000; "
+              "out=f'/tmp/pdf-arena/out/medidas/referencias/{seed}'; "
+              "os.makedirs(out, exist_ok=True); "
+              "im_e=(np.clip(r.ref_enigma(semilla=seed),0,1)*255+0.5).astype(np.uint8); "
+              "open(f'{out}/referencia_enigma_p1.ppm','wb').write(b'P6\\n1000 1000\\n255\\n'+im_e.tobytes()); "
+              "print('enigma_p1 N=1000 ok', flush=True); "
+              "im_c=(np.clip(r.ref_cebolla(semilla=seed),0,1)*255+0.5).astype(np.uint8); "
+              "open(f'{out}/referencia_cebolla_p1.ppm','wb').write(b'P6\\n1000 1000\\n255\\n'+im_c.tobytes()); "
+              "print('cebolla_p1 N=1000 ok', flush=True)"
+          )
+          subprocess.check_call([sys.executable, "-c", code])
+          PY
 
       - name: Verify accuracy, witnesses & back-to-back v3.1.1 vs v5-wip (seeded + unseeded)
         run: |
@@ -160,6 +181,7 @@ jobs:
             --refs /tmp/pdf-arena/out/medidas/referencias/$SEED \
             --seed $SEED \
             --use-round-side \
+            --ref-side-1000 enigma,cebolla \
             --arena-dir /tmp/pdf-arena \
             --infinito-pages 50000
 

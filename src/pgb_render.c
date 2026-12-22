@@ -4336,7 +4336,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                         bool has_cached = (ce && ce->rgba != NULL);
                                         bool can_inline = (rc->grp != NULL ||
                                                            (!has_cached && bbox_covers_dst &&
-                                                            ((rc->depth == 0 && (!ce || ce->use_count < 1)) ||
+                                                            ((rc->depth <= 2 && (!ce || ce->use_count < 1)) ||
                                                              (rc->depth <= 1 && too_big))));
                                         if (can_inline && bw > 1e-9 && bh > 1e-9 && (proj_w >= 0.05 || proj_h >= 0.05)) {
                                             if (!rc->grp && !ce && xnum > 0 && !too_big &&
@@ -6763,7 +6763,8 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     wctx.init_sr = g0->sr; wctx.init_sg = g0->sg; wctx.init_sb = g0->sb;
     wctx.stroke_cap = g0->line_cap;
     wctx.dot_radius = (float)(0.5 * wpx0);
-    wctx.allow_disk_clip = (rc->sp == 0 && !rc->surf->clip && rc->lt != NULL &&
+    wctx.allow_disk_clip = (!rc->surf->clip && rc->lt != NULL &&
+                            (!pgb_clip_lt_is_active(rc->lt) || rc->sp <= rc->lt_base_sp) &&
                             (int64_t)rc->surf->w * (int64_t)rc->surf->h <= 4194304);
     wctx.allow_subpx_dot = (!rc->surf->clip);
     wctx.stroke_dot_ok = (g0->dash_len == 0 && g0->CA >= 0.999f && wpx0 <= 8.0 &&
@@ -6948,7 +6949,8 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                       g->text_render_mode < 4 &&
                       g->fill_cs_name[0] == '\0' && g->stroke_cs_name[0] == '\0' &&
                       memcmp(&g->ctm, &wctx.ctm, sizeof(pgb_mat)) == 0 &&
-                      (!sl->has_disk_clip || (rc->sp == 0 && !rc->surf->clip)) &&
+                      (!sl->has_disk_clip || (!rc->surf->clip && rc->lt != NULL &&
+                                              (!pgb_clip_lt_is_active(rc->lt) || rc->sp <= rc->lt_base_sp))) &&
                       (!sl->read_inherited_frgb ||
                        (g->fr == wctx.init_fr && g->fg == wctx.init_fg && g->fb == wctx.init_fb)) &&
                       (!sl->needs_empty_path_at_entry || rc->path.subs_len == 0) &&
