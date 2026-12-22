@@ -600,9 +600,13 @@ typedef struct render_ctx {
     /* Reusable parallel IR slice pool (eliminates 2,500+ realloc/free cycles on abismo/cebolla) */
     struct ir_slice *ir_pool;
     uint8_t *ir_bridges;
+    int wave_depth;    /* waves being replayed inside another */
 
     /* Leftover tail bytes from previous streaming chunk */
     uint8_t tail[8192];
+    /* Inline image whose end has not come yet, from after its BI: the data may span chunks, slices or /Contents */
+    uint8_t *bi_buf;
+    size_t bi_len, bi_cap;
     size_t tail_len;
 } render_ctx;
 
@@ -2634,6 +2638,7 @@ static int render_shading(render_ctx *rc, const char *sh_name) {
  * ExtGState & SoftMask (/ca, /CA, /BM, /SMask + /BC + /TR + Neutral Cache)
  * ============================================================================ */
 static void exec_content_bytes(render_ctx *rc, const uint8_t *buf, size_t len, bool is_final);
+static void exec_content_end(render_ctx *rc);
 static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm);
 static void free_ir_pool(render_ctx *rc);
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
@@ -3145,7 +3150,7 @@ static pgb_obj *resolve_cached_font(render_ctx *rc, bool *out_is_t3) {
     snprintf(rc->cached_font_name, sizeof(rc->cached_font_name), "%s", rc->font_name);
     if (rc->cached_fdict_obj) {
         bool f_o = false;
-        pgb_obj *fo = pgb_resolve(rc->doc, pgb_dict_get(rc->cached_fdict_obj, rc->font_name), &f_o);
+        pgb_obj *fo = pgb_resolve_kept(rc->doc, pgb_dict_get(rc->cached_fdict_obj, rc->font_name), &f_o);
         rc->cached_font_obj = fo;
         rc->cached_font_owned = f_o;
         if (fo && fo->type == PGB_OBJ_DICT) {
@@ -3265,6 +3270,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             pgb_path_init(&sub.path);
             pgb_path_init(&sub.text_clip_path);
             exec_content_bytes(&sub, code, clen, true);
+            exec_content_end(&sub);
             flush_stroke_batch(&sub);
             free(sub.dot_mask);
             free(sub.stroke_batch);
@@ -3349,7 +3355,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         pgb_path_init(&sub.path);
         pgb_path_init(&sub.text_clip_path);
         run_content_stream_obj(&sub, form_obj);
-        exec_content_bytes(&sub, NULL, 0, true);
+        exec_content_end(&sub);
         flush_stroke_batch(&sub);
         free_ir_pool(&sub);
         free(sub.dot_mask);
@@ -3399,6 +3405,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             }
             doc->tex_nesting++;
             exec_content_bytes(&sub, code, clen, true);
+            exec_content_end(&sub);
             materialize_lt_if_active(&sub, false);
             flush_stroke_batch(&sub);
             doc->tex_nesting--;
@@ -3502,6 +3509,7 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     pgb_path_init(&sub.path);
     pgb_path_init(&sub.text_clip_path);
     exec_content_bytes(&sub, code, clen, true);
+    exec_content_end(&sub);
     flush_stroke_batch(&sub);
     free(sub.dot_mask);
     free(sub.stroke_batch);
@@ -4346,7 +4354,7 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
     rc->str_len = 0;
 
     run_content_stream_obj(rc, form_obj);
-    exec_content_bytes(rc, NULL, 0, true);
+    exec_content_end(rc);
     flush_stroke_batch(rc);
 
     /* Unwind Form q-frame (and any unbalanced inner q frames) back to saved_sp */
@@ -5143,7 +5151,7 @@ static inline bool try_fast_subpixel_fill(render_ctx *rc, const gs_state *g) {
 /* Inline image (§8.9.7): BI <key/value pairs> ID <data> EI, turned into an ordinary image stream whose
  * data stays in the content buffer. `*pp` ends after EI. */
 static pgb_obj *parse_inline_image(render_ctx *rc, const uint8_t *buf, size_t parse_end,
-                                   const uint8_t **pp, const uint8_t *end) {
+                                   const uint8_t **pp, const uint8_t *end, bool more) {
     static const char *const k_names[][2] = {
         {"W","Width"}, {"H","Height"}, {"BPC","BitsPerComponent"}, {"CS","ColorSpace"}, {"F","Filter"},
         {"DP","DecodeParms"}, {"D","Decode"}, {"IM","ImageMask"}, {"I","Interpolate"}
@@ -5191,6 +5199,7 @@ static pgb_obj *parse_inline_image(render_ctx *rc, const uint8_t *buf, size_t pa
     }
 
     const uint8_t *data = p, *stop = NULL;
+    bool sized = false;
     int64_t w = 0, h = 0, bpc = 8;
     pgb_obj_as_int(pgb_dict_get(dict, "Width"), &w);
     pgb_obj_as_int(pgb_dict_get(dict, "Height"), &h);
@@ -5210,7 +5219,7 @@ static pgb_obj *parse_inline_image(render_ctx *rc, const uint8_t *buf, size_t pa
         if (need <= end - data) {
             const uint8_t *q = data + need;
             while (q < end && *q <= ' ') q++;
-            if (q + 2 <= end && q[0] == 'E' && q[1] == 'I') { stop = data + need; p = q + 2; }
+            if (q + 2 <= end && q[0] == 'E' && q[1] == 'I') { stop = data + need; p = q + 2; sized = true; }
         }
     }
     for (const uint8_t *q = data; !stop && q + 2 <= end; q++) {
@@ -5224,11 +5233,76 @@ static pgb_obj *parse_inline_image(render_ctx *rc, const uint8_t *buf, size_t pa
         stop = q > data ? q - 1 : q;
         p = q + 2;
     }
+    if (more && (!stop || (!sized && end - p < 14))) { /* the rest is still to come, or what tells a real EI is */
+        pgb_obj_free(img);
+        return NULL;
+    }
     if (!stop) { stop = end; p = end; }
     *pp = p;
     img->u.stm.mem = data;
     img->u.stm.data_len = (size_t)(stop - data);
     return img;
+}
+
+static void draw_inline_image(render_ctx *rc, pgb_obj *img) {
+    if (rc->oc_hidden_depth == 0) {
+        materialize_lt_if_active(rc, true);
+        ensure_bg_cleared(rc);
+        flush_stroke_batch(rc);
+        rc->surf_is_uniform = false;
+        render_image_xobject(rc, img);
+    }
+    pgb_obj_free(img);
+}
+
+#define INLINE_IMAGE_MAX ((size_t)256 << 20)
+
+/* More bytes for the inline image left open. Once whole it is drawn, and what follows runs as content */
+static void inline_image_feed(render_ctx *rc, const uint8_t *add, size_t n, bool is_final, bool last) {
+    size_t old = rc->bi_len;
+    if (n > 0) {
+        if (old + n > rc->bi_cap) {
+            size_t nc = (old + n) + (old + n) / 2u;
+            uint8_t *nb = (uint8_t *)realloc(rc->bi_buf, nc);
+            if (!nb) { rc->bi_len = 0; return; }
+            rc->bi_buf = nb;
+            rc->bi_cap = nc;
+        }
+        memcpy(rc->bi_buf + old, add, n);
+        rc->bi_len += n;
+    }
+    const uint8_t *b = rc->bi_buf, *end = b + rc->bi_len;
+    if (rc->bi_len > INLINE_IMAGE_MAX) last = true;
+    if (!last) {
+        bool ei = false; /* only the new part, and the little that could complete an EI from before */
+        for (size_t i = old > 24 ? old - 24 : 0; i + 2 <= rc->bi_len && !ei; i++) ei = b[i] == 'E' && b[i + 1] == 'I';
+        if (!ei) return;
+    }
+    const uint8_t *p = b;
+    pgb_obj *img = parse_inline_image(rc, b, rc->bi_len, &p, end, !last);
+    if (!img && !last) return;
+    uint8_t *own = rc->bi_buf;
+    rc->bi_buf = NULL;
+    rc->bi_len = rc->bi_cap = 0;
+    if (img) draw_inline_image(rc, img);
+    if (p < end) exec_content_bytes(rc, p, (size_t)(end - p), is_final);
+    free(own);
+}
+
+static void inline_image_open(render_ctx *rc, const uint8_t *p, size_t n) {
+    rc->bi_buf = (uint8_t *)malloc(n);
+    if (!rc->bi_buf) return;
+    memcpy(rc->bi_buf, p, n);
+    rc->bi_len = rc->bi_cap = n;
+}
+
+/* End of a whole content: nothing is left waiting for more */
+static void exec_content_end(render_ctx *rc) {
+    exec_content_bytes(rc, NULL, 0, true);
+    while (rc->bi_len > 0) inline_image_feed(rc, NULL, 0, true, true);
+    free(rc->bi_buf);
+    rc->bi_buf = NULL;
+    rc->bi_cap = 0;
 }
 
 static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chunk_len, bool is_final) {
@@ -5254,6 +5328,10 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             }
             exec_content_bytes(rc, splice_buf, slen, true);
         }
+    }
+    if (PGB_UNLIKELY(rc->bi_len > 0)) {
+        if (chunk_len > 0) inline_image_feed(rc, chunk, chunk_len, is_final, false);
+        return;
     }
     const uint8_t *buf = chunk;
     size_t len = chunk_len;
@@ -5594,15 +5672,16 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 rc->n_nums = 0;
                 continue;
             case (('B' << 8) | 'I'): {
-                pgb_obj *img = parse_inline_image(rc, buf, parse_end, &p, end);
-                if (img && rc->oc_hidden_depth == 0) {
-                    materialize_lt_if_active(rc, true);
-                    ensure_bg_cleared(rc);
-                    flush_stroke_batch(rc);
-                    rc->surf_is_uniform = false;
-                    render_image_xobject(rc, img);
+                const uint8_t *from = p;
+                pgb_obj *img = parse_inline_image(rc, buf, parse_end, &p, end, true);
+                rc->n_nums = 0;
+                if (img) {
+                    draw_inline_image(rc, img);
+                } else {
+                    p = end;
+                    if (from < end) inline_image_open(rc, from, (size_t)(end - from));
+                    else inline_image_open(rc, (const uint8_t *)" ", 1);
                 }
-                pgb_obj_free(img);
                 rc->n_nums = 0;
                 continue;
             }
@@ -5723,6 +5802,8 @@ typedef struct ir_slice {
     bool needs_empty_path_at_entry;
     bool has_cont;
     bool has_disk_clip;
+    size_t done_len;   /* bytes the ops cover: less than the slice when it met something only the serial path does */
+    size_t stop_off;   /* where that something is */
 } ir_slice;
 
 #define IR_MAX_SLICES  32
@@ -6026,8 +6107,23 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     float dot_mc4 = (float)(ctx->ctm.c * 4.0), dot_md4 = (float)(ctx->ctm.d * 4.0);
     float dot_me4 = (float)(ctx->ctm.e * 4.0 - 0.5), dot_mf4 = (float)(ctx->ctm.f * 4.0 - 0.5);
     bool ok = true;
+    /* Last point with nothing half done. An operator that needs the serial path goes back only to here */
+    struct { bool set; size_t off, ops_len, dots_len, pts_len, subs_len; ir_op last; float fr, fg, fb; bool frgb_dirty; } ck;
+    memset(&ck, 0, sizeof(ck));
+    const uint8_t *next_ck = sbuf;
+    bool name_pending = false;
 
     while (p < end) {
+        if (PGB_UNLIKELY(p >= next_ck) && !sp_active && !raw_c_active && !in_cont && !in_text && !ir_clip_pending &&
+            q_depth == 0 && bmc_depth == 0 && lpath.subs_len == 0 && !lpath.has_cur && !has_flushed_path && n_nums == 0 &&
+            !name_pending && !sl->has_dots && !sl->has_cont) {
+            ck.set = true;
+            ck.off = (size_t)(p - sbuf);
+            ck.ops_len = sl->ops_len; ck.dots_len = sl->dots_len; ck.pts_len = sl->pts_len; ck.subs_len = sl->subs_len;
+            if (sl->ops_len > 0) ck.last = sl->ops[sl->ops_len - 1];
+            ck.fr = fr; ck.fg = fg; ck.fb = fb; ck.frgb_dirty = frgb_dirty;
+            next_ck = p + 4096;
+        }
         uint8_t c = *p;
         if (c <= ' ') { p++; continue; }
         if (c == '%') {
@@ -6201,6 +6297,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
 
         if (c == '/') {
             p++;
+            name_pending = true;
             const uint8_t *ns = p;
             while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' &&
                    *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') p++;
@@ -6246,6 +6343,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
         while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' &&
                *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') p++;
         size_t olen = (size_t)(p - os);
+        name_pending = false;
         if (olen == 1) {
             uint8_t oc = os[0];
             if (oc == 'q') {
@@ -6881,6 +6979,22 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
         }
     }
 
+    sl->done_len = ctx->s_len[idx];
+    if (!ok && ck.set && ck.off >= 4096 && !sl->has_dots && !sl->has_cont && (size_t)(p - sbuf) < ctx->s_len[idx]) {
+        sl->ops_len = ck.ops_len; sl->dots_len = ck.dots_len; sl->pts_len = ck.pts_len; sl->subs_len = ck.subs_len;
+        if (ck.ops_len > 0) sl->ops[ck.ops_len - 1] = ck.last;
+        fr = ck.fr; fg = ck.fg; fb = ck.fb; frgb_dirty = ck.frgb_dirty;
+        sl->done_len = ck.off;
+        sl->stop_off = (size_t)(p - sbuf);
+        pgb_path_reset(&lpath);
+        sp_active = in_text = ir_clip_pending = raw_c_active = in_cont = false;
+        n_nums = bmc_depth = q_depth = 0;
+        ok = true;
+    } else if (!ok) {
+        sl->done_len = 0;
+        sl->stop_off = (size_t)(p - sbuf);
+    }
+
     /* NEVER flush an incomplete deferred cubic path across a slice boundary (preserves raw_seg!) */
     if (ok && (in_text || n_nums != 0 || ir_clip_pending || raw_c_active ||
                bmc_depth != 0 || q_depth != 0 ||
@@ -7003,6 +7117,60 @@ static size_t ir_find_stmt_end(const uint8_t *data, size_t len) {
 }
 
 static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *bufs,
+                                       const size_t *lens, int n_bufs);
+
+/* Points the slices of a wave still owe to the current path: their place is reserved in stream order and the copy,
+ * which is most of the cost in a path of millions of points, is shared out among the cores */
+typedef struct ir_owed {
+    int n;
+    size_t pts;
+    pgb_pt *base;
+    struct { const pgb_pt *src; size_t dst, cnt; } c[64];
+} ir_owed;
+
+static void ir_owed_task(int idx, int wid, void *v) {
+    (void)wid;
+    const ir_owed *o = (const ir_owed *)v;
+    memcpy(o->base + o->c[idx].dst, o->c[idx].src, o->c[idx].cnt * sizeof(pgb_pt));
+}
+
+static void ir_owed_pay(render_ctx *rc, ir_owed *o) {
+    if (o->n == 0) return;
+    o->base = rc->path.pts;
+    pgb_parallel_for(o->n, o->pts >= 32768u ? rc->nthreads : 1, ir_owed_task, o);
+    o->n = 0;
+    o->pts = 0;
+}
+
+/* The rest of a slice that met something only the serial path does, `stop` bytes in: run up to there one by one, and
+ * split again among the cores what follows, now with the state it left */
+static void replay_slice_rest(render_ctx *rc, const uint8_t *p, size_t len, size_t stop) {
+    bool ws_end = len > 0 && ir_is_ws(p[len - 1]);
+    bool inline_image = rc->bi_len > 0 || (stop >= 2 && stop <= len && p[stop - 2] == 'B' && p[stop - 1] == 'I'); /* binary data */
+    if (!inline_image && rc->wave_depth < 6 && rc->tail_len == 0 && stop < len && len - stop >= 393216u) {
+        size_t cut = ir_find_stmt_split(p, stop, len);
+        if (cut < len) {
+            exec_content_bytes(rc, p, cut, true);
+            p += cut;
+            len -= cut;
+            struct ir_slice *pool = rc->ir_pool;
+            uint8_t *bridges = rc->ir_bridges;
+            rc->ir_pool = NULL;
+            rc->ir_bridges = NULL;
+            rc->wave_depth++;
+            exec_content_parallel_wave(rc, &p, &len, 1);
+            if (ws_end) exec_content_bytes(rc, NULL, 0, true);
+            rc->wave_depth--;
+            free_ir_pool(rc);
+            rc->ir_pool = pool;
+            rc->ir_bridges = bridges;
+            return;
+        }
+    }
+    exec_content_bytes(rc, p, len, ws_end);
+}
+
+static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *bufs,
                                        const size_t *lens, int n_bufs) {
     size_t total_len = 0;
     for (int i = 0; i < n_bufs; i++) total_len += lens[i];
@@ -7049,7 +7217,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     const gs_state *g0 = &rc->stk[rc->sp];
     bool lt_ok = (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt));
     bool clip_ok = (!rc->surf->clip || g0->clip_is_rect);
-    if (rc->grp || rc->tail_len > 0 || rem_total < 131072 || rc->in_text || rc->in_array ||
+    if (rc->grp || rc->bi_len > 0 || rc->tail_len > 0 || rem_total < 131072 || rc->in_text || rc->in_array ||
         rc->clip_pending || !lt_ok || rc->oc_hidden_depth != 0 ||
         !clip_ok || g0->smask || g0->bm != PGB_BM_NORMAL || g0->ca < 0.999f ||
         g0->fill_is_pat || g0->stroke_is_pat || g0->text_render_mode >= 4 ||
@@ -7258,8 +7426,12 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     int W = rc->surf->w, H = rc->surf->h;
     size_t retained_pool_bytes = 0;
     const size_t k_max_pool_bytes = 6u * 1024u * 1024u;
+    ir_owed owed;
+    owed.n = 0;
+    owed.pts = 0;
     for (int ii = 0; ii < n_items; ii++) {
         if (!items[ii].is_slice) {
+            ir_owed_pay(rc, &owed);
             exec_content_bytes(rc, items[ii].ptr, items[ii].len, items[ii].is_complete);
             continue;
         }
@@ -7277,7 +7449,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                               (sl->dot_has_own_lw || g->lw == wctx.init_lw) &&
                               (sl->dot_has_own_rgb ||
                                (g->sr == wctx.init_sr && g->sg == wctx.init_sg && g->sb == wctx.init_sb))));
-        bool cur_ok = sl->ok && rc->tail_len == 0 && !rc->in_text && !rc->in_array &&
+        bool cur_ok = sl->ok && rc->bi_len == 0 && rc->tail_len == 0 && !rc->in_text && !rc->in_array &&
                       !rc->clip_pending && slice_lt_ok && slice_clip_ok && dot_state_ok &&
                       rc->oc_hidden_depth == 0 && !g->smask &&
                       g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->fill_is_pat && !g->stroke_is_pat &&
@@ -7291,6 +7463,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                       (!sl->needs_empty_path_at_entry || rc->path.subs_len == 0) &&
                       (!sl->has_cont || (rc->path.has_cur && rc->path.subs_len > 0));
         if (!cur_ok) {
+            ir_owed_pay(rc, &owed);
             if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
                 int cy0 = sl->dot_y0 < 0 ? 0 : sl->dot_y0;
                 int cy1 = sl->dot_y1 > H ? H : sl->dot_y1;
@@ -7299,12 +7472,13 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                            (size_t)(cy1 - cy0) * (size_t)W * sizeof(uint16_t));
                 }
             }
-            bool ws_end = (items[ii].len > 0 && ir_is_ws(items[ii].ptr[items[ii].len - 1]));
-            exec_content_bytes(rc, items[ii].ptr, items[ii].len, ws_end);
+            replay_slice_rest(rc, items[ii].ptr, items[ii].len, sl->ok ? items[ii].len : sl->stop_off);
         } else {
             uint8_t *rgba = rc->surf->rgba;
             for (size_t oi = 0; oi < sl->ops_len; oi++) {
                 const ir_op *op = &sl->ops[oi];
+                if (op->kind == IR_FILL || op->kind == IR_STROKE || op->kind == IR_PATH_CONT || op->kind == IR_DISK_CLIP)
+                    ir_owed_pay(rc, &owed);
                 switch (op->kind) {
                 case IR_DOT_RUN: {
                     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) materialize_lt_if_active(rc, true);
@@ -7385,8 +7559,12 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                         pgb_path_grow_subs(&rc->path);
                     }
                     uint32_t dst_pbase = (uint32_t)rc->path.pts_len;
-                    memcpy(rc->path.pts + dst_pbase, sl->pts + op->u.path.pt_start,
-                           (size_t)pcnt * sizeof(pgb_pt));
+                    const pgb_pt *src_p = sl->pts + op->u.path.pt_start;
+                    if (owed.n == (int)(sizeof(owed.c) / sizeof(owed.c[0]))) ir_owed_pay(rc, &owed);
+                    owed.c[owed.n].src = src_p;
+                    owed.c[owed.n].dst = dst_pbase;
+                    owed.c[owed.n++].cnt = pcnt;
+                    owed.pts += pcnt;
                     rc->path.pts_len += pcnt;
                     const pgb_subpath *src_s = sl->subs + op->u.path.sub_start;
                     pgb_subpath *dst_s = rc->path.subs + rc->path.subs_len;
@@ -7398,8 +7576,8 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     rc->path.subs_len += scnt;
                     if (scnt > 0) {
                         pgb_subpath ls = dst_s[scnt - 1];
-                        pgb_pt sp0 = rc->path.pts[ls.start];
-                        pgb_pt sp1 = rc->path.pts[ls.start + ls.count - 1];
+                        pgb_pt sp0 = src_p[ls.start - dst_pbase];
+                        pgb_pt sp1 = src_p[ls.start - dst_pbase + ls.count - 1];
                         rc->path.start_x = sp0.x; rc->path.start_y = sp0.y;
                         rc->path.cur_x = ls.closed ? sp0.x : sp1.x;
                         rc->path.cur_y = ls.closed ? sp0.y : sp1.y;
@@ -7486,7 +7664,16 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     }
                 }
             }
+            if (sl->done_len < items[ii].len) {
+                ir_owed_pay(rc, &owed);
+                size_t done = sl->done_len;
+                replay_slice_rest(rc, items[ii].ptr + done, items[ii].len - done, sl->stop_off - done);
+            }
         }
+    }
+    ir_owed_pay(rc, &owed);
+    for (int k = 0; k < n_slices; k++) {
+        ir_slice *sl = &wctx.slices[k];
         /* Reuse wave buffers within a strict <= 12 MB total pool cap (zero per-wave realloc thrashing!) */
         size_t sl_bytes = sl->pts_cap * sizeof(pgb_pt) + sl->subs_cap * sizeof(pgb_subpath) +
                           sl->ops_cap * sizeof(ir_op) + sl->dots_cap * sizeof(ir_dot);
@@ -7787,7 +7974,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
             }
         }
         /* Flush any remaining tail tokens, lifetime clip engine, & deferred strokes! */
-        exec_content_bytes(&rc, NULL, 0, true);
+        exec_content_end(&rc);
         materialize_lt_if_active(&rc, false);
         flush_stroke_batch(&rc);
     }

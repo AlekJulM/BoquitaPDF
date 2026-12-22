@@ -617,6 +617,7 @@ void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, d
     double span = fabs(x3 - p->cur_x) + fabs(y3 - p->cur_y) + fabs(x1 - p->cur_x) + fabs(y1 - p->cur_y);
     double tol = span * 0.002;
     if (tol < 1e-4) tol = 1e-4;
+    if (tol < p->px_tol) tol = p->px_tol;
     bool prev_ovf = p->raw_overflow;
     p->raw_overflow = true; /* do not pollute raw[] with flattened polyline segments */
     flatten_cubic(p, p->cur_x, p->cur_y, x1, y1, x2, y2, x3, y3, tol * tol, 0);
@@ -642,6 +643,7 @@ void pgb_path_ensure_flat(pgb_path *p) {
                           fabs(rs->x1 - p->cur_x) + fabs(rs->y1 - p->cur_y);
             double tol = span * 0.002;
             if (tol < 1e-4) tol = 1e-4;
+            if (tol < p->px_tol) tol = p->px_tol;
             flatten_cubic(p, p->cur_x, p->cur_y, rs->x1, rs->y1, rs->x2, rs->y2, rs->x3, rs->y3, tol * tol, 0);
         } else if (rs->kind == 3) {
             pgb_path_close(p);
@@ -1361,7 +1363,10 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                              int W, int H, const pgb_path *path, pgb_mat ctm,
                              bool even_odd, float r, float g, float b, float alpha,
                              pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
-    if (path->subs_len == 0) return;
+    if (path->subs_len == 0) {
+        if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H); /* an empty clip lets nothing through */
+        return;
+    }
 
     /* Fast-path A: single small polygon (e.g. abismo's 1M buildings, bbox <= 48x48 px!)
      * ZERO malloc, ZERO free, stack-local tight scanline over ONLY covered [ix0..ix1] x [iy0..iy1]! */
@@ -1608,7 +1613,10 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     /* Build edge list + per-row bucket list (clipped to [0, H)) */
     size_t max_edges = path->pts_len + path->subs_len;
     rast_edge *edges = (rast_edge *)malloc(max_edges * sizeof(rast_edge));
-    if (!edges) return;
+    if (!edges) {
+        if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H);
+        return;
+    }
     size_t ne = 0;
     int y_min = H, y_max = 0;
     int x_min = W, x_max = 0;
@@ -2027,6 +2035,18 @@ static inline double sq_proj_cdf(double t, double a, double b, double h) {
     return (t < 0.0) ? p : (1.0 - p);
 }
 
+/* A hairline is sampled n times, at c0 + i * step in y: the samples that can fall in rows [b0, b1). The samples are the
+ * ones of the whole line, so the picture does not depend on how many bands, that is cores, share it */
+static inline void band_samples(double c0, double step, int n, double b0, double b1, int *i0, int *i1) {
+    *i0 = 0;
+    *i1 = n;
+    if (fabs(step) < 1e-9) return;
+    double a = (b0 - c0) / step, b = (b1 - c0) / step;
+    if (a > b) { double t = a; a = b; b = t; }
+    if (a > 1.0) *i0 = a - 1.0 < (double)n ? (int)(a - 1.0) : n;
+    if (b + 2.0 < (double)n) *i1 = b + 2.0 > 0.0 ? (int)(b + 2.0) : 0;
+}
+
 static void stroke_batch_band_task(int bidx, int wid, void *v) {
     (void)wid;
     stroke_batch_ctx *c = (stroke_batch_ctx *)v;
@@ -2052,10 +2072,10 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
         double wpx = s->wpx;
         if (wpx > (double)(W + H) * 2.0) wpx = (double)(W + H) * 2.0;
         if (wpx < 1.0) {
-            /* Fast sub-pixel segment clipped to [0..W] x [by0..by1) */
+            /* Fast sub-pixel segment clipped to the surface */
             double tmin = 0.0, tmax = 1.0;
             if (fabs(dy) > 1e-7) {
-                double ta = ((double)by0 - y0) / dy, tb = ((double)by1 - y0) / dy;
+                double ta = -y0 / dy, tb = ((double)H - y0) / dy;
                 if (ta > tb) { double tmp = ta; ta = tb; tb = tmp; }
                 if (ta > tmin) tmin = ta;
                 if (tb < tmax) tmax = tb;
@@ -2084,9 +2104,10 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
             uint32_t sb = ((uint32_t)s->b * sa + 127u) / 255u;
             double sx = cdx / steps, sy = cdy / steps;
             double cx = cx0 + 0.5 * sx, cy = cy0 + 0.5 * sy;
-            int nsteps = (int)steps;
-            for (int i = 0; i < nsteps; i++, cx += sx, cy += sy) {
-                int ix = (int)floor(cx), iy = (int)floor(cy);
+            int i0, i1;
+            band_samples(cy, sy, (int)steps, by0, by1, &i0, &i1);
+            for (int i = i0; i < i1; i++) {
+                int ix = (int)floor(cx + i * sx), iy = (int)floor(cy + i * sy);
                 if ((unsigned)ix < (unsigned)W && iy >= by0 && iy < by1) {
                     uint8_t *dp = rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
                     dp[0] = (uint8_t)(sr + ((dp[0] * inv + 127u) / 255u));
@@ -2600,16 +2621,15 @@ static void stroke_thin_path_band_task(int bidx, int wid, void *v) {
             if (maxy < fby0 || miny >= fby1) continue;
 
             uint32_t nseg = closed ? cnt : (cnt - 1);
-            bool all_inside_band = (miny >= fby0 && maxy < fby1);
             for (uint32_t k = 0; k < nseg; k++) {
                 uint32_t j = (k + 1 == cnt) ? 0 : (k + 1);
                 float x0 = tx[k], y0 = ty[k], x1 = tx[j], y1 = ty[j];
                 float dx = x1 - x0, dy = y1 - y0;
                 float adx = fabsf(dx), ady = fabsf(dy);
 
-                /* Sub-pixel segment fully inside band (e.g. abismo L10 4.2M tiny rect edges):
+                /* Sub-pixel segment (e.g. abismo L10 4.2M tiny rect edges):
                  * ZERO clip division, ZERO ceilf, ZERO loop, ZERO sqrtf for axis-aligned edges! */
-                if (PGB_LIKELY(all_inside_band && adx <= 1.0f && ady <= 1.0f)) {
+                if (PGB_LIKELY(adx <= 1.0f && ady <= 1.0f)) {
                     float clen;
                     if (ady <= 1e-6f) clen = adx;
                     else if (adx <= 1e-6f) clen = ady;
@@ -2644,12 +2664,12 @@ static void stroke_thin_path_band_task(int bidx, int wid, void *v) {
                 float tmin = 0.0f, tmax = 1.0f;
                 if (ady > 1e-6f) {
                     float inv = 1.0f / dy;
-                    float ta = (fby0 - y0) * inv, tb = (fby1 - y0) * inv;
+                    float ta = -y0 * inv, tb = ((float)H - y0) * inv;
                     if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
                     if (ta > tmin) tmin = ta;
                     if (tb < tmax) tmax = tb;
                     if (tmin >= tmax) continue;
-                } else if (y0 < fby0 || y0 >= fby1) {
+                } else if (y0 < 0.0f || y0 >= (float)H) {
                     continue;
                 }
                 float cx0 = x0 + dx * tmin, cy0 = y0 + dy * tmin;
@@ -2671,11 +2691,13 @@ static void stroke_thin_path_band_task(int bidx, int wid, void *v) {
                 float inv_steps = 1.0f / steps;
                 float sx = cdx * inv_steps, sy = cdy * inv_steps;
                 float cx = cx0 + 0.5f * sx, cy = cy0 + 0.5f * sy;
-                int nsteps = (int)steps;
-                for (int i = 0; i < nsteps; i++, cx += sx, cy += sy) {
-                    int ix = (int)cx, iy = (int)cy;
-                    if (cx < 0.0f) ix--;
-                    if (cy < 0.0f) iy--;
+                int i0, i1;
+                band_samples(cy, sy, (int)steps, by0, by1, &i0, &i1);
+                for (int i = i0; i < i1; i++) {
+                    float qx = cx + (float)i * sx, qy = cy + (float)i * sy;
+                    int ix = (int)qx, iy = (int)qy;
+                    if (qx < 0.0f) ix--;
+                    if (qy < 0.0f) iy--;
                     if ((unsigned)ix < (unsigned)W && iy >= by0 && iy < by1) {
                         uint8_t *dp = rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
                         uint32_t t0 = dp[0] * inv_a + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
@@ -2698,7 +2720,7 @@ static void stroke_thin_path_band_task(int bidx, int wid, void *v) {
                 float tmin = 0.0f, tmax = 1.0f;
                 if (fabsf(dy) > 1e-6f) {
                     float inv = 1.0f / dy;
-                    float ta = (fby0 - y0) * inv, tb = (fby1 - y0) * inv;
+                    float ta = -y0 * inv, tb = ((float)H - y0) * inv;
                     if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
                     if (ta > tmin) tmin = ta;
                     if (tb < tmax) tmax = tb;
@@ -2721,9 +2743,10 @@ static void stroke_thin_path_band_task(int bidx, int wid, void *v) {
                 uint32_t sb = (cb * sa + 127u) / 255u;
                 float sx = cdx / steps, sy = cdy / steps;
                 float cx = cx0 + 0.5f * sx, cy = cy0 + 0.5f * sy;
-                int nsteps = (int)steps;
-                for (int i = 0; i < nsteps; i++, cx += sx, cy += sy) {
-                    int ix = (int)floorf(cx), iy = (int)floorf(cy);
+                int i0, i1;
+                band_samples(cy, sy, (int)steps, by0, by1, &i0, &i1);
+                for (int i = i0; i < i1; i++) {
+                    int ix = (int)floorf(cx + (float)i * sx), iy = (int)floorf(cy + (float)i * sy);
                     if ((unsigned)ix < (unsigned)W && iy >= by0 && iy < by1) {
                         uint8_t *dp = rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
                         dp[0] = (uint8_t)(sr + ((dp[0] * inv_a + 127u) / 255u));

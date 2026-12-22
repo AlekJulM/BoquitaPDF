@@ -379,6 +379,8 @@ struct pgb_doc {
     /* Texture cache for Form XObjects and Shadings */
     pgb_tex_cache_entry tex_cache[PGB_TEX_CACHE_MAX];
     int tex_cache_len;
+    uint64_t uid; /* never repeated: tells documents apart in what outlives them, where an address would come back as another */
+    struct { int num; struct pgb_obj *obj; } kept[64]; /* font objects read once and used by every string */
     int tex_nesting; /* group textures being drawn right now, one inside another */
 
     /* SMask cache (avoids re-rendering identical radial/form soft masks across levels!) */
@@ -424,6 +426,9 @@ bool pgb_obj_as_int(const pgb_obj *o, int64_t *out);
 pgb_xref_entry pgb_xref_lookup(pgb_doc *doc, int obj_num);
 pgb_obj *pgb_load_obj(pgb_doc *doc, int obj_num);
 pgb_obj *pgb_resolve(pgb_doc *doc, pgb_obj *o, bool *owned);
+/* Like pgb_resolve, but the object stays in the document when there is room, and then its address never changes */
+pgb_obj *pgb_resolve_kept(pgb_doc *doc, pgb_obj *o, bool *owned);
+bool pgb_obj_is_kept(pgb_doc *doc, const pgb_obj *o);
 /* Numbers of an array entry, direct or not. Returns how many were read; the rest of `out` stays as it was. */
 int pgb_dict_nums(pgb_doc *doc, const pgb_obj *dict, const char *key, double *out, int max);
 bool pgb_dict_mat(pgb_doc *doc, const pgb_obj *dict, const char *key, pgb_mat *out);
@@ -569,6 +574,7 @@ typedef struct pgb_path {
     int raw_len;
     bool raw_overflow;
     bool defer_flatten;
+    double px_tol; /* set when the points are already pixels: curves are not split finer than this */
     bool has_deferred_cubics;
 } pgb_path;
 

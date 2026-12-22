@@ -1813,6 +1813,46 @@ pgb_obj *pgb_resolve(pgb_doc *doc, pgb_obj *o, bool *owned) {
     return o;
 }
 
+pgb_obj *pgb_resolve_kept(pgb_doc *doc, pgb_obj *o, bool *owned) {
+    if (!o || o->type != PGB_OBJ_REF || o->u.ref.num <= 0) return pgb_resolve(doc, o, owned);
+    const int cap = (int)(sizeof(doc->kept) / sizeof(doc->kept[0]));
+    int num = o->u.ref.num, i = num % cap;
+    pthread_mutex_lock(&doc->cache_mu);
+    pgb_obj *r = doc->kept[i].num == num ? doc->kept[i].obj : NULL;
+    pthread_mutex_unlock(&doc->cache_mu);
+    *owned = false;
+    if (r) return r;
+    r = pgb_resolve(doc, o, owned);
+    if (!r || !*owned) return r;
+    pthread_mutex_lock(&doc->cache_mu);
+    if (doc->kept[i].num == 0) { /* else another object, or another thread with this same one, came first */
+        doc->kept[i].num = num;
+        doc->kept[i].obj = r;
+        *owned = false;
+    }
+    pthread_mutex_unlock(&doc->cache_mu);
+    return r;
+}
+
+bool pgb_obj_is_kept(pgb_doc *doc, const pgb_obj *o) {
+    bool yes = false;
+    pthread_mutex_lock(&doc->cache_mu);
+    for (size_t i = 0; o && !yes && i < sizeof(doc->kept) / sizeof(doc->kept[0]); i++) yes = doc->kept[i].obj == o;
+    pthread_mutex_unlock(&doc->cache_mu);
+    return yes;
+}
+
+static void doc_new_uid(pgb_doc *doc) {
+    static atomic_ullong last;
+    doc->uid = atomic_fetch_add_explicit(&last, 1u, memory_order_relaxed) + 1u;
+}
+
+static void kept_clear(pgb_doc *doc) {
+    doc_new_uid(doc);
+    for (size_t i = 0; i < sizeof(doc->kept) / sizeof(doc->kept[0]); i++) pgb_obj_free(doc->kept[i].obj);
+    memset(doc->kept, 0, sizeof(doc->kept));
+}
+
 int pgb_dict_nums(pgb_doc *doc, const pgb_obj *dict, const char *key, double *out, int max) {
     bool own = false;
     pgb_obj *a = pgb_resolve(doc, pgb_dict_get(dict, key), &own);
@@ -3609,6 +3649,7 @@ static void reset_document_tables(pgb_doc *doc) {
     for (int i = 0; i < doc->smask_cache_len; i++) free(doc->smask_cache[i].mask);
     doc->smask_cache_len = 0;
     pgb_obj_free(doc->last_res_inline); doc->last_res_inline = NULL;
+    kept_clear(doc);
     doc->last_page_idx = -1; doc->last_page_num = 0; doc->last_res_ref = 0;
     free(doc->page_list); doc->page_list = NULL;
     doc->root_num = doc->pages_root_num = doc->page_count = 0;
@@ -3834,6 +3875,7 @@ pgb_doc *pgb_open_file(const char *path, char *err, size_t err_cap) {
 
     pgb_doc *doc = (pgb_doc *)calloc(1, sizeof(pgb_doc));
     if (!doc) { munmap(map, fsize); close(fd); return NULL; }
+    doc_new_uid(doc);
     doc->map = (uint8_t *)map;
     doc->file_size = fsize;
     doc->fd = fd;
@@ -4046,6 +4088,7 @@ void pgb_close(pgb_doc *doc) {
         free(doc->smask_cache[i].mask);
     }
     pgb_obj_free(doc->last_res_inline);
+    kept_clear(doc);
     for (int i = 0; i < doc->fast_slabs_len; i++) free(doc->fast_slabs[i]);
     free(doc->fast_slabs);
     free(doc->fast_slab_used);
