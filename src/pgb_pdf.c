@@ -2060,11 +2060,13 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                 free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;
-        } else if (strcmp(fn, "LZWDecode") == 0 || strcmp(fn, "LZW") == 0) {
+        } else if (strcmp(fn, "LZWDecode") == 0 || strcmp(fn, "LZW") == 0 || strcmp(fn, "BrotliDecode") == 0) {
             int64_t ec = 1;
             if (dp) pgb_obj_as_int(pgb_dict_get(dp, "EarlyChange"), &ec);
             uint8_t *nxt = NULL; size_t nlen = 0;
-            if (pgb_decode_lzw(cur, cur_len, (int)ec, &nxt, &nlen) != 0) {
+            int drc = fn[0] == 'B' ? pgb_decode_brotli(cur, cur_len, &nxt, &nlen)
+                                   : pgb_decode_lzw(cur, cur_len, (int)ec, &nxt, &nlen);
+            if (drc != 0) {
                 free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;

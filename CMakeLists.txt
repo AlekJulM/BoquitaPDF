@@ -10,6 +10,8 @@ set(PGB_SOURCES
     src/pgb_ccitt.c
     src/pgb_jbig2.c
     src/pgb_jpx.c
+    src/pgb_brotli.c
+    src/pgb_brotli_dict.c
     src/pgb_pdf.c
     src/pgb_ps.c
     src/pgb_rast.c
