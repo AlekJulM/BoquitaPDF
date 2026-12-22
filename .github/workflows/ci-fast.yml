@@ -87,7 +87,12 @@ jobs:
 
       - name: Verify Interactividad (pergamino scroll / salto / zoom 4000px)
         run: |
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py pergamino
+          SEED=$RANDOM
+          echo "SEED=$SEED" >> "$GITHUB_ENV"
+          echo "Using random seed: $SEED"
+          mkdir -p /tmp/pdf-arena/out
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py pergamino --out /tmp/pdf-arena/out --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo    --out /tmp/pdf-arena/out --niveles 8 --semilla $SEED
           rm -f /tmp/pdf-arena/medir/interactividad.jsonl
           /tmp/venv/bin/python3 /tmp/pdf-arena/medir/interactividad.py medir --lectores boquitapdf --limite 60
           /tmp/venv/bin/python3 - <<'PY'
@@ -99,12 +104,11 @@ jobs:
           print("Interactividad:", r)
           assert r.get("scroll_estado") == "ok", f"scroll_estado={r.get('scroll_estado')}"
           assert r.get("zoom_estado") == "ok", f"zoom_estado={r.get('zoom_estado')}"
+          assert r.get("gigante_estado") == "ok", f"gigante_estado={r.get('gigante_estado')}"
           PY
 
       - name: Generate seeded monsters (fast suite) + reference PPMs
         run: |
-          SEED=$RANDOM
-          echo "SEED=$SEED" >> "$GITHUB_ENV"
           echo "Using random seed: $SEED"
           mkdir -p /tmp/pdf-arena/out
           ln -sfn /tmp/pdf-arena/out /tmp/pdfs
@@ -116,7 +120,6 @@ jobs:
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py guiones    --out /tmp/pdf-arena/out --semilla $SEED
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py ovillo     --out /tmp/pdf-arena/out --semilla $SEED
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py cebolla    --out /tmp/pdf-arena/out --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo     --out /tmp/pdf-arena/out --niveles 8 --semilla $SEED
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py malla      --out /tmp/pdf-arena/out --rejilla 1000 --semilla $SEED
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py infinito   --out /tmp/pdf-arena/out --paginas 50000 --semilla $SEED
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py gigapixel  --out /tmp/pdf-arena/out --lado 6000 --semilla $SEED
