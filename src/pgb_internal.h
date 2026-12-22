@@ -682,10 +682,24 @@ void pgb_raster_text(pgb_surface *surf, const uint8_t *str, size_t len,
 
 /* Embedded font text renderer (Type 3, TrueType, Type 0/CIDFontType2, CFF/Type1C, Type 1).
  * Returns true if font was handled (embedded/Type3), false to fall back to built-in stroke font. */
+/* One numeric element of a TJ array (ISO 32000-1 §9.4.3): it moves the pen by -value/1000 text units once
+ * `offset` bytes of the string have been shown. */
+typedef struct pgb_tj_adj {
+    uint32_t offset;
+    double value;
+} pgb_tj_adj;
+
+/* Adjustments for the next pgb_render_font_text*() call made by this thread (sorted by offset). The call
+ * consumes them, so a Type 3 glyph procedure that shows text of its own never sees them. */
+void pgb_font_set_tj(const pgb_tj_adj *adj, int n);
+
 bool pgb_render_font_text(pgb_doc *doc, const pgb_obj *resources, const char *font_name,
-                          const uint8_t *str, size_t len, pgb_mat text_to_dev, double font_size,
+                          const uint8_t *str, size_t len,
+                          double font_size, double tc, double tw, double tz, double trise,
+                          pgb_mat tm, pgb_mat ctm,
                           pgb_surface *surf, float r, float g, float b, float alpha,
-                          pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth);
+                          pgb_blend_mode bm, const uint8_t *smask, int render_mode,
+                          double *out_adv_x, double *out_adv_y, int nthreads, int depth);
 
 bool pgb_render_font_text_ex(pgb_doc *doc, const pgb_obj *font_dict,
                              const uint8_t *str, size_t len,

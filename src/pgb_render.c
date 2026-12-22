@@ -559,6 +559,8 @@ typedef struct render_ctx {
     uint8_t str_buf[4096];
     size_t str_len;
     bool has_str;
+    pgb_tj_adj tj[512];   /* numeric elements of the current TJ array */
+    int n_tj;
 
     /* Deferred stroke batch for parallel band rasterization (guiones + abismo!) */
     pgb_stroke_seg *stroke_batch;
@@ -4052,6 +4054,16 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
     double *N = rc->nums;
     int nn = rc->n_nums;
 
+    if (olen == 1 && (os[0] == '\'' || os[0] == '"')) {
+        /* ISO 32000-1 Table 109: next line (setting Tw and Tc first for ") and show the string */
+        if (os[0] == '"' && nn >= 2) { g->tw = N[nn - 2]; g->tc = N[nn - 1]; }
+        pgb_mat tr = { 1, 0, 0, 1, 0.0, -g->tl };
+        rc->tlm = pgb_mat_mul(tr, rc->tlm);
+        rc->tm = rc->tlm;
+        os = (const uint8_t *)"Tj";
+        olen = 2;
+    }
+
     if (olen == 1) {
         switch (os[0]) {
         case 'q':
@@ -4441,11 +4453,18 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     double adv_x = 0.0, adv_y = 0.0;
                     bool handled = false;
                     bool text_fills = (trm == 0 || trm == 2 || trm == 4 || trm == 6);
+                    pgb_font_set_tj(rc->tj, rc->n_tj);
                     if (is_type3 && trm < 4 && !rc->grp && !g->fill_is_pat) {
                         handled = pgb_render_font_text(rc->doc, rc->resources, rc->font_name,
-                                                       rc->str_buf, rc->str_len, t2d, rc->font_size,
+                                                       rc->str_buf, rc->str_len,
+                                                       rc->font_size, g->tc, g->tw, g->tz, g->trise,
+                                                       rc->tm, g->ctm,
                                                        rc->surf, g->fr, g->fg, g->fb, g->ca, g->bm,
-                                                       g->smask, rc->nthreads, rc->depth);
+                                                       g->smask, trm, &adv_x, &adv_y, rc->nthreads, rc->depth);
+                        if (handled) {
+                            rc->tm.e += adv_x * rc->tm.a + adv_y * rc->tm.c;
+                            rc->tm.f += adv_x * rc->tm.b + adv_y * rc->tm.d;
+                        }
                     } else if (font_obj && g->fill_is_pat && text_fills) {
                         /* ISO 32000-1 §9.3.6: fill text glyph outlines through active Pattern color space! */
                         pgb_path pat_text;
@@ -4460,6 +4479,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                             fill_path_with_pattern(rc, &pat_text, pgb_mat_ident(), false);
                             if (trm == 2 || trm == 6) {
                                 /* Fill then stroke */
+                                pgb_font_set_tj(rc->tj, rc->n_tj);
                                 pgb_render_font_text_ex(rc->doc, font_obj, rc->str_buf, rc->str_len,
                                                         rc->font_size, g->tc, g->tw, g->tz, g->trise,
                                                         rc->tm, g->ctm, rc->surf,
@@ -4516,6 +4536,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                             rc->tm.f += adv_x * rc->tm.b + adv_y * rc->tm.d;
                         }
                     }
+                    pgb_font_set_tj(NULL, 0);
                     if (!handled && paints) {
                         if (rc->grp) {
                             pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
@@ -4537,6 +4558,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             }
             rc->has_str = false;
             rc->str_len = 0;
+            rc->n_tj = 0;
         }
     } else if (olen == 3) {
         if (memcmp(os, "scn", 3) == 0) {
@@ -4607,6 +4629,36 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
     rc->has_str = false;
     rc->str_len = 0;
     rc->prev_name[0] = '\0';
+}
+
+/* TJ numbers that come before any shown byte (or with no string at all) just move the text matrix. */
+static void tj_apply_leading(render_ctx *rc, double value) {
+    const gs_state *g = &rc->stk[rc->sp];
+    double tx = -0.001 * value * rc->font_size * g->tz * 0.01;
+    rc->tm.e += tx * rc->tm.a;
+    rc->tm.f += tx * rc->tm.b;
+}
+
+static void tj_push(render_ctx *rc, double value) {
+    if (rc->str_len == 0) { tj_apply_leading(rc, value); return; }
+    if (rc->n_tj >= (int)(sizeof(rc->tj) / sizeof(rc->tj[0]))) {
+        dispatch_op(rc, (const uint8_t *)"TJ", 2); /* flush what is already queued */
+        tj_apply_leading(rc, value);
+        return;
+    }
+    rc->tj[rc->n_tj].offset = (uint32_t)rc->str_len;
+    rc->tj[rc->n_tj].value = value;
+    rc->n_tj++;
+}
+
+/* Start a string operand: a plain one replaces the previous, inside an array it is appended. */
+static inline void begin_string(render_ctx *rc) {
+    if (!rc->in_array) {
+        rc->str_len = 0;
+        rc->n_tj = 0;
+    } else if (rc->in_text && rc->has_str && rc->str_len > sizeof(rc->str_buf) / 2u) {
+        dispatch_op(rc, (const uint8_t *)"TJ", 2);
+    }
 }
 
 static inline int hex_nibble(uint8_t c) {
@@ -4874,6 +4926,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 if (PGB_UNLIKELY(np == p)) break;
                 if (PGB_UNLIKELY(rc->in_array)) {
                     if (rc->n_arr_nums < 64) rc->arr_nums[rc->n_arr_nums++] = v;
+                    if (rc->in_text) tj_push(rc, v);
                 } else {
                     if (rc->n_nums < 64) rc->nums[rc->n_nums++] = v;
                 }
@@ -4890,6 +4943,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
         if (c == '[') {
             rc->in_array = true;
             rc->n_arr_nums = 0;
+            rc->n_tj = 0;
             rc->str_len = 0;
             rc->has_str = false;
             p++;
@@ -4937,7 +4991,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 }
                 continue;
             }
-            if (!rc->in_array) rc->str_len = 0;
+            begin_string(rc);
             while (p < end && parens > 0) {
                 uint8_t ch = *p++;
                 if (ch == '\\' && p < end) {
@@ -4946,7 +5000,16 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     if (e == '\n') continue;
                     switch (e) {
                     case 'n': ch = '\n'; break; case 'r': ch = '\r'; break;
-                    case 't': ch = '\t'; break; default: ch = e; break;
+                    case 't': ch = '\t'; break; case 'b': ch = '\b'; break;
+                    case 'f': ch = '\f'; break;
+                    default:
+                        ch = e;
+                        if (e >= '0' && e <= '7') { /* \ddd: one to three octal digits */
+                            int v = e - '0';
+                            for (int k = 0; k < 2 && p < end && *p >= '0' && *p <= '7'; k++) v = v * 8 + (*p++ - '0');
+                            ch = (uint8_t)v;
+                        }
+                        break;
                     }
                 } else if (ch == '(') {
                     parens++;
@@ -4981,7 +5044,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     continue;
                 }
             }
-            if (!rc->in_array) rc->str_len = 0;
+            begin_string(rc);
             int hi = -1;
             while (p < end && *p != '>') {
                 int hv = hex_nibble(*p++);
