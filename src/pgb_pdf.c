@@ -3126,6 +3126,12 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
     }
     int64_t rot;
     if (pgb_obj_as_int(pgb_dict_get(pdict, "Rotate"), &rot)) inh_rot = (int)rot;
+    if (fabs(inh_mb[2] - inh_mb[0]) < 1e-6 || fabs(inh_mb[3] - inh_mb[1]) < 1e-6) {
+        /* An empty page box cannot be meant: fall back to US Letter as other viewers do */
+        inh_mb[0] = inh_mb[1] = 0.0;
+        inh_mb[2] = 612.0;
+        inh_mb[3] = 792.0;
+    }
     double uu = 1.0;
     pgb_obj_as_num(pgb_dict_get(pdict, "UserUnit"), &uu);
     if (!(uu > 0.0) || !isfinite(uu)) uu = 1.0;
@@ -3478,6 +3484,7 @@ static const char *load_structure(pgb_doc *doc, pgb_trailer_crypt *tc) {
  * Damaged-file recovery: rebuild the xref by scanning the file for `N G obj`
  * ============================================================================ */
 static void reset_document_tables(pgb_doc *doc) {
+    pgb_color_cache_clear(doc);
     free(doc->compact_xref); doc->compact_xref = NULL;
     free(doc->xref_objstm_nums); doc->xref_objstm_nums = NULL; doc->xref_objstm_len = 0;
     free(doc->xref_esc); doc->xref_esc = NULL; doc->xref_esc_len = 0;
@@ -3926,6 +3933,7 @@ bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj) {
 
 void pgb_close(pgb_doc *doc) {
     if (!doc) return;
+    pgb_color_cache_clear(doc);
     free(doc->page_list);
     free(doc->crypt);
     free(doc->ocg_off);

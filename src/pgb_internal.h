@@ -403,6 +403,9 @@ struct pgb_doc {
     bool repaired;
     bool xref_suspect;
     int *page_list;
+
+    /* Compiled functions and colour spaces that live in indirect objects (pgb_color.c) */
+    struct pgb_color_cache *color_cache;
 };
 
 /* PDF parsing & resolution */
@@ -857,6 +860,30 @@ static inline const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8
     *out = neg ? -v : v;
     return p;
 }
+
+/* Compiled functions and colour spaces (pgb_color.c) */
+#define PGB_FN_MAX_OUT 32
+typedef struct pgb_fn pgb_fn;
+typedef struct pgb_cs pgb_cs;
+typedef struct pgb_color_cache pgb_color_cache;
+typedef enum pgb_cs_kind {
+    PGB_CS_GRAY, PGB_CS_RGB, PGB_CS_CMYK, PGB_CS_CALGRAY, PGB_CS_CALRGB, PGB_CS_LAB,
+    PGB_CS_INDEXED, PGB_CS_TINT, PGB_CS_PATTERN
+} pgb_cs_kind;
+
+pgb_fn *pgb_fn_load(pgb_doc *doc, const pgb_obj *raw);  /* function or array of functions */
+void pgb_fn_free(pgb_doc *doc, pgb_fn *f);
+int pgb_fn_outputs(const pgb_fn *f);
+void pgb_fn_eval(const pgb_fn *f, const double *in, int n_in, double *out /* [PGB_FN_MAX_OUT] */);
+
+pgb_cs *pgb_cs_load(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw);
+void pgb_cs_free(pgb_doc *doc, pgb_cs *cs);
+int pgb_cs_components(const pgb_cs *cs);
+pgb_cs_kind pgb_cs_get_kind(const pgb_cs *cs);
+const pgb_cs *pgb_cs_base(const pgb_cs *cs);
+void pgb_cs_to_rgb(const pgb_cs *cs, const double *comps, float rgb[3]);
+void pgb_cs_default_decode(const pgb_cs *cs, int bpc, int comp, double *d0, double *d1);
+void pgb_color_cache_clear(pgb_doc *doc);
 
 /* Substitute outlines (pgb_std_fonts.c) */
 enum { PGB_STD_CFF_SANS, PGB_STD_CFF_SANS_BOLD, PGB_STD_CFF_SANS_ITALIC, PGB_STD_CFF_SANS_BOLD_ITALIC,

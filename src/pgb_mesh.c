@@ -522,11 +522,23 @@ static inline bool mat_exact_eq(pgb_mat a, pgb_mat b) {
            fabs(a.e - b.e) <= 1e-12 && fabs(a.f - b.f) <= 1e-12;
 }
 
+static int render_lattice_general(pgb_doc *doc, const pgb_obj *sh_obj, pgb_mat ctm, pgb_surface *dst,
+                                  double alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads);
+
 int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
                             pgb_mat ctm, pgb_surface *dst,
                             double alpha, pgb_blend_mode bm, const uint8_t *smask,
                             int nthreads) {
     if (!sh_obj || sh_obj->type != PGB_OBJ_STREAM) return -1;
+    pgb_cs *mcs = pgb_cs_load(doc, NULL, pgb_dict_get(sh_obj, "ColorSpace"));
+    bool rgb8 = (!mcs || pgb_cs_get_kind(mcs) == PGB_CS_RGB) && !pgb_dict_get(sh_obj, "Function");
+    pgb_cs_free(doc, mcs);
+    int64_t bcomp = 8, bcoord = 16;
+    pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerComponent"), &bcomp);
+    pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerCoordinate"), &bcoord);
+    if (!rgb8 || bcomp != 8 || (bcoord != 8 && bcoord != 16 && bcoord != 32)) {
+        return render_lattice_general(doc, sh_obj, ctm, dst, alpha, bm, smask, nthreads);
+    }
 
     double decode[10] = { 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 };
     pgb_obj *dec_arr = pgb_dict_get(sh_obj, "Decode");
@@ -651,6 +663,12 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
 /* ============================================================================
  * ShadingType 4 (Free-Form Gouraud), Type 6 (Coons Patch), Type 7 (Tensor Patch)
  * ============================================================================ */
+typedef struct sh_vtx {
+    float x, y;
+    uint8_t r, g, b, pad;
+    float t; /* function parameter, 0..1 over its range */
+} sh_vtx;
+
 typedef struct sh_bitr {
     const uint8_t *data;
     size_t len;
@@ -685,33 +703,51 @@ static bool sh_read_xy(sh_bitr *br, int bpc_coord, const double *dec, pgb_mat ct
     return true;
 }
 
-static bool sh_read_rgb(sh_bitr *br, int bpc_comp, int ncomp, const double *dec,
-                        uint8_t *or_, uint8_t *og_, uint8_t *ob_) {
+/* What the components of a mesh vertex mean: colours of `cs`, or the parameter of `ramp` */
+typedef struct sh_color {
+    pgb_cs *cs;
+    pgb_fn *fn;
+    int ncomp;              /* values stored per vertex */
+    uint32_t *ramp;         /* with a /Function: packed colours over t in [t0, t1] */
+    double t0, t1;
+} sh_color;
+#define SH_RAMP_N 65535
+
+static uint32_t sh_pack(const float rgb[3]) {
+    return (uint32_t)pgb_f2u8(rgb[0]) | ((uint32_t)pgb_f2u8(rgb[1]) << 8) |
+           ((uint32_t)pgb_f2u8(rgb[2]) << 16) | 0xFF000000u;
+}
+
+/* Reads one colour: resolved to RGB, or kept as a parameter when there is a function. */
+static bool sh_read_rgb(sh_bitr *br, int bpc_comp, const sh_color *col, const double *dec, sh_vtx *v) {
     double cmax = (double)((1ULL << bpc_comp) - 1ULL);
-    double cv[4] = {0, 0, 0, 0};
-    for (int i = 0; i < ncomp && i < 4; i++) {
+    double cv[PGB_FN_MAX_OUT] = {0};
+    for (int i = 0; i < col->ncomp; i++) {
         uint32_t raw = 0;
         if (!sh_read_bits(br, bpc_comp, &raw)) return false;
-        double d0 = dec[4 + i * 2], d1 = dec[5 + i * 2];
-        cv[i] = d0 + ((double)raw / cmax) * (d1 - d0);
+        cv[i] = dec[4 + i * 2] + ((double)raw / cmax) * (dec[5 + i * 2] - dec[4 + i * 2]);
     }
-    double r = 0, g = 0, b = 0;
-    if (ncomp == 1) { r = g = b = cv[0]; }
-    else if (ncomp == 3) { r = cv[0]; g = cv[1]; b = cv[2]; }
-    else if (ncomp == 4) {
-        r = (1.0 - cv[0]) * (1.0 - cv[3]);
-        g = (1.0 - cv[1]) * (1.0 - cv[3]);
-        b = (1.0 - cv[2]) * (1.0 - cv[3]);
+    if (col->ramp) {
+        double u = col->t1 > col->t0 ? pgb_clampd((cv[0] - col->t0) / (col->t1 - col->t0), 0.0, 1.0) : 0.0;
+        v->t = (float)u;
+        return true;
     }
-    *or_ = pgb_f2u8(r);
-    *og_ = pgb_f2u8(g);
-    *ob_ = pgb_f2u8(b);
+    float rgb[3];
+    pgb_cs_to_rgb(col->cs, cv, rgb);
+    v->r = pgb_f2u8(rgb[0]);
+    v->g = pgb_f2u8(rgb[1]);
+    v->b = pgb_f2u8(rgb[2]);
     return true;
 }
 
+/* Vertex and patch records start on a byte boundary (§8.7.4.5.5) */
+static void sh_align(sh_bitr *br) {
+    br->bits -= br->bits % 8;
+}
+
 /* Forward-painter's-order Gouraud triangle into a premul RGBA surface */
-static void raster_tri_fwd(const mesh_vtx *a, const mesh_vtx *b, const mesh_vtx *c,
-                           int W, int H, uint32_t *px_buf) {
+static void raster_tri_fwd(const sh_vtx *a, const sh_vtx *b, const sh_vtx *c,
+                           int W, int H, uint32_t *px_buf, const uint32_t *ramp) {
     float ax = a->x, ay = a->y;
     float bx = b->x, by = b->y;
     float cx = c->x, cy = c->y;
@@ -730,7 +766,7 @@ static void raster_tri_fwd(const mesh_vtx *a, const mesh_vtx *b, const mesh_vtx 
     float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
     if (fabsf(area) < 1e-7f) return;
     if (area < 0.0f) {
-        const mesh_vtx *tmp = b; b = c; c = tmp;
+        const sh_vtx *tmp = b; b = c; c = tmp;
         float tx = bx, ty = by; bx = cx; by = cy; cx = tx; cy = ty;
         area = -area;
     }
@@ -750,6 +786,12 @@ static void raster_tri_fwd(const mesh_vtx *a, const mesh_vtx *b, const mesh_vtx 
         for (int x = ix0; x <= ix1; x++) {
             if (w0 >= -1e-4f && w1 >= -1e-4f && w2 >= -1e-4f) {
                 float u0 = w0 * inv_area, u1 = w1 * inv_area, u2 = w2 * inv_area;
+                if (ramp) {
+                    float t = u0 * a->t + u1 * b->t + u2 * c->t;
+                    row[x] = ramp[t <= 0.0f ? 0 : (t >= 1.0f ? SH_RAMP_N : (int)(t * SH_RAMP_N + 0.5f))];
+                    w0 += dx0; w1 += dx1; w2 += dx2;
+                    continue;
+                }
                 uint32_t rr = (uint32_t)(u0 * a->r + u1 * b->r + u2 * c->r + 0.5f);
                 uint32_t gg = (uint32_t)(u0 * a->g + u1 * b->g + u2 * c->g + 0.5f);
                 uint32_t bb = (uint32_t)(u0 * a->b + u1 * b->b + u2 * c->b + 0.5f);
@@ -764,9 +806,18 @@ static void raster_tri_fwd(const mesh_vtx *a, const mesh_vtx *b, const mesh_vtx 
     }
 }
 
+#define SH_DEC_LEN (4 + 2 * PGB_FN_MAX_OUT)
+
+static void sh_color_free(pgb_doc *doc, sh_color *col) {
+    pgb_cs_free(doc, col->cs);
+    pgb_fn_free(doc, col->fn);
+    free(col->ramp);
+    memset(col, 0, sizeof(*col));
+}
+
 static bool sh_parse_common(pgb_doc *doc, const pgb_obj *sh_obj,
                             int *bpf, int *bpc_coord, int *bpc_comp,
-                            int *ncomp, double dec[12]) {
+                            sh_color *col, double dec[SH_DEC_LEN]) {
     int64_t f = 8, cc = 16, cp = 8;
     pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerFlag"), &f);
     pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerCoordinate"), &cc);
@@ -776,26 +827,37 @@ static bool sh_parse_common(pgb_doc *doc, const pgb_obj *sh_obj,
     *bpc_coord = (int)cc;
     *bpc_comp = (int)cp;
 
-    int nc = 3;
-    pgb_obj *cs_raw = pgb_dict_get(sh_obj, "ColorSpace");
-    bool cs_o = false;
-    pgb_obj *cs = pgb_resolve(doc, cs_raw, &cs_o);
-    if (cs && cs->type == PGB_OBJ_NAME) {
-        if (strcmp(cs->u.name, "DeviceGray") == 0) nc = 1;
-        else if (strcmp(cs->u.name, "DeviceCMYK") == 0) nc = 4;
-    }
-    if (cs_o) pgb_obj_free(cs);
-    *ncomp = nc;
-
-    double def_dec[12] = { 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 };
-    memcpy(dec, def_dec, sizeof(def_dec));
+    memset(col, 0, sizeof(*col));
+    for (int i = 0; i < SH_DEC_LEN; i++) dec[i] = (double)(i & 1);
     pgb_obj *da = pgb_dict_get(sh_obj, "Decode");
     bool da_o = false;
     da = pgb_resolve(doc, da, &da_o);
     if (da && da->type == PGB_OBJ_ARRAY) {
-        for (size_t i = 0; i < da->u.arr.len && i < 12; i++) pgb_obj_as_num(da->u.arr.items[i], &dec[i]);
+        for (size_t i = 0; i < da->u.arr.len && i < SH_DEC_LEN; i++) pgb_obj_as_num(da->u.arr.items[i], &dec[i]);
     }
     if (da_o) pgb_obj_free(da);
+
+    col->cs = pgb_cs_load(doc, NULL, pgb_dict_get(sh_obj, "ColorSpace"));
+    if (!col->cs || pgb_cs_components(col->cs) < 1) { sh_color_free(doc, col); return false; }
+    col->ncomp = pgb_cs_components(col->cs);
+    if (pgb_dict_get(sh_obj, "Function")) {
+        col->fn = pgb_fn_load(doc, pgb_dict_get(sh_obj, "Function"));
+        if (!col->fn || pgb_fn_outputs(col->fn) < col->ncomp ||
+            !(col->ramp = (uint32_t *)malloc((SH_RAMP_N + 1) * sizeof(uint32_t)))) {
+            sh_color_free(doc, col);
+            return false;
+        }
+        col->ncomp = 1;
+        col->t0 = dec[4];
+        col->t1 = dec[5];
+        for (int i = 0; i <= SH_RAMP_N; i++) {
+            double t = col->t0 + ((double)i / SH_RAMP_N) * (col->t1 - col->t0), out[PGB_FN_MAX_OUT] = {0};
+            float rgb[3];
+            pgb_fn_eval(col->fn, &t, 1, out);
+            pgb_cs_to_rgb(col->cs, out, rgb);
+            col->ramp[i] = sh_pack(rgb);
+        }
+    }
     return true;
 }
 
@@ -818,45 +880,49 @@ int pgb_render_shading_type4(pgb_doc *doc, const pgb_obj *sh_obj,
                              pgb_mat ctm, pgb_surface *dst,
                              double alpha, pgb_blend_mode bm, const uint8_t *smask,
                              int nthreads) {
-    int bpf, bpc_coord, bpc_comp, ncomp;
-    double dec[12];
-    if (!sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &ncomp, dec)) return -1;
+    int bpf, bpc_coord, bpc_comp;
+    double dec[SH_DEC_LEN];
+    sh_color col;
+    if (!sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &col, dec)) return -1;
 
     uint8_t *data = NULL;
     size_t dlen = 0;
-    if (pgb_decode_stream(doc, sh_obj, nthreads, &data, &dlen) != 0) return -1;
+    if (pgb_decode_stream(doc, sh_obj, nthreads, &data, &dlen) != 0) { sh_color_free(doc, &col); return -1; }
 
     uint8_t *mesh_rgba = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h * 4u, 1);
-    if (!mesh_rgba) { free(data); return -1; }
+    if (!mesh_rgba) { free(data); sh_color_free(doc, &col); return -1; }
     uint32_t *px_buf = (uint32_t *)mesh_rgba;
 
     sh_bitr br = { data, dlen, 0, 0, 0 };
-    mesh_vtx va = {0}, vb = {0}, vc = {0};
+    sh_vtx va = {0}, vb = {0}, vc = {0};
     bool has_tri = false;
 
     for (int iter = 0; iter < 5000000; iter++) {
         uint32_t flag = 0;
         if (!sh_read_bits(&br, bpf, &flag)) break;
-        mesh_vtx v = {0};
+        sh_vtx v = {0};
         if (!sh_read_xy(&br, bpc_coord, dec, ctm, &v.x, &v.y)) break;
-        if (!sh_read_rgb(&br, bpc_comp, ncomp, dec, &v.r, &v.g, &v.b)) break;
+        if (!sh_read_rgb(&br, bpc_comp, &col, dec, &v)) break;
+        sh_align(&br);
 
         if (flag == 0) {
             uint32_t f1 = 0, f2 = 0;
-            mesh_vtx v1 = {0}, v2 = {0};
+            sh_vtx v1 = {0}, v2 = {0};
             if (!sh_read_bits(&br, bpf, &f1) || !sh_read_xy(&br, bpc_coord, dec, ctm, &v1.x, &v1.y) ||
-                !sh_read_rgb(&br, bpc_comp, ncomp, dec, &v1.r, &v1.g, &v1.b)) break;
+                !sh_read_rgb(&br, bpc_comp, &col, dec, &v1)) break;
+            sh_align(&br);
             if (!sh_read_bits(&br, bpf, &f2) || !sh_read_xy(&br, bpc_coord, dec, ctm, &v2.x, &v2.y) ||
-                !sh_read_rgb(&br, bpc_comp, ncomp, dec, &v2.r, &v2.g, &v2.b)) break;
+                !sh_read_rgb(&br, bpc_comp, &col, dec, &v2)) break;
+            sh_align(&br);
             va = v; vb = v1; vc = v2;
             has_tri = true;
-            raster_tri_fwd(&va, &vb, &vc, dst->w, dst->h, px_buf);
+            raster_tri_fwd(&va, &vb, &vc, dst->w, dst->h, px_buf, col.ramp);
         } else if (flag == 1 && has_tri) {
             va = vb; vb = vc; vc = v;
-            raster_tri_fwd(&va, &vb, &vc, dst->w, dst->h, px_buf);
+            raster_tri_fwd(&va, &vb, &vc, dst->w, dst->h, px_buf, col.ramp);
         } else if (flag == 2 && has_tri) {
             vb = vc; vc = v;
-            raster_tri_fwd(&va, &vb, &vc, dst->w, dst->h, px_buf);
+            raster_tri_fwd(&va, &vb, &vc, dst->w, dst->h, px_buf, col.ramp);
         } else {
             break;
         }
@@ -865,7 +931,49 @@ int pgb_render_shading_type4(pgb_doc *doc, const pgb_obj *sh_obj,
     free(data);
     sh_blit_rgba(dst, mesh_rgba, alpha, bm, smask, nthreads);
     free(mesh_rgba);
+    sh_color_free(doc, &col);
     return 0;
+}
+
+/* Type 5 for the depths, colour spaces and functions that the streaming RGB path does not take */
+static int render_lattice_general(pgb_doc *doc, const pgb_obj *sh_obj, pgb_mat ctm, pgb_surface *dst,
+                                  double alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    int bpf, bpc_coord, bpc_comp;
+    double dec[SH_DEC_LEN];
+    sh_color col;
+    int64_t vpr = 0;
+    pgb_obj_as_int(pgb_dict_get(sh_obj, "VerticesPerRow"), &vpr);
+    if (vpr < 2 || vpr > 1000000 || !sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &col, dec)) return -1;
+    uint8_t *data = NULL;
+    size_t dlen = 0;
+    uint8_t *mesh_rgba = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h * 4u, 1);
+    sh_vtx *rows = (sh_vtx *)calloc((size_t)vpr * 2u, sizeof(sh_vtx));
+    int rc = -1;
+    if (mesh_rgba && rows && pgb_decode_stream(doc, sh_obj, nthreads, &data, &dlen) == 0) {
+        sh_bitr br = { data, dlen, 0, 0, 0 };
+        sh_vtx *prev = rows, *cur = rows + vpr;
+        for (int64_t r = 0;; r++) {
+            int64_t i = 0;
+            for (; i < vpr; i++) {
+                if (!sh_read_xy(&br, bpc_coord, dec, ctm, &cur[i].x, &cur[i].y) ||
+                    !sh_read_rgb(&br, bpc_comp, &col, dec, &cur[i])) break;
+                sh_align(&br);
+            }
+            if (i < vpr) break;
+            for (i = 0; r > 0 && i + 1 < vpr; i++) {
+                raster_tri_fwd(&prev[i], &prev[i + 1], &cur[i], dst->w, dst->h, (uint32_t *)mesh_rgba, col.ramp);
+                raster_tri_fwd(&prev[i + 1], &cur[i + 1], &cur[i], dst->w, dst->h, (uint32_t *)mesh_rgba, col.ramp);
+            }
+            sh_vtx *t = prev; prev = cur; cur = t;
+        }
+        sh_blit_rgba(dst, mesh_rgba, alpha, bm, smask, nthreads);
+        rc = 0;
+    }
+    free(data);
+    free(rows);
+    free(mesh_rgba);
+    sh_color_free(doc, &col);
+    return rc;
 }
 
 static inline void eval_cubic_pt(float x0, float y0, float x1, float y1,
@@ -884,26 +992,28 @@ int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type,
                               pgb_mat ctm, pgb_surface *dst,
                               double alpha, pgb_blend_mode bm, const uint8_t *smask,
                               int nthreads) {
-    int bpf, bpc_coord, bpc_comp, ncomp;
-    double dec[12];
-    if (!sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &ncomp, dec)) return -1;
+    int bpf, bpc_coord, bpc_comp;
+    double dec[SH_DEC_LEN];
+    sh_color col;
+    if (!sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &col, dec)) return -1;
 
     uint8_t *data = NULL;
     size_t dlen = 0;
-    if (pgb_decode_stream(doc, sh_obj, nthreads, &data, &dlen) != 0) return -1;
+    if (pgb_decode_stream(doc, sh_obj, nthreads, &data, &dlen) != 0) { sh_color_free(doc, &col); return -1; }
 
     uint8_t *mesh_rgba = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h * 4u, 1);
-    if (!mesh_rgba) { free(data); return -1; }
+    if (!mesh_rgba) { free(data); sh_color_free(doc, &col); return -1; }
     uint32_t *px_buf = (uint32_t *)mesh_rgba;
 
     sh_bitr br = { data, dlen, 0, 0, 0 };
     float px[16] = {0}, py[16] = {0};
-    uint8_t cr[4] = {0}, cg[4] = {0}, cb[4] = {0};
+    sh_vtx cc[4];
+    memset(cc, 0, sizeof(cc));
     bool has_prev = false;
     bool is_tensor = (sh_type == 7);
 
     enum { GRID_N = 16 };
-    mesh_vtx grid[(GRID_N + 1) * (GRID_N + 1)];
+    sh_vtx grid[(GRID_N + 1) * (GRID_N + 1)];
 
     for (int iter = 0; iter < 100000; iter++) {
         uint32_t flag = 0;
@@ -916,28 +1026,29 @@ int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type,
             }
             if (!ok) break;
             for (int i = 0; i < 4; i++) {
-                if (!sh_read_rgb(&br, bpc_comp, ncomp, dec, &cr[i], &cg[i], &cb[i])) { ok = false; break; }
+                if (!sh_read_rgb(&br, bpc_comp, &col, dec, &cc[i])) { ok = false; break; }
             }
             if (!ok) break;
             has_prev = true;
         } else if (flag <= 3 && has_prev) {
             float npx[16] = {0}, npy[16] = {0};
-            uint8_t ncr[4] = {0}, ncg[4] = {0}, ncb[4] = {0};
+            sh_vtx nc[4];
+            memset(nc, 0, sizeof(nc));
             if (flag == 1) {
                 for (int k = 0; k < 4; k++) { npx[k] = px[3 + k]; npy[k] = py[3 + k]; }
-                ncr[0] = cr[1]; ncg[0] = cg[1]; ncb[0] = cb[1];
-                ncr[1] = cr[2]; ncg[1] = cg[2]; ncb[1] = cb[2];
+                nc[0] = cc[1];
+                nc[1] = cc[2];
             } else if (flag == 2) {
                 for (int k = 0; k < 4; k++) { npx[k] = px[6 + k]; npy[k] = py[6 + k]; }
-                ncr[0] = cr[2]; ncg[0] = cg[2]; ncb[0] = cb[2];
-                ncr[1] = cr[3]; ncg[1] = cg[3]; ncb[1] = cb[3];
+                nc[0] = cc[2];
+                nc[1] = cc[3];
             } else {
                 npx[0] = px[9]; npy[0] = py[9];
                 npx[1] = px[10]; npy[1] = py[10];
                 npx[2] = px[11]; npy[2] = py[11];
                 npx[3] = px[0]; npy[3] = py[0];
-                ncr[0] = cr[3]; ncg[0] = cg[3]; ncb[0] = cb[3];
-                ncr[1] = cr[0]; ncg[1] = cg[0]; ncb[1] = cb[0];
+                nc[0] = cc[3];
+                nc[1] = cc[0];
             }
             int npts = is_tensor ? 16 : 12;
             bool ok = true;
@@ -946,14 +1057,16 @@ int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type,
             }
             if (!ok) break;
             for (int i = 2; i < 4; i++) {
-                if (!sh_read_rgb(&br, bpc_comp, ncomp, dec, &ncr[i], &ncg[i], &ncb[i])) { ok = false; break; }
+                if (!sh_read_rgb(&br, bpc_comp, &col, dec, &nc[i])) { ok = false; break; }
             }
             if (!ok) break;
             memcpy(px, npx, sizeof(px)); memcpy(py, npy, sizeof(py));
-            memcpy(cr, ncr, sizeof(cr)); memcpy(cg, ncg, sizeof(cg)); memcpy(cb, ncb, sizeof(cb));
+            memcpy(cc, nc, sizeof(cc));
         } else {
             break;
         }
+
+        sh_align(&br);
 
         /* Evaluate patch on (GRID_N+1) x (GRID_N+1) parametric grid */
         float Bx[4][4], By[4][4];
@@ -1007,24 +1120,25 @@ int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type,
                         }
                     }
                 }
-                float rr = iu1*iv1*cr[0] + iu1*v*cr[1] + u*v*cr[2] + u*iv1*cr[3];
-                float gg = iu1*iv1*cg[0] + iu1*v*cg[1] + u*v*cg[2] + u*iv1*cg[3];
-                float bb = iu1*iv1*cb[0] + iu1*v*cb[1] + u*v*cb[2] + u*iv1*cb[3];
-                grid[iv * (GRID_N + 1) + iu] = (mesh_vtx){
+                float rr = iu1*iv1*cc[0].r + iu1*v*cc[1].r + u*v*cc[2].r + u*iv1*cc[3].r;
+                float gg = iu1*iv1*cc[0].g + iu1*v*cc[1].g + u*v*cc[2].g + u*iv1*cc[3].g;
+                float bb = iu1*iv1*cc[0].b + iu1*v*cc[1].b + u*v*cc[2].b + u*iv1*cc[3].b;
+                float tt = iu1*iv1*cc[0].t + iu1*v*cc[1].t + u*v*cc[2].t + u*iv1*cc[3].t;
+                grid[iv * (GRID_N + 1) + iu] = (sh_vtx){
                     sx, sy,
-                    (uint8_t)(rr + 0.5f), (uint8_t)(gg + 0.5f), (uint8_t)(bb + 0.5f), 0
+                    (uint8_t)(rr + 0.5f), (uint8_t)(gg + 0.5f), (uint8_t)(bb + 0.5f), 0, tt
                 };
             }
         }
 
         for (int iv = 0; iv < GRID_N; iv++) {
             for (int iu = 0; iu < GRID_N; iu++) {
-                const mesh_vtx *v00 = &grid[iv * (GRID_N + 1) + iu];
-                const mesh_vtx *v10 = &grid[iv * (GRID_N + 1) + iu + 1];
-                const mesh_vtx *v01 = &grid[(iv + 1) * (GRID_N + 1) + iu];
-                const mesh_vtx *v11 = &grid[(iv + 1) * (GRID_N + 1) + iu + 1];
-                raster_tri_fwd(v00, v10, v11, dst->w, dst->h, px_buf);
-                raster_tri_fwd(v00, v11, v01, dst->w, dst->h, px_buf);
+                const sh_vtx *v00 = &grid[iv * (GRID_N + 1) + iu];
+                const sh_vtx *v10 = &grid[iv * (GRID_N + 1) + iu + 1];
+                const sh_vtx *v01 = &grid[(iv + 1) * (GRID_N + 1) + iu];
+                const sh_vtx *v11 = &grid[(iv + 1) * (GRID_N + 1) + iu + 1];
+                raster_tri_fwd(v00, v10, v11, dst->w, dst->h, px_buf, col.ramp);
+                raster_tri_fwd(v00, v11, v01, dst->w, dst->h, px_buf, col.ramp);
             }
         }
     }
@@ -1032,5 +1146,6 @@ int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type,
     free(data);
     sh_blit_rgba(dst, mesh_rgba, alpha, bm, smask, nthreads);
     free(mesh_rgba);
+    sh_color_free(doc, &col);
     return 0;
 }
