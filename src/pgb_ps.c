@@ -2520,7 +2520,7 @@ static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_line
     for (int it = 0; it < 4; it++) p_inv = (uint16_t)(p_inv * (uint16_t)(2u - (uint16_t)p * p_inv));
     if ((uint16_t)((uint16_t)p * p_inv) != 1u) return false;
 
-#if PGB_APPLE && PGB_ARM64
+#if PGB_ARM64
     const int r_shift = 15;
     const int32_t R_mod_p = 32768 % p;
 #else
@@ -2593,15 +2593,10 @@ static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_line
                     if (tq > tm) tm = tq;
                 }
                 if (has_linear) {
-                    int64_t tl;
-                    if (r_shift == 16) {
-                        /* Shoup 3-mul exact bound: |c*Y - q*p| <= (0.5 + Y/65536)*p + 1 */
-                        tl = (int64_t)((p + 1) / 2) + (Y * (int64_t)p) / 65536 + 2;
-                        if (tl > 30000) { ok_step = false; break; }
-                    } else {
-                        if ((int64_t)c_max_abs * Y >= (1LL << 29)) { ok_step = false; break; }
-                        tl = ((int64_t)c_max_abs * Y) / 32768 + (int64_t)p + 1;
-                    }
+                    /* Shoup 3-mul exact bound (used on both AVX2 and ARM64 NEON):
+                     * |c*Y - q*p| <= (0.5 + Y/65536)*p + 1 */
+                    int64_t tl = (int64_t)((p + 1) / 2) + (Y * (int64_t)p) / 65536 + 2;
+                    if (tl > 30000) { ok_step = false; break; }
                     if (tl > tm) tm = tl;
                 }
                 t_vals[st] = tm;
@@ -5051,7 +5046,7 @@ static int eval_prefix_to_pc(const pgb_ps_func *fn, int stop_pc, double *stk, in
     return sp;
 }
 
-#if (PGB_APPLE && PGB_ARM64) || PGB_AVX2
+#if PGB_ARM64 || PGB_AVX2
 static inline int32_t km_canon_p(int32_t v, int32_t p) {
     int32_t r = v % p;
     return r < 0 ? r + p : r;
@@ -5065,10 +5060,11 @@ static inline void km_apply_round(const ps_keyed_loop *K, int r, int32_t *xf, in
     *xf = *yf;
     *yf = nxt;
 }
-
+#if (PGB_APPLE && PGB_ARM64) || PGB_AVX2
 static inline void km_apply_odd_tail(const ps_keyed_loop *K, int32_t *xf, int32_t *yf) {
     km_apply_round(K, K->n_rounds - 1, xf, yf);
 }
+#endif
 #endif
 
 static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int kpc,
@@ -5078,8 +5074,11 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
     int32_t p = (int32_t)K->p;
     int32_t half_p = p / 2;
     int nr = K->n_rounds;
+    (void)half_p;
+    (void)nr;
 
-#if PGB_APPLE && PGB_ARM64
+#if PGB_ARM64
+#if PGB_APPLE
     if (!K->has_linear && (K->neon5_ok || K->shift_ok) && K->jit_dual_fn && nr >= 4 && count >= 118) {
         /* Astra Pass 2 §5 Dual-issue 118-sample path: 96 NEON + 2x11 L1D scalar = 118 px/batch! */
         const int16_t *ck_src = K->shift_ok ? K->shift_c : K->c_keys;
@@ -5280,6 +5279,201 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
         }
         return;
     }
+#endif /* PGB_APPLE pure-quad JITs */
+    if (K->mont_ok && K->mont_lazy2) {
+        /* Universal ARM64 NEON Rounds-Outer L1-resident Shoup 3-mul linear + Lazy-2 Mont16 quad!
+         * Works on BOTH Apple Silicon (macOS) AND Linux aarch64 for ALL odd primes in [3, 16383]!
+         * 4-vector interleaved ILP hides 3-cycle multiply latency with zero register spills (~4.0 muls/vec avg!). */
+        int n_vecs = (count + 7) / 8;
+        int16_t x_buf[3072] __attribute__((aligned(64)));
+        int16_t y_buf[3072] __attribute__((aligned(64)));
+        int32_t R_mod = K->mont_R;
+        int32_t R_inv = K->mont_R_inv;
+        for (int i = 0; i < count; i++) {
+            int32_t xv = (int32_t)(((int64_t)xs[i] * R_mod) % p);
+            int32_t yv = (int32_t)(((int64_t)ys[i] * R_mod) % p);
+            x_buf[i] = (int16_t)((xv > half_p) ? (xv - p) : xv);
+            y_buf[i] = (int16_t)((yv > half_p) ? (yv - p) : yv);
+        }
+        for (int i = count; i < n_vecs * 8; i++) { x_buf[i] = 0; y_buf[i] = 0; }
+        int16x8_t vpinv = vdupq_n_s16(K->mont_p_inv);
+        int16x8_t vm    = vdupq_n_s16(K->mont_m);
+        int16x8_t vp    = vdupq_n_s16((int16_t)p);
+        int total_pairs = nr / 2;
+        int pairs_done  = total_pairs & ~1;
+        int r_done      = pairs_done * 2;
+        const int16_t *kh  = K->mont_k_hat;
+        const int16_t *lc  = K->lin_c_centered;
+        const int16_t *cmc = K->mont_c_mc;
+        const int32_t *qq  = K->quad_q;
+
+        for (int pair = 0; pair < pairs_done; pair++) {
+            bool red = (pair & 1) != 0;
+            for (int half = 0; half < 2; half++) {
+                int r = pair * 2 + half;
+                int16_t *dst = (half == 0) ? x_buf : y_buf;
+                const int16_t *src = (half == 0) ? y_buf : x_buf;
+                int16x8_t vk = vdupq_n_s16(kh[r]);
+                if (qq[r]) {
+                    if (!red) {
+                        int b = 0;
+                        for (; b + 3 < n_vecs; b += 4) {
+                            int16x8_t y0 = vld1q_s16(src + (b + 0) * 8);
+                            int16x8_t y1 = vld1q_s16(src + (b + 1) * 8);
+                            int16x8_t y2 = vld1q_s16(src + (b + 2) * 8);
+                            int16x8_t y3 = vld1q_s16(src + (b + 3) * 8);
+                            int16x8_t lo0 = vmulq_s16(y0, y0), lo1 = vmulq_s16(y1, y1);
+                            int16x8_t lo2 = vmulq_s16(y2, y2), lo3 = vmulq_s16(y3, y3);
+                            int16x8_t hi0 = vqrdmulhq_s16(y0, y0), hi1 = vqrdmulhq_s16(y1, y1);
+                            int16x8_t hi2 = vqrdmulhq_s16(y2, y2), hi3 = vqrdmulhq_s16(y3, y3);
+                            int16x8_t u0 = vmulq_s16(lo0, vpinv), u1 = vmulq_s16(lo1, vpinv);
+                            int16x8_t u2 = vmulq_s16(lo2, vpinv), u3 = vmulq_s16(lo3, vpinv);
+                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + (b + 0) * 8), vk);
+                            int16x8_t x1 = vaddq_s16(vld1q_s16(dst + (b + 1) * 8), vk);
+                            int16x8_t x2 = vaddq_s16(vld1q_s16(dst + (b + 2) * 8), vk);
+                            int16x8_t x3 = vaddq_s16(vld1q_s16(dst + (b + 3) * 8), vk);
+                            int16x8_t uh0 = vqrdmulhq_s16(u0, vp), uh1 = vqrdmulhq_s16(u1, vp);
+                            int16x8_t uh2 = vqrdmulhq_s16(u2, vp), uh3 = vqrdmulhq_s16(u3, vp);
+                            x0 = vsubq_s16(vaddq_s16(x0, hi0), uh0);
+                            x1 = vsubq_s16(vaddq_s16(x1, hi1), uh1);
+                            x2 = vsubq_s16(vaddq_s16(x2, hi2), uh2);
+                            x3 = vsubq_s16(vaddq_s16(x3, hi3), uh3);
+                            vst1q_s16(dst + (b + 0) * 8, x0);
+                            vst1q_s16(dst + (b + 1) * 8, x1);
+                            vst1q_s16(dst + (b + 2) * 8, x2);
+                            vst1q_s16(dst + (b + 3) * 8, x3);
+                        }
+                        for (; b < n_vecs; b++) {
+                            int16x8_t y0 = vld1q_s16(src + b * 8);
+                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + b * 8), vk);
+                            int16x8_t u0 = vmulq_s16(vmulq_s16(y0, y0), vpinv);
+                            x0 = vsubq_s16(vaddq_s16(x0, vqrdmulhq_s16(y0, y0)), vqrdmulhq_s16(u0, vp));
+                            vst1q_s16(dst + b * 8, x0);
+                        }
+                    } else {
+                        int b = 0;
+                        for (; b + 3 < n_vecs; b += 4) {
+                            int16x8_t y0 = vld1q_s16(src + (b + 0) * 8);
+                            int16x8_t y1 = vld1q_s16(src + (b + 1) * 8);
+                            int16x8_t y2 = vld1q_s16(src + (b + 2) * 8);
+                            int16x8_t y3 = vld1q_s16(src + (b + 3) * 8);
+                            int16x8_t lo0 = vmulq_s16(y0, y0), lo1 = vmulq_s16(y1, y1);
+                            int16x8_t lo2 = vmulq_s16(y2, y2), lo3 = vmulq_s16(y3, y3);
+                            int16x8_t hi0 = vqrdmulhq_s16(y0, y0), hi1 = vqrdmulhq_s16(y1, y1);
+                            int16x8_t hi2 = vqrdmulhq_s16(y2, y2), hi3 = vqrdmulhq_s16(y3, y3);
+                            int16x8_t u0 = vmulq_s16(lo0, vpinv), u1 = vmulq_s16(lo1, vpinv);
+                            int16x8_t u2 = vmulq_s16(lo2, vpinv), u3 = vmulq_s16(lo3, vpinv);
+                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + (b + 0) * 8), vk);
+                            int16x8_t x1 = vaddq_s16(vld1q_s16(dst + (b + 1) * 8), vk);
+                            int16x8_t x2 = vaddq_s16(vld1q_s16(dst + (b + 2) * 8), vk);
+                            int16x8_t x3 = vaddq_s16(vld1q_s16(dst + (b + 3) * 8), vk);
+                            int16x8_t uh0 = vqrdmulhq_s16(u0, vp), uh1 = vqrdmulhq_s16(u1, vp);
+                            int16x8_t uh2 = vqrdmulhq_s16(u2, vp), uh3 = vqrdmulhq_s16(u3, vp);
+                            x0 = vsubq_s16(vaddq_s16(x0, hi0), uh0);
+                            x1 = vsubq_s16(vaddq_s16(x1, hi1), uh1);
+                            x2 = vsubq_s16(vaddq_s16(x2, hi2), uh2);
+                            x3 = vsubq_s16(vaddq_s16(x3, hi3), uh3);
+                            int16x8_t q0 = vqrdmulhq_s16(x0, vm), q1 = vqrdmulhq_s16(x1, vm);
+                            int16x8_t q2 = vqrdmulhq_s16(x2, vm), q3 = vqrdmulhq_s16(x3, vm);
+                            x0 = vmlsq_s16(x0, q0, vp); x1 = vmlsq_s16(x1, q1, vp);
+                            x2 = vmlsq_s16(x2, q2, vp); x3 = vmlsq_s16(x3, q3, vp);
+                            vst1q_s16(dst + (b + 0) * 8, x0);
+                            vst1q_s16(dst + (b + 1) * 8, x1);
+                            vst1q_s16(dst + (b + 2) * 8, x2);
+                            vst1q_s16(dst + (b + 3) * 8, x3);
+                        }
+                        for (; b < n_vecs; b++) {
+                            int16x8_t y0 = vld1q_s16(src + b * 8);
+                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + b * 8), vk);
+                            int16x8_t u0 = vmulq_s16(vmulq_s16(y0, y0), vpinv);
+                            x0 = vsubq_s16(vaddq_s16(x0, vqrdmulhq_s16(y0, y0)), vqrdmulhq_s16(u0, vp));
+                            x0 = vmlsq_s16(x0, vqrdmulhq_s16(x0, vm), vp);
+                            vst1q_s16(dst + b * 8, x0);
+                        }
+                    }
+                } else {
+                    int16x8_t vc  = vdupq_n_s16(lc[r]);
+                    int16x8_t vmc = vdupq_n_s16(cmc[r]);
+                    if (!red) {
+                        int b = 0;
+                        for (; b + 3 < n_vecs; b += 4) {
+                            int16x8_t y0 = vld1q_s16(src + (b + 0) * 8);
+                            int16x8_t y1 = vld1q_s16(src + (b + 1) * 8);
+                            int16x8_t y2 = vld1q_s16(src + (b + 2) * 8);
+                            int16x8_t y3 = vld1q_s16(src + (b + 3) * 8);
+                            int16x8_t q0 = vqrdmulhq_s16(y0, vmc), q1 = vqrdmulhq_s16(y1, vmc);
+                            int16x8_t q2 = vqrdmulhq_s16(y2, vmc), q3 = vqrdmulhq_s16(y3, vmc);
+                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + (b + 0) * 8), vk);
+                            int16x8_t x1 = vaddq_s16(vld1q_s16(dst + (b + 1) * 8), vk);
+                            int16x8_t x2 = vaddq_s16(vld1q_s16(dst + (b + 2) * 8), vk);
+                            int16x8_t x3 = vaddq_s16(vld1q_s16(dst + (b + 3) * 8), vk);
+                            x0 = vmlaq_s16(x0, y0, vc); x1 = vmlaq_s16(x1, y1, vc);
+                            x2 = vmlaq_s16(x2, y2, vc); x3 = vmlaq_s16(x3, y3, vc);
+                            x0 = vmlsq_s16(x0, q0, vp); x1 = vmlsq_s16(x1, q1, vp);
+                            x2 = vmlsq_s16(x2, q2, vp); x3 = vmlsq_s16(x3, q3, vp);
+                            vst1q_s16(dst + (b + 0) * 8, x0);
+                            vst1q_s16(dst + (b + 1) * 8, x1);
+                            vst1q_s16(dst + (b + 2) * 8, x2);
+                            vst1q_s16(dst + (b + 3) * 8, x3);
+                        }
+                        for (; b < n_vecs; b++) {
+                            int16x8_t y0 = vld1q_s16(src + b * 8);
+                            int16x8_t q0 = vqrdmulhq_s16(y0, vmc);
+                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + b * 8), vk);
+                            x0 = vmlsq_s16(vmlaq_s16(x0, y0, vc), q0, vp);
+                            vst1q_s16(dst + b * 8, x0);
+                        }
+                    } else {
+                        int b = 0;
+                        for (; b + 3 < n_vecs; b += 4) {
+                            int16x8_t y0 = vld1q_s16(src + (b + 0) * 8);
+                            int16x8_t y1 = vld1q_s16(src + (b + 1) * 8);
+                            int16x8_t y2 = vld1q_s16(src + (b + 2) * 8);
+                            int16x8_t y3 = vld1q_s16(src + (b + 3) * 8);
+                            int16x8_t q0 = vqrdmulhq_s16(y0, vmc), q1 = vqrdmulhq_s16(y1, vmc);
+                            int16x8_t q2 = vqrdmulhq_s16(y2, vmc), q3 = vqrdmulhq_s16(y3, vmc);
+                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + (b + 0) * 8), vk);
+                            int16x8_t x1 = vaddq_s16(vld1q_s16(dst + (b + 1) * 8), vk);
+                            int16x8_t x2 = vaddq_s16(vld1q_s16(dst + (b + 2) * 8), vk);
+                            int16x8_t x3 = vaddq_s16(vld1q_s16(dst + (b + 3) * 8), vk);
+                            x0 = vmlaq_s16(x0, y0, vc); x1 = vmlaq_s16(x1, y1, vc);
+                            x2 = vmlaq_s16(x2, y2, vc); x3 = vmlaq_s16(x3, y3, vc);
+                            x0 = vmlsq_s16(x0, q0, vp); x1 = vmlsq_s16(x1, q1, vp);
+                            x2 = vmlsq_s16(x2, q2, vp); x3 = vmlsq_s16(x3, q3, vp);
+                            int16x8_t r0 = vqrdmulhq_s16(x0, vm), r1 = vqrdmulhq_s16(x1, vm);
+                            int16x8_t r2 = vqrdmulhq_s16(x2, vm), r3 = vqrdmulhq_s16(x3, vm);
+                            x0 = vmlsq_s16(x0, r0, vp); x1 = vmlsq_s16(x1, r1, vp);
+                            x2 = vmlsq_s16(x2, r2, vp); x3 = vmlsq_s16(x3, r3, vp);
+                            vst1q_s16(dst + (b + 0) * 8, x0);
+                            vst1q_s16(dst + (b + 1) * 8, x1);
+                            vst1q_s16(dst + (b + 2) * 8, x2);
+                            vst1q_s16(dst + (b + 3) * 8, x3);
+                        }
+                        for (; b < n_vecs; b++) {
+                            int16x8_t y0 = vld1q_s16(src + b * 8);
+                            int16x8_t q0 = vqrdmulhq_s16(y0, vmc);
+                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + b * 8), vk);
+                            x0 = vmlsq_s16(vmlaq_s16(x0, y0, vc), q0, vp);
+                            x0 = vmlsq_s16(x0, vqrdmulhq_s16(x0, vm), vp);
+                            vst1q_s16(dst + b * 8, x0);
+                        }
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < count; i++) {
+            int32_t xf = (int32_t)(((int64_t)km_canon_p((int32_t)x_buf[i], p) * R_inv) % p);
+            int32_t yf = (int32_t)(((int64_t)km_canon_p((int32_t)y_buf[i], p) * R_inv) % p);
+            for (int r = r_done; r < nr; r++) km_apply_round(K, r, &xf, &yf);
+            double stk[128], rgb[4] = { 0 };
+            stk[0] = (double)xf; stk[1] = (double)yf;
+            eval_from_pc(fn, kpc + 1, stk, 2, rgb);
+            uint8_t *dst = out_rgba + ((size_t)px_y[i] * (size_t)w + (size_t)px_x[i]) * 4u;
+            write_rgb_px(dst, fn->n_out, rgb);
+        }
+        return;
+    }
+#if PGB_APPLE
     if (K->shift_ok && K->has_linear && K->jit_mixed_fn) {
         /* Tier 1A Mixed Quad+Linear 64-sample branchless SSRA+MLS ARM64 NEON JIT */
         int n_batches = (count + 63) / 64;
@@ -5418,6 +5612,7 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
         }
         return;
     }
+#endif /* PGB_APPLE fallback JITs */
 #elif PGB_AVX2
     if (K->shift_ok && (!K->has_linear || !K->mont_lazy2)) {
         /* Tier 1A: 6-chain AVX2 VPSRAW (96 px/batch, supports pure quadratic AND mixed quad+linear!) */

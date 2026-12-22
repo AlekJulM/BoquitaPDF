@@ -4180,7 +4180,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
     } else if (olen == 2) {
         if (memcmp(os, "cm", 2) == 0 && nn >= 6) {
             pgb_mat m = { N[nn-6], N[nn-5], N[nn-4], N[nn-3], N[nn-2], N[nn-1] };
-            if (!(m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0)) {
+            if (!(fabs(m.a - 1.0) <= 1e-12 && fabs(m.b) <= 1e-12 && fabs(m.c) <= 1e-12 &&
+                  fabs(m.d - 1.0) <= 1e-12 && fabs(m.e) <= 1e-12 && fabs(m.f) <= 1e-12)) {
                 g->ctm = pgb_mat_mul(m, g->ctm);
                 g->ctm_scale = pgb_mat_scale(g->ctm);
             }
@@ -5618,29 +5619,35 @@ static inline bool ir_cubic_is_straight(double x0, double y0, double x1, double 
 
 static inline bool ir_lpath_covers_surface(const pgb_path *lp, pgb_mat ctm, int W, int H) {
     if (lp->subs_len != 1) return false;
-    uint32_t n = lp->subs[0].count;
-    if (n < 4 || n > 5) return false;
+    uint32_t cnt = lp->subs[0].count;
+    if (cnt < 3 || cnt > 64) return false;
     const pgb_pt *pts = lp->pts + lp->subs[0].start;
-    double vx[5], vy[5];
-    for (uint32_t i = 0; i < n; i++) {
-        pgb_mat_apply(ctm, pts[i].x, pts[i].y, &vx[i], &vy[i]);
+    double vx[64], vy[64];
+    int nv = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        double px, py;
+        pgb_mat_apply(ctm, pts[i].x, pts[i].y, &px, &py);
+        if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > 1e-6) {
+            vx[nv] = px; vy[nv] = py; nv++;
+        }
     }
-    if (n == 5 && hypot(vx[4] - vx[0], vy[4] - vy[0]) <= 1e-6) n = 4;
-    if (n != 4) return false;
+    if (nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= 1e-6) nv--;
+    if (nv < 3) return false;
     int sign = 0;
-    for (int i = 0; i < 4; i++) {
-        int j = (i + 1) & 3, k = (i + 2) & 3;
+    for (int i = 0; i < nv; i++) {
+        int j = (i + 1) % nv, k = (i + 2) % nv;
         double cr = (vx[j] - vx[i]) * (vy[k] - vy[j]) - (vy[j] - vy[i]) * (vx[k] - vx[j]);
-        if (fabs(cr) <= 1e-6) return false;
+        if (fabs(cr) <= 1e-6) continue;
         int s = (cr > 0.0) ? 1 : -1;
         if (sign == 0) sign = s;
         else if (s != sign) return false;
     }
+    if (sign == 0) return false;
     double cx[4] = { 0.0, (double)W, (double)W, 0.0 };
     double cy[4] = { 0.0, 0.0, (double)H, (double)H };
     for (int c = 0; c < 4; c++) {
-        for (int i = 0; i < 4; i++) {
-            int j = (i + 1) & 3;
+        for (int i = 0; i < nv; i++) {
+            int j = (i + 1) % nv;
             double cr = (vx[j] - vx[i]) * (cy[c] - vy[i]) - (vy[j] - vy[i]) * (cx[c] - vx[i]);
             if ((double)sign * cr < -1e-6) return false;
         }
@@ -5663,7 +5670,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     double nums[64];
     int n_nums = 0;
     const uint8_t *tnum_s = NULL, *tnum_e = NULL;
-    double raw_c[16 * 8];
+    double raw_c[64 * 8];
     int n_raw_c = 0;
     bool raw_c_active = false;
     double raw_sx = 0.0, raw_sy = 0.0, raw_cx = 0.0, raw_cy = 0.0;
@@ -6046,7 +6053,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     n_nums = 0;
                     continue;
                 }
-                if (raw_c_active && n_raw_c < 16) {
+                if (raw_c_active && n_raw_c < 64) {
                     if (oc == 'c') {
                         x1 = nums[n_nums - 6]; y1 = nums[n_nums - 5];
                         x2 = nums[n_nums - 4]; y2 = nums[n_nums - 3];
@@ -6358,6 +6365,26 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 had_paint = true;
                 has_non_dot_paint = true;
                 has_flushed_path = false;
+                n_nums = 0;
+                continue;
+            }
+            if (oc == 'g' && n_nums >= 1) {
+                float gv = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
+                fr = fg = fb = gv;
+                has_own_frgb = true;
+                frgb_dirty = true;
+                fill_cs_devrgb = false;
+                n_nums = 0;
+                continue;
+            }
+            if (oc == 'k' && n_nums >= 4) {
+                double c = nums[n_nums - 4], m = nums[n_nums - 3], y = nums[n_nums - 2], kv = nums[n_nums - 1];
+                fr = (float)pgb_clampd((1.0 - c) * (1.0 - kv), 0.0, 1.0);
+                fg = (float)pgb_clampd((1.0 - m) * (1.0 - kv), 0.0, 1.0);
+                fb = (float)pgb_clampd((1.0 - y) * (1.0 - kv), 0.0, 1.0);
+                has_own_frgb = true;
+                frgb_dirty = true;
+                fill_cs_devrgb = false;
                 n_nums = 0;
                 continue;
             }
@@ -7084,7 +7111,14 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     g->lw = op->u.f3.a;
                     break;
                 case IR_FILL: {
-                    if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) materialize_lt_if_active(rc, true);
+                    if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) {
+                        if (rc->stroke_len == 0 && !rc->dot_active &&
+                            pgb_clip_lt_paint(rc->lt, &rc->path, g->ctm, g->fr, g->fg, g->fb, g->ca, g->bm)) {
+                            pgb_path_reset(&rc->path);
+                            break;
+                        }
+                        materialize_lt_if_active(rc, true);
+                    }
                     if (rc->stroke_len > 0 || rc->dot_active) flush_stroke_batch(rc);
                     if (rc->bg_pending) {
                         if (path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {

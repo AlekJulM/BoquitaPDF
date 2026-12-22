@@ -1472,27 +1472,42 @@ bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_
         double dy = cs[i].y3 - cs[nxt].y0;
         if (dx * dx + dy * dy > 1e-4) return false;
     }
-    /* Initial center estimate: circumcenter of 3 well-spaced vertices (invariant to cubic subdivision!),
-     * falling back to vertex mean if degenerate. */
+    /* Initial center estimate: well-conditioned 3-point circumcenter (invariant to arbitrary asymmetric
+     * cubic subdivision!): pick p0 = cs[0], p1 farthest from p0 (~180 deg), p2 maximizing triangle area (~90 deg). */
     double cx = sx / (double)n_cubics;
     double cy = sy / (double)n_cubics;
     {
-        int i1 = n_cubics / 3;
-        int i2 = (2 * n_cubics) / 3;
-        if (i1 > 0 && i2 > i1 && i2 < n_cubics) {
-            double x1 = cs[0].x0,  y1 = cs[0].y0;
+        double x1 = cs[0].x0, y1 = cs[0].y0;
+        int i1 = -1;
+        double best_d2 = -1.0;
+        for (int i = 1; i < n_cubics; i++) {
+            double dx = cs[i].x0 - x1, dy = cs[i].y0 - y1;
+            double d2 = dx * dx + dy * dy;
+            if (d2 > best_d2) { best_d2 = d2; i1 = i; }
+        }
+        int i2 = -1;
+        double best_area = -1.0;
+        if (i1 > 0 && best_d2 > 1e-8) {
             double x2 = cs[i1].x0, y2 = cs[i1].y0;
-            double x3 = cs[i2].x0, y3 = cs[i2].y0;
-            double D = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
-            if (fabs(D) > 1e-4) {
-                double s1 = x1 * x1 + y1 * y1;
-                double s2 = x2 * x2 + y2 * y2;
-                double s3 = x3 * x3 + y3 * y3;
-                double ux = (s1 * (y2 - y3) + s2 * (y3 - y1) + s3 * (y1 - y2)) / D;
-                double uy = (s1 * (x3 - x2) + s2 * (x1 - x3) + s3 * (x2 - x1)) / D;
-                if (isfinite(ux) && isfinite(uy) && fabs(ux) < 1e7 && fabs(uy) < 1e7) {
-                    cx = ux;
-                    cy = uy;
+            double ux = x2 - x1, uy = y2 - y1;
+            for (int i = 1; i < n_cubics; i++) {
+                if (i == i1) continue;
+                double area = fabs(ux * (cs[i].y0 - y1) - uy * (cs[i].x0 - x1));
+                if (area > best_area) { best_area = area; i2 = i; }
+            }
+            if (i2 > 0 && best_area > 1e-4) {
+                double x3 = cs[i2].x0, y3 = cs[i2].y0;
+                double D = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
+                if (fabs(D) > 1e-4) {
+                    double s1 = x1 * x1 + y1 * y1;
+                    double s2 = x2 * x2 + y2 * y2;
+                    double s3 = x3 * x3 + y3 * y3;
+                    double ccx = (s1 * (y2 - y3) + s2 * (y3 - y1) + s3 * (y1 - y2)) / D;
+                    double ccy = (s1 * (x3 - x2) + s2 * (x1 - x3) + s3 * (x2 - x1)) / D;
+                    if (isfinite(ccx) && isfinite(ccy) && fabs(ccx) < 1e7 && fabs(ccy) < 1e7) {
+                        cx = ccx;
+                        cy = ccy;
+                    }
                 }
             }
         }
@@ -1508,7 +1523,7 @@ bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_
         if (lo < r2_min) r2_min = lo;
         if (hi > r2_max) r2_max = hi;
         /* Quick reject before monotonicity/atan2 */
-        if (r2_min < 4.0) return false;
+        if (r2_min < 0.25) return false;
         double cr0 = (cs[i].x0 - cx) * (cs[i].y3 - cy) - (cs[i].y0 - cy) * (cs[i].x3 - cx);
         if (fabs(cr0) <= 1e-6) return false;
         int s = (cr0 > 0.0) ? 1 : -1;
@@ -1525,7 +1540,24 @@ bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_
 
     double r_in = sqrt(r2_min);
     double r_out = sqrt(r2_max);
-    if (!(r_in >= 2.0) || (r_out - r_in) > 0.35) return false;
+    /* Tighten wide degree-6 Bernstein hull via one midpoint de Casteljau split (e.g. large-R 4-cubic circles!) */
+    if (r_in >= 0.5 && (r_out - r_in) > 0.35 && (r_out - r_in) < 8.0) {
+        double tr2_min = 1e300, tr2_max = 0.0;
+        for (int i = 0; i < n_cubics; i++) {
+            lt_cubic cL, cR;
+            lt_split_cubic(&cs[i], 0.5, &cL, &cR);
+            double lo1 = 0.0, hi1 = 0.0, lo2 = 0.0, hi2 = 0.0;
+            lt_radial_bounds_sq(&cL, cx, cy, &lo1, &hi1);
+            lt_radial_bounds_sq(&cR, cx, cy, &lo2, &hi2);
+            if (lo1 < tr2_min) tr2_min = lo1;
+            if (lo2 < tr2_min) tr2_min = lo2;
+            if (hi1 > tr2_max) tr2_max = hi1;
+            if (hi2 > tr2_max) tr2_max = hi2;
+        }
+        r_in = sqrt(tr2_min);
+        r_out = sqrt(tr2_max);
+    }
+    if (!(r_in >= 0.5) || (r_out - r_in) > 0.35) return false;
 
     /* Certify strict star-monotonicity on every cubic */
     for (int i = 0; i < n_cubics; i++) {
@@ -1830,36 +1862,80 @@ bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bo
     return false;
 }
 
-/* Check if a path provably covers the entire tight bbox [x0, x1] x [y0, y1] of S_t. */
+/* Check if a path provably covers the entire tight bbox [x0, x1] x [y0, y1] of S_t.
+ * Handles straight polygons, collinear straight-line cubics (Pluma.lado c/v/y), and flattened single-subpath polys! */
 static bool lt_path_covers_bbox(const pgb_path *path, pgb_mat ctm,
                                 double x0, double y0, double x1, double y1) {
-    if (path->raw_overflow || path->raw_len < 4) return false;
-    /* Extract single-subpath polygon vertices in device space */
-    double vx[32], vy[32];
+    double vx[64], vy[64];
     int nv = 0;
-    int n_subs = 0;
-    for (int i = 0; i < path->raw_len; i++) {
-        const pgb_raw_seg *rs = &path->raw[i];
-        if (rs->kind == 0) {
-            if (n_subs > 0) return false;
-            n_subs++;
-            if (nv >= 32) return false;
-            pgb_mat_apply(ctm, rs->x0, rs->y0, &vx[nv], &vy[nv]);
-            nv++;
-        } else if (rs->kind == 1) {
-            if (nv >= 32) return false;
+    if (!path->raw_overflow && path->raw_len >= 4) {
+        int n_subs = 0;
+        for (int i = 0; i < path->raw_len; i++) {
+            const pgb_raw_seg *rs = &path->raw[i];
+            if (rs->kind == 0) {
+                if (n_subs > 0) return false;
+                n_subs++;
+                if (nv >= 64) return false;
+                pgb_mat_apply(ctm, rs->x0, rs->y0, &vx[nv], &vy[nv]);
+                nv++;
+            } else if (rs->kind == 1) {
+                if (nv >= 64) return false;
+                double px, py;
+                pgb_mat_apply(ctm, rs->x0, rs->y0, &px, &py);
+                if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > 1e-9) {
+                    vx[nv] = px; vy[nv] = py; nv++;
+                }
+            } else if (rs->kind == 2) {
+                /* Accept collinear straight-line cubics (deviation <= 0.05 dev px) */
+                if (nv == 0 || nv >= 64) return false;
+                double p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y;
+                pgb_mat_apply(ctm, rs->x0, rs->y0, &p0x, &p0y);
+                pgb_mat_apply(ctm, rs->x1, rs->y1, &p1x, &p1y);
+                pgb_mat_apply(ctm, rs->x2, rs->y2, &p2x, &p2y);
+                pgb_mat_apply(ctm, rs->x3, rs->y3, &p3x, &p3y);
+                double dx = p3x - p0x, dy = p3y - p0y;
+                double len2 = dx * dx + dy * dy;
+                const double tol = 0.05;
+                const double tol2 = tol * tol;
+                if (len2 <= tol2) {
+                    double r1 = (p1x - p0x) * (p1x - p0x) + (p1y - p0y) * (p1y - p0y);
+                    double r2 = (p2x - p0x) * (p2x - p0x) + (p2y - p0y) * (p2y - p0y);
+                    if (r1 > tol2 || r2 > tol2) return false;
+                } else {
+                    double t1 = (p1x - p0x) * dx + (p1y - p0y) * dy;
+                    double t2 = (p2x - p0x) * dx + (p2y - p0y) * dy;
+                    if (t1 < -tol2 || t1 > len2 + tol2 || t2 < -tol2 || t2 > len2 + tol2) return false;
+                    double d1 = fabs((p1x - p0x) * dy - (p1y - p0y) * dx);
+                    double d2 = fabs((p2x - p0x) * dy - (p2y - p0y) * dx);
+                    double dm = d1 > d2 ? d1 : d2;
+                    if (dm * dm > tol2 * len2) return false;
+                }
+                if (hypot(p3x - vx[nv - 1], p3y - vy[nv - 1]) > 1e-9) {
+                    vx[nv] = p3x; vy[nv] = p3y; nv++;
+                }
+            } else if (rs->kind == 3) {
+                if (nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= 1e-9) nv--;
+            } else {
+                return false;
+            }
+        }
+        if (n_subs != 1 || nv < 3) return false;
+    } else if (!path->has_deferred_cubics && path->subs_len == 1 &&
+               path->subs[0].count >= 3 && path->subs[0].count <= 64) {
+        const pgb_pt *pts = path->pts + path->subs[0].start;
+        uint32_t cnt = path->subs[0].count;
+        for (uint32_t i = 0; i < cnt; i++) {
             double px, py;
-            pgb_mat_apply(ctm, rs->x0, rs->y0, &px, &py);
+            pgb_mat_apply(ctm, pts[i].x, pts[i].y, &px, &py);
             if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > 1e-9) {
+                if (nv >= 64) return false;
                 vx[nv] = px; vy[nv] = py; nv++;
             }
-        } else if (rs->kind == 3) {
-            if (nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= 1e-9) nv--;
-        } else {
-            return false; /* curved paint -> fall back */
         }
+    } else {
+        return false;
     }
-    if (n_subs != 1 || nv < 3) return false;
+    if (nv < 3) return false;
     if (hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= 1e-9) nv--;
     if (nv < 3) return false;
 
