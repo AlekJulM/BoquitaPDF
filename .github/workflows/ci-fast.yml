@@ -49,7 +49,7 @@ jobs:
           print(f"Conformidad boquitapdf: {len(rows) - len(bad)}/{len(rows)} bien")
           for r in bad:
               print("  FAIL:", r["prueba"], r["clase"], "dif=", r["dif"], "medio=", r["medio"], "obj=", r["objetivo"], r.get("stderr"))
-          assert len(rows) >= 52 and len(bad) == 0, f"{len(bad)} conformidad failures (total={len(rows)})"
+          assert len(rows) >= 56 and len(bad) == 0, f"{len(bad)} conformidad failures (total={len(rows)})"
           PY
 
       - name: Verify Estabilidad (26 hostile + 150 fuzz under ASan + UBSan)

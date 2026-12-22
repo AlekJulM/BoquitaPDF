@@ -3476,6 +3476,128 @@ static void commit_text_clip(render_ctx *rc) {
     pgb_path_reset(&rc->text_clip_path);
 }
 
+static void fill_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_mat path_ctm, bool fill_eo) {
+    gs_state *g = &rc->stk[rc->sp];
+    if (!rc->resources || !g->fill_pat_name[0]) return;
+    pgb_obj *pd = pgb_dict_get(rc->resources, "Pattern");
+    bool pd_o = false; pd = pgb_resolve(rc->doc, pd, &pd_o);
+    if (pd) {
+        pgb_obj *pref = pgb_dict_get(pd, g->fill_pat_name);
+        int pnum = (pref && pref->type == PGB_OBJ_REF) ? pref->u.ref.num : 0;
+        bool p_o = false; pgb_obj *po = pgb_resolve(rc->doc, pref, &p_o);
+        if (po) {
+            int64_t ptype = 1;
+            pgb_obj_as_int(pgb_dict_get(po, "PatternType"), &ptype);
+            if (ptype == 2) {
+                /* PatternType 2: Shading Pattern (ISO §8.7.4.3 supports /Background!) */
+                pgb_mat pmat = pgb_mat_ident();
+                pgb_obj *ma = pgb_dict_get(po, "Matrix");
+                if (ma && ma->type == PGB_OBJ_ARRAY && ma->u.arr.len >= 6) {
+                    pgb_obj_as_num(ma->u.arr.items[0], &pmat.a);
+                    pgb_obj_as_num(ma->u.arr.items[1], &pmat.b);
+                    pgb_obj_as_num(ma->u.arr.items[2], &pmat.c);
+                    pgb_obj_as_num(ma->u.arr.items[3], &pmat.d);
+                    pgb_obj_as_num(ma->u.arr.items[4], &pmat.e);
+                    pgb_obj_as_num(ma->u.arr.items[5], &pmat.f);
+                }
+                pgb_mat sh_ctm = pgb_mat_mul(pmat, rc->page_to_dev);
+                pgb_obj *sh_ref = pgb_dict_get(po, "Shading");
+                int sh_num = (sh_ref && sh_ref->type == PGB_OBJ_REF) ? sh_ref->u.ref.num : 0;
+                bool sh_o = false;
+                pgb_obj *sh = pgb_resolve(rc->doc, sh_ref, &sh_o);
+                if (sh) {
+                    /* Parse optional /Background on Shading Pattern (NEVER on bare `sh`!) */
+                    bool has_sh_bg = false;
+                    float bgr = 0.0f, bgg = 0.0f, bgb = 0.0f;
+                    bool bgo = false;
+                    pgb_obj *bg_arr = pgb_resolve(rc->doc, pgb_dict_get(sh, "Background"), &bgo);
+                    if (bg_arr && bg_arr->type == PGB_OBJ_ARRAY && bg_arr->u.arr.len > 0) {
+                        double bc[8] = {0};
+                        int nbc = (int)(bg_arr->u.arr.len > 8 ? 8 : bg_arr->u.arr.len);
+                        for (int bi = 0; bi < nbc; bi++) pgb_obj_as_num(bg_arr->u.arr.items[bi], &bc[bi]);
+                        pgb_obj *scs = pgb_dict_get(sh, "ColorSpace");
+                        if (scs && eval_cs_obj_rgb(rc->doc, scs, bc, nbc, &bgr, &bgg, &bgb, 0)) {
+                            has_sh_bg = true;
+                        } else if (nbc == 1) {
+                            bgr = bgg = bgb = (float)pgb_clampd(bc[0], 0.0, 1.0);
+                            has_sh_bg = true;
+                        } else if (nbc >= 3) {
+                            bgr = (float)pgb_clampd(bc[0], 0.0, 1.0);
+                            bgg = (float)pgb_clampd(bc[1], 0.0, 1.0);
+                            bgb = (float)pgb_clampd(bc[2], 0.0, 1.0);
+                            has_sh_bg = true;
+                        }
+                    }
+                    if (bgo) pgb_obj_free(bg_arr);
+
+                    size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
+                    uint8_t *old_clip = rc->surf->clip;
+                    uint8_t *tmp_clip = (uint8_t *)malloc(npx);
+                    if (tmp_clip) {
+                        if (old_clip) memcpy(tmp_clip, old_clip, npx);
+                        pgb_raster_clip_mask(path, path_ctm, fill_eo,
+                                             rc->surf->w, rc->surf->h, tmp_clip, old_clip != NULL);
+                        if (rc->grp || (has_sh_bg && (g->ca < 0.999f || g->bm != PGB_BM_NORMAL || g->smask))) {
+                            pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
+                            if (obj.rgba) {
+                                obj.clip = tmp_clip;
+                                if (has_sh_bg) {
+                                    pgb_raster_fill(&obj, path, path_ctm, fill_eo,
+                                                    bgr, bgg, bgb, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
+                                }
+                                pgb_surface *saved_surf = rc->surf;
+                                float saved_ca = g->ca;
+                                pgb_blend_mode saved_bm = g->bm;
+                                const uint8_t *saved_sm = g->smask;
+                                rc->surf = &obj; g->ca = 1.0f; g->bm = PGB_BM_NORMAL; g->smask = NULL;
+                                render_shading_obj(rc, sh, sh_num, sh_ctm);
+                                rc->surf = saved_surf; g->ca = saved_ca; g->bm = saved_bm; g->smask = saved_sm;
+                                obj.clip = NULL;
+                                if (rc->grp) {
+                                    group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
+                                } else {
+                                    pgb_composite_surface(rc->surf, &obj, pgb_mat_ident(),
+                                                          g->ca, g->bm, g->smask, rc->nthreads);
+                                }
+                                pgb_surface_free(&obj);
+                            }
+                        } else {
+                            if (has_sh_bg) {
+                                pgb_raster_fill(rc->surf, path, path_ctm, fill_eo,
+                                                bgr, bgg, bgb, g->ca, g->bm, g->smask, rc->nthreads);
+                            }
+                            rc->surf->clip = tmp_clip;
+                            render_shading_obj(rc, sh, sh_num, sh_ctm);
+                            rc->surf->clip = old_clip;
+                        }
+                        free(tmp_clip);
+                    }
+                }
+                if (sh_o) pgb_obj_free(sh);
+            } else {
+                if (rc->grp) {
+                    pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
+                    if (obj.rgba) {
+                        obj.clip = rc->surf->clip;
+                        pgb_render_tiling_pattern(rc->doc, pnum, po, rc->page_to_dev, path_ctm,
+                                                  path, fill_eo, g->fr, g->fg, g->fb,
+                                                  &obj, 1.0, PGB_BM_NORMAL, NULL, rc->nthreads);
+                        obj.clip = NULL;
+                        group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
+                        pgb_surface_free(&obj);
+                    }
+                } else {
+                    pgb_render_tiling_pattern(rc->doc, pnum, po, rc->page_to_dev, path_ctm,
+                                              path, fill_eo, g->fr, g->fg, g->fb,
+                                              rc->surf, g->ca, g->bm, g->smask, rc->nthreads);
+                }
+            }
+        }
+        if (p_o) pgb_obj_free(po);
+    }
+    if (pd_o) pgb_obj_free(pd);
+}
+
 static void end_path(render_ctx *rc, path_end_op op) {
     gs_state *g = &rc->stk[rc->sp];
     bool do_close  = (op == PGB_END_S_CLOSE || op == PGB_END_B_CLOSE || op == PGB_END_B_CLOSE_EO);
@@ -3514,123 +3636,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
                 }
             }
             if (g->fill_is_pat && rc->resources && g->fill_pat_name[0]) {
-                pgb_obj *pd = pgb_dict_get(rc->resources, "Pattern");
-                bool pd_o = false; pd = pgb_resolve(rc->doc, pd, &pd_o);
-                if (pd) {
-                    pgb_obj *pref = pgb_dict_get(pd, g->fill_pat_name);
-                    int pnum = (pref && pref->type == PGB_OBJ_REF) ? pref->u.ref.num : 0;
-                    bool p_o = false; pgb_obj *po = pgb_resolve(rc->doc, pref, &p_o);
-                    if (po) {
-                        int64_t ptype = 1;
-                        pgb_obj_as_int(pgb_dict_get(po, "PatternType"), &ptype);
-                        if (ptype == 2) {
-                            /* PatternType 2: Shading Pattern (ISO §8.7.4.3 supports /Background!) */
-                            pgb_mat pmat = pgb_mat_ident();
-                            pgb_obj *ma = pgb_dict_get(po, "Matrix");
-                            if (ma && ma->type == PGB_OBJ_ARRAY && ma->u.arr.len >= 6) {
-                                pgb_obj_as_num(ma->u.arr.items[0], &pmat.a);
-                                pgb_obj_as_num(ma->u.arr.items[1], &pmat.b);
-                                pgb_obj_as_num(ma->u.arr.items[2], &pmat.c);
-                                pgb_obj_as_num(ma->u.arr.items[3], &pmat.d);
-                                pgb_obj_as_num(ma->u.arr.items[4], &pmat.e);
-                                pgb_obj_as_num(ma->u.arr.items[5], &pmat.f);
-                            }
-                            pgb_mat sh_ctm = pgb_mat_mul(pmat, rc->page_to_dev);
-                            pgb_obj *sh_ref = pgb_dict_get(po, "Shading");
-                            int sh_num = (sh_ref && sh_ref->type == PGB_OBJ_REF) ? sh_ref->u.ref.num : 0;
-                            bool sh_o = false;
-                            pgb_obj *sh = pgb_resolve(rc->doc, sh_ref, &sh_o);
-                            if (sh) {
-                                /* Parse optional /Background on Shading Pattern (NEVER on bare `sh`!) */
-                                bool has_sh_bg = false;
-                                float bgr = 0.0f, bgg = 0.0f, bgb = 0.0f;
-                                bool bgo = false;
-                                pgb_obj *bg_arr = pgb_resolve(rc->doc, pgb_dict_get(sh, "Background"), &bgo);
-                                if (bg_arr && bg_arr->type == PGB_OBJ_ARRAY && bg_arr->u.arr.len > 0) {
-                                    double bc[8] = {0};
-                                    int nbc = (int)(bg_arr->u.arr.len > 8 ? 8 : bg_arr->u.arr.len);
-                                    for (int bi = 0; bi < nbc; bi++) pgb_obj_as_num(bg_arr->u.arr.items[bi], &bc[bi]);
-                                    pgb_obj *scs = pgb_dict_get(sh, "ColorSpace");
-                                    if (scs && eval_cs_obj_rgb(rc->doc, scs, bc, nbc, &bgr, &bgg, &bgb, 0)) {
-                                        has_sh_bg = true;
-                                    } else if (nbc == 1) {
-                                        bgr = bgg = bgb = (float)pgb_clampd(bc[0], 0.0, 1.0);
-                                        has_sh_bg = true;
-                                    } else if (nbc >= 3) {
-                                        bgr = (float)pgb_clampd(bc[0], 0.0, 1.0);
-                                        bgg = (float)pgb_clampd(bc[1], 0.0, 1.0);
-                                        bgb = (float)pgb_clampd(bc[2], 0.0, 1.0);
-                                        has_sh_bg = true;
-                                    }
-                                }
-                                if (bgo) pgb_obj_free(bg_arr);
-
-                                size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
-                                uint8_t *old_clip = rc->surf->clip;
-                                uint8_t *tmp_clip = (uint8_t *)malloc(npx);
-                                if (tmp_clip) {
-                                    if (old_clip) memcpy(tmp_clip, old_clip, npx);
-                                    pgb_raster_clip_mask(&rc->path, g->ctm, fill_eo,
-                                                         rc->surf->w, rc->surf->h, tmp_clip, old_clip != NULL);
-                                    if (rc->grp || (has_sh_bg && (g->ca < 0.999f || g->bm != PGB_BM_NORMAL || g->smask))) {
-                                        pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
-                                        if (obj.rgba) {
-                                            obj.clip = tmp_clip;
-                                            if (has_sh_bg) {
-                                                pgb_raster_fill(&obj, &rc->path, g->ctm, fill_eo,
-                                                                bgr, bgg, bgb, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
-                                            }
-                                            pgb_surface *saved_surf = rc->surf;
-                                            float saved_ca = g->ca;
-                                            pgb_blend_mode saved_bm = g->bm;
-                                            const uint8_t *saved_sm = g->smask;
-                                            rc->surf = &obj; g->ca = 1.0f; g->bm = PGB_BM_NORMAL; g->smask = NULL;
-                                            render_shading_obj(rc, sh, sh_num, sh_ctm);
-                                            rc->surf = saved_surf; g->ca = saved_ca; g->bm = saved_bm; g->smask = saved_sm;
-                                            obj.clip = NULL;
-                                            if (rc->grp) {
-                                                group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
-                                            } else {
-                                                pgb_composite_surface(rc->surf, &obj, pgb_mat_ident(),
-                                                                      g->ca, g->bm, g->smask, rc->nthreads);
-                                            }
-                                            pgb_surface_free(&obj);
-                                        }
-                                    } else {
-                                        if (has_sh_bg) {
-                                            pgb_raster_fill(rc->surf, &rc->path, g->ctm, fill_eo,
-                                                            bgr, bgg, bgb, g->ca, g->bm, g->smask, rc->nthreads);
-                                        }
-                                        rc->surf->clip = tmp_clip;
-                                        render_shading_obj(rc, sh, sh_num, sh_ctm);
-                                        rc->surf->clip = old_clip;
-                                    }
-                                    free(tmp_clip);
-                                }
-                            }
-                            if (sh_o) pgb_obj_free(sh);
-                        } else {
-                            if (rc->grp) {
-                                pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
-                                if (obj.rgba) {
-                                    obj.clip = rc->surf->clip;
-                                    pgb_render_tiling_pattern(rc->doc, pnum, po, rc->page_to_dev, g->ctm,
-                                                              &rc->path, fill_eo, g->fr, g->fg, g->fb,
-                                                              &obj, 1.0, PGB_BM_NORMAL, NULL, rc->nthreads);
-                                    obj.clip = NULL;
-                                    group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
-                                    pgb_surface_free(&obj);
-                                }
-                            } else {
-                                pgb_render_tiling_pattern(rc->doc, pnum, po, rc->page_to_dev, g->ctm,
-                                                          &rc->path, fill_eo, g->fr, g->fg, g->fb,
-                                                          rc->surf, g->ca, g->bm, g->smask, rc->nthreads);
-                            }
-                        }
-                    }
-                    if (p_o) pgb_obj_free(po);
-                }
-                if (pd_o) pgb_obj_free(pd);
+                fill_path_with_pattern(rc, &rc->path, g->ctm, fill_eo);
             } else if (rc->grp) {
                 pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
                 if (obj.rgba) {
@@ -4278,11 +4284,51 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
 
                     double adv_x = 0.0, adv_y = 0.0;
                     bool handled = false;
-                    if (is_type3 && trm < 4 && !rc->grp) {
+                    bool text_fills = (trm == 0 || trm == 2 || trm == 4 || trm == 6);
+                    if (is_type3 && trm < 4 && !rc->grp && !g->fill_is_pat) {
                         handled = pgb_render_font_text(rc->doc, rc->resources, rc->font_name,
                                                        rc->str_buf, rc->str_len, t2d, rc->font_size,
                                                        rc->surf, g->fr, g->fg, g->fb, g->ca, g->bm,
                                                        g->smask, rc->nthreads, rc->depth);
+                    } else if (font_obj && g->fill_is_pat && text_fills) {
+                        /* ISO 32000-1 §9.3.6: fill text glyph outlines through active Pattern color space! */
+                        pgb_path pat_text;
+                        pgb_path_init(&pat_text);
+                        handled = pgb_render_font_text_ex(rc->doc, font_obj, rc->str_buf, rc->str_len,
+                                                          rc->font_size, g->tc, g->tw, g->tz, g->trise,
+                                                          rc->tm, g->ctm, rc->surf,
+                                                          g->fr, g->fg, g->fb, g->ca, g->bm, g->smask,
+                                                          7, &pat_text, &adv_x, &adv_y);
+                        if (handled && pat_text.subs_len > 0) {
+                            pgb_path_ensure_flat(&pat_text);
+                            fill_path_with_pattern(rc, &pat_text, pgb_mat_ident(), false);
+                            if (trm == 2 || trm == 6) {
+                                /* Fill then stroke */
+                                pgb_render_font_text_ex(rc->doc, font_obj, rc->str_buf, rc->str_len,
+                                                        rc->font_size, g->tc, g->tw, g->tz, g->trise,
+                                                        rc->tm, g->ctm, rc->surf,
+                                                        g->sr, g->sg, g->sb, g->CA, g->bm, g->smask,
+                                                        1, NULL, NULL, NULL);
+                            }
+                            if (trm >= 4) {
+                                /* Append flattened glyph outlines to text_clip_path */
+                                for (size_t si = 0; si < pat_text.subs_len; si++) {
+                                    const pgb_subpath *sp = &pat_text.subs[si];
+                                    if (sp->count == 0) continue;
+                                    const pgb_pt *pts = pat_text.pts + sp->start;
+                                    pgb_path_moveto(&rc->text_clip_path, pts[0].x, pts[0].y);
+                                    for (uint32_t k = 1; k < sp->count; k++) {
+                                        pgb_path_lineto(&rc->text_clip_path, pts[k].x, pts[k].y);
+                                    }
+                                    if (sp->closed) pgb_path_close(&rc->text_clip_path);
+                                }
+                            }
+                        }
+                        pgb_path_free(&pat_text);
+                        if (handled && (adv_x != 0.0 || adv_y != 0.0)) {
+                            rc->tm.e += adv_x * rc->tm.a + adv_y * rc->tm.c;
+                            rc->tm.f += adv_x * rc->tm.b + adv_y * rc->tm.d;
+                        }
                     } else if (font_obj) {
                         if (rc->grp && paints) {
                             pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
@@ -7065,6 +7111,97 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
     }
     ensure_bg_cleared(&rc);
     if (c_owned) pgb_obj_free(contents);
+
+    /* Render visible page /Annots Normal Appearance Streams (/AP /N) per ISO 32000-1 §12.5.5 Algorithm 8.1 */
+    pgb_obj *annots_raw = pgb_dict_get(pr.page_dict, "Annots");
+    if (annots_raw) {
+        uint8_t *saved_page_clip = surf.clip;
+        surf.clip = NULL; /* Annotations render in fresh unclipped page state */
+        bool an_o = false;
+        pgb_obj *annots = pgb_resolve(doc, annots_raw, &an_o);
+        if (annots && annots->type == PGB_OBJ_ARRAY) {
+            for (size_t ai = 0; ai < annots->u.arr.len; ai++) {
+                bool a_o = false;
+                pgb_obj *ann = pgb_resolve(doc, annots->u.arr.items[ai], &a_o);
+                if (ann && ann->type == PGB_OBJ_DICT) {
+                    int64_t aflags = 0;
+                    pgb_obj_as_int(pgb_dict_get(ann, "F"), &aflags);
+                    /* ISO Table 165: bit 2 (2) = Hidden, bit 6 (32) = NoView */
+                    pgb_obj *aoc = pgb_dict_get(ann, "OC");
+                    if ((aflags & (2 | 32)) == 0 && (!aoc || !pgb_oc_dict_is_hidden(doc, aoc))) {
+                        bool ro = false;
+                        pgb_obj *rect = pgb_resolve(doc, pgb_dict_get(ann, "Rect"), &ro);
+                        if (rect && rect->type == PGB_OBJ_ARRAY && rect->u.arr.len >= 4) {
+                            double rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
+                            pgb_obj_as_num(rect->u.arr.items[0], &rx0);
+                            pgb_obj_as_num(rect->u.arr.items[1], &ry0);
+                            pgb_obj_as_num(rect->u.arr.items[2], &rx1);
+                            pgb_obj_as_num(rect->u.arr.items[3], &ry1);
+                            if (rx1 < rx0) { double t = rx0; rx0 = rx1; rx1 = t; }
+                            if (ry1 < ry0) { double t = ry0; ry0 = ry1; ry1 = t; }
+                            if (rx1 - rx0 > 1e-9 && ry1 - ry0 > 1e-9) {
+                                bool apo = false;
+                                pgb_obj *ap = pgb_resolve(doc, pgb_dict_get(ann, "AP"), &apo);
+                                if (ap && ap->type == PGB_OBJ_DICT) {
+                                    pgb_obj *n_ref = pgb_dict_get(ap, "N");
+                                    bool no = false;
+                                    pgb_obj *n_obj = pgb_resolve(doc, n_ref, &no);
+                                    bool sub_no = false;
+                                    pgb_obj *ap_stm = NULL;
+                                    int ap_num = 0;
+                                    if (n_obj && n_obj->type == PGB_OBJ_STREAM) {
+                                        ap_stm = n_obj;
+                                        ap_num = (n_ref && n_ref->type == PGB_OBJ_REF) ? n_ref->u.ref.num : 0;
+                                    } else if (n_obj && n_obj->type == PGB_OBJ_DICT) {
+                                        bool aso = false;
+                                        pgb_obj *as_obj = pgb_resolve(doc, pgb_dict_get(ann, "AS"), &aso);
+                                        if (as_obj && as_obj->type == PGB_OBJ_NAME) {
+                                            pgb_obj *sref = pgb_dict_get(n_obj, as_obj->u.name);
+                                            ap_num = (sref && sref->type == PGB_OBJ_REF) ? sref->u.ref.num : 0;
+                                            ap_stm = pgb_resolve(doc, sref, &sub_no);
+                                        }
+                                        if (aso) pgb_obj_free(as_obj);
+                                    }
+                                    if (ap_stm && ap_stm->type == PGB_OBJ_STREAM) {
+                                        double bbox[4];
+                                        pgb_mat fmat;
+                                        parse_form_bbox_matrix(ap_stm, bbox, &fmat);
+                                        double bx0 = 1e30, by0 = 1e30, bx1 = -1e30, by1 = -1e30;
+                                        for (int ci = 0; ci < 4; ci++) {
+                                            double cx = (ci & 1) ? bbox[2] : bbox[0];
+                                            double cy = (ci & 2) ? bbox[3] : bbox[1];
+                                            double tx, ty;
+                                            pgb_mat_apply(fmat, cx, cy, &tx, &ty);
+                                            if (tx < bx0) bx0 = tx;
+                                            if (tx > bx1) bx1 = tx;
+                                            if (ty < by0) by0 = ty;
+                                            if (ty > by1) by1 = ty;
+                                        }
+                                        double abw = bx1 - bx0, abh = by1 - by0;
+                                        if (abw > 1e-9 && abh > 1e-9) {
+                                            double sx = (rx1 - rx0) / abw;
+                                            double sy = (ry1 - ry0) / abh;
+                                            pgb_mat a_mat = { sx, 0.0, 0.0, sy, rx0 - bx0 * sx, ry0 - by0 * sy };
+                                            pgb_mat ann_ctm = pgb_mat_mul(a_mat, page_to_dev);
+                                            render_form_xobject_ex(doc, ap_num, ap_stm, ann_ctm, &surf, NULL,
+                                                                   1.0, PGB_BM_NORMAL, NULL, rc.nthreads, 0, false);
+                                        }
+                                    }
+                                    if (sub_no) pgb_obj_free(ap_stm);
+                                    if (no) pgb_obj_free(n_obj);
+                                }
+                                if (apo) pgb_obj_free(ap);
+                            }
+                        }
+                        if (ro) pgb_obj_free(rect);
+                    }
+                }
+                if (a_o) pgb_obj_free(ann);
+            }
+        }
+        if (an_o) pgb_obj_free(annots);
+        surf.clip = saved_page_clip;
+    }
 
     free_ir_pool(&rc);
     pgb_clip_lt_free(rc.lt);

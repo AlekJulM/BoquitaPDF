@@ -747,7 +747,7 @@ static bool jpeg_alloc_coeffs(int w, int h, int ncomp, int max_h, int max_v,
 static void jpeg_write_mcu(uint8_t *out, int w, int h, int ncomp,
                            int max_h, int max_v, int mcu_w, int mcu_h,
                            int mx, int my, const jpeg_comp comps[4],
-                           const uint8_t comp_mcu[4][32 * 32], bool use_ycbcr) {
+                           const uint8_t comp_mcu[4][32 * 32], int transform_mode) {
     for (int py = 0; py < mcu_h; py++) {
         int iy = my * mcu_h + py;
         if (iy >= h) break;
@@ -763,7 +763,8 @@ static void jpeg_write_mcu(uint8_t *out, int w, int h, int ncomp,
             uint8_t *dst = out + ((size_t)iy * (size_t)w + (size_t)ix) * (size_t)ncomp;
             if (ncomp == 1) {
                 dst[0] = sv[0];
-            } else if (use_ycbcr) {
+            } else if (transform_mode == 1) {
+                /* 3-component YCbCr -> RGB */
                 double Y = sv[0], Cb = sv[1] - 128.0, Cr = sv[2] - 128.0;
                 int R = (int)llround(Y + 1.402 * Cr);
                 int G = (int)llround(Y - 0.344136 * Cb - 0.714136 * Cr);
@@ -771,6 +772,18 @@ static void jpeg_write_mcu(uint8_t *out, int w, int h, int ncomp,
                 dst[0] = (uint8_t)(R < 0 ? 0 : (R > 255 ? 255 : R));
                 dst[1] = (uint8_t)(G < 0 ? 0 : (G > 255 ? 255 : G));
                 dst[2] = (uint8_t)(B < 0 ? 0 : (B > 255 ? 255 : B));
+            } else if (transform_mode == 2) {
+                /* 4-component Adobe YCCK -> inverted CMYK (ISO 32000-1 §7.4.8 / Adobe Tech Note 5116):
+                 * YCbCr -> RGB gives (255-C, 255-M, 255-Y); K passes through unchanged.
+                 * Caller applies PDF /Decode (e.g. [1 0 1 0 1 0 1 0]) for final inversion! */
+                double Y = sv[0], Cb = sv[1] - 128.0, Cr = sv[2] - 128.0;
+                int R = (int)llround(Y + 1.402 * Cr);
+                int G = (int)llround(Y - 0.344136 * Cb - 0.714136 * Cr);
+                int B = (int)llround(Y + 1.772 * Cb);
+                dst[0] = (uint8_t)(R < 0 ? 0 : (R > 255 ? 255 : R));
+                dst[1] = (uint8_t)(G < 0 ? 0 : (G > 255 ? 255 : G));
+                dst[2] = (uint8_t)(B < 0 ? 0 : (B > 255 ? 255 : B));
+                dst[3] = sv[3];
             } else {
                 for (int c = 0; c < ncomp; c++) dst[c] = sv[c];
             }
@@ -1033,8 +1046,16 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform,
     uint8_t *out = (uint8_t *)calloc(out_sz, 1);
     if (!out) goto fail;
 
-    bool use_ycbcr = (ncomp == 3) &&
-                     ((color_transform == 1) || (color_transform < 0 && adobe_transform != 0));
+    /* ISO 32000-1 §7.4.8 Table 12 ColorTransform:
+     *   0 = none (RGB / CMYK passthrough; never invert — /Decode handles inversion in PDF!)
+     *   1 = YCbCr->RGB (3-comp)
+     *   2 = YCCK->CMYK' (4-comp, Adobe APP14 transform == 2 or ColorTransform == 1) */
+    int transform_mode = 0;
+    if (ncomp == 3) {
+        if (color_transform == 1 || (color_transform < 0 && adobe_transform != 0)) transform_mode = 1;
+    } else if (ncomp == 4) {
+        if (color_transform == 1 || (color_transform < 0 && adobe_transform == 2)) transform_mode = 2;
+    }
     uint8_t comp_mcu[4][32 * 32]; /* up to 4x4 blocks of 8x8 */
 
     if (baseline_single_scan) {
@@ -1087,7 +1108,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform,
                     }
                 }
                 jpeg_write_mcu(out, w, h, ncomp, max_h, max_v, mcu_w, mcu_h,
-                               mx, my, comps, comp_mcu, use_ycbcr);
+                               mx, my, comps, comp_mcu, transform_mode);
                 mcu_count++;
             }
         }
@@ -1118,7 +1139,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform,
                     }
                 }
                 jpeg_write_mcu(out, w, h, ncomp, max_h, max_v, mcu_w, mcu_h,
-                               mx, my, comps, comp_mcu, use_ycbcr);
+                               mx, my, comps, comp_mcu, transform_mode);
             }
         }
     }
