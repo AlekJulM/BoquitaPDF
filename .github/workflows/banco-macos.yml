@@ -15,81 +15,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 0
       - name: Banco
         run: |
-          sysctl -n machdep.cpu.brand_string hw.ncpu
           git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
-          cat > /tmp/knob.py <<'PY'
-          import sys
-          p=sys.argv[1]+'/src/pgb_deflate.c';s=open(p).read()
-          def r(a,b):
-              global s
-              assert a in s,a; s=s.replace(a,b,1)
-          r("    int max_wave = nt;\n    if (max_wave > 16) max_wave = 16;","    int KK=atoi(getenv(\"KK\")?getenv(\"KK\"):\"1\");\n    int max_wave = nt*KK;\n    if (max_wave > (KK>1?32:16)) max_wave = KK>1?32:16;")
-          r("min_chunk = 384 * 1024;","min_chunk = (size_t)atoi(getenv(\"MC\")?getenv(\"MC\"):\"384\") * 1024;")
-          r("c0_num = 22;","c0_num = (size_t)atoi(getenv(\"C0\")?getenv(\"C0\"):\"22\");")
-          open(p,'w').write(s)
-          if len(sys.argv)>2:
-              p=sys.argv[1]+'/src/pgb_threads.c';s=open(p).read()
-              s=s.replace("\n#if PGB_APPLE\n","\n#if PGB_APPLE && 0\n")
-              r("static void *pgb_pool_worker_main(void *arg) {","static void *pgb_pool_worker_main(void *arg) {\n    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);")
-              open(p,'w').write(s)
-          PY
-          cat > /tmp/esp.py <<'PY'
-          import sys
-          p=sys.argv[1];s=open(p).read()
-          s+='''
-          /* medida */
-          #include <stdio.h>
-          #include <time.h>
-          #undef pgb_parallel_for
-          static double nw_(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1e3+t.tv_nsec*1e-6;}
-          typedef struct{pgb_parallel_fn f;const char*n;double wall,busy;long c;int nt;}ph;static ph P[64];static int np;static double T0;
-          typedef struct{pgb_parallel_fn f;void*c;_Atomic long us;}wr;
-          static void tr(int i,int w,void*v){wr*x=v;double a=nw_();x->f(i,w,x->c);atomic_fetch_add(&x->us,(long)((nw_()-a)*1e3));}
-          void pf_named(int count,int mt,pgb_parallel_fn fn,void*ctx,const char*n){
-           if(!T0)T0=nw_(); int i=0; if(tls_in_pool){real_pf(count,mt,fn,ctx);return;}
-           while(i<np&&P[i].f!=fn)i++; if(i==np){P[np].f=fn;P[np++].n=n;}
-           wr x={fn,ctx,0};double a=nw_();real_pf(count,mt,tr,&x);P[i].wall+=nw_()-a;P[i].busy+=x.us*1e-3;P[i].c++;}
-          __attribute__((destructor))static void fin(void){double T=nw_()-T0,s=0;int nt=pgb_num_cpus();for(int i=0;i<np;i++){s+=P[i].wall;if(P[i].wall>4)fprintf(stderr,"%-34s x%-5ld reloj %6.1f  ocupados %.2f de %d\\n",P[i].n,P[i].c,P[i].wall,P[i].busy/P[i].wall,nt);}fprintf(stderr,"total %.0f ms, en serie %.0f\\n",T,T-s);}
-          '''
-          s=s.replace("void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx) {\n    if (count <= 0) return;\n    int nt = max_threads > 0 ? max_threads : pgb_num_cpus();\n    pgb_job","void real_pf(int count, int max_threads, pgb_parallel_fn fn, void *ctx) {\n    if (count <= 0) return;\n    int nt = max_threads > 0 ? max_threads : pgb_num_cpus();\n    pgb_job")
-          s=s.replace("    pgb_parallel_for(count, pgb_num_all_cpus(), fn, ctx);","    pf_named(count, pgb_num_all_cpus(), fn, ctx, \"all\");")
-          s=s.replace('#include "pgb_internal.h"\n','#include "pgb_internal.h"\n#undef pgb_parallel_for\nvoid real_pf(int,int,pgb_parallel_fn,void*);void pf_named(int,int,pgb_parallel_fn,void*,const char*);\n',1)
-          open(p,'w').write(s)
-          h=sys.argv[2];t=open(h).read();k=t.rindex('#endif');t=t[:k]+'void pf_named(int,int,pgb_parallel_fn,void*,const char*);\n#define pgb_parallel_for(a,b,f,d) pf_named(a,b,f,d,#f)\n'+t[k:];open(h,'w').write(t)
-          PY
-          AD=/tmp/pdf-arena/medir/adaptadores/boquitapdf
-          ls /opt/homebrew/bin | grep -E '^gcc-[0-9]+$' || true
-          for v in O N M T; do
-            rm -rf /tmp/src$v; cp -R "$PWD" /tmp/src$v; FL=""
-            if [ $v = O ]; then (cd /tmp/src$v && git checkout -q HEAD~1 -- src); fi
-            case $v in M|T) FL="-mno-outline";; esac
-            case $v in T) python3 /tmp/knob.py /tmp/src$v pool;; esac
-            cmake -S $AD -B /tmp/b$v -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="$FL" -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/bin$v -DBOQUITAPDF_FUENTE=/tmp/src$v > /tmp/c$v.log 2>&1 || tail -20 /tmp/c$v.log
-            cmake --build /tmp/b$v --parallel > /tmp/m$v.log 2>&1 || grep -E "error" /tmp/m$v.log | head
-            echo "BANCO $v troceadas $(nm /tmp/bin$v/boquitapdf | grep -c OUTLINED)"
+          for v in O N; do
+            cp -R "$PWD" /tmp/src$v
+            if [ $v = O ]; then (cd /tmp/src$v && git checkout -q d48edeb -- src); fi
+            cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/b$v -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/bin$v -DBOQUITAPDF_FUENTE=/tmp/src$v > /tmp/c$v.log 2>&1
+            cmake --build /tmp/b$v --parallel > /tmp/m$v.log 2>&1 || grep error /tmp/m$v.log
           done
-          G=$(ls /opt/homebrew/bin | grep -E '^gcc-[0-9]+$' | tail -1)
-          mkdir -p /tmp/binC; $G -O3 -fno-math-errno -fno-trapping-math -mcpu=apple-m1 -DPGB_HAVE_ZLIB=1 -Iinclude -Isrc -o /tmp/binC/boquitapdf cli/main.c src/*.c -lz 2>&1 | grep -E "error" | head -5 || true
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/full --niveles 10 --semilla 42
           cat > /tmp/alt.py <<'PY'
           import subprocess,json,os,statistics as st,hashlib
-          F='/tmp/full/singularidad_abismo.pdf'
-          V=[(b,t) for b in 'ONMTC' if os.path.exists(f'/tmp/bin{b}/boquitapdf') for t in ('1','3')]
-          r={v:[[],[]] for v in V};h={}
-          for i in range(11):
-              for v in (V if i%2 else V[::-1]):
-                  e=dict(os.environ,PGB_THREADS=v[1],KK='2',C0='10')
-                  p=subprocess.Popen([f'/tmp/bin{v[0]}/boquitapdf',F,'1000','/tmp/o','1'],stdout=subprocess.PIPE,text=True,env=e)
+          r={v:[] for v in 'ON'};c={v:[] for v in 'ON'};h={}
+          for i in range(21):
+              for v in ('ON' if i%2 else 'NO'):
+                  p=subprocess.Popen([f'/tmp/bin{v}/boquitapdf','/tmp/full/singularidad_abismo.pdf','1000','/tmp/o','1'],stdout=subprocess.PIPE,text=True)
                   o=p.stdout.read();_,_,u=os.wait4(p.pid,0);p.returncode=0
-                  if i==0: h[v]=hashlib.md5(open('/tmp/o_p1.ppm','rb').read()).hexdigest()[:8];continue
-                  r[v][0].append([json.loads(l)['s'] for l in o.splitlines() if '"pagina"' in l][0]*1000);r[v][1].append(u.ru_utime*1000)
-          for v in V: print('BANCO %s hilos=%s'%v,h[v],'reloj med %.0f min %.0f | usuario %.0f'%(st.median(r[v][0]),min(r[v][0]),st.median(r[v][1])),flush=True)
+                  h[v]=hashlib.md5(open('/tmp/o_p1.ppm','rb').read()).hexdigest()[:8]
+                  if i: r[v].append([json.loads(l)['s'] for l in o.splitlines() if '"pagina"' in l][0]*1000);c[v].append(u.ru_utime*1000)
+          for v in 'ON': print('BANCO',v,h[v],'reloj med %.0f min %.0f | usuario %.0f'%(st.median(r[v]),min(r[v]),st.median(c[v])))
+          print('BANCO pares: razon mediana %.3f, gana %d de 20'%(st.median(n/o for o,n in zip(r['O'],r['N'])),sum(n<o for o,n in zip(r['O'],r['N']))))
           PY
           /tmp/venv/bin/python3 /tmp/alt.py
-          (for i in 1 2; do PGB_THREADS=1 /tmp/binM/boquitapdf /tmp/full/singularidad_abismo.pdf 1000 /tmp/s 1 > /dev/null; done) & sleep 0.3
-          sample boquitapdf 3 1 -file /tmp/s.txt > /dev/null 2>&1 || true; wait
-          sed -n '/Sort by top of stack/,/Binary Images/p' /tmp/s.txt | head -30 | sed 's/^/FASES /'

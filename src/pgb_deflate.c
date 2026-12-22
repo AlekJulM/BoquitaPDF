@@ -2203,7 +2203,14 @@ typedef struct pgb_wave_ctx {
     bool use_two_probe;
     const uint8_t *pred_win;
     pgb_chunk_res *results;
+    double secs[32];
 } pgb_wave_ctx;
+
+static inline double thread_cpu_s(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return 0;
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
 
 static void find_boundary_task(int idx, int wid, void *v) {
     (void)wid;
@@ -2229,10 +2236,34 @@ static void decode_chunk_task(int idx, int wid, void *v) {
         return;
     }
     bool known = (idx == 0 && w->chunk0_has_win);
+    double t0 = thread_cpu_s();
     decode_speculative_chunk(w->raw, w->raw_len, sb, eb,
                              known, known ? w->chunk0_win : NULL,
                              !known && w->use_two_probe, w->pred_win,
                              &w->results[idx]);
+    w->secs[idx] = thread_cpu_s() - t0;
+}
+
+/* How many times faster the first chunk of a wave goes, the only one that knows what came before it. It depends on the
+ * machine, on the system's libz and on the data: so it is measured, not assumed. It only sets where a wave is cut */
+static double measured_ratio(const pgb_wave_ctx *w, const pgb_chunk_res *res, double old) {
+    double bits = 0, secs = 0;
+    for (int i = 1; i < w->n_chunks; i++) {
+        if (!res[i].ok || res[i].actual_end_bit <= res[i].start_bit) return old;
+        bits += (double)(res[i].actual_end_bit - res[i].start_bit);
+        secs += w->secs[i];
+    }
+    double bits0 = (double)(res[0].actual_end_bit - res[0].start_bit);
+    if (!res[0].ok || !(bits > 0 && bits0 > 0 && secs > 1e-5 && w->secs[0] > 1e-5)) return old;
+    double now = (bits0 / w->secs[0]) / (bits / secs);
+    now = now < 1.0 ? 1.0 : (now > 4.0 ? 4.0 : now);
+    return 0.5 * (old + now);
+}
+
+/* The span of the wave stays the same: what comes next may be already read */
+static void split_wave(size_t span, int n, double ratio, size_t *c0, size_t *c) {
+    *c = (size_t)((double)span / (ratio + (double)(n - 1)));
+    *c0 = span - *c * (size_t)(n - 1);
 }
 
 static inline void build_resolve_lut(const uint8_t *win, uint8_t *lut) {
@@ -2542,11 +2573,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
 
-    /* Dynamic wave sizing: starts balanced for Two-Probe native libz; if a stream has dense
-     * unseparable taint (n_roots > n_free) and falls back to SIMD u16, switches Chunk 0 to 2.2x weight! */
-    size_t c0_num = 10, c0_den = 10;
-    size_t total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
-    size_t cbytes = (raw_len * c0_den) / total_num;
+    /* Waves start in equal chunks, and then the first one is sized by measured_ratio */
+    size_t cbytes = raw_len / (size_t)max_wave;
     size_t max_cbytes;
     if (raw_len >= 200 * 1024 * 1024) max_cbytes = 768 * 1024;
     else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 640 * 1024;
@@ -2554,13 +2582,12 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     size_t max_wave_in = (nt >= 6 && raw_len >= 128 * 1024 * 1024) ? (5 * 1024 * 1024)
                        : ((wave_cb && nt >= 6 && raw_len >= 64 * 1024 * 1024) ? (4 * 1024 * 1024)
                                                                               : (3 * 1024 * 1024));
-    if ((max_cbytes * total_num) / c0_den > max_wave_in) {
-        max_cbytes = (max_wave_in * c0_den) / total_num;
-    }
+    if (max_cbytes * (size_t)max_wave > max_wave_in) max_cbytes = max_wave_in / (size_t)max_wave;
     if (cbytes > max_cbytes) cbytes = max_cbytes;
     const size_t min_chunk = 384 * 1024;
     if (cbytes < min_chunk) cbytes = min_chunk;
-    size_t c0_bytes = (cbytes * c0_num) / c0_den;
+    size_t c0_bytes = cbytes;
+    double c0_ratio = 1.0;
 
     /* Double-buffered async pread() hides 100% of disk/page-cache I/O behind CPU decode! */
     uint8_t *wave_in_buf[2] = { NULL, NULL };
@@ -2701,7 +2728,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         bool wave_use_tp = (tp_cooldown == 0);
         if (tp_cooldown > 0) tp_cooldown--;
         pgb_wave_ctx wctx = { local_raw, local_len, boundaries, n_chunks,
-                              window, true, wave_use_tp, wave_pred_win, results };
+                              window, true, wave_use_tp, wave_pred_win, results, {0} };
 
         /* Phase 1: Find real DEFLATE block boundaries in parallel */
         if (n_find > 0) {
@@ -2725,9 +2752,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         }
         if (valid_chunks == 0) {
             if (!covers_eof) {
-                cbytes *= 2;
-                c0_bytes = (cbytes * c0_num) / c0_den;
-                full_wave_span = c0_bytes + cbytes * (size_t)(max_wave - 1);
+                full_wave_span *= 2;
+                split_wave(full_wave_span, max_wave, c0_ratio, &c0_bytes, &cbytes);
                 continue;
             }
             clean_b[1] = UINT64_MAX;
@@ -2766,6 +2792,10 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
 
         /* Phase 2: Speculatively decode all chunks of the wave in parallel into persistent buffers! */
         pgb_parallel_for(valid_chunks, nt, decode_chunk_task, &wctx);
+        if (valid_chunks == max_wave && max_wave > 1) {
+            c0_ratio = measured_ratio(&wctx, results, c0_ratio);
+            split_wave(full_wave_span, max_wave, c0_ratio, &c0_bytes, &cbytes);
+        }
 
         /* Fast check: did every chunk align cleanly? (99.9%+ of waves!) */
         bool all_ok = (wave_wins != NULL);
@@ -2924,7 +2954,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
             }
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
             /* If speculative chunks declined Two-Probe (dense unseparable taint) or missed twice,
-             * permanently disable Two-Probe for this stream and weight Chunk 0 at 2.2x for peak Apple libz balance! */
+             * permanently disable Two-Probe for this stream! */
             int tp_declined = 0;
             if (wave_use_tp && active_chunks > 1) {
                 for (int i = 1; i < active_chunks; i++) {
@@ -2942,13 +2972,6 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                     tp_miss_streak = 0;
                     /* Defer freeing Two-Probe scratch until AFTER Phase 3b/3c finishes reading this wave! */
                     reclaim_tp_after_wave = true;
-                    c0_num = 22;
-                    total_num = c0_num + (size_t)(max_wave - 1) * c0_den;
-                    size_t nc = (max_wave_in * c0_den) / total_num;
-                    if (nc < min_chunk) nc = min_chunk;
-                    cbytes = nc;
-                    c0_bytes = (cbytes * c0_num) / c0_den;
-                    full_wave_span = c0_bytes + cbytes * (size_t)(max_wave - 1);
                 }
             } else if (tp_tested > 0) {
                 tp_miss_streak = 0;
