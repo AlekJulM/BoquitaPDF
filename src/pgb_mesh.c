@@ -652,7 +652,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         }
     } else {
         /* Composite mesh_rgba onto dst with alpha, blend mode, clip, and smask */
-        pgb_surface src = { dst->w, dst->h, mesh_rgba, NULL };
+        pgb_surface src = { dst->w, dst->h, mesh_rgba, NULL, false };
         pgb_composite_surface(dst, &src, pgb_mat_ident(), alpha, bm, smask, nthreads);
     }
 
@@ -871,7 +871,7 @@ static void sh_blit_rgba(pgb_surface *dst, uint8_t *mesh_rgba, double alpha,
             if (sp[i]) dp[i] = sp[i];
         }
     } else {
-        pgb_surface src = { dst->w, dst->h, mesh_rgba, NULL };
+        pgb_surface src = { dst->w, dst->h, mesh_rgba, NULL, false };
         pgb_composite_surface(dst, &src, pgb_mat_ident(), alpha, bm, smask, nthreads);
     }
 }

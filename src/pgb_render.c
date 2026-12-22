@@ -2053,6 +2053,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         }
     }
 
+    src.is_image = true;
     /* Map src pixel (px, py) -> unit square (px/iw, 1 - py/ih) -> ctm */
     pgb_mat img_to_unit = { 1.0 / (double)iw, 0.0, 0.0, -1.0 / (double)ih, 0.0, 1.0 };
     pgb_mat src_to_dst = pgb_mat_mul(img_to_unit, ctm);
@@ -2891,8 +2892,13 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
 /* ============================================================================
  * Projected-Size Form XObject Cache (Theorem 9 Minimax Reuse + (F, A, R) Groups)
  * ============================================================================ */
-static int quantize_res_bucket(double px, int max_dim) {
-    int target = (int)ceil(px * 1.05);
+#define PGB_GROUP_OVERSAMPLE 2
+
+static int quantize_res_bucket(const pgb_doc *doc, double px, int max_dim) {
+    /* Groups are drawn finer than the page, once: what they nest already lands on a fine surface */
+    int fine = doc->tex_nesting == 0 ? PGB_GROUP_OVERSAMPLE : 1;
+    int target = (int)ceil(px * (fine > 1 ? (double)fine : 1.05));
+    max_dim *= fine;
     if (target < 48) target = 48;
     if (target > max_dim) target = max_dim;
     if (target <= 64) return 64;
@@ -2903,7 +2909,20 @@ static int quantize_res_bucket(double px, int max_dim) {
     if (target <= 384) return 384;
     if (target <= 512) return 512;
     if (target <= 768) return 768;
+    if (target <= 1024 && max_dim > 1024) return 1024;
+    if (target <= 1536 && max_dim > 1536) return 1536;
     return max_dim;
+}
+
+/* Whether a texture of this size may be kept for later: one is limited to 8 Mpx and all of them to 512 MiB */
+static bool group_texture_fits(const pgb_doc *doc, int w, int h) {
+    uint64_t px = (uint64_t)w * (uint64_t)h, held = 0;
+    if (px > 8000000ULL) return false;
+    for (int i = 0; i < doc->tex_cache_len; i++) {
+        const pgb_tex_cache_entry *e = &doc->tex_cache[i];
+        if (e->rgba) held += (uint64_t)e->w * (uint64_t)e->h;
+    }
+    return px + held <= 128ULL * 1024 * 1024;
 }
 
 static void parse_form_bbox_matrix(pgb_doc *doc, const pgb_obj *form_obj, double bbox[4], pgb_mat *fmat) {
@@ -3218,7 +3237,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                                                  dst, parent_grp);
         if (!gp) return -1;
 
-        pgb_surface sub_surf = { gw, gh, NULL, NULL };
+        pgb_surface sub_surf = { gw, gh, NULL, NULL, false };
         pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)gx0, -(double)gy0 };
         pgb_mat sub_ctm = pgb_mat_mul(full_ctm, shift);
 
@@ -3263,13 +3282,13 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         cw = dst->w;
         ch = dst->h;
     } else {
-        cw = quantize_res_bucket(proj_w, max_dim);
-        ch = quantize_res_bucket(proj_h, max_dim);
+        cw = quantize_res_bucket(doc, proj_w, max_dim);
+        ch = quantize_res_bucket(doc, proj_h, max_dim);
     }
 
     bool bbox_covers_dst = (bminx <= 0.5 && bminy <= 0.5 &&
                             bmaxx >= (double)dst->w - 0.5 && bmaxy >= (double)dst->h - 0.5);
-    bool too_big_for_cache = ((uint64_t)cw * (uint64_t)ch > 2000000ULL);
+    bool too_big_for_cache = !group_texture_fits(doc, cw, ch);
 
     /* Check Form XObject texture cache with Theorem 9 minimax reuse threshold:
      *  - depth == 0 (top-level page Form, e.g. envolver / pergamino): B = 2 (render direct on 1st use, cache on 2nd!)
@@ -3342,7 +3361,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     pgb_surface tex;
     bool owned_tex = false;
     if (cached_rgba) {
-        tex = (pgb_surface){ cw, ch, cached_rgba, NULL };
+        tex = (pgb_surface){ cw, ch, cached_rgba, NULL, false };
     } else {
         tex = pgb_surface_create(cw, ch, 0x00000000u); /* transparent isolated group backdrop */
         owned_tex = true;
@@ -3371,9 +3390,11 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                 sub.lt = pgb_clip_lt_create(cw, ch, 0x00000000u, nthreads);
                 sub.surf_is_uniform = true;
             }
+            doc->tex_nesting++;
             exec_content_bytes(&sub, code, clen, true);
             materialize_lt_if_active(&sub, false);
             flush_stroke_batch(&sub);
+            doc->tex_nesting--;
             pgb_clip_lt_free(sub.lt);
             free(sub.dot_mask);
             free(sub.stroke_batch);
@@ -4039,7 +4060,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
     if (g->stroke_is_pat) {
         paint_path_with_pattern(rc, path, g->ctm, false, true);
     } else {
-        pgb_surface obj = { 0, 0, NULL, NULL }, *dst = rc->surf;
+        pgb_surface obj = { 0, 0, NULL, NULL, false }, *dst = rc->surf;
         if (rc->grp) {
             obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
             obj.clip = rc->surf->clip;
@@ -4074,7 +4095,7 @@ static void path_append(pgb_path *dst, const pgb_path *src) {
 static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *adv_y) {
     gs_state *g = &rc->stk[rc->sp];
     bool pat = g->fill_is_pat && paints, apart = paints && (rc->grp || pat);
-    pgb_surface obj = { 0, 0, NULL, NULL };
+    pgb_surface obj = { 0, 0, NULL, NULL, false };
     if (apart) {
         obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
         if (!obj.rgba) return false;
@@ -4671,10 +4692,10 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                             fabs(proj_h - (double)rc->surf->h) < 1.5) {
                                             cw = rc->surf->w; ch = rc->surf->h;
                                         } else {
-                                            cw = quantize_res_bucket(proj_w, max_dim);
-                                            ch = quantize_res_bucket(proj_h, max_dim);
+                                            cw = quantize_res_bucket(rc->doc, proj_w, max_dim);
+                                            ch = quantize_res_bucket(rc->doc, proj_h, max_dim);
                                         }
-                                        bool too_big = ((uint64_t)cw * (uint64_t)ch > 2000000ULL);
+                                        bool too_big = !group_texture_fits(rc->doc, cw, ch);
                                         pgb_tex_cache_entry *ce = find_tex_cache_entry(rc->doc, xnum, cw, ch);
                                         bool has_cached = (ce && ce->rgba != NULL);
                                         bool can_inline = (rc->grp != NULL ||
@@ -7705,7 +7726,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
 
     /* Render directly into caller's out_rgba (zero extra 45 MB allocation & memcpy at 4000px zoom!)
      * Defer bg_rgba clear on large surfaces (>= 500k px) so a full-page opaque fill skips redundant 45 MB memset! */
-    pgb_surface surf = { w, h, out_rgba, NULL };
+    pgb_surface surf = { w, h, out_rgba, NULL, false };
     bool defer_bg = ((size_t)w * (size_t)h >= 500000u);
     if (!defer_bg) {
         uint8_t br = (uint8_t)(bg_rgba >> 24);

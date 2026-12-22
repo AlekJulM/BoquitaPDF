@@ -379,6 +379,7 @@ struct pgb_doc {
     /* Texture cache for Form XObjects and Shadings */
     pgb_tex_cache_entry tex_cache[PGB_TEX_CACHE_MAX];
     int tex_cache_len;
+    int tex_nesting; /* group textures being drawn right now, one inside another */
 
     /* SMask cache (avoids re-rendering identical radial/form soft masks across levels!) */
     pgb_smask_cache_entry smask_cache[PGB_SMASK_CACHE_MAX];
@@ -522,6 +523,7 @@ typedef struct pgb_surface {
     int w, h;
     uint8_t *rgba; /* premultiplied RGBA8 (4 bytes/px) */
     uint8_t *clip; /* optional 1 byte/px clip mask (0..255), NULL = unclipped */
+    bool is_image;   /* sampled past its border repeats the last sample and ends sharp, so image strips meet without seams */
 } pgb_surface;
 
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba);

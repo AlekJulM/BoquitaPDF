@@ -28,7 +28,7 @@ pgb_blend_mode pgb_parse_blend_mode(const char *name) {
 }
 
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba) {
-    pgb_surface s = { 0, 0, NULL, NULL };
+    pgb_surface s = { 0, 0, NULL, NULL, false };
     if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > 67108864ULL) return s;
     s.w = w;
     s.h = h;
@@ -345,6 +345,30 @@ typedef struct comp_surf_ctx {
     int x0, x1, y0, y1;
 } comp_surf_ctx;
 
+/* Bilinear sample in 16.16 source coordinates, scaled by 65536; beyond the surface there is nothing, or its nearest
+ * sample with `clamp` */
+static inline bool sample_bilinear(const uint8_t *src, int sw, int sh, bool clamp, int64_t fx, int64_t fy, uint32_t out[4]) {
+    static const uint8_t none[4] = { 0, 0, 0, 0 };
+    if (clamp) {
+        int64_t mx = (int64_t)(sw - 1) << 16, my = (int64_t)(sh - 1) << 16;
+        fx = fx < 0 ? 0 : fx > mx ? mx : fx;
+        fy = fy < 0 ? 0 : fy > my ? my : fy;
+    }
+    int x = (int)(fx >> 16), y = (int)(fy >> 16);
+    if (x < -1 || y < -1 || x >= sw || y >= sh) return false;
+    const uint8_t *r0 = y >= 0 ? src + (size_t)y * (size_t)sw * 4u : NULL;
+    const uint8_t *r1 = y + 1 < sh ? src + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
+    const uint8_t *p00 = r0 && x >= 0 ? r0 + (size_t)x * 4u : none;
+    const uint8_t *p10 = r0 && x + 1 < sw ? r0 + (size_t)(x + 1) * 4u : none;
+    const uint8_t *p01 = r1 && x >= 0 ? r1 + (size_t)x * 4u : none;
+    const uint8_t *p11 = r1 && x + 1 < sw ? r1 + (size_t)(x + 1) * 4u : none;
+    if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0) return false;
+    uint32_t tx = (uint32_t)((fx >> 8) & 255), ty = (uint32_t)((fy >> 8) & 255);
+    uint32_t w00 = (256u - tx) * (256u - ty), w10 = tx * (256u - ty), w01 = (256u - tx) * ty, w11 = tx * ty;
+    for (int k = 0; k < 4; k++) out[k] = p00[k] * w00 + p10[k] * w10 + p01[k] * w01 + p11[k] * w11;
+    return true;
+}
+
 static void comp_surf_task(int tile_idx, int wid, void *v) {
     (void)wid;
     comp_surf_ctx *c = (comp_surf_ctx *)v;
@@ -362,6 +386,10 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
     pgb_mat m = c->dst_to_src;
     float alpha = c->alpha;
     pgb_blend_mode bm = c->bm;
+
+    bool image = c->src->is_image;
+    double shrink = sqrt(fabs(m.a * m.d - m.b * m.c));
+    int nss = shrink <= 1.05 ? 1 : shrink >= 3.0 ? 4 : (int)ceil(shrink);
 
     /* Fast path: 1:1 identity mapping (used heavily in malla SMask/Hue composite!) */
     bool is_ident = (fabs(m.a - 1.0) < 1e-6 && fabs(m.d - 1.0) < 1e-6 &&
@@ -442,42 +470,37 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
         int64_t fy_cur = (int64_t)llround(by * 65536.0);
         int64_t fdx = (int64_t)llround(m.a * 65536.0);
         int64_t fdy = (int64_t)llround(m.b * 65536.0);
-        int64_t min_lim = -32768;
-        int64_t max_xlim = ((int64_t)sw << 16) - 32768;
-        int64_t max_ylim = ((int64_t)sh << 16) - 32768;
         uint32_t alpha_u8 = (uint32_t)(alpha * 255.0f + 0.5f);
         bool no_masks = (!crow && !mrow && alpha_u8 == 255u);
 
+        int64_t x_end = ((int64_t)sw << 16) - 32768, y_end = ((int64_t)sh << 16) - 32768;
+        /* Sub-samples of a page pixel, in source units */
+        int64_t ss_x[16], ss_y[16];
+        for (int k = 0; k < nss * nss; k++) {
+            double ox = ((double)(k % nss) + 0.5) / nss - 0.5, oy = ((double)(k / nss) + 0.5) / nss - 0.5;
+            ss_x[k] = (int64_t)llround((m.a * ox + m.c * oy) * 65536.0);
+            ss_y[k] = (int64_t)llround((m.b * ox + m.d * oy) * 65536.0);
+        }
+
         for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
-            if (fx_cur < min_lim || fy_cur < min_lim || fx_cur >= max_xlim || fy_cur >= max_ylim) continue;
-
-            int ix0 = (int)(fx_cur >> 16);
-            int iy0 = (int)(fy_cur >> 16);
-            uint32_t tx = (uint32_t)((fx_cur >> 8) & 255);
-            uint32_t ty = (uint32_t)((fy_cur >> 8) & 255);
-            int ix1 = ix0 + 1, iy1 = iy0 + 1;
-            if (ix0 < 0) ix0 = 0; else if (ix0 >= sw) ix0 = sw - 1;
-            if (ix1 < 0) ix1 = 0; else if (ix1 >= sw) ix1 = sw - 1;
-            if (iy0 < 0) iy0 = 0; else if (iy0 >= sh) iy0 = sh - 1;
-            if (iy1 < 0) iy1 = 0; else if (iy1 >= sh) iy1 = sh - 1;
-
-            const uint8_t *p00 = srgba + ((size_t)iy0 * (size_t)sw + (size_t)ix0) * 4u;
-            const uint8_t *p10 = srgba + ((size_t)iy0 * (size_t)sw + (size_t)ix1) * 4u;
-            const uint8_t *p01 = srgba + ((size_t)iy1 * (size_t)sw + (size_t)ix0) * 4u;
-            const uint8_t *p11 = srgba + ((size_t)iy1 * (size_t)sw + (size_t)ix1) * 4u;
-
-            if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0) continue;
-
-            uint32_t itx = 256u - tx, ity = 256u - ty;
-            uint32_t w00 = itx * ity;
-            uint32_t w10 = tx * ity;
-            uint32_t w01 = itx * ty;
-            uint32_t w11 = tx * ty;
-
-            uint32_t sr = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768u) >> 16;
-            uint32_t sg = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768u) >> 16;
-            uint32_t sb = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768u) >> 16;
-            uint32_t sa = (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11 + 32768u) >> 16;
+            if (image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
+            uint32_t px[4];
+            if (nss == 1) {
+                if (!sample_bilinear(srgba, sw, sh, image, fx_cur, fy_cur, px)) continue;
+                for (int k = 0; k < 4; k++) px[k] = (px[k] + 32768u) >> 16;
+            } else {
+                /* The surface is finer than the page: average over the area of the pixel */
+                uint64_t acc[4] = { 0, 0, 0, 0 };
+                bool any = false;
+                for (int k = 0; k < nss * nss; k++) {
+                    if (!sample_bilinear(srgba, sw, sh, image, fx_cur + ss_x[k], fy_cur + ss_y[k], px)) continue;
+                    any = true;
+                    for (int j = 0; j < 4; j++) acc[j] += px[j];
+                }
+                if (!any) continue;
+                for (int j = 0; j < 4; j++) px[j] = (uint32_t)((acc[j] + (uint64_t)(nss * nss) * 32768u) / ((uint64_t)(nss * nss) << 16));
+            }
+            uint32_t sr = px[0], sg = px[1], sb = px[2], sa = px[3];
             if (sa == 0) continue;
 
             if (!no_masks) {
