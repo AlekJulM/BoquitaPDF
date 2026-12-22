@@ -9,14 +9,14 @@ La idea detrás del motor es bastante directa: la mayoría de visores rinden bie
 - API en C11 simple y autocontenida (`include/boquitapdf.h`) pensada para integrarse como biblioteca estática (`boquitapdf::boquitapdf`) o ejecutarse desde su CLI (`boquitapdf`).
 - Memoria acotada incluso con archivos de varios GB: lectura por ventanas y descompresión paralela en streaming fusionada con el filtro de caja en L1 para no volcar imágenes descomprimidas en RAM.
 - Paralelismo nativo multi-hilo (`libdispatch` en macOS, pool persistente de `pthreads` en Linux) y rutas vectorizadas en ARM64 NEON y x86_64 AVX2.
-- Soporte amplio de ISO 32000-1: tablas xref clásicas y `/Type /XRef`, object streams (`/ObjStm`), árboles `/Pages` profundos con herencia de atributos, filtros (`FlateDecode` con predictores PNG, `LZWDecode`, `ASCII85Decode`, `ASCIIHexDecode`, `RunLengthDecode`, `CCITTFaxDecode` G4/T.6 y `DCTDecode` JPEG baseline), espacios de color (`DeviceRGB`, `DeviceGray`, `DeviceCMYK`, `Indexed`, `Separation`, `DeviceN` y CIE `Lab`), capas opcionales (`/OCProperties`), imágenes en línea (`BI`/`ID`/`EI`), Form XObjects anidados, patrones tipo 1 y 2, sombreados tipos 1, 2, 3, 4, 5, 6 (Coons) y 7 (tensor), funciones PostScript tipo 4, grupos de transparencia, máscaras suaves, modos de fusión y fuentes embebidas (`Type3`, `TrueType`, `Type0`/`CIDFontType2`, `CFF`/`Type1C` y `Type1`).
+- Soporte amplio de ISO 32000-1: tablas xref clásicas y `/Type /XRef`, object streams (`/ObjStm`), árboles `/Pages` profundos con herencia de atributos, filtros (`FlateDecode` con predictores PNG, `LZWDecode`, `ASCII85Decode`, `ASCIIHexDecode`, `RunLengthDecode`, `CCITTFaxDecode`, `DCTDecode` JPEG baseline y progresivo, `JPXDecode`, `JBIG2Decode` y `BrotliDecode`), documentos cifrados con RC4 y AES, espacios de color (`DeviceRGB`, `DeviceGray`, `DeviceCMYK`, `Indexed`, `Separation`, `DeviceN` y CIE `Lab`), capas opcionales (`/OCProperties`), imágenes en línea (`BI`/`ID`/`EI`), Form XObjects anidados, patrones tipo 1 y 2, sombreados tipos 1, 2, 3, 4, 5, 6 (Coons) y 7 (tensor), funciones PostScript tipo 4, grupos de transparencia, máscaras suaves, modos de fusión y fuentes embebidas (`Type3`, `TrueType`, `Type0`/`CIDFontType2`, `CFF`/`Type1C` y `Type1`).
 
 ## Arquitectura
 
-El motor está organizado en 12 módulos dentro de `src/`:
+Estos son los módulos principales dentro de `src/`:
 
 - `src/pgb_deflate.c`: descompresor RFC 1951 paralelo sobre un único stream DEFLATE. Localiza fronteras de bloques dinámicos en paralelo mediante filtrado SWAR de 64 bits y validación de Kraft, decodifica en oleadas acotadas L2-residentes (3 a 5 MiB) con `pread()` asíncrono en doble búfer, entrega por oleada completa para reducir barreras de sincronización, tabla Huffman raíz unificada de 12 bits y, en macOS, combina `libz` del sistema con reconstrucción de diccionario por doble sonda (`D0`/`D1`) de 3 pasos, liberación diferida segura de búferes auxiliares y respaldo SIMD sin LUT (`NEON`/`AVX2`).
-- `src/pgb_filters.c`: decodificadores autocontenidos en C11 para `ASCII85Decode`, `LZWDecode` (9 a 12 bits con `EarlyChange` y predictores PNG), `CCITTFaxDecode` (ITU-T T.6 Grupo 4 y T.4 1D con soporte de `ImageMask` y `/Decode`) y `DCTDecode` (JPEG baseline en escala de grises y color con IDCT 8x8), todos acotados en memoria frente a flujos malformados.
+- `src/pgb_filters.c`: decodificadores autocontenidos en C11 para `ASCII85Decode`, `LZWDecode` (9 a 12 bits con `EarlyChange` y predictores PNG), `CCITTFaxDecode` (ITU-T T.6 Grupo 4 y T.4 1D con soporte de `ImageMask` y `/Decode`) y `DCTDecode` (JPEG baseline y progresivo), todos acotados en memoria frente a flujos malformados.
 - `src/pgb_pdf.c`: analizador de estructura PDF endurecido frente a entradas hostiles y ciclos (`/Prev`, `/XRefStm`, árboles `/Pages` con detección de ciclos de Brent en memoria O(1), referencias indirectas y `/ObjStm`), lectura de `/OCProperties`, herencia de `/MediaBox`, `/CropBox`, `/Rotate` y `/Resources`, escapes `#xx` en nombres, resolución selectiva de `/ObjStm` con `pread()` por rangos y recorrido paralelo por segmentos verificados para árboles `/Pages` profundos.
 - `src/pgb_ps.c`: compilador para funciones PostScript tipo 4. Levanta tanto bucles iterativos en SSA canónica (con detección exacta de ciclos en IEEE-754 vía Brent, cortocircuito estático, certificado algebraico en el anillo de polinomios y refinamiento jerárquico de tiles con cotas ajustadas de periodo, JIT ARM64 NEON / x86_64 AVX2, caché atómica de paleta de 64 KiB y reparto fino) como recurrencias polinómicas modulares con clave (compiladas en ARM64 a un JIT heterogéneo dual-issue de 116 píxeles por lote y en x86_64 a AVX2 `VPMULHRSW` de 16 carriles, con verificación exacta del dominio y respaldo escalar completo).
 - `src/pgb_clip_lt.c`: motor de recorte y pintado por telescopado temporal de fronteras para secuencias monótonas de recortes cerrados intercalados con pintados uniformes (incluyendo modo overlay RGBA de 4 canales sobre fondos arbitrarios no uniformes y estados `q`/`Q`). Certifica discos cúbicos exactos en doble precisión y materializa cadenas largas por tiles 8x8 con mini-bloques L1 y sobremuestreo adaptativo 4x4 en borde, manteniendo además el respaldo general por envolventes radiales de Bernstein grado 6, Gale-Nikaido e integración cúbica exacta por teorema de Green.
@@ -24,6 +24,9 @@ El motor está organizado en 12 módulos dentro de `src/`:
 - `src/pgb_mesh.c`: evaluación de sombreados de malla tipo 4 (triángulos libres), tipo 5 (retícula en streaming con anillo de 2 filas en L1, orden inverso del pintor en lotes de 1024 filas, máscara jerárquica 8x8 de 64 bits y caché por CTM/`/Decode`), tipo 6 (parches de Coons) y tipo 7 (parches tensoriales bicúbicos).
 - `src/pgb_pattern.c`: evaluador DAG de patrones de mosaico tipo 1 en precisión `double` con promedio de color exacto por compresión de coordenadas 2D, salto exacto de niveles para zooms extremos, cociente exacto de retícula finita $\mathbb{Z}^2 / \Lambda$ para patrones periódicos alineados, quadtree afín por tiles en paralelo sin búfer intermedio y cuadratura regular 4x4 exacta en píxeles de frontera.
 - `src/pgb_font.c`: motor de fuentes embebidas en C11 puro para fuentes `Type3` (`/CharProcs`), `TrueType` (`/FontFile2` SFNT con contornos simples y compuestos elevados a cúbicas y tablas `cmap` 0/4/6/12), `Type0` (`/CIDFontType2` con `Identity-H` y `/CIDToGIDMap`), `CFF`/`Type1C` (`/FontFile3` con intérprete Type 2 CharString) y `Type1` (`/FontFile` con descifrado `eexec` e intérprete Type 1 CharString).
+- `src/pgb_jpx.c`, `src/pgb_jbig2.c` y `src/pgb_brotli.c`: decodificadores propios de JPEG 2000, JBIG2 y Brotli.
+- `src/pgb_color.c`: espacios de color y funciones PDF compiladas una sola vez por documento.
+- `src/pgb_std_fonts.c`, `src/pgb_font_tables.h` y `src/pgb_cjk_tables.c`: contornos de las 14 fuentes estándar, tablas de codificación y CMaps predefinidos de chino, japonés y coreano.
 - `src/pgb_render.c`: intérprete continuo de streams de contenido con IR paralelo por oleada completa (cortes seguros en fronteras de sentencia y subtrayecto, evaluación en pila de polígonos pequeños con detección exacta de cúbicas colineales, salto sin parseo numérico de texto sub-píxel y máscara sub-píxel 4x4 paralela con recorte rectangular exacto para nubes de puntos de longitud cero), renderizado directo sobre el búfer de salida, eliminación diferida del primer borrado de fondo en superficies grandes, renderizado directo de Form XObjects fríos a alta resolución (zoom 4000 px), soporte de espacios de color (`Separation`, `DeviceN`, `Indexed`, CIE `Lab`), funciones PDF tipos 0/2/3/4, capas opcionales (`BMC`/`BDC`/`EMC`), imágenes en línea (`BI`/`ID`/`EI`), sombreados axiales/radiales y patrones de sombreado tipo 2, caché de Form XObjects compartidos y máscaras suaves por CTM exacta, y reducción en streaming de imágenes gigantes sobre cualquier rectángulo destino alineado a ejes.
 - `src/pgb_threads.c` y `src/pgb_api.c`: capa de concurrencia (planificación en P-cores para oleadas con barrera y despacho sobre todos los núcleos lógicos para tareas finas sin barrera en Apple Silicon, más pool persistente de `pthreads` en Linux) y API pública en C.
 
@@ -82,31 +85,34 @@ if (doc) {
 
 ## Pruebas de estrés
 
-Para validar corrección, tiempo de respuesta y consumo de memoria bajo casos límite, la CI ejecuta la batería pública de [pdf-arena](https://github.com/devruso-php-caca/pdf-arena) con semillas aleatorias nuevas en cada corrida (12 documentos y 15 sesiones generadas dinámicamente que cubren imágenes de 46k x 46k px, 1 millón de páginas anidadas, 36 millones de triángulos en mallas Gouraud, patrones de 42 niveles con zoom 10^20, funciones PostScript de más de 1.1 millones de operadores, 100 000 recortes anidados y trazos sub-píxel unidos por puentes).
+Para validar corrección, tiempo de respuesta y consumo de memoria bajo casos límite, la CI ejecuta la batería pública de [pdf-arena](https://github.com/devruso-php-caca/pdf-arena) con semillas aleatorias nuevas en cada corrida (13 documentos y 16 sesiones generadas dinámicamente que cubren imágenes de 46k x 46k px, 1 millón de páginas anidadas, 36 millones de triángulos en mallas Gouraud, patrones de 42 niveles con zoom 10^20, funciones PostScript de más de 1.1 millones de operadores, 100 000 recortes anidados y trazos sub-píxel unidos por puentes).
 
-Medición de `v1.5.1` sobre los 12 documentos a tamaño completo (~3 GB en total, semilla `8686147`) en una VM `macos-latest` de GitHub Actions (Apple Silicon arm64, 3 vCPU):
+Medición de la rama `v5-wip` (semilla `90210417`) en un contenedor Linux x86_64 de 4 núcleos, con las 16 sesiones verificadas:
 
-| Caso de estrés | Tiempo (ms) | CPU (ms) | Pico RSS |
-| :--- | ---: | ---: | ---: |
-| `fractal/portada` (Form XObjects recursivos) | 56.3 | 120 | 37.3 MB |
-| `gigapixel/portada` (imagen RGB de 2.5 GB) | 7667.8 | 17 753 | 87.4 MB |
-| `abismo/portada` (plano de 92 MB, 381 km) | 1016.9 | 1819 | 107.2 MB |
-| `malla/portada` (36M triángulos Gouraud, 106 MB) | 636.4 | 1228 | 115.9 MB |
-| `infinito/portada` (1M páginas, 330 MB) | 101.1 | 172 | 114.6 MB |
-| `infinito/aleatoria` (página aleatoria en 1M) | 633.4 | 1360 | 132.1 MB |
-| `infinito/honda` (página 999 999) | 491.2 | 1204 | 127.8 MB |
-| `babel/portada` (patrones anidados, 42 niveles) | 27.3 | 64 | 10.5 MB |
-| `babel/zoom` (ampliación 10^20) | 27.7 | 67 | 10.5 MB |
-| `oraculo/portada` (PostScript tipo 4, 428k ops) | 176.7 | 497 | 25.9 MB |
-| `firmamento/portada` (PostScript tipo 4, trampas sin) | 543.8 | 1563 | 33.2 MB |
-| `enigma/portada` (100k rondas Feistel, 1.13M ops) | 2329.5 | 6851 | 49.5 MB |
-| `guiones/portada` (10^13 guiones sub-píxel) | 16.4 | 30 | 9.6 MB |
-| `ovillo/portada` (1M aristas con puentes) | 696.1 | 1848 | 94.6 MB |
-| `cebolla/portada` (100k recortes anidados) | 2184.3 | 3540 | 24.6 MB |
-| **Total (15 sesiones, todas verificadas)** | **16 605.1** | **38 116** | **<= 132.1 MB** |
+| Caso de estrés | Tiempo (s) | CPU (s) |
+| :--- | ---: | ---: |
+| `fractal/portada` (Form XObjects recursivos) | 0.19 | 0.46 |
+| `gigapixel/portada` (imagen RGB gigante) | 9.97 | 31.96 |
+| `abismo/portada` (plano con millones de trazos y letras) | 1.04 | 3.04 |
+| `malla/portada` (triángulos Gouraud) | 1.07 | 3.30 |
+| `infinito/portada` (1M páginas) | 0.29 | 0.71 |
+| `infinito/aleatoria` (página aleatoria en 1M) | 0.76 | 2.25 |
+| `infinito/honda` (página 999 999) | 0.59 | 1.83 |
+| `babel/portada` (patrones anidados, 42 niveles) | 1.04 | 4.00 |
+| `babel/zoom` (ampliación 10^20) | 0.95 | 3.57 |
+| `oraculo/portada` (PostScript tipo 4) | 0.15 | 0.52 |
+| `firmamento/portada` (PostScript tipo 4, trampas sin) | 2.87 | 11.12 |
+| `enigma/portada` (100k rondas Feistel) | 2.63 | 10.06 |
+| `guiones/portada` (10^13 guiones sub-píxel) | 0.05 | 0.14 |
+| `ovillo/portada` (1M aristas con puentes) | 8.68 | 30.75 |
+| `cebolla/portada` (100k recortes anidados) | 0.42 | 1.35 |
+| `helipuerto/portada` (nube de puntos) | 3.27 | 3.99 |
+| **Total** | **33.97** | **109.05** |
 
-En la suite de CI (tanto en macOS arm64 como en Ubuntu x86_64, generando semillas aleatorias en cada corrida) se verifican con cero avisos de compilación en AppleClang y GCC los 5 ejes de la arena: 33/33 pruebas de conformidad ISO 32000-1, 26/26 PDFs hostiles más 150/150 ficheros de fuzzing bajo AddressSanitizer y UBSan sin cierres ni cuelgues ni errores de sanitizer, latencias interactivas de scroll/salto/zoom 4000 px en `pergamino`, las sesiones de estrés con sus referencias exactas y los casos a escala completa (`malla` de 36M triángulos, `abismo` de 520 MB, `helipuerto` de 22.5M puntos y `gigapixel` con margen). El adaptador listo para usar el motor dentro de `pdf-arena` está en [adapters/pdf-arena/](adapters/pdf-arena/).
+En los casos que comparte con `v3.1.1` no siempre es más rápida: `babel` y `ovillo` tardan más porque ahora muestrean lo necesario para salir bien.
+
+En la suite de CI (macOS arm64, Ubuntu x86_64 y Ubuntu arm64, generando semillas aleatorias en cada corrida) se verifican con cero avisos de compilación en AppleClang y GCC los 5 ejes de la arena: 56/56 pruebas de conformidad ISO 32000-1, 29/29 PDFs hostiles más 150/150 ficheros de fuzzing bajo AddressSanitizer y UBSan sin cierres ni cuelgues ni errores de sanitizer, latencias interactivas de scroll/salto/zoom 4000 px en `pergamino`, las sesiones de estrés con sus referencias exactas y los casos a escala completa (`malla` de 36M triángulos, `abismo` de 520 MB, `helipuerto` de 22.5M puntos y `gigapixel` con margen). El adaptador listo para usar el motor dentro de `pdf-arena` está en [adapters/pdf-arena/](adapters/pdf-arena/).
 
 ## Licencia
 
-MIT.
+MIT. Los contornos de las fuentes estándar vienen de PDFium (BSD de 3 cláusulas) y el diccionario de Brotli es el del propio formato; sus licencias están en [licenses/](licenses/).
