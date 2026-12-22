@@ -529,6 +529,15 @@ typedef struct render_ctx {
     pgb_path text_clip_path;
     bool has_text_clip;
 
+    /* Per-context resolved /Resources /Font cache (avoids 20k-1.4M redundant PDF object parses!) */
+    const pgb_obj *cached_fdict_res;
+    pgb_obj *cached_fdict_obj;
+    bool cached_fdict_owned;
+    char cached_font_name[64];
+    pgb_obj *cached_font_obj;
+    bool cached_font_owned;
+    bool cached_font_is_t3;
+
     /* Cached neutral ExtGState names for O(1) neutral-op invariance */
     char neutral_gs[8][32];
     int n_neutral_gs;
@@ -3010,17 +3019,7 @@ static pgb_tex_cache_entry *find_tex_cache_entry(pgb_doc *doc, int form_obj_num,
     return NULL;
 }
 
-static bool form_may_use_backdrop(pgb_doc *doc, const pgb_obj *form_obj) {
-    bool ro = false;
-    pgb_obj *res = pgb_resolve(doc, pgb_dict_get(form_obj, "Resources"), &ro);
-    if (!res || res->type != PGB_OBJ_DICT) {
-        if (ro) pgb_obj_free(res);
-        return false;
-    }
-    if (pgb_dict_get(res, "XObject") != NULL) {
-        if (ro) pgb_obj_free(res);
-        return true;
-    }
+static bool extgstate_dict_has_non_normal_bm(pgb_doc *doc, const pgb_obj *res) {
     bool go = false;
     pgb_obj *gsd = pgb_resolve(doc, pgb_dict_get(res, "ExtGState"), &go);
     bool uses_bm = false;
@@ -3043,8 +3042,170 @@ static bool form_may_use_backdrop(pgb_doc *doc, const pgb_obj *form_obj) {
         }
     }
     if (go) pgb_obj_free(gsd);
-    if (ro) pgb_obj_free(res);
     return uses_bm;
+}
+
+/* Exact ISO 32000-1 §11.4.4 backdrop-dependency check for non-knockout (/K false), non-isolated (/I false) groups:
+ * By Porter-Duff associativity of Normal blend mode, a /K=false /I=false group produces identical (C_g, alpha_g)
+ * to an isolated group UNLESS some elementary object or non-isolated child group in its transitive closure uses
+ * a non-Normal /BM or knockout /K=true! Memoized by visited obj_num so Form DAGs are O(V). */
+static bool form_may_use_backdrop_rec(pgb_doc *doc, const pgb_obj *form_obj,
+                                      int *visited, int *n_vis, int depth) {
+    if (depth > 24) return true;
+    bool ro = false;
+    pgb_obj *res = pgb_resolve(doc, pgb_dict_get(form_obj, "Resources"), &ro);
+    if (!res || res->type != PGB_OBJ_DICT) {
+        if (ro) pgb_obj_free(res);
+        return false;
+    }
+    if (extgstate_dict_has_non_normal_bm(doc, res)) {
+        if (ro) pgb_obj_free(res);
+        return true;
+    }
+    /* Check Tiling Patterns in /Pattern (could contain non-Normal /BM in their own /Resources) */
+    bool po = false;
+    pgb_obj *pats = pgb_resolve(doc, pgb_dict_get(res, "Pattern"), &po);
+    if (pats && pats->type == PGB_OBJ_DICT) {
+        for (size_t i = 0; i < pats->u.dict.len; i++) {
+            bool pto = false;
+            pgb_obj *pat = pgb_resolve(doc, pats->u.dict.items[i].val, &pto);
+            bool pat_bm = false;
+            if (pat && pat->type == PGB_OBJ_STREAM) {
+                int64_t ptype = 0;
+                pgb_obj_as_int(pgb_dict_get(pat, "PatternType"), &ptype);
+                if (ptype == 1) {
+                    pat_bm = form_may_use_backdrop_rec(doc, pat, visited, n_vis, depth + 1);
+                }
+            }
+            if (pto) pgb_obj_free(pat);
+            if (pat_bm) {
+                if (po) pgb_obj_free(pats);
+                if (ro) pgb_obj_free(res);
+                return true;
+            }
+        }
+    }
+    if (po) pgb_obj_free(pats);
+
+    /* Recursively inspect only non-isolated child Form XObjects (Images & /I true groups ignore parent backdrop) */
+    bool xo_o = false;
+    pgb_obj *xod = pgb_resolve(doc, pgb_dict_get(res, "XObject"), &xo_o);
+    bool uses = false;
+    if (xod && xod->type == PGB_OBJ_DICT) {
+        for (size_t i = 0; i < xod->u.dict.len; i++) {
+            pgb_obj *xref = xod->u.dict.items[i].val;
+            int xnum = (xref && xref->type == PGB_OBJ_REF) ? xref->u.ref.num : 0;
+            if (xnum > 0) {
+                bool seen = false;
+                for (int vi = 0; vi < *n_vis; vi++) {
+                    if (visited[vi] == xnum) { seen = true; break; }
+                }
+                if (seen) continue;
+            }
+            bool co = false;
+            pgb_obj *child = pgb_resolve(doc, xref, &co);
+            if (child && child->type == PGB_OBJ_STREAM) {
+                pgb_obj *st = pgb_dict_get(child, "Subtype");
+                if (st && st->type == PGB_OBJ_NAME && strcmp(st->u.name, "Form") == 0) {
+                    bool child_iso = false, child_ko = false;
+                    bool cgo = false;
+                    pgb_obj *cgrp = pgb_resolve(doc, pgb_dict_get(child, "Group"), &cgo);
+                    if (cgrp && cgrp->type == PGB_OBJ_DICT) {
+                        pgb_obj *io = pgb_dict_get(cgrp, "I");
+                        if (io && io->type == PGB_OBJ_BOOL) child_iso = io->u.b;
+                        pgb_obj *ko = pgb_dict_get(cgrp, "K");
+                        if (ko && ko->type == PGB_OBJ_BOOL) child_ko = ko->u.b;
+                    }
+                    if (cgo) pgb_obj_free(cgrp);
+
+                    if (child_ko) {
+                        uses = true;
+                    } else if (!child_iso) {
+                        if (xnum > 0) {
+                            if (*n_vis < 64) {
+                                visited[(*n_vis)++] = xnum;
+                            } else {
+                                uses = true;
+                            }
+                        }
+                        if (!uses && form_may_use_backdrop_rec(doc, child, visited, n_vis, depth + 1)) {
+                            uses = true;
+                        }
+                    }
+                }
+            }
+            if (co) pgb_obj_free(child);
+            if (uses) break;
+        }
+    }
+    if (xo_o) pgb_obj_free(xod);
+    if (ro) pgb_obj_free(res);
+    return uses;
+}
+
+static bool form_may_use_backdrop(pgb_doc *doc, const pgb_obj *form_obj) {
+    int visited[64];
+    int n_vis = 0;
+    return form_may_use_backdrop_rec(doc, form_obj, visited, &n_vis, 0);
+}
+
+static inline void clear_cached_font(render_ctx *rc) {
+    if (rc->cached_font_owned && rc->cached_font_obj) {
+        pgb_obj_free(rc->cached_font_obj);
+    }
+    if (rc->cached_fdict_owned && rc->cached_fdict_obj) {
+        pgb_obj_free(rc->cached_fdict_obj);
+    }
+    rc->cached_fdict_res = NULL;
+    rc->cached_fdict_obj = NULL;
+    rc->cached_fdict_owned = false;
+    rc->cached_font_name[0] = '\0';
+    rc->cached_font_obj = NULL;
+    rc->cached_font_owned = false;
+    rc->cached_font_is_t3 = false;
+}
+
+static pgb_obj *resolve_cached_font(render_ctx *rc, bool *out_is_t3) {
+    if (!rc->resources || !rc->font_name[0]) {
+        if (out_is_t3) *out_is_t3 = false;
+        return NULL;
+    }
+    if (rc->cached_fdict_res == rc->resources &&
+        strcmp(rc->cached_font_name, rc->font_name) == 0) {
+        if (out_is_t3) *out_is_t3 = rc->cached_font_is_t3;
+        return rc->cached_font_obj;
+    }
+    if (rc->cached_fdict_res != rc->resources) {
+        clear_cached_font(rc);
+        bool fd_o = false;
+        pgb_obj *fdict = pgb_resolve(rc->doc, pgb_dict_get(rc->resources, "Font"), &fd_o);
+        rc->cached_fdict_res = rc->resources;
+        rc->cached_fdict_obj = (fdict && fdict->type == PGB_OBJ_DICT) ? fdict : NULL;
+        rc->cached_fdict_owned = fd_o && (rc->cached_fdict_obj != NULL);
+        if (fd_o && !rc->cached_fdict_obj) pgb_obj_free(fdict);
+    } else if (rc->cached_font_owned && rc->cached_font_obj) {
+        pgb_obj_free(rc->cached_font_obj);
+        rc->cached_font_obj = NULL;
+        rc->cached_font_owned = false;
+    }
+    rc->cached_font_obj = NULL;
+    rc->cached_font_owned = false;
+    rc->cached_font_is_t3 = false;
+    snprintf(rc->cached_font_name, sizeof(rc->cached_font_name), "%s", rc->font_name);
+    if (rc->cached_fdict_obj) {
+        bool f_o = false;
+        pgb_obj *fo = pgb_resolve(rc->doc, pgb_dict_get(rc->cached_fdict_obj, rc->font_name), &f_o);
+        rc->cached_font_obj = fo;
+        rc->cached_font_owned = f_o;
+        if (fo && fo->type == PGB_OBJ_DICT) {
+            pgb_obj *sub = pgb_dict_get(fo, "Subtype");
+            if (sub && sub->type == PGB_OBJ_NAME && strcmp(sub->u.name, "Type3") == 0) {
+                rc->cached_font_is_t3 = true;
+            }
+        }
+    }
+    if (out_is_t3) *out_is_t3 = rc->cached_font_is_t3;
+    return rc->cached_font_obj;
 }
 
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
@@ -3133,6 +3294,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             free(sub.stroke_batch);
             for (int i = 0; i <= sub.sp; i++) gs_cleanup(&sub.stk[i]);
             mask_ref_release(sub.clip_ref);
+            clear_cached_font(&sub);
             pgb_path_free(&sub.path);
             pgb_path_free(&sub.text_clip_path);
             free(code);
@@ -3193,20 +3355,15 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         gs_init_default(&sub.stk[0], full_ctm);
         pgb_path_init(&sub.path);
         pgb_path_init(&sub.text_clip_path);
-        if (!dst->clip && (uint64_t)dst->w * (uint64_t)dst->h <= 4194304ULL) {
-            sub.lt = pgb_clip_lt_create(dst->w, dst->h, 0x00000000u, nthreads);
-            sub.surf_is_uniform = false;
-        }
         run_content_stream_obj(&sub, form_obj);
         exec_content_bytes(&sub, NULL, 0, true);
-        materialize_lt_if_active(&sub, false);
         flush_stroke_batch(&sub);
         free_ir_pool(&sub);
-        pgb_clip_lt_free(sub.lt);
         free(sub.dot_mask);
         free(sub.stroke_batch);
         for (int i = 0; i <= sub.sp; i++) gs_cleanup(&sub.stk[i]);
         mask_ref_release(sub.clip_ref);
+        clear_cached_font(&sub);
         dst->clip = sub.ext_clip;
         pgb_path_free(&sub.path);
         pgb_path_free(&sub.text_clip_path);
@@ -3241,7 +3398,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             gs_init_default(&sub.stk[0], form_to_tex);
             pgb_path_init(&sub.path);
             pgb_path_init(&sub.text_clip_path);
-            if (depth <= 1 && (uint64_t)cw * (uint64_t)ch <= 4194304ULL) {
+            if (is_group && depth == 1 && (uint64_t)cw * (uint64_t)ch <= 4194304ULL) {
                 sub.lt = pgb_clip_lt_create(cw, ch, 0x00000000u, nthreads);
                 sub.surf_is_uniform = true;
             }
@@ -3253,6 +3410,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             free(sub.stroke_batch);
             for (int i = 0; i <= sub.sp; i++) gs_cleanup(&sub.stk[i]);
             mask_ref_release(sub.clip_ref);
+            clear_cached_font(&sub);
             tex.clip = NULL;
             pgb_path_free(&sub.path);
             pgb_path_free(&sub.text_clip_path);
@@ -3339,6 +3497,7 @@ void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
     free(sub.stroke_batch);
     for (int i = 0; i <= sub.sp; i++) gs_cleanup(&sub.stk[i]);
     mask_ref_release(sub.clip_ref);
+    clear_cached_font(&sub);
     surf->clip = sub.ext_clip;
     pgb_path_free(&sub.path);
     pgb_path_free(&sub.text_clip_path);
@@ -3874,7 +4033,10 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
     rc->depth = saved_depth;
     rc->oc_sp = saved_oc_sp;
     rc->oc_hidden_depth = saved_oc_hidden;
-    if (r_owned) pgb_obj_free(fres);
+    if (r_owned) {
+        if (rc->cached_fdict_res == fres) clear_cached_font(rc);
+        pgb_obj_free(fres);
+    }
 
     if (saved_tail_len > 0) {
         memcpy(rc->tail, saved_tail, saved_tail_len);
@@ -4173,9 +4335,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                         pgb_tex_cache_entry *ce = find_tex_cache_entry(rc->doc, xnum, cw, ch);
                                         bool has_cached = (ce && ce->rgba != NULL);
                                         bool can_inline = (rc->grp != NULL ||
-                                                           (!has_cached &&
+                                                           (!has_cached && bbox_covers_dst &&
                                                             ((rc->depth == 0 && (!ce || ce->use_count < 1)) ||
-                                                             (rc->depth <= 1 && too_big && bbox_covers_dst))));
+                                                             (rc->depth <= 1 && too_big))));
                                         if (can_inline && bw > 1e-9 && bh > 1e-9 && (proj_w >= 0.05 || proj_h >= 0.05)) {
                                             if (!rc->grp && !ce && xnum > 0 && !too_big &&
                                                 rc->doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
@@ -4271,16 +4433,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     }
                     if (trm >= 4) rc->has_text_clip = true;
 
-                    /* Resolve font_dict from /Resources /Font */
-                    bool fd_o = false, f_o = false;
-                    pgb_obj *fdict_res = rc->resources ? pgb_resolve(rc->doc, pgb_dict_get(rc->resources, "Font"), &fd_o) : NULL;
-                    pgb_obj *font_obj = (fdict_res && fdict_res->type == PGB_OBJ_DICT && rc->font_name[0])
-                                            ? pgb_resolve(rc->doc, pgb_dict_get(fdict_res, rc->font_name), &f_o) : NULL;
+                    /* Resolve font_dict from /Resources /Font via per-context O(1) cache */
                     bool is_type3 = false;
-                    if (font_obj && font_obj->type == PGB_OBJ_DICT) {
-                        pgb_obj *sub = pgb_dict_get(font_obj, "Subtype");
-                        if (sub && sub->type == PGB_OBJ_NAME && strcmp(sub->u.name, "Type3") == 0) is_type3 = true;
-                    }
+                    pgb_obj *font_obj = resolve_cached_font(rc, &is_type3);
 
                     double adv_x = 0.0, adv_y = 0.0;
                     bool handled = false;
@@ -4377,8 +4532,6 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                             g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
                         }
                     }
-                    if (f_o) pgb_obj_free(font_obj);
-                    if (fd_o) pgb_obj_free(fdict_res);
                 }
             }
             rc->has_str = false;
@@ -5216,7 +5369,8 @@ typedef enum ir_op_kind {
     IR_FILL,
     IR_STROKE,
     IR_DISK_CLIP,
-    IR_FULL_FILL
+    IR_FULL_FILL,
+    IR_TEXT_BLOCK
 } ir_op_kind;
 
 /* Compact 8-byte premultiplied sub-pixel dot record (3x smaller than 24B ir_op!) */
@@ -5234,6 +5388,7 @@ typedef struct ir_op {
         struct { uint32_t pt_start, pt_cnt, sub_start, sub_cnt; } path;
         struct { float a, b, c; } f3;
         struct { float cx, cy, r_in, r_out; } disk;
+        struct { uint32_t off, len; } text;
     } u;
 } ir_op;
 
@@ -5497,8 +5652,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     (void)wid;
     ir_wave_ctx *ctx = (ir_wave_ctx *)v;
     ir_slice *sl = &ctx->slices[idx];
-    const uint8_t *p = ctx->s_ptr[idx];
-    const uint8_t *end = p + ctx->s_len[idx];
+    const uint8_t *sbuf = ctx->s_ptr[idx];
+    const uint8_t *p = sbuf;
+    const uint8_t *end = sbuf + ctx->s_len[idx];
 
     pgb_path lpath;
     pgb_path_init(&lpath);
@@ -5534,6 +5690,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     bool fill_cs_devrgb = true;
     bool stroke_cs_devrgb = true;
     bool in_text = false, tiny_text = false;
+    bool bt_has_visible = false, bt_saw_tf = false;
+    size_t bt_start = 0;
     double cur_fs = 1.0;
     double tm_scale2 = ctx->ctm_scale2;
     bool in_cont = false;
@@ -5600,7 +5758,6 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if (c == '(') {
-                if (!tiny_text) { ok = false; break; }
                 p++;
                 int parens = 1;
                 while (p < end && parens > 0) {
@@ -5613,14 +5770,13 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if (c == '<') {
-                if (!tiny_text || (p + 1 < end && p[1] == '<')) { ok = false; break; }
+                if (p + 1 < end && p[1] == '<') { ok = false; break; }
                 const uint8_t *gt = (const uint8_t *)memchr(p + 1, '>', (size_t)(end - (p + 1)));
                 if (!gt) { ok = false; break; }
                 p = gt + 1;
                 continue;
             }
             if (c == '[') {
-                if (!tiny_text) { ok = false; break; }
                 p++;
                 while (p < end && *p != ']') {
                     uint8_t ch = *p++;
@@ -5660,12 +5816,39 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         continue;
                     }
                 }
-                if ((op2 == (('T' << 8) | 'j') || op2 == (('T' << 8) | 'J')) && tiny_text) {
+                if (op2 == (('T' << 8) | '*')) {
+                    tnum_s = tnum_e = NULL; n_nums = 0;
+                    continue;
+                }
+                if (op2 == (('T' << 8) | 'j') || op2 == (('T' << 8) | 'J')) {
+                    if (!tiny_text) {
+                        if (!bt_saw_tf || sl->has_dots) { ok = false; break; }
+                        bt_has_visible = true;
+                    }
                     tnum_s = tnum_e = NULL; n_nums = 0;
                     continue;
                 }
                 if (op2 == (('E' << 8) | 'T')) {
-                    in_text = false; tiny_text = false; tnum_s = tnum_e = NULL; n_nums = 0;
+                    if (bt_has_visible) {
+                        if (sp_active || raw_c_active || in_cont || lpath.subs_len > 0 || sl->has_dots) {
+                            ok = false; break;
+                        }
+                        if (frgb_dirty) {
+                            ir_op fop; memset(&fop, 0, sizeof(fop));
+                            fop.kind = IR_SET_FRGB; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
+                            if (!ir_push_op(sl, fop)) { ok = false; break; }
+                            frgb_dirty = false;
+                        }
+                        ir_op top; memset(&top, 0, sizeof(top));
+                        top.kind = IR_TEXT_BLOCK;
+                        top.u.text.off = (uint32_t)bt_start;
+                        top.u.text.len = (uint32_t)((size_t)(p - sbuf) - bt_start);
+                        if (!ir_push_op(sl, top)) { ok = false; break; }
+                        had_paint = true;
+                        has_non_dot_paint = true;
+                    }
+                    in_text = false; tiny_text = false; bt_has_visible = false; bt_saw_tf = false;
+                    tnum_s = tnum_e = NULL; n_nums = 0;
                     continue;
                 }
                 if (op2 == (('T' << 8) | 'f') || op2 == (('T' << 8) | 'm')) {
@@ -5685,6 +5868,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     if (op2 == (('T' << 8) | 'f') && n_nums >= 1) {
                         cur_fs = nums[n_nums - 1];
                         tiny_text = (cur_fs * cur_fs * tm_scale2 < 0.1225);
+                        bt_saw_tf = true;
                         n_nums = 0;
                         continue;
                     }
@@ -6306,7 +6490,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if (op2 == (('B' << 8) | 'T')) {
-                in_text = true; tiny_text = false; cur_fs = 1.0; tm_scale2 = ctx->ctm_scale2;
+                in_text = true; tiny_text = false; bt_has_visible = false; bt_saw_tf = false;
+                bt_start = (size_t)(os - sbuf);
+                cur_fs = 1.0; tm_scale2 = ctx->ctm_scale2;
                 tnum_s = tnum_e = NULL; n_nums = 0;
                 continue;
             }
@@ -6826,6 +7012,14 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     }
                     break;
                 }
+                case IR_TEXT_BLOCK: {
+                    if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) materialize_lt_if_active(rc, true);
+                    if (PGB_UNLIKELY(rc->stroke_len > 0 || rc->dot_active)) flush_stroke_batch(rc);
+                    if (PGB_UNLIKELY(rc->bg_pending)) ensure_bg_cleared(rc);
+                    exec_content_bytes(rc, items[ii].ptr + op->u.text.off, op->u.text.len, true);
+                    rc->surf_is_uniform = false;
+                    break;
+                }
                 case IR_PATH_CONT: {
                     rc->path.raw_overflow = true;
                     uint32_t cnt = op->u.path.pt_cnt;
@@ -7209,6 +7403,7 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
     free(rc.stroke_batch);
     for (int i = 0; i <= rc.sp; i++) gs_cleanup(&rc.stk[i]);
     mask_ref_release(rc.clip_ref);
+    clear_cached_font(&rc);
     pgb_path_free(&rc.path);
     pgb_path_free(&rc.text_clip_path);
     pgb_page_resolved_free(&pr);

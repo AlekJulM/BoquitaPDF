@@ -1036,6 +1036,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
     uint32_t *cross   = NULL;
     size_t cross_cap  = 0;
 
+    /* Fast exact AET-direct crossing pass: compute px_cnt and pack events without redundant branch! */
     static const float sub_y2[2] = { 0.25f, 0.75f };
     static const float sub_y4[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
     int sub_y_cnt = (c->sub_y_cnt == 4) ? 4 : 2;
@@ -1064,6 +1065,9 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
                 dxdy, e->y0, e->y1, (int8_t)e->dir
             };
         }
+
+        /* Fast skip if this row has no active edges at all */
+        if (aet_len == 0) continue;
 
         memset(cov_row, 0, (size_t)bw * sizeof(uint32_t));
 
@@ -1545,34 +1549,68 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         const pgb_subpath *sp = &path->subs[si];
         if (sp->count < 2) continue;
         const pgb_pt *p = path->pts + sp->start;
-        double px, py;
-        pgb_mat_apply(ctm, p[0].x, p[0].y, &px, &py);
-        double fx = px, fy = py;
+        float ma = (float)ctm.a, mb = (float)ctm.b, mc = (float)ctm.c, md = (float)ctm.d;
+        float me = (float)ctm.e, mf = (float)ctm.f;
+        float fH = (float)H, fW = (float)W;
+        double px_d, py_d;
+        bool use_f32 = (fabs(ctm.e) < 1e6 && fabs(ctm.f) < 1e6 &&
+                        fabs(ctm.a) < 1e5 && fabs(ctm.d) < 1e5);
+        float px = 0.0f, py = 0.0f, fx = 0.0f, fy = 0.0f;
+        double fx_d = 0.0, fy_d = 0.0;
+        if (PGB_LIKELY(use_f32)) {
+            px = fx = ma * p[0].x + mc * p[0].y + me;
+            py = fy = mb * p[0].x + md * p[0].y + mf;
+        } else {
+            pgb_mat_apply(ctm, p[0].x, p[0].y, &px_d, &py_d);
+            fx_d = px_d; fy_d = py_d;
+        }
         for (size_t i = 1; i <= sp->count; i++) {
-            double nx, ny;
-            if (i < sp->count) pgb_mat_apply(ctm, p[i].x, p[i].y, &nx, &ny);
-            else { nx = fx; ny = fy; }
-
-            if (isfinite(px) && isfinite(py) && isfinite(nx) && isfinite(ny) && fabs(ny - py) > 1e-7) {
-                float x0, y0, x1, y1;
-                int32_t dir;
-                if (py < ny) { x0 = (float)px; y0 = (float)py; x1 = (float)nx; y1 = (float)ny; dir = 1; }
-                else         { x0 = (float)nx; y0 = (float)ny; x1 = (float)px; y1 = (float)py; dir = -1; }
-                if (isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && y1 > 0.0f && y0 < (float)H) {
-                    int r0 = (y0 > 0.0f) ? (int)floorf(y0) : 0;
-                    int r1 = (y1 < (float)H) ? (int)ceilf(y1) : H;
-                    if (r0 < y_min) y_min = r0;
-                    if (r1 > y_max) y_max = r1;
-                    float exmin = x0 < x1 ? x0 : x1;
-                    float exmax = x0 > x1 ? x0 : x1;
-                    int c0 = (exmin <= 0.0f) ? 0 : ((exmin >= (float)W) ? W : (int)floorf(exmin));
-                    int c1 = (exmax <= 0.0f) ? 0 : ((exmax >= (float)W) ? W : (int)ceilf(exmax));
-                    if (c0 < x_min) x_min = c0;
-                    if (c1 > x_max) x_max = c1;
-                    edges[ne++] = (rast_edge){ x0, y0, x1, y1, dir };
+            float x0, y0, x1, y1;
+            int32_t dir;
+            if (PGB_LIKELY(use_f32)) {
+                float nx = (i < sp->count) ? (ma * p[i].x + mc * p[i].y + me) : fx;
+                float ny = (i < sp->count) ? (mb * p[i].x + md * p[i].y + mf) : fy;
+                if (fabsf(ny - py) > 1e-7f && isfinite(px) && isfinite(py) && isfinite(nx) && isfinite(ny)) {
+                    if (py < ny) { x0 = px; y0 = py; x1 = nx; y1 = ny; dir = 1; }
+                    else         { x0 = nx; y0 = ny; x1 = px; y1 = py; dir = -1; }
+                    if (y1 > 0.0f && y0 < fH) {
+                        int r0 = (y0 > 0.0f) ? (int)floorf(y0) : 0;
+                        int r1 = (y1 < fH) ? (int)ceilf(y1) : H;
+                        if (r0 < y_min) y_min = r0;
+                        if (r1 > y_max) y_max = r1;
+                        float exmin = x0 < x1 ? x0 : x1;
+                        float exmax = x0 > x1 ? x0 : x1;
+                        int c0 = (exmin <= 0.0f) ? 0 : ((exmin >= fW) ? W : (int)exmin);
+                        int c1 = (exmax <= 0.0f) ? 0 : ((exmax >= fW) ? W : ((int)exmax + 1));
+                        if (c0 < x_min) x_min = c0;
+                        if (c1 > x_max) x_max = c1;
+                        edges[ne++] = (rast_edge){ x0, y0, x1, y1, dir };
+                    }
                 }
+                px = nx; py = ny;
+            } else {
+                double nx_d, ny_d;
+                if (i < sp->count) pgb_mat_apply(ctm, p[i].x, p[i].y, &nx_d, &ny_d);
+                else { nx_d = fx_d; ny_d = fy_d; }
+                if (isfinite(px_d) && isfinite(py_d) && isfinite(nx_d) && isfinite(ny_d) && fabs(ny_d - py_d) > 1e-7) {
+                    if (py_d < ny_d) { x0 = (float)px_d; y0 = (float)py_d; x1 = (float)nx_d; y1 = (float)ny_d; dir = 1; }
+                    else             { x0 = (float)nx_d; y0 = (float)ny_d; x1 = (float)px_d; y1 = (float)py_d; dir = -1; }
+                    if (isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && y1 > 0.0f && y0 < fH) {
+                        int r0 = (y0 > 0.0f) ? (int)floorf(y0) : 0;
+                        int r1 = (y1 < fH) ? (int)ceilf(y1) : H;
+                        if (r0 < y_min) y_min = r0;
+                        if (r1 > y_max) y_max = r1;
+                        float exmin = x0 < x1 ? x0 : x1;
+                        float exmax = x0 > x1 ? x0 : x1;
+                        int c0 = (exmin <= 0.0f) ? 0 : ((exmin >= fW) ? W : (int)floorf(exmin));
+                        int c1 = (exmax <= 0.0f) ? 0 : ((exmax >= fW) ? W : (int)ceilf(exmax));
+                        if (c0 < x_min) x_min = c0;
+                        if (c1 > x_max) x_max = c1;
+                        edges[ne++] = (rast_edge){ x0, y0, x1, y1, dir };
+                    }
+                }
+                px_d = nx_d; py_d = ny_d;
             }
-            px = nx; py = ny;
         }
     }
 
@@ -1597,7 +1635,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         if (y_max < H) memset(out_mask + (size_t)y_max * (size_t)W, 0, (size_t)(H - y_max) * (size_t)W);
     }
 
-    /* Lock-free parallel horizontal band rasterization (exact continuous-X for dense overlapping paths!) */
+    /* Adaptive sub-pixel Y sampling (SUB_Y=4 ONLY when sub-pixel-height horizontal features exist,
+     * else SUB_Y=2) and tight band partitioning to minimize AET seeding overhead! */
     int bw = x_max - x_min;
     bool use_exact = (ne >= 32768 && bw <= 65535);
     int nt = nthreads > 0 ? nthreads : 1;
@@ -1606,7 +1645,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     if (use_exact) {
         size_t short_y = 0;
         for (size_t ei = 0; ei < ne; ei++) {
-            if (edges[ei].y1 - edges[ei].y0 < 0.75f) short_y++;
+            float dy = edges[ei].y1 - edges[ei].y0;
+            if (dy < 0.75f && fabsf(edges[ei].x1 - edges[ei].x0) > 2.0f * dy) short_y++;
         }
         if (short_y * 100u > ne) sub_y_cnt = 4;
         int target_bands = pgb_num_all_cpus() * 3;
