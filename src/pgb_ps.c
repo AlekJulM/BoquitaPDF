@@ -151,11 +151,14 @@ typedef struct ps_keyed_loop {
     bool shift_ok;
     /* Universal 16-bit Montgomery SIMD tier (covers ALL odd p in [3, 16383]) */
     bool mont_ok;
+    bool mont_use_shift;
+    int mont_shift_s;
     int16_t mont_p_inv;
     int16_t mont_m;
     int32_t mont_R;
     int32_t mont_R_inv;
     int16_t *mont_k_hat;
+    int16_t *mont_c_k;
     int16_t *mont_c_hat;
     void *jit_mem;
     size_t jit_size;
@@ -299,7 +302,23 @@ static ps_tok *lex_ps(const uint8_t *code, size_t len, int *out_n) {
         uint32_t tlen = (uint32_t)(p - s);
         if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') {
             double v = 0.0;
-            pgb_fast_parse_double(s, p, &v);
+            bool has_fp = false;
+            for (const uint8_t *q = s; q < p; q++) {
+                if (*q == '.' || *q == 'e' || *q == 'E') { has_fp = true; break; }
+            }
+            if (has_fp) {
+                /* Exact IEEE-754 correctly-rounded parse so "0.842", ".842", ".8420" produce identical bit patterns! */
+                if (tlen < 63) {
+                    char nb[64];
+                    memcpy(nb, s, tlen);
+                    nb[tlen] = '\0';
+                    v = strtod(nb, NULL);
+                } else {
+                    pgb_fast_parse_double(s, p, &v);
+                }
+            } else {
+                pgb_fast_parse_double(s, p, &v);
+            }
             toks[n++] = (ps_tok){ s, tlen, 1, v, PS_PUSH };
         } else if (tlen == 4 && memcmp(s, "true", 4) == 0) {
             toks[n++] = (ps_tok){ s, tlen, 1, 1.0, PS_PUSH };
@@ -2385,7 +2404,6 @@ static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b,
                 sp--;
                 break;
             case PS_CVR:
-            case PS_CVI:
                 if (sp < 1 || stk[sp - 1].kind != 1) return false;
                 break;
             case PS_ABS:
@@ -2483,7 +2501,10 @@ static int32_t mod_inv_i32(int32_t a, int32_t m) {
  * for arbitrary mixed quadratic (y*y) and linear (c_r*y) Feistel rounds! */
 static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_linear) {
     K->mont_ok = false;
+    K->mont_use_shift = false;
+    K->mont_shift_s = 0;
     K->mont_k_hat = NULL;
+    K->mont_c_k = NULL;
     K->mont_c_hat = NULL;
     if (!K->simd_round_ok || (K->p & 1) == 0 || K->p < 3 || K->p >= 16384 || K->n_rounds <= 0)
         return false;
@@ -2509,7 +2530,8 @@ static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_line
 
     int16_t *kh = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
     int16_t *ch = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
-    if (!kh || !ch) { free(kh); free(ch); return false; }
+    int16_t *ck = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
+    if (!kh || !ch || !ck) { free(kh); free(ch); free(ck); return false; }
 
     int32_t k_max_abs = 0, c_max_abs = 0;
     for (int i = 0; i < K->n_rounds; i++) {
@@ -2517,6 +2539,8 @@ static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_line
         if (ki < 0) ki += p;
         int32_t k_cen = (ki > half_p) ? (ki - p) : ki;
         kh[i] = (int16_t)k_cen;
+        uint16_t cval = (uint16_t)(0u - (uint16_t)((uint32_t)(uint16_t)kh[i] * (uint32_t)p_inv));
+        ck[i] = (int16_t)cval;
         int32_t ak = k_cen < 0 ? -k_cen : k_cen;
         if (ak > k_max_abs) k_max_abs = ak;
 
@@ -2529,6 +2553,50 @@ static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_line
             if (ac > c_max_abs) c_max_abs = ac;
         } else {
             ch[i] = 0;
+        }
+    }
+
+    /* Fast shift-reduced Montgomery16: replaces final mulhrs/sqrdmulh with 1-op VPSRAW / SSRA! */
+    int s_pow = 1;
+    while (s_pow < 15 && (1 << s_pow) < p) s_pow++;
+    if (s_pow >= 1 && s_pow <= 14) {
+        int32_t D = 1 << s_pow;
+        int32_t B = p + 1024;
+        if (B > 12000) B = p;
+        for (int fp = 0; fp < 8; fp++) {
+            if (B < half_p || B >= 16384) break;
+            int64_t M_max = 0;
+            if (has_quad && B > M_max) M_max = B;
+            if (has_linear && c_max_abs > M_max) M_max = c_max_abs;
+            if (M_max * (int64_t)B >= (1LL << 29)) break;
+            int64_t t_max = (M_max * (int64_t)B) / (1LL << r_shift)
+                          + ((r_shift == 15) ? (int64_t)p : (int64_t)((p + 1) / 2)) + 1;
+            int64_t r_max = (r_shift == 15) ? ((int64_t)B + t_max) : ((int64_t)B + t_max + (int64_t)k_max_abs);
+            if (t_max > 32767 || (int64_t)B + t_max > 32767 || r_max > 32767) break;
+
+            int64_t g_max = 0;
+            for (int64_t r = -r_max; r <= r_max; r++) {
+                int64_t h = (r >= 0) ? (r >> s_pow) : -((-r + D - 1) >> s_pow);
+                int64_t g = r - (int64_t)p * h;
+                int64_t ag = g < 0 ? -g : g;
+                if (r_shift == 15) ag += k_max_abs;
+                if (ag > g_max) g_max = ag;
+            }
+            if (g_max <= B) {
+                K->mont_ok = true;
+                K->mont_use_shift = true;
+                K->mont_shift_s = s_pow;
+                K->mont_p_inv = (int16_t)p_inv;
+                K->mont_m = (int16_t)m_bar;
+                K->mont_R = R_mod_p;
+                K->mont_R_inv = R_inv;
+                K->mont_k_hat = kh;
+                K->mont_c_k = ck;
+                K->mont_c_hat = ch;
+                return true;
+            }
+            if (g_max >= 16384) break;
+            B = (int32_t)g_max;
         }
     }
 
@@ -2559,6 +2627,7 @@ static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_line
             K->mont_R = R_mod_p;
             K->mont_R_inv = R_inv;
             K->mont_k_hat = kh;
+            K->mont_c_k = ck;
             K->mont_c_hat = ch;
             return true;
         }
@@ -2567,6 +2636,7 @@ static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_line
     }
     free(kh);
     free(ch);
+    free(ck);
     return false;
 }
 
@@ -3216,6 +3286,8 @@ static bool jit_compile_keyed_neon5_mixed(ps_keyed_loop *K) {
  *      w2=n_pairs, x3=consts ([p_inv, m_bar, p]). */
 static bool jit_compile_keyed_mont16(ps_keyed_loop *K) {
     if (!K->mont_ok) return false;
+    bool use_sh = K->mont_use_shift;
+    uint32_t ssra_base = use_sh ? (0x4F001400u | ((uint32_t)(32 - K->mont_shift_s) << 16)) : 0u;
     uint32_t code[1024];
     arm64_emit em = { code, 0, 1024 };
 
@@ -3294,24 +3366,46 @@ static bool jit_compile_keyed_mont16(ps_keyed_loop *K) {
                 uint32_t mi = 16u + i, ti = 20u + i;
                 a64(&em, 0x6E608400u | (ti << 16) | (mi << 5) | mi); /* sub mi.8h, mi.8h, ti.8h */
             }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                a64(&em, 0x4E608400u | (24u << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, v24(k_hat) */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                uint32_t mi = 16u + i;
-                a64(&em, 0x4E608400u | (mi << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, mi.8h */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                uint32_t ti = 20u + i;
-                a64(&em, 0x6E60B400u | (29u << 16) | (dj << 5) | ti); /* sqrdmulh ti.8h, dj.8h, v29(m_bar) */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                uint32_t ti = 20u + i;
-                a64(&em, 0x6E609400u | (30u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v30(p) */
+            if (use_sh) {
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t dj = d_base + 4u * g + i;
+                    uint32_t mi = 16u + i;
+                    a64(&em, 0x4E608400u | (mi << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, mi.8h */
+                }
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t ti = 20u + i;
+                    a64(&em, 0x4EA01C00u | (24u << 16) | (24u << 5) | ti); /* mov ti.16b, v24(mont_c_k) */
+                }
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t dj = d_base + 4u * g + i;
+                    uint32_t ti = 20u + i;
+                    a64(&em, ssra_base | (dj << 5) | ti); /* ssra ti.8h, dj.8h, #s */
+                }
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t dj = d_base + 4u * g + i;
+                    uint32_t ti = 20u + i;
+                    a64(&em, 0x6E609400u | (30u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v30(p) */
+                }
+            } else {
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t dj = d_base + 4u * g + i;
+                    a64(&em, 0x4E608400u | (24u << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, v24(k_hat) */
+                }
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t dj = d_base + 4u * g + i;
+                    uint32_t mi = 16u + i;
+                    a64(&em, 0x4E608400u | (mi << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, mi.8h */
+                }
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t dj = d_base + 4u * g + i;
+                    uint32_t ti = 20u + i;
+                    a64(&em, 0x6E60B400u | (29u << 16) | (dj << 5) | ti); /* sqrdmulh ti.8h, dj.8h, v29(m_bar) */
+                }
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t dj = d_base + 4u * g + i;
+                    uint32_t ti = 20u + i;
+                    a64(&em, 0x6E609400u | (30u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v30(p) */
+                }
             }
         }
     }
@@ -3396,6 +3490,7 @@ static void free_keyed_loop(ps_keyed_loop *K) {
     free(K->shift_kappa);
     free(K->shift_c);
     free(K->mont_k_hat);
+    free(K->mont_c_k);
     free(K->mont_c_hat);
     free(K->sc_table);
     free(K->sc_A_ptrs);
@@ -5015,9 +5110,10 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
             if (tp > 128) tp = 128;
             int tr = tp * 2;
             int roff = po * 2;
+            const int16_t *ksrc = K->mont_use_shift ? K->mont_c_k : K->mont_k_hat;
             for (int r = 0; r < tr; r++) {
                 int ri = roff + r;
-                int16_t kh = K->mont_k_hat[ri];
+                int16_t kh = ksrc[ri];
                 int16_t m_and = (K->quad_q[ri] != 0) ? (int16_t)-1 : (int16_t)0;
                 int16_t m_or  = (K->quad_q[ri] != 0) ? (int16_t)0  : K->mont_c_hat[ri];
                 int16_t *dst = &tile_buf[r * 24];
@@ -5189,7 +5285,7 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
         return;
     }
     if (K->mont_ok) {
-        /* Tier 1B: Universal 5-chain AVX2 16-bit Montgomery (R=65536, 80 px/batch) for ANY odd p < 16384! */
+        /* Tier 1B: Universal 6-chain AVX2 16-bit Montgomery (R=65536, 96 px/batch) for ANY odd p < 16384! */
         int n_vecs = (count + 15) / 16;
         int16_t x_buf[3072] __attribute__((aligned(32)));
         int16_t y_buf[3072] __attribute__((aligned(32)));
@@ -5209,51 +5305,103 @@ static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int
         const int16_t *kh = K->mont_k_hat;
         const int16_t *ch = K->mont_c_hat;
         const int32_t *qq = K->quad_q;
-        for (int b = 0; b < n_vecs; b += 5) {
-            int nv = n_vecs - b;
-            if (nv > 5) nv = 5;
-            __m256i X0 = _mm256_load_si256((const __m256i *)(x_buf + b * 16));
-            __m256i Y0 = _mm256_load_si256((const __m256i *)(y_buf + b * 16));
-            __m256i X1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 1) * 16)) : _mm256_setzero_si256();
-            __m256i Y1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 1) * 16)) : _mm256_setzero_si256();
-            __m256i X2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 2) * 16)) : _mm256_setzero_si256();
-            __m256i Y2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 2) * 16)) : _mm256_setzero_si256();
-            __m256i X3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-            __m256i Y3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-            __m256i X4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 4) * 16)) : _mm256_setzero_si256();
-            __m256i Y4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 4) * 16)) : _mm256_setzero_si256();
-            #define AVX2_MONT(D, Y, VK, VA, VO) do { \
-                __m256i dk_ = _mm256_add_epi16((D), (VK)); \
-                __m256i m_  = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
-                __m256i lo_ = _mm256_mullo_epi16(m_, (Y)); \
-                __m256i hi_ = _mm256_mulhi_epi16(m_, (Y)); \
-                __m256i u_  = _mm256_mullo_epi16(lo_, vpinv); \
-                __m256i uh_ = _mm256_mulhi_epi16(u_, vp); \
-                __m256i r_  = _mm256_add_epi16(dk_, _mm256_sub_epi16(hi_, uh_)); \
-                __m256i q2_ = _mm256_mulhrs_epi16(r_, vm); \
-                (D) = _mm256_sub_epi16(r_, _mm256_mullo_epi16(q2_, vp)); \
-            } while (0)
-            for (int r = 0; r < total_pairs * 2; r += 2) {
-                __m256i vk0 = _mm256_set1_epi16(kh[r]);
-                __m256i va0 = _mm256_set1_epi16(qq[r] ? (int16_t)-1 : (int16_t)0);
-                __m256i vo0 = _mm256_set1_epi16(qq[r] ? (int16_t)0  : ch[r]);
-                AVX2_MONT(X0, Y0, vk0, va0, vo0); AVX2_MONT(X1, Y1, vk0, va0, vo0);
-                AVX2_MONT(X2, Y2, vk0, va0, vo0); AVX2_MONT(X3, Y3, vk0, va0, vo0);
-                AVX2_MONT(X4, Y4, vk0, va0, vo0);
-                __m256i vk1 = _mm256_set1_epi16(kh[r + 1]);
-                __m256i va1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)-1 : (int16_t)0);
-                __m256i vo1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)0  : ch[r + 1]);
-                AVX2_MONT(Y0, X0, vk1, va1, vo1); AVX2_MONT(Y1, X1, vk1, va1, vo1);
-                AVX2_MONT(Y2, X2, vk1, va1, vo1); AVX2_MONT(Y3, X3, vk1, va1, vo1);
-                AVX2_MONT(Y4, X4, vk1, va1, vo1);
+        if (K->mont_use_shift && K->mont_shift_s == 12) {
+            for (int b = 0; b < n_vecs; b += 6) {
+                int nv = n_vecs - b;
+                if (nv > 6) nv = 6;
+                __m256i X0 = _mm256_load_si256((const __m256i *)(x_buf + b * 16));
+                __m256i Y0 = _mm256_load_si256((const __m256i *)(y_buf + b * 16));
+                __m256i X1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 1) * 16)) : _mm256_setzero_si256();
+                __m256i Y1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 1) * 16)) : _mm256_setzero_si256();
+                __m256i X2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 2) * 16)) : _mm256_setzero_si256();
+                __m256i Y2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 2) * 16)) : _mm256_setzero_si256();
+                __m256i X3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 3) * 16)) : _mm256_setzero_si256();
+                __m256i Y3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 3) * 16)) : _mm256_setzero_si256();
+                __m256i X4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 4) * 16)) : _mm256_setzero_si256();
+                __m256i Y4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 4) * 16)) : _mm256_setzero_si256();
+                __m256i X5 = (nv > 5) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 5) * 16)) : _mm256_setzero_si256();
+                __m256i Y5 = (nv > 5) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 5) * 16)) : _mm256_setzero_si256();
+                #define AVX2_MONT12(D, Y, VK, VA, VO) do { \
+                    __m256i dk_ = _mm256_add_epi16((D), (VK)); \
+                    __m256i m_  = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
+                    __m256i lo_ = _mm256_mullo_epi16(m_, (Y)); \
+                    __m256i hi_ = _mm256_mulhi_epi16(m_, (Y)); \
+                    __m256i u_  = _mm256_mullo_epi16(lo_, vpinv); \
+                    __m256i uh_ = _mm256_mulhi_epi16(u_, vp); \
+                    __m256i r_  = _mm256_add_epi16(dk_, _mm256_sub_epi16(hi_, uh_)); \
+                    __m256i h_  = _mm256_srai_epi16(r_, 12); \
+                    (D) = _mm256_sub_epi16(r_, _mm256_mullo_epi16(h_, vp)); \
+                } while (0)
+                for (int r = 0; r < total_pairs * 2; r += 2) {
+                    __m256i vk0 = _mm256_set1_epi16(kh[r]);
+                    __m256i va0 = _mm256_set1_epi16(qq[r] ? (int16_t)-1 : (int16_t)0);
+                    __m256i vo0 = _mm256_set1_epi16(qq[r] ? (int16_t)0  : ch[r]);
+                    AVX2_MONT12(X0, Y0, vk0, va0, vo0); AVX2_MONT12(X1, Y1, vk0, va0, vo0);
+                    AVX2_MONT12(X2, Y2, vk0, va0, vo0); AVX2_MONT12(X3, Y3, vk0, va0, vo0);
+                    AVX2_MONT12(X4, Y4, vk0, va0, vo0); AVX2_MONT12(X5, Y5, vk0, va0, vo0);
+                    __m256i vk1 = _mm256_set1_epi16(kh[r + 1]);
+                    __m256i va1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)-1 : (int16_t)0);
+                    __m256i vo1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)0  : ch[r + 1]);
+                    AVX2_MONT12(Y0, X0, vk1, va1, vo1); AVX2_MONT12(Y1, X1, vk1, va1, vo1);
+                    AVX2_MONT12(Y2, X2, vk1, va1, vo1); AVX2_MONT12(Y3, X3, vk1, va1, vo1);
+                    AVX2_MONT12(Y4, X4, vk1, va1, vo1); AVX2_MONT12(Y5, X5, vk1, va1, vo1);
+                }
+                #undef AVX2_MONT12
+                _mm256_store_si256((__m256i *)(x_buf + b * 16), X0);
+                _mm256_store_si256((__m256i *)(y_buf + b * 16), Y0);
+                if (nv > 1) { _mm256_store_si256((__m256i *)(x_buf + (b + 1) * 16), X1); _mm256_store_si256((__m256i *)(y_buf + (b + 1) * 16), Y1); }
+                if (nv > 2) { _mm256_store_si256((__m256i *)(x_buf + (b + 2) * 16), X2); _mm256_store_si256((__m256i *)(y_buf + (b + 2) * 16), Y2); }
+                if (nv > 3) { _mm256_store_si256((__m256i *)(x_buf + (b + 3) * 16), X3); _mm256_store_si256((__m256i *)(y_buf + (b + 3) * 16), Y3); }
+                if (nv > 4) { _mm256_store_si256((__m256i *)(x_buf + (b + 4) * 16), X4); _mm256_store_si256((__m256i *)(y_buf + (b + 4) * 16), Y4); }
+                if (nv > 5) { _mm256_store_si256((__m256i *)(x_buf + (b + 5) * 16), X5); _mm256_store_si256((__m256i *)(y_buf + (b + 5) * 16), Y5); }
             }
-            #undef AVX2_MONT
-            _mm256_store_si256((__m256i *)(x_buf + b * 16), X0);
-            _mm256_store_si256((__m256i *)(y_buf + b * 16), Y0);
-            if (nv > 1) { _mm256_store_si256((__m256i *)(x_buf + (b + 1) * 16), X1); _mm256_store_si256((__m256i *)(y_buf + (b + 1) * 16), Y1); }
-            if (nv > 2) { _mm256_store_si256((__m256i *)(x_buf + (b + 2) * 16), X2); _mm256_store_si256((__m256i *)(y_buf + (b + 2) * 16), Y2); }
-            if (nv > 3) { _mm256_store_si256((__m256i *)(x_buf + (b + 3) * 16), X3); _mm256_store_si256((__m256i *)(y_buf + (b + 3) * 16), Y3); }
-            if (nv > 4) { _mm256_store_si256((__m256i *)(x_buf + (b + 4) * 16), X4); _mm256_store_si256((__m256i *)(y_buf + (b + 4) * 16), Y4); }
+        } else {
+            for (int b = 0; b < n_vecs; b += 5) {
+                int nv = n_vecs - b;
+                if (nv > 5) nv = 5;
+                __m256i X0 = _mm256_load_si256((const __m256i *)(x_buf + b * 16));
+                __m256i Y0 = _mm256_load_si256((const __m256i *)(y_buf + b * 16));
+                __m256i X1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 1) * 16)) : _mm256_setzero_si256();
+                __m256i Y1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 1) * 16)) : _mm256_setzero_si256();
+                __m256i X2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 2) * 16)) : _mm256_setzero_si256();
+                __m256i Y2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 2) * 16)) : _mm256_setzero_si256();
+                __m256i X3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 3) * 16)) : _mm256_setzero_si256();
+                __m256i Y3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 3) * 16)) : _mm256_setzero_si256();
+                __m256i X4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 4) * 16)) : _mm256_setzero_si256();
+                __m256i Y4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 4) * 16)) : _mm256_setzero_si256();
+                #define AVX2_MONT(D, Y, VK, VA, VO) do { \
+                    __m256i dk_ = _mm256_add_epi16((D), (VK)); \
+                    __m256i m_  = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
+                    __m256i lo_ = _mm256_mullo_epi16(m_, (Y)); \
+                    __m256i hi_ = _mm256_mulhi_epi16(m_, (Y)); \
+                    __m256i u_  = _mm256_mullo_epi16(lo_, vpinv); \
+                    __m256i uh_ = _mm256_mulhi_epi16(u_, vp); \
+                    __m256i r_  = _mm256_add_epi16(dk_, _mm256_sub_epi16(hi_, uh_)); \
+                    __m256i q2_ = _mm256_mulhrs_epi16(r_, vm); \
+                    (D) = _mm256_sub_epi16(r_, _mm256_mullo_epi16(q2_, vp)); \
+                } while (0)
+                for (int r = 0; r < total_pairs * 2; r += 2) {
+                    __m256i vk0 = _mm256_set1_epi16(kh[r]);
+                    __m256i va0 = _mm256_set1_epi16(qq[r] ? (int16_t)-1 : (int16_t)0);
+                    __m256i vo0 = _mm256_set1_epi16(qq[r] ? (int16_t)0  : ch[r]);
+                    AVX2_MONT(X0, Y0, vk0, va0, vo0); AVX2_MONT(X1, Y1, vk0, va0, vo0);
+                    AVX2_MONT(X2, Y2, vk0, va0, vo0); AVX2_MONT(X3, Y3, vk0, va0, vo0);
+                    AVX2_MONT(X4, Y4, vk0, va0, vo0);
+                    __m256i vk1 = _mm256_set1_epi16(kh[r + 1]);
+                    __m256i va1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)-1 : (int16_t)0);
+                    __m256i vo1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)0  : ch[r + 1]);
+                    AVX2_MONT(Y0, X0, vk1, va1, vo1); AVX2_MONT(Y1, X1, vk1, va1, vo1);
+                    AVX2_MONT(Y2, X2, vk1, va1, vo1); AVX2_MONT(Y3, X3, vk1, va1, vo1);
+                    AVX2_MONT(Y4, X4, vk1, va1, vo1);
+                }
+                #undef AVX2_MONT
+                _mm256_store_si256((__m256i *)(x_buf + b * 16), X0);
+                _mm256_store_si256((__m256i *)(y_buf + b * 16), Y0);
+                if (nv > 1) { _mm256_store_si256((__m256i *)(x_buf + (b + 1) * 16), X1); _mm256_store_si256((__m256i *)(y_buf + (b + 1) * 16), Y1); }
+                if (nv > 2) { _mm256_store_si256((__m256i *)(x_buf + (b + 2) * 16), X2); _mm256_store_si256((__m256i *)(y_buf + (b + 2) * 16), Y2); }
+                if (nv > 3) { _mm256_store_si256((__m256i *)(x_buf + (b + 3) * 16), X3); _mm256_store_si256((__m256i *)(y_buf + (b + 3) * 16), Y3); }
+                if (nv > 4) { _mm256_store_si256((__m256i *)(x_buf + (b + 4) * 16), X4); _mm256_store_si256((__m256i *)(y_buf + (b + 4) * 16), Y4); }
+            }
         }
         bool odd_tail = (nr & 1) != 0;
         for (int i = 0; i < count; i++) {
@@ -5963,7 +6111,7 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
         double aff_bx = 0.0, aff_by = 0.0, aff_er = 0.0;
         int cs = L->counter_slots[0];
         double cstep = L->counter_steps[0];
-        int64_t cap1 = S_next ? (lit < 400 ? lit : 400) : (lit < 192 ? lit : 192);
+        int64_t cap1 = S_next ? (lit < 512 ? lit : 512) : (lit < 192 ? lit : 192);
 
         for (int64_t it = 0; it < cap1; it++) {
             double zmag = hypot(disk_zx, disk_zy);
@@ -5996,7 +6144,7 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
             }
             if (!isfinite(nzx) || !isfinite(nzy) || !isfinite(nr) || nr > 1e6) return false;
 
-            if ((it == 12 || it == 24 || it == 48 || it == 80 || it == 128 || it == 184) &&
+            if ((it == 12 || it == 24 || it == 48 || it == 80 || it == 128 || it == 184 || it == 256 || it == 352) &&
                 (lit - it) > 6 && nr < 0.35) {
                 /* Probe center orbit for candidate period p in {1, 2, 3, 4, 6, 8} (zero step_d gate!) */
                 static const int k_periods[6] = { 1, 2, 3, 4, 6, 8 };

@@ -754,22 +754,8 @@ static inline const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8
     if (PGB_LIKELY(p + 18 <= end)) {
         const uint8_t *s0 = p;
         uint64_t mant = 0;
-        unsigned d;
-        /* Unrolled integer-part fast path (handles 1..8 digit coordinates with minimal loop overhead) */
-        if ((d = (unsigned)(p[0] - '0')) < 10u) {
-            mant = d; p++;
-            if ((d = (unsigned)(p[0] - '0')) < 10u) {
-                mant = mant * 10u + d; p++;
-                if ((d = (unsigned)(p[0] - '0')) < 10u) {
-                    mant = mant * 10u + d; p++;
-                    if ((d = (unsigned)(p[0] - '0')) < 10u) {
-                        mant = mant * 10u + d; p++;
-                        while ((d = (unsigned)(*p - '0')) < 10u && (p - s0) < 15) {
-                            mant = mant * 10u + d; p++;
-                        }
-                    }
-                }
-            }
+        while ((unsigned)(*p - '0') < 10u && (p - s0) < 15) {
+            mant = mant * 10u + (uint64_t)(*p++ - '0');
         }
         int idig = (int)(p - s0);
         if (PGB_LIKELY(idig < 15)) {
@@ -778,24 +764,8 @@ static inline const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8
                 p++;
                 const uint8_t *f0 = p;
                 int rem = 15 - idig;
-                if (rem >= 4 && (d = (unsigned)(p[0] - '0')) < 10u) {
-                    mant = mant * 10u + d; p++;
-                    if ((d = (unsigned)(p[0] - '0')) < 10u) {
-                        mant = mant * 10u + d; p++;
-                        if ((d = (unsigned)(p[0] - '0')) < 10u) {
-                            mant = mant * 10u + d; p++;
-                            if ((d = (unsigned)(p[0] - '0')) < 10u) {
-                                mant = mant * 10u + d; p++;
-                                while ((d = (unsigned)(*p - '0')) < 10u && (p - f0) < rem) {
-                                    mant = mant * 10u + d; p++;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    while ((d = (unsigned)(*p - '0')) < 10u && (p - f0) < rem) {
-                        mant = mant * 10u + d; p++;
-                    }
+                while ((unsigned)(*p - '0') < 10u && (p - f0) < rem) {
+                    mant = mant * 10u + (uint64_t)(*p++ - '0');
                 }
                 fdig = (int)(p - f0);
             }

@@ -312,13 +312,16 @@ static void pgb_sha512_core(const uint8_t *data, size_t len, bool is384, uint8_t
     for (size_t bi = 0; bi < nblocks; bi++) {
         uint8_t blk[128];
         size_t off = bi * 128u;
-        if (off + 128u <= len) {
+        if (off < len && len - off >= 128u) {
             memcpy(blk, data + off, 128u);
         } else {
             memset(blk, 0, sizeof(blk));
             if (off < len) {
-                memcpy(blk, data + off, len - off);
-                blk[len - off] = 0x80u;
+                size_t rem = len - off;
+                if (rem < 128u) {
+                    memcpy(blk, data + off, rem);
+                    blk[rem] = 0x80u;
+                }
             } else if (off == len) {
                 blk[0] = 0x80u;
             }

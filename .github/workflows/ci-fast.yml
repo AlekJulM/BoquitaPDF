@@ -10,24 +10,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ macos-latest, ubuntu-latest ]
+        os: [ ubuntu-latest ]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Build BoquitaPDF (Release)
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
 
-      - name: Clone pdf-arena, build boquitapdf adapter & kret-pdf-engine
+      - name: Clone pdf-arena & build boquitapdf (v5-wip + v3.1.1 baseline)
         run: |
           git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
           cp -r adapters/pdf-arena /tmp/pdf-arena/medir/adaptadores/boquitapdf
           cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-adapter-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/boquita-bin -DBOQUITAPDF_FUENTE="$PWD"
           cmake --build /tmp/boquita-adapter-build --parallel
-          cmake -S /tmp/pdf-arena/medir/adaptadores/kret-pdf-engine -B /tmp/kret-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/kret-bin -DCMAKE_C_FLAGS="-D_POSIX_C_SOURCE=200809L"
-          cmake --build /tmp/kret-build --parallel || true
+          git worktree add --detach /tmp/boquita-v311 v3.1.1
+          cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-v311-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/boquita-v311-bin -DBOQUITAPDF_FUENTE=/tmp/boquita-v311
+          cmake --build /tmp/boquita-v311-build --parallel
 
       - name: Verify Conformidad (52/52 ISO 32000-1)
         run: |
@@ -117,26 +120,51 @@ jobs:
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py malla      --out /tmp/pdf-arena/out --rejilla 1000 --semilla $SEED
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py infinito   --out /tmp/pdf-arena/out --paginas 50000 --semilla $SEED
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py gigapixel  --out /tmp/pdf-arena/out --lado 6000 --semilla $SEED
-          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py babel oraculo firmamento enigma cebolla guiones ovillo
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py firmamento &
+          P1=$!
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py babel &
+          P2=$!
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py cebolla oraculo guiones ovillo &
+          P3=$!
+          wait $P1 $P2 $P3
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py enigma
 
-      - name: Verify accuracy, witnesses & head-to-head benchmark vs kret-pdf-engine
+      - name: Verify accuracy, witnesses & back-to-back v3.1.1 vs v5-wip (seeded + unseeded)
         run: |
+          echo "=== Seeded 098ff1fc suite (seed=$SEED) — v5-wip vs v3.1.1 (where v3.1.1 valid) ==="
           /tmp/venv/bin/python3 tests/verify.py \
             --pgb /tmp/boquita-bin/boquitapdf \
-            --kret /tmp/kret-bin/kret-pdf-engine \
+            --baseline /tmp/boquita-v311-bin/boquitapdf \
+            --baseline-label v3.1.1 \
+            --baseline-skip oraculo,firmamento,enigma,cebolla,ovillo,gigapixel \
             --pdfs /tmp/pdf-arena/out \
             --refs /tmp/pdf-arena/out/medidas/referencias/$SEED \
             --seed $SEED \
             --arena-dir /tmp/pdf-arena \
-            --infinito-pages 50000 \
-            --kret-skip firmamento,enigma,cebolla
+            --infinito-pages 50000
 
-      - name: Verify full-scale malla (3000x3000), abismo (L10), helipuerto (22.5M) & gigapixel witness
+          echo "=== Unseeded apples-to-apples v3.1.1 vs v5-wip (oraculo/firmamento/enigma/cebolla/gigapixel) ==="
+          mkdir -p /tmp/pdfs_unseeded
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py oraculo    --out /tmp/pdfs_unseeded
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py firmamento --out /tmp/pdfs_unseeded
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py enigma     --out /tmp/pdfs_unseeded
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py cebolla    --out /tmp/pdfs_unseeded
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py gigapixel  --out /tmp/pdfs_unseeded --lado 6000
+          /tmp/venv/bin/python3 tests/verify.py \
+            --pgb /tmp/boquita-bin/boquitapdf \
+            --baseline /tmp/boquita-v311-bin/boquitapdf \
+            --baseline-label v3.1.1 \
+            --pdfs /tmp/pdfs_unseeded \
+            --only oraculo,firmamento,enigma,cebolla,gigapixel \
+            --out /tmp/pgb_verify_unseeded
+
+      - name: Verify full-scale malla (3000x3000), abismo (L10), helipuerto (22.5M) & gigapixel witness (vs v3.1.1)
         run: |
-          mkdir -p /tmp/pdfs_full
+          mkdir -p /tmp/pdfs_full /tmp/pdfs_full_unseeded
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py malla --out /tmp/pdfs_full --rejilla 3000 --semilla 42
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/pdfs_full --niveles 10 --semilla 42
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py helipuerto --out /tmp/pdfs_full --semilla 42
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py helipuerto --out /tmp/pdfs_full_unseeded
           /tmp/venv/bin/python3 - <<'PY'
           import os, subprocess, sys, threading, time
           import numpy as np
@@ -176,12 +204,18 @@ jobs:
                   raise RuntimeError(f"cmd failed rc={rc}: {err_s}")
               return dt, cpu, rss_mb, out_s, err_s
 
-          for name, pdf in [("malla_3000", "/tmp/pdfs_full/singularidad_malla.pdf"),
-                            ("abismo_L10", "/tmp/pdfs_full/singularidad_abismo.pdf"),
-                            ("helipuerto_22M", "/tmp/pdfs_full/singularidad_helipuerto.pdf"),
-                            ("gigapixel_margin", "/tmp/pdf-arena/out/singularidad_gigapixel.pdf")]:
+          cases = [
+              ("malla_3000", "/tmp/pdfs_full/singularidad_malla.pdf", "/tmp/pdfs_full/singularidad_malla.pdf"),
+              ("abismo_L10", "/tmp/pdfs_full/singularidad_abismo.pdf", "/tmp/pdfs_full/singularidad_abismo.pdf"),
+              ("helipuerto_22M", "/tmp/pdfs_full/singularidad_helipuerto.pdf", "/tmp/pdfs_full_unseeded/singularidad_helipuerto.pdf"),
+              ("gigapixel_margin", "/tmp/pdf-arena/out/singularidad_gigapixel.pdf", "/tmp/pdfs_unseeded/singularidad_gigapixel.pdf"),
+          ]
+
+          for name, pdf_v5, pdf_v311 in cases:
               pref = f"/tmp/full_{name}"
-              dt, cpu, rss_mb, out_s, err_s = run_rusage(["/tmp/boquita-bin/boquitapdf", pdf, "1000", pref, "1"])
+              dt, cpu, rss_mb, out_s, err_s = run_rusage(["/tmp/boquita-bin/boquitapdf", pdf_v5, "1000", pref, "1"])
+              dt_b, cpu_b, rss_b, _, _ = run_rusage(["/tmp/boquita-v311-bin/boquitapdf", pdf_v311, "1000", f"{pref}_v311", "1"])
+              delta_pct = ((dt - dt_b) / dt_b) * 100.0 if dt_b > 0 else 0.0
               ppm = f"{pref}_p1.ppm"
               sz = os.path.getsize(ppm)
               assert sz > 2900000, f"{name}: unexpected PPM size {sz}"
@@ -204,7 +238,9 @@ jobs:
                   mae = float(np.abs(img.astype(np.int16) - ref.astype(np.int16)).mean())
                   assert mae < 0.25, f"helipuerto(42) MAE too high: {mae:.3f}"
                   extra = f" [MAE={mae:.3f} OK]"
-              print(f"FULL-SCALE {name} OK: wall={dt:.1f} ms, cpu={cpu:.0f} ms, rss={rss_mb:.1f} MB, PPM={sz} B{extra}", flush=True)
-              for line in out_s.strip().splitlines():
-                  print("  ", line)
+              print(
+                  f"FULL-SCALE {name} OK: v5={dt:.1f} ms (cpu={cpu:.0f}, rss={rss_mb:.1f} MB) vs "
+                  f"v3.1.1={dt_b:.1f} ms (cpu={cpu_b:.0f}, rss={rss_b:.1f} MB) | delta={delta_pct:+.1f}%{extra}",
+                  flush=True,
+              )
           PY

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head verifier, witness checker & benchmark for BoquitaPDF vs referencia.py and kret-pdf-engine."""
+"""Head-to-head verifier, witness checker & v3.1.1 vs v5-wip benchmark for BoquitaPDF."""
 import argparse
 import os
 import re
@@ -89,8 +89,12 @@ def load_arena_module(arena_dir, refs_dir):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pgb", required=True, help="Path to boquitapdf binary")
-    ap.add_argument("--kret", default="", help="Optional path to kret-pdf-engine binary")
+    ap.add_argument("--pgb", required=True, help="Path to boquitapdf (v5-wip) binary")
+    ap.add_argument("--baseline", default="", help="Optional path to baseline boquitapdf (e.g. v3.1.1)")
+    ap.add_argument("--baseline-label", default="BASE", help="Column label for baseline binary")
+    ap.add_argument("--baseline-skip", default="", help="Comma-separated pdf names to skip for baseline")
+    ap.add_argument("--kret", default="", help="Alias for --baseline if --baseline is not set")
+    ap.add_argument("--kret-skip", default="", help="Alias for --baseline-skip if --baseline-skip is not set")
     ap.add_argument("--pdfs", required=True, help="Directory with singularidad_*.pdf")
     ap.add_argument("--refs", default="", help="Directory with referencia_*.ppm")
     ap.add_argument("--seed", type=int, default=None, help="Round seed for witnesses & seeded references")
@@ -98,9 +102,14 @@ def main():
     ap.add_argument("--out", default="/tmp/pgb_verify", help="Output directory for PPMs")
     ap.add_argument("--infinito-pages", type=int, default=1000000)
     ap.add_argument("--side", type=int, default=1000)
-    ap.add_argument("--kret-skip", default="", help="Comma-separated pdf names to skip for kret")
+    ap.add_argument("--only", default="", help="Optional comma-separated pdf names to include")
     args = ap.parse_args()
-    kret_skip = {x.strip() for x in args.kret_skip.split(",") if x.strip()}
+
+    base_exe = args.baseline or args.kret
+    base_label = args.baseline_label if args.baseline else "KRET"
+    skip_str = args.baseline_skip if args.baseline else args.kret_skip
+    base_skip = {x.strip() for x in skip_str.split(",") if x.strip()}
+    only_set = {x.strip() for x in args.only.split(",") if x.strip()}
 
     arena = load_arena_module(args.arena_dir, args.refs)
     con_umbral_ref = set(getattr(arena, "CON_UMBRAL_REF",
@@ -131,23 +140,26 @@ def main():
         ("helipuerto", "portada", 1),
     ]
 
-    hdr = (f"{'TEST':<20} | {'PGB ms':>8} {'CPU':>7} {'RSS':>6} | "
-           f"{'KRET ms':>8} {'CPU':>7} {'RSS':>6} | {'SPEEDUP':>7} | "
-           f"{'MAE ref':>7} {'MAE kret':>8} | {'WITNESS':<7}")
+    hdr = (f"{'TEST':<20} | {'V5 ms':>8} {'CPU':>7} {'RSS':>6} | "
+           f"{base_label + ' ms':>8} {'CPU':>7} {'RSS':>6} | {'DELTA':>7} | "
+           f"{'MAE ref':>7} {'MAE cmp':>8} | {'WITNESS':<7}")
     print(hdr)
     print("-" * len(hdr))
 
     tot_pgb = 0.0
-    tot_kret = 0.0
+    tot_base = 0.0
+    tot_pgb_cmp = 0.0
     failures = 0
 
     for pdf, sess, page in sessions:
+        if only_set and pdf not in only_set:
+            continue
         pdf_path = os.path.join(args.pdfs, f"singularidad_{pdf}.pdf")
         if not os.path.exists(pdf_path):
             continue
         label = f"{pdf}/{sess}"
 
-        # Run BoquitaPDF
+        # Run BoquitaPDF (v5-wip)
         rc1, w1, c1, r1, out1, err1, ppm1 = run_one_rusage(
             args.pgb, pdf_path, args.side, os.path.join(args.out, f"pgb_{pdf}_{sess}"), page
         )
@@ -160,12 +172,12 @@ def main():
         elif err1.strip():
             print(f"  [dbg {label}] {err1.strip()}")
 
-        # Run kret-pdf-engine if provided
+        # Run baseline (e.g. v3.1.1) back-to-back on same runner
         img2 = None
         w2 = c2 = r2 = 0.0
-        if args.kret and os.path.exists(args.kret) and pdf not in kret_skip:
+        if base_exe and os.path.exists(base_exe) and pdf not in base_skip:
             rc2, w2, c2, r2, out2, err2, ppm2 = run_one_rusage(
-                args.kret, pdf_path, args.side, os.path.join(args.out, f"kret_{pdf}_{sess}"), page
+                base_exe, pdf_path, args.side, os.path.join(args.out, f"base_{pdf}_{sess}"), page
             )
             if rc2 == 0 and os.path.exists(ppm2):
                 img2 = read_ppm(ppm2)
@@ -186,7 +198,7 @@ def main():
 
         # Arena witnesses (babel, gigapixel, abismo, ovillo, guiones)
         wit_str = "-"
-        if img1 is not None and pdf in testigos and img1.shape[0] == img1.shape[1]:
+        if img1 is not None and pdf in testigos and img1.shape[0] == img1.shape[1] and args.seed is not None:
             w_err = testigos[pdf](img1, args.seed)
             if w_err:
                 wit_str = "FAIL"
@@ -195,27 +207,32 @@ def main():
             else:
                 wit_str = "OK"
 
-        kret_mae_str = "    -   "
+        cmp_mae_str = "    -   "
         if img1 is not None and img2 is not None:
             mk = mae_diff(img1, img2)
-            kret_mae_str = f"{mk:8.2f}"
+            cmp_mae_str = f"{mk:8.2f}"
 
         tot_pgb += w1
-        tot_kret += w2
-        sp = f"{(w2 / w1):6.2f}x" if (w1 > 0 and w2 > 0) else "   -   "
-        k_ms = f"{w2*1000:8.1f}" if w2 > 0 else "       -"
-        k_cpu = f"{c2*1000:7.0f}" if w2 > 0 else "      -"
-        k_rss = f"{r2:5.1f}M" if w2 > 0 else "     -"
+        if w2 > 0:
+            tot_base += w2
+            tot_pgb_cmp += w1
+            delta_pct = ((w1 - w2) / w2) * 100.0
+            delta_s = f"{delta_pct:+6.1f}%"
+        else:
+            delta_s = "   -   "
+        b_ms = f"{w2*1000:8.1f}" if w2 > 0 else "       -"
+        b_cpu = f"{c2*1000:7.0f}" if w2 > 0 else "      -"
+        b_rss = f"{r2:5.1f}M" if w2 > 0 else "     -"
 
         print(
             f"{label:<20} | {w1*1000:8.1f} {c1*1000:7.0f} {r1:5.1f}M | "
-            f"{k_ms} {k_cpu} {k_rss} | {sp} | {ref_str} {kret_mae_str} | {wit_str:<7}",
+            f"{b_ms} {b_cpu} {b_rss} | {delta_s} | {ref_str} {cmp_mae_str} | {wit_str:<7}",
             flush=True,
         )
 
     print("-" * len(hdr))
-    sp_tot = f"{(tot_kret / tot_pgb):6.2f}x" if (tot_pgb > 0 and tot_kret > 0) else "   -   "
-    print(f"{'TOTAL':<20} | {tot_pgb*1000:8.1f}                | {tot_kret*1000:8.1f}                | {sp_tot} |")
+    delta_tot = f"{((tot_pgb_cmp - tot_base) / tot_base) * 100.0:+6.1f}%" if tot_base > 0 else "   -   "
+    print(f"{'TOTAL':<20} | {tot_pgb*1000:8.1f}                | {tot_base*1000:8.1f}                | {delta_tot} |")
     if failures > 0:
         print(f"\nFAILED {failures} checks!")
         sys.exit(1)

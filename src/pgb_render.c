@@ -1320,7 +1320,13 @@ static int giant_img_par_cb(const uint8_t *data, size_t len,
                     }
                     for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
 #else
-                    for (int i = 0; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4, p += 12) {
+                        sr += (uint32_t)p[0] + p[3] + p[6] + p[9];
+                        sg += (uint32_t)p[1] + p[4] + p[7] + p[10];
+                        sb += (uint32_t)p[2] + p[5] + p[8] + p[11];
+                    }
+                    for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
 #endif
                     w->r[dx] += sr;
                     w->g[dx] += sg;
@@ -2776,28 +2782,25 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
     bool g_owned = false;
     gs = pgb_resolve(rc->doc, gs, &g_owned);
     if (gs && gs->type == PGB_OBJ_DICT) {
-        if (extgstate_dict_is_neutral(gs)) {
-            cache_neutral_gs_name(rc, gs_name);
-            if (g_owned) pgb_obj_free(gs);
-            if (gd_owned) pgb_obj_free(gsd);
-            return;
-        }
         gs_state *st = &rc->stk[rc->sp];
+        bool touched = false;
         double v;
-        if (pgb_obj_as_num(pgb_dict_get(gs, "ca"), &v)) st->ca = (float)pgb_clampd(v, 0.0, 1.0);
-        if (pgb_obj_as_num(pgb_dict_get(gs, "CA"), &v)) st->CA = (float)pgb_clampd(v, 0.0, 1.0);
-        if (pgb_obj_as_num(pgb_dict_get(gs, "LW"), &v)) st->lw = v;
-        if (pgb_obj_as_num(pgb_dict_get(gs, "LC"), &v)) st->line_cap = (int)v;
-        if (pgb_obj_as_num(pgb_dict_get(gs, "LJ"), &v)) st->line_join = (int)v;
-        if (pgb_obj_as_num(pgb_dict_get(gs, "ML"), &v) && v >= 1.0) st->miter_limit = v;
+        if (pgb_obj_as_num(pgb_dict_get(gs, "ca"), &v)) { st->ca = (float)pgb_clampd(v, 0.0, 1.0); touched = true; }
+        if (pgb_obj_as_num(pgb_dict_get(gs, "CA"), &v)) { st->CA = (float)pgb_clampd(v, 0.0, 1.0); touched = true; }
+        if (pgb_obj_as_num(pgb_dict_get(gs, "LW"), &v)) { st->lw = v; touched = true; }
+        if (pgb_obj_as_num(pgb_dict_get(gs, "LC"), &v)) { st->line_cap = (int)v; touched = true; }
+        if (pgb_obj_as_num(pgb_dict_get(gs, "LJ"), &v)) { st->line_join = (int)v; touched = true; }
+        if (pgb_obj_as_num(pgb_dict_get(gs, "ML"), &v) && v >= 1.0) { st->miter_limit = v; touched = true; }
         pgb_obj *bm = pgb_dict_get(gs, "BM");
-        if (bm && bm->type == PGB_OBJ_NAME) st->bm = pgb_parse_blend_mode(bm->u.name);
+        if (bm && bm->type == PGB_OBJ_NAME) { st->bm = pgb_parse_blend_mode(bm->u.name); touched = true; }
         else if (bm && bm->type == PGB_OBJ_ARRAY && bm->u.arr.len > 0 && bm->u.arr.items[0]->type == PGB_OBJ_NAME) {
             st->bm = pgb_parse_blend_mode(bm->u.arr.items[0]->u.name);
+            touched = true;
         }
 
         pgb_obj *sm = pgb_dict_get(gs, "SMask");
         if (sm) {
+            touched = true;
             bool sm_owned = false;
             sm = pgb_resolve(rc->doc, sm, &sm_owned);
             if (sm && sm->type == PGB_OBJ_NAME && strcmp(sm->u.name, "None") == 0) {
@@ -2951,6 +2954,9 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                 if (gr_owned) pgb_obj_free(gform);
             }
             if (sm_owned) pgb_obj_free(sm);
+        }
+        if (!touched && !pgb_dict_get(gs, "D") && !pgb_dict_get(gs, "Font")) {
+            cache_neutral_gs_name(rc, gs_name);
         }
     }
     if (g_owned) pgb_obj_free(gs);
@@ -3689,7 +3695,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
                             pgb_raster_stroke_thin_path(rc->surf, &rc->path, g->ctm, (float)wpx,
                                                         cr, cg, cb, ca, rc->nthreads);
                             /* Reclaim massive transient path buffers (e.g. abismo L10 1M rects = 64 MB) */
-                            if (rc->path.pts_cap > 1048576) {
+                            if (rc->path.pts_cap > 262144) {
                                 pgb_path_free(&rc->path);
                                 pgb_path_init(&rc->path);
                             }
@@ -4120,66 +4126,63 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                             pgb_obj *st = pgb_dict_get(xo, "Subtype");
                             if (st && st->type == PGB_OBJ_NAME) {
                                 if (strcmp(st->u.name, "Form") == 0) {
-                                    bool grp_o = false;
-                                    pgb_obj *fgrp = pgb_resolve(rc->doc, pgb_dict_get(xo, "Group"), &grp_o);
-                                    bool is_group = (fgrp != NULL && fgrp->type == PGB_OBJ_DICT);
-                                    if (grp_o) pgb_obj_free(fgrp);
-
-                                    double bbox[4];
-                                    pgb_mat fmat;
-                                    parse_form_bbox_matrix(xo, bbox, &fmat);
-                                    pgb_mat full_ctm = pgb_mat_mul(fmat, g->ctm);
-                                    double bw = fabs(bbox[2] - bbox[0]), bh = fabs(bbox[3] - bbox[1]);
-                                    double proj_w = hypot(full_ctm.a * bw, full_ctm.b * bw);
-                                    double proj_h = hypot(full_ctm.c * bh, full_ctm.d * bh);
-                                    double bminx = 1e30, bminy = 1e30, bmaxx = -1e30, bmaxy = -1e30;
-                                    for (int ci = 0; ci < 4; ci++) {
-                                        double cx = (ci & 1) ? bbox[2] : bbox[0];
-                                        double cy = (ci & 2) ? bbox[3] : bbox[1];
-                                        double dx, dy;
-                                        pgb_mat_apply(full_ctm, cx, cy, &dx, &dy);
-                                        if (dx < bminx) bminx = dx;
-                                        if (dx > bmaxx) bmaxx = dx;
-                                        if (dy < bminy) bminy = dy;
-                                        if (dy > bmaxy) bmaxy = dy;
-                                    }
-                                    bool bbox_covers_dst = (bminx <= 0.5 && bminy <= 0.5 &&
-                                                            bmaxx >= (double)rc->surf->w - 0.5 &&
-                                                            bmaxy >= (double)rc->surf->h - 0.5);
-                                    int max_dim = rc->surf->w > rc->surf->h ? rc->surf->w : rc->surf->h;
-                                    if (max_dim < 64) max_dim = 64;
-                                    int cw, ch;
-                                    if (fabs(full_ctm.b) < 1e-6 && fabs(full_ctm.c) < 1e-6 &&
-                                        fabs(proj_w - (double)rc->surf->w) < 1.5 &&
-                                        fabs(proj_h - (double)rc->surf->h) < 1.5) {
-                                        cw = rc->surf->w; ch = rc->surf->h;
-                                    } else {
-                                        cw = quantize_res_bucket(proj_w, max_dim);
-                                        ch = quantize_res_bucket(proj_h, max_dim);
-                                    }
-                                    bool too_big = ((uint64_t)cw * (uint64_t)ch > 2000000ULL);
-                                    pgb_tex_cache_entry *ce = find_tex_cache_entry(rc->doc, xnum, cw, ch);
-                                    bool has_cached = (ce && ce->rgba != NULL);
-
-                                    /* Non-Group Form fusion: preserves caller's rc->lt & CoW clip!
-                                     * Theorem 9 B=2 at depth==0 (direct on 1st use, cache on 2nd);
-                                     * always inline inside non-isolated/knockout rc->grp! */
-                                    bool can_inline = (!is_group &&
-                                                       (rc->grp != NULL ||
-                                                        (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->smask &&
-                                                         !has_cached &&
-                                                         ((rc->depth == 0 && (!ce || ce->use_count < 1)) ||
-                                                          (rc->depth <= 1 && too_big && bbox_covers_dst)))));
-                                    if (can_inline && bw > 1e-9 && bh > 1e-9 && (proj_w >= 0.05 || proj_h >= 0.05)) {
-                                        if (!rc->grp && !ce && xnum > 0 && !too_big &&
-                                            rc->doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
-                                            pgb_tex_cache_entry *ne = &rc->doc->tex_cache[rc->doc->tex_cache_len++];
-                                            memset(ne, 0, sizeof(*ne));
-                                            ne->obj_num = xnum; ne->w = cw; ne->h = ch;
-                                            ne->is_mesh = false; ne->use_count = 1; ne->rgba = NULL;
+                                    /* Fast check: if Form has /Group, skip inline analysis & go straight to render_form_xobject_ex! */
+                                    bool has_group_key = (pgb_dict_get(xo, "Group") != NULL);
+                                    bool did_inline = false;
+                                    if (!has_group_key &&
+                                        (rc->grp != NULL || (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->smask))) {
+                                        double bbox[4];
+                                        pgb_mat fmat;
+                                        parse_form_bbox_matrix(xo, bbox, &fmat);
+                                        pgb_mat full_ctm = pgb_mat_mul(fmat, g->ctm);
+                                        double bw = fabs(bbox[2] - bbox[0]), bh = fabs(bbox[3] - bbox[1]);
+                                        double proj_w = hypot(full_ctm.a * bw, full_ctm.b * bw);
+                                        double proj_h = hypot(full_ctm.c * bh, full_ctm.d * bh);
+                                        double bminx = 1e30, bminy = 1e30, bmaxx = -1e30, bmaxy = -1e30;
+                                        for (int ci = 0; ci < 4; ci++) {
+                                            double cx = (ci & 1) ? bbox[2] : bbox[0];
+                                            double cy = (ci & 2) ? bbox[3] : bbox[1];
+                                            double dx, dy;
+                                            pgb_mat_apply(full_ctm, cx, cy, &dx, &dy);
+                                            if (dx < bminx) bminx = dx;
+                                            if (dx > bmaxx) bmaxx = dx;
+                                            if (dy < bminy) bminy = dy;
+                                            if (dy > bmaxy) bmaxy = dy;
                                         }
-                                        inline_form_xobject(rc, xo, bbox, full_ctm, bbox_covers_dst);
-                                    } else {
+                                        bool bbox_covers_dst = (bminx <= 0.5 && bminy <= 0.5 &&
+                                                                bmaxx >= (double)rc->surf->w - 0.5 &&
+                                                                bmaxy >= (double)rc->surf->h - 0.5);
+                                        int max_dim = rc->surf->w > rc->surf->h ? rc->surf->w : rc->surf->h;
+                                        if (max_dim < 64) max_dim = 64;
+                                        int cw, ch;
+                                        if (fabs(full_ctm.b) < 1e-6 && fabs(full_ctm.c) < 1e-6 &&
+                                            fabs(proj_w - (double)rc->surf->w) < 1.5 &&
+                                            fabs(proj_h - (double)rc->surf->h) < 1.5) {
+                                            cw = rc->surf->w; ch = rc->surf->h;
+                                        } else {
+                                            cw = quantize_res_bucket(proj_w, max_dim);
+                                            ch = quantize_res_bucket(proj_h, max_dim);
+                                        }
+                                        bool too_big = ((uint64_t)cw * (uint64_t)ch > 2000000ULL);
+                                        pgb_tex_cache_entry *ce = find_tex_cache_entry(rc->doc, xnum, cw, ch);
+                                        bool has_cached = (ce && ce->rgba != NULL);
+                                        bool can_inline = (rc->grp != NULL ||
+                                                           (!has_cached &&
+                                                            ((rc->depth == 0 && (!ce || ce->use_count < 1)) ||
+                                                             (rc->depth <= 1 && too_big && bbox_covers_dst))));
+                                        if (can_inline && bw > 1e-9 && bh > 1e-9 && (proj_w >= 0.05 || proj_h >= 0.05)) {
+                                            if (!rc->grp && !ce && xnum > 0 && !too_big &&
+                                                rc->doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
+                                                pgb_tex_cache_entry *ne = &rc->doc->tex_cache[rc->doc->tex_cache_len++];
+                                                memset(ne, 0, sizeof(*ne));
+                                                ne->obj_num = xnum; ne->w = cw; ne->h = ch;
+                                                ne->is_mesh = false; ne->use_count = 1; ne->rgba = NULL;
+                                            }
+                                            inline_form_xobject(rc, xo, bbox, full_ctm, bbox_covers_dst);
+                                            did_inline = true;
+                                        }
+                                    }
+                                    if (!did_inline) {
                                         materialize_lt_if_active(rc, true);
                                         if (!rc->grp) ensure_bg_cleared(rc);
                                         flush_stroke_batch(rc);
@@ -4454,18 +4457,20 @@ static inline float poly_area_f(const float *x, const float *y, int n) {
 }
 
 /* Split a sub-pixel polygon (bbox <= 1x1 px) into exact pixel coverages (1, 2, or 4 pixels).
- * Never dumps total area into a single pixel when straddling an integer pixel boundary! */
+ * Zero-floorf integer binning + exact 4-mul box split for rectangles / tiny sub-pixel polygons! */
 static inline int subpx_poly_to_pixels(const float *tx, const float *ty, int n,
                                        float minx, float miny, float maxx, float maxy,
                                        int W, int H,
                                        int out_ix[4], int out_iy[4], float out_cov[4]) {
-    int ix0 = (int)floorf(minx);
-    int ix1 = (int)floorf(maxx - 1e-6f);
-    int iy0 = (int)floorf(miny);
-    int iy1 = (int)floorf(maxy - 1e-6f);
+    int ix0 = (int)minx; if (minx < (float)ix0) ix0--;
+    float mx1 = maxx - 1e-6f;
+    int ix1 = (int)mx1; if (mx1 < (float)ix1) ix1--;
+    int iy0 = (int)miny; if (miny < (float)iy0) iy0--;
+    float my1 = maxy - 1e-6f;
+    int iy1 = (int)my1; if (my1 < (float)iy1) iy1--;
     if (ix1 < ix0) ix1 = ix0;
     if (iy1 < iy0) iy1 = iy0;
-    if (ix0 == ix1 && iy0 == iy1) {
+    if (PGB_LIKELY(ix0 == ix1 && iy0 == iy1)) {
         if ((unsigned)ix0 >= (unsigned)W || (unsigned)iy0 >= (unsigned)H) return 0;
         float area = poly_area_f(tx, ty, n);
         if (area <= 1e-7f) return 0;
@@ -4474,6 +4479,39 @@ static inline int subpx_poly_to_pixels(const float *tx, const float *ty, int n,
         return 1;
     }
     if (ix1 - ix0 > 1 || iy1 - iy0 > 1) return -1; /* spans > 2x2 -> fallback to general rasterizer */
+
+    float area = poly_area_f(tx, ty, n);
+    if (area <= 1e-7f) return 0;
+    float bw = maxx - minx, bh = maxy - miny;
+    float box_a = bw * bh;
+
+    /* Fast exact 4-multiply box split for axis-aligned rects & tiny sub-pixel polygons (< 0.45 px) */
+    if ((n == 4 && fabsf(area - box_a) <= 1e-3f * box_a + 1e-5f) ||
+        (box_a > 1e-9f && bw <= 0.45f && bh <= 0.45f)) {
+        float scale = (box_a > 1e-9f) ? (area / box_a) : 1.0f;
+        float wx[2], hy[2];
+        if (ix0 == ix1) { wx[0] = bw; wx[1] = 0.0f; }
+        else            { float xc = (float)ix1; wx[0] = xc - minx; wx[1] = maxx - xc; }
+        if (iy0 == iy1) { hy[0] = bh; hy[1] = 0.0f; }
+        else            { float yc = (float)iy1; hy[0] = yc - miny; hy[1] = maxy - yc; }
+        int cnt = 0;
+        for (int dx = 0; dx <= (ix1 - ix0); dx++) {
+            int px = ix0 + dx;
+            if ((unsigned)px >= (unsigned)W || wx[dx] <= 1e-7f) continue;
+            for (int dy = 0; dy <= (iy1 - iy0); dy++) {
+                int py = iy0 + dy;
+                if ((unsigned)py >= (unsigned)H || hy[dy] <= 1e-7f) continue;
+                float cov = wx[dx] * hy[dy] * scale;
+                if (cov > 1e-4f) {
+                    out_ix[cnt] = px; out_iy[cnt] = py;
+                    out_cov[cnt] = cov > 1.0f ? 1.0f : cov;
+                    cnt++;
+                }
+            }
+        }
+        return cnt;
+    }
+
     int cnt = 0;
     float xsplit = (float)ix1;
     float ysplit = (float)iy1;
@@ -4492,19 +4530,19 @@ static inline int subpx_poly_to_pixels(const float *tx, const float *ty, int n,
         for (int py = iy0; py <= iy1; py++) {
             if ((unsigned)py >= (unsigned)H) continue;
             if (iy0 == iy1) {
-                float area = poly_area_f(bx, by, bn);
-                if (area > 1e-7f) {
+                float a = poly_area_f(bx, by, bn);
+                if (a > 1e-7f) {
                     out_ix[cnt] = px; out_iy[cnt] = py;
-                    out_cov[cnt] = area > 1.0f ? 1.0f : area;
+                    out_cov[cnt] = a > 1.0f ? 1.0f : a;
                     cnt++;
                 }
             } else {
                 float cx[28], cy[28];
                 int cn = sh_clip_poly_axis(bx, by, bn, cx, cy, 28, true, py == iy1, ysplit);
-                float area = poly_area_f(cx, cy, cn);
-                if (area > 1e-7f) {
+                float a = poly_area_f(cx, cy, cn);
+                if (a > 1e-7f) {
                     out_ix[cnt] = px; out_iy[cnt] = py;
-                    out_cov[cnt] = area > 1.0f ? 1.0f : area;
+                    out_cov[cnt] = a > 1.0f ? 1.0f : a;
                     cnt++;
                 }
             }
@@ -5455,6 +5493,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     bool in_cont = false;
     bool had_paint = false;
     bool has_non_dot_paint = false;
+    bool has_flushed_path = false;
     bool dot_lw_ok = ctx->stroke_dot_ok;
     uint32_t cont_start = 0, cont_cnt = 0;
     int dot_cgx0, dot_cgx1, dot_cgy0, dot_cgy1;
@@ -5719,7 +5758,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 } else if (raw_c_active) {
                     ir_flush_raw_cubics(&lpath, raw_c, &n_raw_c, &raw_c_active, raw_sx, raw_sy);
                     pgb_path_moveto(&lpath, mx, my);
-                } else if (lpath.subs_len == 0) {
+                } else if (lpath.subs_len == 0 && !has_flushed_path) {
                     sp_active = true;
                     sp_closed = false;
                     sp_n = 1;
@@ -5727,6 +5766,10 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     raw_sx = raw_cx = mx;
                     raw_sy = raw_cy = my;
                 } else {
+                    if (PGB_UNLIKELY(lpath.subs_len >= 2048)) {
+                        if (!ir_flush_lpath(sl, &lpath)) { ok = false; break; }
+                        has_flushed_path = true;
+                    }
                     pgb_path_moveto(&lpath, mx, my);
                 }
                 n_nums = 0;
@@ -5898,7 +5941,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     }
                     ok = false; break;
                 }
-                if (!ir_clip_pending && !in_cont) {
+                if (!ir_clip_pending && !in_cont && !has_flushed_path) {
                     sp_active = false; sp_n = 0; sp_closed = false;
                     raw_c_active = false; n_raw_c = 0;
                     pgb_path_reset(&lpath); lpath.raw_overflow = true;
@@ -5910,7 +5953,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             if (oc == 'f' || oc == 'F') {
                 if (ir_clip_pending || sl->has_dots) { ok = false; break; }
                 if (sp_active) {
-                    if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && sp_n >= 3) {
+                    if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && !has_flushed_path && sp_n >= 3) {
                         float tx[16], ty[16];
                         float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
                         for (int i = 0; i < sp_n; i++) {
@@ -5947,7 +5990,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     ir_flush_sp(&lpath, spx, spy, &sp_n, &sp_active, &sp_closed);
                 }
                 if (raw_c_active) ir_flush_raw_cubics(&lpath, raw_c, &n_raw_c, &raw_c_active, raw_sx, raw_sy);
-                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && ir_lpath_covers_surface(&lpath, ctx->ctm, ctx->W, ctx->H)) {
+                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && !has_flushed_path && ir_lpath_covers_surface(&lpath, ctx->ctm, ctx->W, ctx->H)) {
                     if (!had_paint) sl->needs_empty_path_at_entry = true;
                     had_paint = true;
                     if (frgb_dirty) {
@@ -5962,7 +6005,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     n_nums = 0;
                     continue;
                 }
-                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && lpath.subs_len == 1 &&
+                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && !has_flushed_path && lpath.subs_len == 1 &&
                     lpath.subs[0].count >= 3 && lpath.subs[0].count <= 32) {
                     const pgb_pt *pts = lpath.pts + lpath.subs[0].start;
                     uint32_t n = lpath.subs[0].count;
@@ -6017,13 +6060,14 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 if (!ir_push_op(sl, op)) { ok = false; break; }
                 had_paint = true;
                 has_non_dot_paint = true;
+                has_flushed_path = false;
                 n_nums = 0;
                 continue;
             }
             if (oc == 'S' || oc == 's') {
                 if (ir_clip_pending) { ok = false; break; }
                 /* Exact ISO 32000-1 §8.4.3.3 & §8.5.3.2 zero-length subpath fast path (even after RG/w!) */
-                if (sp_active && !in_cont && !sl->has_cont && lpath.subs_len == 0 &&
+                if (sp_active && !in_cont && !sl->has_cont && !has_flushed_path && lpath.subs_len == 0 &&
                     (sp_n == 1 || (sp_n == 2 && spx[0] == spx[1] && spy[0] == spy[1]))) {
                     bool is_lone_open = (sp_n == 1 && !sp_closed && oc == 'S');
                     if (is_lone_open || ctx->stroke_cap != 1) {
@@ -6083,6 +6127,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 if (!ir_push_op(sl, op)) { ok = false; break; }
                 had_paint = true;
                 has_non_dot_paint = true;
+                has_flushed_path = false;
                 n_nums = 0;
                 continue;
             }
@@ -6113,9 +6158,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             }
             if (op2 == (('c' << 8) | 'm')) {
                 if (n_nums >= 6 &&
-                    nums[n_nums - 6] == 1.0 && nums[n_nums - 5] == 0.0 &&
-                    nums[n_nums - 4] == 0.0 && nums[n_nums - 3] == 1.0 &&
-                    nums[n_nums - 2] == 0.0 && nums[n_nums - 1] == 0.0) {
+                    fabs(nums[n_nums - 6] - 1.0) <= 1e-12 && fabs(nums[n_nums - 5]) <= 1e-12 &&
+                    fabs(nums[n_nums - 4]) <= 1e-12 && fabs(nums[n_nums - 3] - 1.0) <= 1e-12 &&
+                    fabs(nums[n_nums - 2]) <= 1e-12 && fabs(nums[n_nums - 1]) <= 1e-12) {
                     n_nums = 0;
                     continue;
                 }
@@ -6145,7 +6190,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 if (ir_clip_pending || sl->has_dots) { ok = false; break; }
                 if (sp_active) ir_flush_sp(&lpath, spx, spy, &sp_n, &sp_active, &sp_closed);
                 if (raw_c_active) ir_flush_raw_cubics(&lpath, raw_c, &n_raw_c, &raw_c_active, raw_sx, raw_sy);
-                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && ir_lpath_covers_surface(&lpath, ctx->ctm, ctx->W, ctx->H)) {
+                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && !has_flushed_path && ir_lpath_covers_surface(&lpath, ctx->ctm, ctx->W, ctx->H)) {
                     if (!had_paint) sl->needs_empty_path_at_entry = true;
                     had_paint = true;
                     has_non_dot_paint = true;
@@ -6173,6 +6218,10 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     op.u.path.pt_start = cont_start; op.u.path.pt_cnt = cont_cnt;
                     if (!ir_push_op(sl, op)) { ok = false; break; }
                     in_cont = false;
+                }
+                if (PGB_UNLIKELY(lpath.subs_len >= 2048)) {
+                    if (!ir_flush_lpath(sl, &lpath)) { ok = false; break; }
+                    has_flushed_path = true;
                 }
                 pgb_path_rect(&lpath, nums[n_nums - 4], nums[n_nums - 3], nums[n_nums - 2], nums[n_nums - 1]);
                 n_nums = 0;
@@ -6640,7 +6689,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     /* 4. Commit all items (parallel slices + tiny boundary bridges) in exact stream order */
     int W = rc->surf->w, H = rc->surf->h;
     size_t retained_pool_bytes = 0;
-    const size_t k_max_pool_bytes = 12u * 1024u * 1024u;
+    const size_t k_max_pool_bytes = 6u * 1024u * 1024u;
     for (int ii = 0; ii < n_items; ii++) {
         if (!items[ii].is_slice) {
             exec_content_bytes(rc, items[ii].ptr, items[ii].len, items[ii].is_complete);

@@ -21,17 +21,22 @@ typedef enum pat_cmd_kind {
     PAT_CMD_FILL_SUBPAT_POLY
 } pat_cmd_kind;
 
+typedef struct pat_poly {
+    double *x;
+    double *y;
+    int n;
+    bool closed;
+    bool eo;
+} pat_poly;
+
+/* Compact 48-byte command (fits cleanly in one 64B cache line for deep DAGs like babel!) */
 typedef struct pat_cmd {
-    pat_cmd_kind kind;
     double x0, y0, x1, y1; /* in pattern cell space (tight AABB for poly cmds) */
     double lw;             /* for STROKE_RECT / STROKE_POLY */
     float r, g, b;         /* for solid fill/stroke */
-    int sub_pat_idx;       /* index into pat_dag.pats[] for SUBPAT cmds */
-    double *poly_x;        /* heap vertices for POLY cmds */
-    double *poly_y;
-    int poly_n;
-    bool poly_closed;
-    bool poly_eo;
+    int sub_pat_idx;       /* sub_pat index for SUBPAT_RECT/POLY, or poly index for FILL/STROKE_POLY */
+    int poly_idx;          /* index into pat_node.polys[] for POLY cmds (-1 for RECT) */
+    uint8_t kind;          /* pat_cmd_kind */
 } pat_cmd;
 
 typedef struct pat_node {
@@ -46,10 +51,13 @@ typedef struct pat_node {
     double inv_scale;   /* precomputed pgb_mat_scale(inv_matrix) */
     pat_cmd *cmds;
     int n_cmds, cmds_cap;
+    pat_poly *polys;
+    int n_polys, polys_cap;
     float avg_rgba[4];  /* bottom-up area-weighted average premultiplied RGBA */
     bool avg_computed;
     bool is_opaque;     /* true iff cell has full alpha=1 everywhere */
     bool has_poly;      /* true if any cmd is a non-rect polygon */
+    bool full_bbox;     /* true iff xstep == bbox_w && ystep == bbox_h */
     bool valid;
 } pat_node;
 
@@ -58,15 +66,17 @@ typedef struct pat_dag {
     float uncol_r, uncol_g, uncol_b;
     pat_node *pats;
     int n_pats, pats_cap;
+    bool fast_opaque_rects; /* true iff entire DAG is opaque, rect-only, full-bbox */
 } pat_dag;
 
 static void pat_dag_free(pat_dag *dag) {
     for (int i = 0; i < dag->n_pats; i++) {
         pat_node *pn = &dag->pats[i];
-        for (int j = 0; j < pn->n_cmds; j++) {
-            free(pn->cmds[j].poly_x);
-            free(pn->cmds[j].poly_y);
+        for (int j = 0; j < pn->n_polys; j++) {
+            free(pn->polys[j].x);
+            free(pn->polys[j].y);
         }
+        free(pn->polys);
         free(pn->cmds);
     }
     free(dag->pats);
@@ -81,15 +91,24 @@ static int pat_dag_find(const pat_dag *dag, int obj_num) {
     return -1;
 }
 
+static int pat_add_poly(pat_node *pn, double *px, double *py, int n, bool closed, bool eo) {
+    if (pn->n_polys >= pn->polys_cap) {
+        int ncap = pn->polys_cap ? pn->polys_cap * 2 : 8;
+        pat_poly *np = (pat_poly *)realloc(pn->polys, (size_t)ncap * sizeof(pat_poly));
+        if (!np) { free(px); free(py); return -1; }
+        pn->polys = np;
+        pn->polys_cap = ncap;
+    }
+    int idx = pn->n_polys++;
+    pn->polys[idx] = (pat_poly){ px, py, n, closed, eo };
+    return idx;
+}
+
 static void pat_add_cmd(pat_node *pn, pat_cmd cmd) {
     if (pn->n_cmds >= pn->cmds_cap) {
         int ncap = pn->cmds_cap ? pn->cmds_cap * 2 : 16;
         pat_cmd *nc = (pat_cmd *)realloc(pn->cmds, (size_t)ncap * sizeof(pat_cmd));
-        if (!nc) {
-            free(cmd.poly_x);
-            free(cmd.poly_y);
-            return;
-        }
+        if (!nc) return;
         pn->cmds = nc;
         pn->cmds_cap = ncap;
     }
@@ -163,6 +182,7 @@ static void pat_emit_sub_cmd(pat_node *pn, const pat_sub_tmp *s,
     if (s->is_rect) {
         pat_cmd cmd;
         memset(&cmd, 0, sizeof(cmd));
+        cmd.poly_idx = -1;
         cmd.x0 = s->rx0; cmd.y0 = s->ry0;
         cmd.x1 = s->rx1; cmd.y1 = s->ry1;
         if (is_stroke) {
@@ -184,6 +204,7 @@ static void pat_emit_sub_cmd(pat_node *pn, const pat_sub_tmp *s,
     if ((!is_stroke || s->closed) && pat_is_axis_rect(s->xs, s->ys, s->n, &rx0, &ry0, &rx1, &ry1)) {
         pat_cmd cmd;
         memset(&cmd, 0, sizeof(cmd));
+        cmd.poly_idx = -1;
         cmd.x0 = rx0; cmd.y0 = ry0; cmd.x1 = rx1; cmd.y1 = ry1;
         if (is_stroke) {
             cmd.kind = PAT_CMD_STROKE_RECT;
@@ -200,19 +221,17 @@ static void pat_emit_sub_cmd(pat_node *pn, const pat_sub_tmp *s,
         return;
     }
 
+    double *px = (double *)malloc((size_t)s->n * sizeof(double));
+    double *py = (double *)malloc((size_t)s->n * sizeof(double));
+    if (!px || !py) { free(px); free(py); return; }
+    memcpy(px, s->xs, (size_t)s->n * sizeof(double));
+    memcpy(py, s->ys, (size_t)s->n * sizeof(double));
+    int pidx = pat_add_poly(pn, px, py, s->n, s->closed, eo);
+    if (pidx < 0) return;
+
     pat_cmd cmd;
     memset(&cmd, 0, sizeof(cmd));
-    cmd.poly_x = (double *)malloc((size_t)s->n * sizeof(double));
-    cmd.poly_y = (double *)malloc((size_t)s->n * sizeof(double));
-    if (!cmd.poly_x || !cmd.poly_y) {
-        free(cmd.poly_x); free(cmd.poly_y);
-        return;
-    }
-    memcpy(cmd.poly_x, s->xs, (size_t)s->n * sizeof(double));
-    memcpy(cmd.poly_y, s->ys, (size_t)s->n * sizeof(double));
-    cmd.poly_n = s->n;
-    cmd.poly_closed = s->closed;
-    cmd.poly_eo = eo;
+    cmd.poly_idx = pidx;
 
     double minx = s->xs[0], maxx = s->xs[0], miny = s->ys[0], maxy = s->ys[0];
     for (int i = 1; i < s->n; i++) {
@@ -308,6 +327,8 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
     dag->pats[my_idx].inv_xstep = xstep > 0.0 ? 1.0 / xstep : 0.0;
     dag->pats[my_idx].inv_ystep = ystep > 0.0 ? 1.0 / ystep : 0.0;
     dag->pats[my_idx].cutoff_px = 0.60 * fmin(xstep, ystep);
+    dag->pats[my_idx].full_bbox = (fabs(xstep - (bbox[2] - bbox[0])) < 1e-6 &&
+                                   fabs(ystep - (bbox[3] - bbox[1])) < 1e-6);
     dag->pats[my_idx].matrix = mat;
     pgb_mat_invert(mat, &dag->pats[my_idx].inv_matrix);
     dag->pats[my_idx].inv_scale = pgb_mat_scale(dag->pats[my_idx].inv_matrix);
@@ -596,10 +617,11 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
 }
 
 /* Exact point-in-polygon test (non-zero winding or even-odd) */
-static inline bool pat_pt_in_poly(const pat_cmd *c, double u, double v) {
-    if (u < c->x0 || u > c->x1 || v < c->y0 || v > c->y1) return false;
-    int n = c->poly_n;
-    const double *px = c->poly_x, *py = c->poly_y;
+static inline bool pat_pt_in_poly(const pat_node *pn, const pat_cmd *c, double u, double v) {
+    if (u < c->x0 || u > c->x1 || v < c->y0 || v > c->y1 || c->poly_idx < 0) return false;
+    const pat_poly *pl = &pn->polys[c->poly_idx];
+    int n = pl->n;
+    const double *px = pl->x, *py = pl->y;
     int wn = 0;
     for (int i = 0, j = n - 1; i < n; j = i++) {
         double y0 = py[j], y1 = py[i];
@@ -615,17 +637,18 @@ static inline bool pat_pt_in_poly(const pat_cmd *c, double u, double v) {
             }
         }
     }
-    return c->poly_eo ? ((wn & 1) != 0) : (wn != 0);
+    return pl->eo ? ((wn & 1) != 0) : (wn != 0);
 }
 
 /* Exact point-to-polyline distance test for stroked polygon commands */
-static inline bool pat_pt_on_stroke_poly(const pat_cmd *c, double u, double v) {
+static inline bool pat_pt_on_stroke_poly(const pat_node *pn, const pat_cmd *c, double u, double v) {
     double hw = 0.5 * c->lw;
-    if (u < c->x0 - hw || u > c->x1 + hw || v < c->y0 - hw || v > c->y1 + hw) return false;
+    if (u < c->x0 - hw || u > c->x1 + hw || v < c->y0 - hw || v > c->y1 + hw || c->poly_idx < 0) return false;
+    const pat_poly *pl = &pn->polys[c->poly_idx];
     double hw2 = hw * hw;
-    int n = c->poly_n;
-    int nseg = c->poly_closed ? n : (n - 1);
-    const double *px = c->poly_x, *py = c->poly_y;
+    int n = pl->n;
+    int nseg = pl->closed ? n : (n - 1);
+    const double *px = pl->x, *py = pl->y;
     for (int i = 0; i < nseg; i++) {
         int j = (i + 1 == n) ? 0 : (i + 1);
         double ax = px[i], ay = py[i];
@@ -640,7 +663,7 @@ static inline bool pat_pt_on_stroke_poly(const pat_cmd *c, double u, double v) {
     return false;
 }
 
-static inline bool pat_cmd_hits_pt(const pat_cmd *c, double u, double v) {
+static inline bool pat_cmd_hits_pt(const pat_node *pn, const pat_cmd *c, double u, double v) {
     switch (c->kind) {
     case PAT_CMD_FILL_RECT:
     case PAT_CMD_FILL_SUBPAT_RECT:
@@ -654,9 +677,9 @@ static inline bool pat_cmd_hits_pt(const pat_cmd *c, double u, double v) {
     }
     case PAT_CMD_FILL_POLY:
     case PAT_CMD_FILL_SUBPAT_POLY:
-        return pat_pt_in_poly(c, u, v);
+        return pat_pt_in_poly(pn, c, u, v);
     case PAT_CMD_STROKE_POLY:
-        return pat_pt_on_stroke_poly(c, u, v);
+        return pat_pt_on_stroke_poly(pn, c, u, v);
     }
     return false;
 }
@@ -674,7 +697,7 @@ static inline int eval_cell_cmds_from(const pat_node *pn, int start_i, double u,
     }
     for (int i = start_i; i >= 0; i--) {
         const pat_cmd *c = &pn->cmds[i];
-        if (!pat_cmd_hits_pt(c, u, v)) continue;
+        if (!pat_cmd_hits_pt(pn, c, u, v)) continue;
         if (c->kind == PAT_CMD_FILL_SUBPAT_RECT || c->kind == PAT_CMD_FILL_SUBPAT_POLY) {
             if (out_cmd_idx) *out_cmd_idx = i;
             return c->sub_pat_idx;
@@ -839,6 +862,53 @@ static inline double mod_cell_fast_d(double x, double origin, double step, doubl
     return r + origin;
 }
 
+/* Inlined zero-recursion fast sampler for fully opaque, rect-only, full-BBox DAGs (e.g. babel!) */
+static inline void sample_pattern_pt_fast(const pat_dag *dag, int pat_idx,
+                                          double x, double y, double px_size,
+                                          int depth, float out_rgb[3]) {
+    const pat_node *pats = dag->pats;
+    for (; pat_idx >= 0 && depth < 128; depth++) {
+        const pat_node *pn = &pats[pat_idx];
+        if (px_size > pn->cutoff_px) {
+            out_rgb[0] = pn->avg_rgba[0]; out_rgb[1] = pn->avg_rgba[1]; out_rgb[2] = pn->avg_rgba[2];
+            return;
+        }
+        double u = mod_cell_fast_d(x, pn->bbox[0], pn->xstep, pn->inv_xstep);
+        double v = mod_cell_fast_d(y, pn->bbox[1], pn->ystep, pn->inv_ystep);
+        int hit = -1;
+        for (int i = pn->n_cmds - 1; i >= 0; i--) {
+            const pat_cmd *c = &pn->cmds[i];
+            if (c->kind == PAT_CMD_STROKE_RECT) {
+                double hw = 0.5 * c->lw;
+                if (u >= c->x0 - hw && u <= c->x1 + hw && v >= c->y0 - hw && v <= c->y1 + hw) {
+                    if (!(u > c->x0 + hw && u < c->x1 - hw && v > c->y0 + hw && v < c->y1 - hw)) {
+                        out_rgb[0] = c->r; out_rgb[1] = c->g; out_rgb[2] = c->b;
+                        return;
+                    }
+                }
+            } else if (u >= c->x0 && u < c->x1 && v >= c->y0 && v < c->y1) {
+                if (c->kind == PAT_CMD_FILL_RECT) {
+                    out_rgb[0] = c->r; out_rgb[1] = c->g; out_rgb[2] = c->b;
+                    return;
+                }
+                hit = c->sub_pat_idx;
+                break;
+            }
+        }
+        if (hit < 0) {
+            out_rgb[0] = pn->avg_rgba[0]; out_rgb[1] = pn->avg_rgba[1]; out_rgb[2] = pn->avg_rgba[2];
+            return;
+        }
+        const pat_node *sub = &pats[hit];
+        double nx = sub->inv_matrix.a * u + sub->inv_matrix.c * v + sub->inv_matrix.e;
+        double ny = sub->inv_matrix.b * u + sub->inv_matrix.d * v + sub->inv_matrix.f;
+        px_size *= sub->inv_scale;
+        x = nx; y = ny;
+        pat_idx = hit;
+    }
+    out_rgb[0] = out_rgb[1] = out_rgb[2] = 0.0f;
+}
+
 static void sample_pattern_pt_depth(const pat_dag *dag, int pat_idx,
                                     double x, double y, double px_size,
                                     int depth, float out_rgba[4]) {
@@ -995,8 +1065,34 @@ static inline void pat_fill_tile_solid(const pat_quad_ctx *c, int x0, int y0, in
     }
 }
 
+static inline bool pat_tile_fill_mask_empty(const uint8_t *fill_mask, int W, int x0, int y0, int x1, int y1) {
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *row = fill_mask + (size_t)y * (size_t)W + (size_t)x0;
+        int n = x1 - x0;
+        int x = 0;
+        for (; x + 8 <= n; x += 8) {
+            uint64_t v;
+            memcpy(&v, row + x, 8);
+            if (v != 0ULL) return false;
+        }
+        for (; x < n; x++) {
+            if (row[x] != 0) return false;
+        }
+    }
+    return true;
+}
+
 static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, double px_sz,
                                int x0, int y0, int x1, int y1, int depth) {
+    /* Instant empty-tile cull when clipped by fill_mask (skips margins & even-odd holes in babel/portada!) */
+    if (c->fill_mask) {
+        if (x1 - x0 == 1 && y1 - y0 == 1) {
+            if (c->fill_mask[(size_t)y0 * (size_t)c->dst->w + (size_t)x0] == 0) return;
+        } else if (pat_tile_fill_mask_empty(c->fill_mask, c->dst->w, x0, y0, x1, y1)) {
+            return;
+        }
+    }
+
     const pat_dag *dag = c->dag;
     for (; depth < 128; depth++) {
         const pat_node *pn = &dag->pats[cur_pat];
@@ -1030,13 +1126,13 @@ static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, 
         double u0 = minx - ox, u1 = maxx - ox;
         double v0 = miny - oy, v1 = maxy - oy;
 
-        /* Strictly outside pattern BBox -> transparent! */
-        if (u1 <= pn->bbox[0] || u0 >= pn->bbox[2] || v1 <= pn->bbox[1] || v0 >= pn->bbox[3]) {
-            return;
-        }
-        /* Straddles BBox boundary -> subdivide */
-        if (u0 < pn->bbox[0] || u1 > pn->bbox[2] || v0 < pn->bbox[1] || v1 > pn->bbox[3]) {
-            break;
+        if (!pn->full_bbox) {
+            if (u1 <= pn->bbox[0] || u0 >= pn->bbox[2] || v1 <= pn->bbox[1] || v0 >= pn->bbox[3]) {
+                return;
+            }
+            if (u0 < pn->bbox[0] || u1 > pn->bbox[2] || v0 < pn->bbox[1] || v1 > pn->bbox[3]) {
+                break;
+            }
         }
 
         int found_sub = -1;
@@ -1131,6 +1227,23 @@ static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, 
 
     /* 1x1 boundary pixel: exact 4x4 regular quadrature in double precision! */
     static const double k4[4] = { 0.125, 0.375, 0.625, 0.875 };
+    if (PGB_LIKELY(dag->fast_opaque_rects)) {
+        double sr = 0.0, sg = 0.0, sb = 0.0;
+        for (int sy_i = 0; sy_i < 4; sy_i++) {
+            double py = (double)y0 + k4[sy_i];
+            double cy = d2p.c * py + d2p.e, cv = d2p.d * py + d2p.f;
+            for (int sx_i = 0; sx_i < 4; sx_i++) {
+                double px = (double)x0 + k4[sx_i];
+                float rgb[3] = { 0.0f, 0.0f, 0.0f };
+                sample_pattern_pt_fast(dag, cur_pat, d2p.a * px + cy, d2p.b * px + cv, px_sz, depth, rgb);
+                sr += (double)rgb[0]; sg += (double)rgb[1]; sb += (double)rgb[2];
+            }
+        }
+        pat_fill_tile_solid(c, x0, y0, x1, y1,
+                            (float)(sr * 0.0625), (float)(sg * 0.0625),
+                            (float)(sb * 0.0625), 1.0f);
+        return;
+    }
     double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
     for (int sy_i = 0; sy_i < 4; sy_i++) {
         double py = (double)y0 + k4[sy_i];
@@ -1213,6 +1326,13 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
     }
 
     compute_avg_rgba(&dag, root_idx);
+    dag.fast_opaque_rects = true;
+    for (int i = 0; i < dag.n_pats; i++) {
+        if (!dag.pats[i].is_opaque || dag.pats[i].has_poly || !dag.pats[i].full_bbox) {
+            dag.fast_opaque_rects = false;
+            break;
+        }
+    }
 
     /* Per ISO 32000 §8.7.3.1, Pattern Matrix maps pattern space to initial page space (`page_to_dev`). */
     pgb_mat pat_to_dev = pgb_mat_mul(dag.pats[root_idx].matrix, page_to_dev);

@@ -681,6 +681,7 @@ typedef struct band_scan_ctx {
     int x_min, x_max;
     int y_min, y_max;
     int band_h;
+    int sub_y_cnt;
     bool even_odd;
     pgb_surface *surf;
     uint8_t *out_mask;
@@ -884,6 +885,40 @@ static inline void sort_u32_small(uint32_t *a, size_t n) {
         }
         return;
     }
+    if (n <= 192) {
+        /* 5-bit (32-bucket) radix for typical dense-core crossing counts (8x fewer buckets than 256!) */
+        uint16_t cnt[32];
+        uint16_t off[32];
+        uint32_t tmp[192];
+        memset(cnt, 0, sizeof(cnt));
+        for (size_t i = 0; i < n; i++) cnt[(a[i] >> 12) & 31u]++;
+        uint16_t acc = 0;
+        for (int b = 0; b < 32; b++) { off[b] = acc; acc = (uint16_t)(acc + cnt[b]); }
+        uint16_t cur[32];
+        memcpy(cur, off, sizeof(cur));
+        for (size_t i = 0; i < n; i++) tmp[cur[(a[i] >> 12) & 31u]++] = a[i];
+        for (int b = 0; b < 32; b++) {
+            uint16_t c = cnt[b];
+            if (c == 0) continue;
+            uint16_t s = off[b];
+            if (c == 1) {
+                a[s] = tmp[s];
+            } else if (c == 2) {
+                uint32_t u = tmp[s], v = tmp[s + 1];
+                if (u <= v) { a[s] = u; a[s + 1] = v; }
+                else        { a[s] = v; a[s + 1] = u; }
+            } else {
+                memcpy(a + s, tmp + s, (size_t)c * sizeof(uint32_t));
+                for (uint16_t i = 1; i < c; i++) {
+                    uint32_t v = a[s + i];
+                    uint16_t j = i;
+                    while (j > 0 && a[s + j - 1] > v) { a[s + j] = a[s + j - 1]; j--; }
+                    a[s + j] = v;
+                }
+            }
+        }
+        return;
+    }
     if (n <= 2048) {
         uint16_t cnt[256];
         uint16_t off[256];
@@ -1001,8 +1036,12 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
     uint32_t *cross   = NULL;
     size_t cross_cap  = 0;
 
-    enum { SUB_Y = 4 };
-    static const float sub_y[SUB_Y] = { 0.125f, 0.375f, 0.625f, 0.875f };
+    static const float sub_y2[2] = { 0.25f, 0.75f };
+    static const float sub_y4[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
+    int sub_y_cnt = (c->sub_y_cnt == 4) ? 4 : 2;
+    const float *sub_y = (sub_y_cnt == 4) ? sub_y4 : sub_y2;
+    uint32_t full_cq = 65536u * (uint32_t)sub_y_cnt;
+    float inv_full_cq = 1.0f / (65536.0f * (float)sub_y_cnt);
 
     for (int r = 0; r < bh; r++) {
         int y = by0 + r;
@@ -1028,7 +1067,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
 
         memset(cov_row, 0, (size_t)bw * sizeof(uint32_t));
 
-        for (int s = 0; s < SUB_Y; s++) {
+        for (int s = 0; s < sub_y_cnt; s++) {
             float fy = (float)y + sub_y[s];
             if (aet_len > cross_cap) {
                 size_t ncap = aet_len + (aet_len >> 2) + 1024u;
@@ -1047,7 +1086,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
             float fy_next = (float)(y + 1);
 
             size_t keep = 0;
-            bool last_sub = (s == SUB_Y - 1);
+            bool last_sub = (s == sub_y_cnt - 1);
             for (size_t i = 0; i < aet_len; i++) {
                 aet_edge ae = aet[i];
                 if (ae.y1 <= fy) continue;
@@ -1143,7 +1182,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
             if (x0_b > 0) memset(mrow, 0, (size_t)x0_b);
             if (x1_b < W) memset(mrow + x1_b, 0, (size_t)(W - x1_b));
             for (int lx = 0; lx < bw; lx++) {
-                uint32_t m = (cov_row[lx] * 255u + (65536u * SUB_Y / 2u)) / (65536u * SUB_Y);
+                uint32_t m = (cov_row[lx] * 255u + (full_cq / 2u)) / full_cq;
                 if (m > 255u) m = 255u;
                 int x = x0_b + lx;
                 if (c->mask_intersect) mrow[x] = (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u);
@@ -1163,11 +1202,11 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
                 uint32_t cq = cov_row[lx];
                 if (cq == 0) continue;
                 int x = x0_b + lx;
-                if (fast_solid && cq >= 65536u * SUB_Y) {
+                if (fast_solid && cq >= full_cq) {
                     memcpy(drow + x * 4, &solid_u32, 4);
                     continue;
                 }
-                float ac = (float)cq * (1.0f / (65536.0f * (float)SUB_Y));
+                float ac = (float)cq * inv_full_cq;
                 float eff = ac * c->alpha;
                 if (crow) eff *= crow[x] * (1.0f / 255.0f);
                 if (srow) eff *= srow[x] * (1.0f / 255.0f);
@@ -1561,7 +1600,23 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     /* Lock-free parallel horizontal band rasterization (exact continuous-X for dense overlapping paths!) */
     int bw = x_max - x_min;
     bool use_exact = (ne >= 32768 && bw <= 65535);
-    int band_h = use_exact ? 16 : ((bw <= 256) ? 32 : ((bw <= 512) ? 16 : 8));
+    int nt = nthreads > 0 ? nthreads : 1;
+    int sub_y_cnt = 2;
+    int band_h;
+    if (use_exact) {
+        size_t short_y = 0;
+        for (size_t ei = 0; ei < ne; ei++) {
+            if (edges[ei].y1 - edges[ei].y0 < 0.75f) short_y++;
+        }
+        if (short_y * 100u > ne) sub_y_cnt = 4;
+        int target_bands = pgb_num_all_cpus() * 3;
+        if (target_bands < 8) target_bands = 8;
+        if (target_bands > 32) target_bands = 32;
+        band_h = ((y_max - y_min) + target_bands - 1) / target_bands;
+        if (band_h < 16) band_h = 16;
+    } else {
+        band_h = (bw <= 256) ? 32 : ((bw <= 512) ? 16 : 8);
+    }
     int n_bands = ((y_max - y_min) + band_h - 1) / band_h;
 
     uint32_t *g_row_off = NULL;
@@ -1605,10 +1660,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
 
     band_scan_ctx bctx = {
         edges, ne, g_row_off, g_row_idx, g_row_max_y1,
-        W, H, x_min, x_max, y_min, y_max, band_h, even_odd,
+        W, H, x_min, x_max, y_min, y_max, band_h, sub_y_cnt, even_odd,
         surf, out_mask, mask_intersect, r, g, b, alpha, bm, smask
     };
-    int nt = nthreads > 0 ? nthreads : 1;
     pgb_parallel_fn task_fn = use_exact ? exact_scan_band_task : band_scan_task;
     if (use_exact && n_bands > 1 && nt > 1) {
         pgb_parallel_for_all_cpus(n_bands, task_fn, &bctx);
@@ -1844,6 +1898,7 @@ typedef struct stroke_batch_ctx {
     pgb_surface *surf;
     const pgb_stroke_seg *segs;
     size_t n_segs;
+    int y_min, y_max;
     int n_bands;
 } stroke_batch_ctx;
 
@@ -1867,9 +1922,10 @@ static inline double sq_proj_cdf(double t, double a, double b, double h) {
 static void stroke_batch_band_task(int bidx, int wid, void *v) {
     (void)wid;
     stroke_batch_ctx *c = (stroke_batch_ctx *)v;
-    int W = c->surf->w, H = c->surf->h;
-    int by0 = (bidx * H) / c->n_bands;
-    int by1 = ((bidx + 1) * H) / c->n_bands;
+    int W = c->surf->w;
+    int span = c->y_max - c->y_min;
+    int by0 = c->y_min + (bidx * span) / c->n_bands;
+    int by1 = c->y_min + ((bidx + 1) * span) / c->n_bands;
     if (by0 >= by1) return;
 
     const pgb_stroke_seg *segs = c->segs;
@@ -2133,9 +2189,10 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
 static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
     (void)wid;
     stroke_batch_ctx *c = (stroke_batch_ctx *)v;
-    int W = c->surf->w, H = c->surf->h;
-    int by0 = (bidx * H) / c->n_bands;
-    int by1 = ((bidx + 1) * H) / c->n_bands;
+    int W = c->surf->w;
+    int span = c->y_max - c->y_min;
+    int by0 = c->y_min + (bidx * span) / c->n_bands;
+    int by1 = c->y_min + ((bidx + 1) * span) / c->n_bands;
     int bh = by1 - by0;
     if (bh <= 0) return;
 
@@ -2337,22 +2394,31 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
 
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads) {
     if (n_segs == 0) return;
+    int H = surf->h;
+    float fmin_y = (float)H, fmax_y = 0.0f;
     bool all_same_microdash = (n_segs >= 2 && segs[0].is_micro_dash && segs[0].wpx >= 1.0f);
-    if (all_same_microdash) {
-        float r0 = segs[0].fr, g0 = segs[0].fg, b0 = segs[0].fb;
-        for (size_t i = 1; i < n_segs; i++) {
+    float r0 = segs[0].fr, g0 = segs[0].fg, b0 = segs[0].fb;
+    for (size_t i = 0; i < n_segs; i++) {
+        if (segs[i].miny < fmin_y) fmin_y = segs[i].miny;
+        if (segs[i].maxy > fmax_y) fmax_y = segs[i].maxy;
+        if (all_same_microdash && i > 0) {
             if (!segs[i].is_micro_dash || segs[i].wpx < 1.0f ||
                 segs[i].fr != r0 || segs[i].fg != g0 || segs[i].fb != b0) {
                 all_same_microdash = false;
-                break;
             }
         }
     }
+    int y_min = (fmin_y > 0.0f) ? (int)floorf(fmin_y) : 0;
+    int y_max = (fmax_y < (float)H) ? (int)ceilf(fmax_y) : H;
+    if (y_min >= y_max) return;
+    int span = y_max - y_min;
     int nbands = nthreads > 1 ? nthreads : 1;
     if (nbands > 16) nbands = 16;
-    stroke_batch_ctx ctx = { surf, segs, n_segs, nbands };
+    if (nbands > span) nbands = span;
+    stroke_batch_ctx ctx = { surf, segs, n_segs, y_min, y_max, nbands };
     pgb_parallel_fn fn = all_same_microdash ? stroke_batch_microdash_band_task : stroke_batch_band_task;
     if (nbands <= 1 || n_segs < 8) {
+        ctx.n_bands = 1;
         fn(0, 0, &ctx);
     } else {
         pgb_parallel_for(nbands, nthreads, fn, &ctx);
@@ -2712,6 +2778,94 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
     uint32_t full_sr = (cr_u * full_sa + 127u) / 255u;
     uint32_t full_sg = (cg_u * full_sa + 127u) / 255u;
     uint32_t full_sb = (cb_u * full_sa + 127u) / 255u;
+
+    /* Fast-path for exact axis-aligned dashed bands (e.g. guiones witness bands):
+     * computes exact analytical 1D overlap in ~8 ns/px instead of Sutherland-Hodgman! */
+    if (fast_norm && fabs(ds_dy) < 1e-12 && fabs(dr_dx) < 1e-12 && !duty_exact_ok &&
+        fabs(ds_dx) > 1e-18 && fabs(dr_dy) > 1e-18) {
+        double abs_ds = fabs(ds_dx), abs_dr = fabs(dr_dy);
+        double inv_abs_ds = 1.0 / abs_ds, inv_abs_dr = 1.0 / abs_dr;
+        uint32_t solid_sa = (uint32_t)(alpha * 255.0f + 0.5f);
+        uint32_t solid_inv = 255u - solid_sa;
+        uint32_t solid_sr = (cr_u * solid_sa + 127u) / 255u;
+        uint32_t solid_sg = (cg_u * solid_sa + 127u) / 255u;
+        uint32_t solid_sb = (cb_u * solid_sa + 127u) / 255u;
+        double d0_dummy = 0.0, d1_dummy = 0.0;
+        for (int y = iy0; y < iy1; y++) {
+            double r0 = r_org + (double)y * dr_dy;
+            double r1 = r0 + dr_dy;
+            if (r0 > r1) { double t = r0; r0 = r1; r1 = t; }
+            double r_ov = (r1 < hw ? r1 : hw) - (r0 > -hw ? r0 : -hw);
+            if (r_ov <= 0.0) continue;
+            double h_cov = r_ov * inv_abs_dr;
+            if (h_cov > 1.0) h_cov = 1.0;
+
+            double yc = (double)y + 0.5;
+            double s_row = s_org + yc * ds_dy;
+            int rx0 = ix0, rx1 = ix1;
+            double s_lo_lim = -s_half - 1e-9, s_hi_lim = L + s_half + 1e-9;
+            if (inv_ds_dx != 0.0) {
+                double x_a = (s_lo_lim - s_row) * inv_ds_dx - 0.5;
+                double x_b = (s_hi_lim - s_row) * inv_ds_dx - 0.5;
+                if (x_a > x_b) { double t = x_a; x_a = x_b; x_b = t; }
+                int c0 = (int)floor(x_a);
+                int c1 = (int)ceil(x_b) + 1;
+                if (c0 > rx0) rx0 = c0;
+                if (c1 < rx1) rx1 = c1;
+            }
+            if (rx0 >= rx1) continue;
+            uint8_t *drow = surf->rgba + (size_t)y * (size_t)surf->w * 4u;
+            bool full_h = (h_cov >= 0.9999);
+            for (int x = rx0; x < rx1; x++) {
+                double s0 = s_org + (double)x * ds_dx;
+                double s1 = s0 + ds_dx;
+                if (s0 > s1) { double t = s0; s0 = s1; s1 = t; }
+                double u = s0 > 0.0 ? s0 : 0.0;
+                double v = s1 < L ? s1 : L;
+                double du = v - u;
+                if (du <= 1e-12) continue;
+                double s_cov;
+                if (du > 1e6 * dm->T) {
+                    s_cov = du * duty * inv_abs_ds;
+                } else {
+                    double q0 = floor((u + phase) / dm->T);
+                    double shift = q0 * dm->T - phase;
+                    double d0u = 0.0, d0v = 0.0;
+                    dash_eval_moments(dm, u - shift, &d0u, &d0_dummy);
+                    dash_eval_moments(dm, v - shift, &d0v, &d1_dummy);
+                    s_cov = (d0v - d0u) * inv_abs_ds;
+                }
+                double cov = h_cov * s_cov;
+                if (cov <= 1e-5) continue;
+                uint8_t *dp = drow + x * 4;
+                if (full_h && cov >= 0.9999) {
+                    if (solid_sa == 255u) {
+                        dp[0] = (uint8_t)cr_u; dp[1] = (uint8_t)cg_u;
+                        dp[2] = (uint8_t)cb_u; dp[3] = 255u;
+                    } else if (solid_sa > 0u) {
+                        uint32_t t0 = dp[0] * solid_inv + 128u; dp[0] = (uint8_t)(solid_sr + ((t0 + (t0 >> 8)) >> 8));
+                        uint32_t t1 = dp[1] * solid_inv + 128u; dp[1] = (uint8_t)(solid_sg + ((t1 + (t1 >> 8)) >> 8));
+                        uint32_t t2 = dp[2] * solid_inv + 128u; dp[2] = (uint8_t)(solid_sb + ((t2 + (t2 >> 8)) >> 8));
+                        uint32_t t3 = dp[3] * solid_inv + 128u; dp[3] = (uint8_t)(solid_sa + ((t3 + (t3 >> 8)) >> 8));
+                    }
+                } else {
+                    if (cov > 1.0) cov = 1.0;
+                    uint32_t sa = (uint32_t)(cov * (double)alpha * 255.0 + 0.5);
+                    if (sa > 0u) {
+                        uint32_t inv = 255u - sa;
+                        uint32_t sr = (cr_u * sa + 127u) / 255u;
+                        uint32_t sg = (cg_u * sa + 127u) / 255u;
+                        uint32_t sb = (cb_u * sa + 127u) / 255u;
+                        uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
+                        uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
+                        uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
+                        uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for (int y = iy0; y < iy1; y++) {
         /* Exact tight per-row [rx0, rx1) from normal interval [-hw-r_half, +hw+r_half] (174x culling!) */

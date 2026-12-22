@@ -1681,7 +1681,9 @@ static bool render_cff_text(pgb_doc *doc, const pgb_obj *font_dict,
         cff_parse_dict(c_ptr + dv.priv_off, (size_t)dv.priv_size, &dv, true);
     }
 
+    if (len == 0) return true;
     glyph_run_item stk[256];
+    memset(&stk[0], 0, sizeof(stk[0]));
     glyph_run_item *items = (len <= 256) ? stk : (glyph_run_item *)malloc(len * sizeof(glyph_run_item));
     if (!items) return false;
 
@@ -2430,6 +2432,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
     /* 4. Decode input string into dynamic glyph_run_item array (no 2048 cap, bounded at 1M!) */
     size_t max_ng = len < 1048576u ? len : 1048576u;
     glyph_run_item stk[256];
+    memset(&stk[0], 0, sizeof(stk[0]));
     glyph_run_item *items = (max_ng <= 256u) ? stk : (glyph_run_item *)malloc(max_ng * sizeof(glyph_run_item));
     size_t ng = 0;
     double th = tz * 0.01;
@@ -2568,8 +2571,9 @@ static bool render_font_dict_impl(pgb_doc *doc, const pgb_obj *page_res, const p
                     uint8_t *ttf_data = NULL; size_t ttf_len = 0;
                     if (pgb_decode_stream(doc, ff2, 1, &ttf_data, &ttf_len) == 0) {
                         ttf_font tf;
-                        if (ttf_init(&tf, ttf_data, ttf_len) && len <= 1048576u) {
+                        if (ttf_init(&tf, ttf_data, ttf_len) && len > 0 && len <= 1048576u) {
                             glyph_run_item stk[256];
+                            memset(&stk[0], 0, sizeof(stk[0]));
                             glyph_run_item *items = (len <= 256u)
                                 ? stk : (glyph_run_item *)malloc(len * sizeof(glyph_run_item));
                             if (items) {
