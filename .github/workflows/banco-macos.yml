@@ -10,10 +10,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ macos-15, macos-14, macos-26 ]
+        os: [ macos-15, macos-26 ]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
       - name: Banco
         run: |
           sysctl -n machdep.cpu.brand_string hw.ncpu
@@ -60,27 +62,34 @@ jobs:
           h=sys.argv[2];t=open(h).read();k=t.rindex('#endif');t=t[:k]+'void pf_named(int,int,pgb_parallel_fn,void*,const char*);\n#define pgb_parallel_for(a,b,f,d) pf_named(a,b,f,d,#f)\n'+t[k:];open(h,'w').write(t)
           PY
           AD=/tmp/pdf-arena/medir/adaptadores/boquitapdf
-          for v in G P Q; do
-            rm -rf /tmp/src$v; cp -R "$PWD" /tmp/src$v
-            case $v in G) python3 /tmp/knob.py /tmp/src$v;; *) python3 /tmp/knob.py /tmp/src$v pool;; esac
-            case $v in Q) python3 /tmp/esp.py /tmp/src$v/src/pgb_threads.c /tmp/src$v/src/pgb_internal.h;; esac
-            cmake -S $AD -B /tmp/b$v -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/bin$v -DBOQUITAPDF_FUENTE=/tmp/src$v > /tmp/c$v.log 2>&1 || tail -20 /tmp/c$v.log
+          ls /opt/homebrew/bin | grep -E '^gcc-[0-9]+$' || true
+          for v in O N M T; do
+            rm -rf /tmp/src$v; cp -R "$PWD" /tmp/src$v; FL=""
+            if [ $v = O ]; then (cd /tmp/src$v && git checkout -q HEAD~1 -- src); fi
+            case $v in M|T) FL="-mno-outline";; esac
+            case $v in T) python3 /tmp/knob.py /tmp/src$v pool;; esac
+            cmake -S $AD -B /tmp/b$v -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="$FL" -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/bin$v -DBOQUITAPDF_FUENTE=/tmp/src$v > /tmp/c$v.log 2>&1 || tail -20 /tmp/c$v.log
             cmake --build /tmp/b$v --parallel > /tmp/m$v.log 2>&1 || grep -E "error" /tmp/m$v.log | head
+            echo "BANCO $v troceadas $(nm /tmp/bin$v/boquitapdf | grep -c OUTLINED)"
           done
+          G=$(ls /opt/homebrew/bin | grep -E '^gcc-[0-9]+$' | tail -1)
+          mkdir -p /tmp/binC; $G -O3 -fno-math-errno -fno-trapping-math -mcpu=apple-m1 -DPGB_HAVE_ZLIB=1 -Iinclude -Isrc -o /tmp/binC/boquitapdf cli/main.c src/*.c -lz 2>&1 | grep -E "error" | head -5 || true
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/full --niveles 10 --semilla 42
           cat > /tmp/alt.py <<'PY'
           import subprocess,json,os,statistics as st,hashlib
           F='/tmp/full/singularidad_abismo.pdf'
-          V=[('G','1','384','22'),('G','1','384','14'),('G','1','384','10'),('G','2','384','22'),('G','2','384','14'),('G','2','384','10'),('G','3','192','10'),('P','1','384','22'),('P','2','384','14'),('P','2','384','10'),('P','3','192','10')]
+          V=[(b,t) for b in 'ONMTC' if os.path.exists(f'/tmp/bin{b}/boquitapdf') for t in ('1','3')]
           r={v:[[],[]] for v in V};h={}
           for i in range(11):
               for v in (V if i%2 else V[::-1]):
-                  e=dict(os.environ,KK=v[1],MC=v[2],C0=v[3])
+                  e=dict(os.environ,PGB_THREADS=v[1],KK='2',C0='10')
                   p=subprocess.Popen([f'/tmp/bin{v[0]}/boquitapdf',F,'1000','/tmp/o','1'],stdout=subprocess.PIPE,text=True,env=e)
                   o=p.stdout.read();_,_,u=os.wait4(p.pid,0);p.returncode=0
                   if i==0: h[v]=hashlib.md5(open('/tmp/o_p1.ppm','rb').read()).hexdigest()[:8];continue
                   r[v][0].append([json.loads(l)['s'] for l in o.splitlines() if '"pagina"' in l][0]*1000);r[v][1].append(u.ru_utime*1000)
-          for v in V: print('BANCO %s trozos=%s min=%s c0=%s'%v,h[v],'reloj med %.0f min %.0f | usuario %.0f'%(st.median(r[v][0]),min(r[v][0]),st.median(r[v][1])),flush=True)
+          for v in V: print('BANCO %s hilos=%s'%v,h[v],'reloj med %.0f min %.0f | usuario %.0f'%(st.median(r[v][0]),min(r[v][0]),st.median(r[v][1])),flush=True)
           PY
           /tmp/venv/bin/python3 /tmp/alt.py
-          for k in "1 22" "2 10"; do set -- $k; echo "FASES trozos=$1 c0=$2"; KK=$1 C0=$2 /tmp/binQ/boquitapdf /tmp/full/singularidad_abismo.pdf 1000 /tmp/s 1 2>&1 >/dev/null | sed 's/^/FASES /'; done
+          (for i in 1 2; do PGB_THREADS=1 /tmp/binM/boquitapdf /tmp/full/singularidad_abismo.pdf 1000 /tmp/s 1 > /dev/null; done) & sleep 0.3
+          sample boquitapdf 3 1 -file /tmp/s.txt > /dev/null 2>&1 || true; wait
+          sed -n '/Sort by top of stack/,/Binary Images/p' /tmp/s.txt | head -30 | sed 's/^/FASES /'

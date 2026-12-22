@@ -4995,7 +4995,7 @@ static int sh_clip_poly_axis(const float *ix, const float *iy, int n,
     return m;
 }
 
-static inline float poly_area_f(const float *x, const float *y, int n) {
+static PGB_ALWAYS_INLINE float poly_area_f(const float *x, const float *y, int n) {
     if (n < 3) return 0.0f;
     float a2 = 0.0f;
     for (int i = 0; i < n; i++) {
@@ -5007,7 +5007,7 @@ static inline float poly_area_f(const float *x, const float *y, int n) {
 
 /* Split a sub-pixel polygon (bbox <= 1x1 px) into exact pixel coverages (1, 2, or 4 pixels).
  * Zero-floorf integer binning + exact 4-mul box split for rectangles / tiny sub-pixel polygons! */
-static inline int subpx_poly_to_pixels(const float *tx, const float *ty, int n,
+static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *ty, int n,
                                        float minx, float miny, float maxx, float maxy,
                                        int W, int H,
                                        int out_ix[4], int out_iy[4], float out_cov[4]) {
@@ -5885,7 +5885,7 @@ static inline bool ir_push_dot(ir_slice *sl, uint16_t ix, uint16_t iy,
     return ir_push_op(sl, op);
 }
 
-static inline int ir_emit_subpx_poly(ir_slice *sl, const float *tx, const float *ty, int n,
+static PGB_ALWAYS_INLINE int ir_emit_subpx_poly(ir_slice *sl, const float *tx, const float *ty, int n,
                                      float minx, float miny, float maxx, float maxy,
                                      int W, int H, float fr, float fg, float fb) {
     int pix_x[4], pix_y[4];
@@ -5983,7 +5983,7 @@ static inline void ir_flush_sp(pgb_path *lpath, const float *spx, const float *s
 /* Exact collinearity test for straight-line cubics (e.g. Pluma.lado):
  * requires control points inside [0,1] chord span AND perp deviation <= min(0.04 dev px, 0.01 * chord),
  * so NO circular arc of ANY radius is ever flattened while 100% of straight cubics become O(1) lines! */
-static inline bool ir_cubic_is_straight(double x0, double y0, double x1, double y1,
+static PGB_ALWAYS_INLINE bool ir_cubic_is_straight(double x0, double y0, double x1, double y1,
                                         double x2, double y2, double x3, double y3,
                                         double flat_tol_u) {
     double dx = x3 - x0, dy = y3 - y0;

@@ -52,6 +52,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+#define PGB_ALWAYS_INLINE inline __attribute__((always_inline))
 #define PGB_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define PGB_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
@@ -799,105 +800,32 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
                             double alpha, pgb_blend_mode bm, const uint8_t *smask,
                             int nthreads, int depth);
 
-/* Ultra-fast inlined decimal number parser (fast-path for common <=15-digit PDF numbers!). */
-static inline const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out) {
-    static const double k_pow10_pos[23] = {
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
-        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
-    };
-    static const double k_pow10_neg[23] = {
-        1e-0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11,
-        1e-12, 1e-13, 1e-14, 1e-15, 1e-16, 1e-17, 1e-18, 1e-19, 1e-20, 1e-21, 1e-22
+/* Any decimal number, with long mantissas and exponents: the uncommon part of pgb_fast_parse_double */
+const uint8_t *pgb_parse_double_slow(const uint8_t *p, const uint8_t *end, double *out);
+
+/* Decimal numbers of up to 15 digits, which are nearly all: small, and always inlined in the loops that read them */
+static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out) {
+    static const double k_pow10_neg[16] = {
+        1e-0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15
     };
     const uint8_t *start = p;
-    bool neg = false;
-    if (p < end) {
-        if (*p == '-') { neg = true; p++; }
-        else if (*p == '+') { p++; }
-    }
-    /* Fast path: 99.9% of PDF numbers fit in <= 15 digits with no exponent and >= 20 bytes left in buffer */
-    if (PGB_LIKELY(p + 18 <= end)) {
-        const uint8_t *s0 = p;
-        uint64_t mant = 0;
-        while ((unsigned)(*p - '0') < 10u && (p - s0) < 15) {
-            mant = mant * 10u + (uint64_t)(*p++ - '0');
-        }
-        int idig = (int)(p - s0);
-        if (PGB_LIKELY(idig < 15)) {
-            int fdig = 0;
-            if (*p == '.') {
-                p++;
-                const uint8_t *f0 = p;
-                int rem = 15 - idig;
-                while ((unsigned)(*p - '0') < 10u && (p - f0) < rem) {
-                    mant = mant * 10u + (uint64_t)(*p++ - '0');
-                }
-                fdig = (int)(p - f0);
-            }
-            if (PGB_LIKELY((idig + fdig) > 0 && (unsigned)(*p - '0') >= 10u && *p != 'e' && *p != 'E')) {
-                double v = (double)mant;
-                if (fdig) v *= k_pow10_neg[fdig];
-                *out = neg ? -v : v;
-                return p;
-            }
-        }
-        p = neg || (start < end && *start == '+') ? (start + 1) : start;
-    }
-
+    if (PGB_UNLIKELY(end - p < 20)) return pgb_parse_double_slow(start, end, out);
+    bool neg = *p == '-';
+    p += neg || *p == '+';
+    const uint8_t *s0 = p;
     uint64_t mant = 0;
-    int digits = 0;
-    int frac_digits = 0;
-    int extra_int_digits = 0;
-
-    while (p < end && (unsigned)(*p - '0') < 10u) {
-        if (PGB_LIKELY(digits < 18)) {
-            mant = mant * 10u + (uint64_t)(*p - '0');
-            digits++;
-        } else {
-            extra_int_digits++;
-        }
-        p++;
+    unsigned d;
+    while ((d = (unsigned)*p - '0') < 10u && p - s0 < 15) { mant = mant * 10u + d; p++; }
+    int digits = (int)(p - s0), fdig = 0;
+    if (*p == '.') {
+        const uint8_t *f0 = ++p;
+        while ((d = (unsigned)*p - '0') < 10u && digits + (p - f0) < 15) { mant = mant * 10u + d; p++; }
+        fdig = (int)(p - f0);
     }
-    if (p < end && *p == '.') {
-        p++;
-        while (p < end && (unsigned)(*p - '0') < 10u) {
-            if (PGB_LIKELY(digits < 18)) {
-                mant = mant * 10u + (uint64_t)(*p - '0');
-                digits++;
-                frac_digits++;
-            }
-            p++;
-        }
-    }
-    if (PGB_UNLIKELY(digits == 0 && extra_int_digits == 0)) {
-        *out = 0.0;
-        return start;
-    }
-
-    int exp10 = extra_int_digits - frac_digits;
-    if (PGB_UNLIKELY(p < end && (*p == 'e' || *p == 'E'))) {
-        const uint8_t *ep = p + 1;
-        bool eneg = false;
-        if (ep < end && (*ep == '-' || *ep == '+')) { eneg = (*ep == '-'); ep++; }
-        if (ep < end && (unsigned)(*ep - '0') < 10u) {
-            int e = 0;
-            while (ep < end && (unsigned)(*ep - '0') < 10u) {
-                if (e < 10000) e = e * 10 + (*ep - '0');
-                ep++;
-            }
-            exp10 += eneg ? -e : e;
-            p = ep;
-        }
-    }
-
+    if (PGB_UNLIKELY(digits + fdig == 0 || (unsigned)*p - '0' < 10u || (*p | 32) == 'e'))
+        return pgb_parse_double_slow(start, end, out);
     double v = (double)mant;
-    if (exp10 < 0) {
-        if (PGB_LIKELY(-exp10 <= 22)) v *= k_pow10_neg[-exp10];
-        else v *= pow(10.0, (double)exp10);
-    } else if (exp10 > 0) {
-        if (PGB_LIKELY(exp10 <= 22)) v *= k_pow10_pos[exp10];
-        else v *= pow(10.0, (double)exp10);
-    }
+    if (fdig) v *= k_pow10_neg[fdig];
     *out = neg ? -v : v;
     return p;
 }
