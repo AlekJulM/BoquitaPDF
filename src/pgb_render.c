@@ -900,6 +900,12 @@ static inline void flush_stroke_batch(render_ctx *rc) {
     }
 }
 
+/* Saving or restoring the state paints nothing, and pending dashes already carry their place and colour: keeping them
+ * together lets neighbouring strips of one colour meet without a seam. Dots do depend on the clip of the moment. */
+static inline void flush_before_state_change(render_ctx *rc) {
+    if (rc->dot_active || (rc->stroke_len > 0 && !rc->stroke_batch[0].is_micro_dash)) flush_stroke_batch(rc);
+}
+
 static inline void materialize_lt_if_active(render_ctx *rc, bool need_clip_mask) {
     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) {
         bool any_deferred_q = false;
@@ -999,17 +1005,25 @@ static bool gs_push_room(render_ctx *rc) {
  * ============================================================================ */
 #define PGB_GIANT_MAX_WORKERS 32
 
+/* Fixed-point units per source pixel: every source pixel is shared out among the page pixels it falls on in exact
+ * integer parts, so the result does not depend on how the strips are split among threads */
+#define PGB_GIANT_ONE 1024
+
+typedef struct giant_acc {
+    uint64_t *r, *g, *b, *k, *c;
+} giant_acc;
+
 typedef struct giant_worker_acc {
     int cur_dy;
     uint64_t bytes;
-    uint32_t *r, *g, *b, *k, *c;
+    giant_acc a;
 } giant_worker_acc;
 
 typedef struct giant_dy_slot {
     int dy;
     uint64_t got_bytes;
     uint64_t exp_bytes;
-    uint32_t *r, *g, *b, *k, *c;
+    giant_acc a;
 } giant_dy_slot;
 
 typedef struct giant_img_ctx {
@@ -1030,9 +1044,10 @@ typedef struct giant_img_ctx {
     pgb_blend_mode bm;
     const uint8_t *smask;
 
-    /* Precomputed horizontal bin boundaries: bin bx covers [bin_x0[bx], bin_x1[bx]) */
-    int *bin_x0;
-    int *bin_x1;
+    /* Bin i covers the source span [edge[i], edge[i + 1]), in 1/PGB_GIANT_ONE of a source pixel */
+    int64_t *edge_x, *edge_y;
+    /* Part of its page pixel that bin i covers: less than 1 only at the sides of the image */
+    float *cov_x, *cov_y;
 
     /* Per-worker L1 accumulators + bounded active-row ring */
     giant_worker_acc workers[PGB_GIANT_MAX_WORKERS];
@@ -1041,148 +1056,117 @@ typedef struct giant_img_ctx {
     int slots_cap;
 } giant_img_ctx;
 
-static inline uint8_t giant_apply_dec(double v01, const giant_img_ctx *g, int comp) {
-    if (PGB_UNLIKELY(g->has_decode)) {
-        v01 = g->dec[comp * 2] + v01 * (g->dec[comp * 2 + 1] - g->dec[comp * 2]);
-    }
-    return pgb_f2u8(v01);
+static bool giant_acc_alloc(giant_acc *a, int n, bool has_k) {
+    size_t cols = has_k ? 5u : 4u;
+    a->r = (uint64_t *)calloc((size_t)n * cols, sizeof(uint64_t));
+    if (!a->r) return false;
+    a->g = a->r + n;
+    a->b = a->g + n;
+    a->c = a->b + n;
+    a->k = has_k ? a->c + n : NULL;
+    return true;
 }
 
-static void giant_write_dst_row(const giant_img_ctx *g, int dy,
-                                const uint32_t *ar, const uint32_t *ag,
-                                const uint32_t *ab, const uint32_t *ak,
-                                const uint32_t *ac) {
+static void giant_acc_clear(giant_acc *a, int n) {
+    memset(a->r, 0, (size_t)n * (a->k ? 5u : 4u) * sizeof(uint64_t));
+}
+
+/* Bins of one axis: the image spans [start, start + size) counted from the first of the `n` page pixels */
+static bool giant_axis(int n, int src, double start, double size, int64_t **edge, float **cov) {
+    *edge = (int64_t *)malloc(((size_t)n + 1u) * sizeof(int64_t));
+    *cov = (float *)malloc((size_t)n * sizeof(float));
+    if (!*edge || !*cov) return false;
+    double per_px = (double)src / size;
+    int64_t top = (int64_t)src * PGB_GIANT_ONE;
+    for (int i = 0; i <= n; i++) {
+        int64_t v = i == 0 ? 0 : i == n ? top : (int64_t)floor(((double)i - start) * per_px * PGB_GIANT_ONE + 0.5);
+        (*edge)[i] = v < 0 ? 0 : v > top ? top : v;
+    }
+    for (int i = 0; i < n; i++) {
+        double lo = fmax((double)i, start), hi = fmin((double)(i + 1), start + size);
+        double c = hi - lo;
+        (*cov)[i] = c >= 0.999 ? 1.0f : c > 0.0 ? (float)c : 0.0f;
+    }
+    return true;
+}
+
+/* First bin whose span reaches beyond source position `at` */
+static int giant_first_bin(const int64_t *edge, int n, int64_t at) {
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (edge[mid + 1] > at) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
+static inline double giant_dec(const giant_img_ctx *g, int comp, double v01) {
+    return g->has_decode ? g->dec[comp * 2] + v01 * (g->dec[comp * 2 + 1] - g->dec[comp * 2]) : v01;
+}
+
+static void giant_write_dst_row(const giant_img_ctx *g, int dy, const giant_acc *a) {
     if (dy < g->vis_dy0 || dy >= g->vis_dy1) return;
     int sw = g->dst->w, sh = g->dst->h;
     int bx_cnt = g->bin_x_cnt;
-
-    if (!g->swap_xy) {
-        int out_y = g->dst_y0 + (g->flip_y ? (g->dst_h - 1 - dy) : dy);
-        if (out_y < 0 || out_y >= sh) return;
-        uint8_t *drow = g->dst->rgba + (size_t)out_y * (size_t)sw * 4u;
-        const uint8_t *crow = g->dst->clip ? (g->dst->clip + (size_t)out_y * (size_t)sw) : NULL;
-        const uint8_t *srow = g->smask ? (g->smask + (size_t)out_y * (size_t)sw) : NULL;
-        bool fast_opaque = (g->bm == PGB_BM_NORMAL && g->alpha >= 0.999 && !crow && !srow);
-
-        for (int x = 0; x < bx_cnt; x++) {
-            int out_x = g->dst_x0 + (g->flip_x ? (bx_cnt - 1 - x) : x);
-            if ((unsigned)out_x >= (unsigned)sw) continue;
-            uint32_t cnt = ac[x];
-            if (cnt == 0) continue;
-            uint8_t r, gr, b;
-            if (PGB_UNLIKELY(g->ncomp == 4)) {
-                double inv = 1.0 / ((double)cnt * 255.0);
-                double c = ar[x] * inv, m = ag[x] * inv, y = ab[x] * inv, k = ak ? (ak[x] * inv) : 0.0;
-                if (g->has_decode) {
-                    c = g->dec[0] + c * (g->dec[1] - g->dec[0]);
-                    m = g->dec[2] + m * (g->dec[3] - g->dec[2]);
-                    y = g->dec[4] + y * (g->dec[5] - g->dec[4]);
-                    k = g->dec[6] + k * (g->dec[7] - g->dec[6]);
-                }
-                r  = pgb_f2u8((1.0 - c) * (1.0 - k));
-                gr = pgb_f2u8((1.0 - m) * (1.0 - k));
-                b  = pgb_f2u8((1.0 - y) * (1.0 - k));
-            } else if (PGB_UNLIKELY(g->has_decode)) {
-                double inv = 1.0 / ((double)cnt * 255.0);
-                if (g->ncomp == 1) {
-                    r = gr = b = giant_apply_dec(ar[x] * inv, g, 0);
-                } else {
-                    r  = giant_apply_dec(ar[x] * inv, g, 0);
-                    gr = giant_apply_dec(ag[x] * inv, g, 1);
-                    b  = giant_apply_dec(ab[x] * inv, g, 2);
-                }
-            } else {
-                uint32_t half = cnt >> 1;
-                r  = (uint8_t)((ar[x] + half) / cnt);
-                gr = (uint8_t)((ag[x] + half) / cnt);
-                b  = (uint8_t)((ab[x] + half) / cnt);
-            }
-            if (fast_opaque) {
-                drow[(size_t)out_x * 4u + 0] = r;
-                drow[(size_t)out_x * 4u + 1] = gr;
-                drow[(size_t)out_x * 4u + 2] = b;
-                drow[(size_t)out_x * 4u + 3] = 255;
-            } else {
-                float eff = (float)g->alpha;
-                if (crow) eff *= crow[out_x] * (1.0f / 255.0f);
-                if (srow) eff *= srow[out_x] * (1.0f / 255.0f);
-                uint8_t sa = (uint8_t)(eff * 255.0f + 0.5f);
-                pgb_composite_pixel_premul(drow + (size_t)out_x * 4u,
-                                           (uint8_t)((r * sa + 127u) / 255u),
-                                           (uint8_t)((gr * sa + 127u) / 255u),
-                                           (uint8_t)((b * sa + 127u) / 255u), sa, g->bm);
-            }
+    /* Source rows are page rows, or page columns when the image is turned 90 or 270 degrees */
+    int across = g->swap_xy ? g->dst_x0 + (g->flip_y ? (g->dst_w - 1 - dy) : dy)
+                            : g->dst_y0 + (g->flip_y ? (g->dst_h - 1 - dy) : dy);
+    if (across < 0 || across >= (g->swap_xy ? sw : sh)) return;
+    bool plain = g->bm == PGB_BM_NORMAL && g->alpha >= 0.999 && !g->dst->clip && !g->smask;
+    for (int x = 0; x < bx_cnt; x++) {
+        int along = (g->swap_xy ? g->dst_y0 : g->dst_x0) + (g->flip_x ? (bx_cnt - 1 - x) : x);
+        if ((unsigned)along >= (unsigned)(g->swap_xy ? sh : sw)) continue;
+        uint64_t cnt = a->c[x];
+        if (cnt == 0) continue;
+        uint8_t r, gr, b;
+        if (g->ncomp == 4) {
+            double inv = 1.0 / ((double)cnt * 255.0);
+            double c = giant_dec(g, 0, (double)a->r[x] * inv), m = giant_dec(g, 1, (double)a->g[x] * inv);
+            double y = giant_dec(g, 2, (double)a->b[x] * inv), k = giant_dec(g, 3, (double)a->k[x] * inv);
+            r  = pgb_f2u8((1.0 - c) * (1.0 - k));
+            gr = pgb_f2u8((1.0 - m) * (1.0 - k));
+            b  = pgb_f2u8((1.0 - y) * (1.0 - k));
+        } else if (g->has_decode) {
+            double inv = 1.0 / ((double)cnt * 255.0);
+            r  = pgb_f2u8(giant_dec(g, 0, (double)a->r[x] * inv));
+            gr = g->ncomp == 1 ? r : pgb_f2u8(giant_dec(g, 1, (double)a->g[x] * inv));
+            b  = g->ncomp == 1 ? r : pgb_f2u8(giant_dec(g, 2, (double)a->b[x] * inv));
+        } else {
+            uint64_t half = cnt >> 1;
+            r  = (uint8_t)((a->r[x] + half) / cnt);
+            gr = g->ncomp == 1 ? r : (uint8_t)((a->g[x] + half) / cnt);
+            b  = g->ncomp == 1 ? r : (uint8_t)((a->b[x] + half) / cnt);
         }
-    } else {
-        /* 90/270-degree transposed dihedral orientation: source row dy -> destination column out_x */
-        int out_x = g->dst_x0 + (g->flip_y ? (g->dst_w - 1 - dy) : dy);
-        if (out_x < 0 || out_x >= sw) return;
-        bool fast_opaque = (g->bm == PGB_BM_NORMAL && g->alpha >= 0.999 && !g->dst->clip && !g->smask);
-        for (int x = 0; x < bx_cnt; x++) {
-            int out_y = g->dst_y0 + (g->flip_x ? (bx_cnt - 1 - x) : x);
-            if ((unsigned)out_y >= (unsigned)sh) continue;
-            uint32_t cnt = ac[x];
-            if (cnt == 0) continue;
-            uint8_t r, gr, b;
-            if (PGB_UNLIKELY(g->ncomp == 4)) {
-                double inv = 1.0 / ((double)cnt * 255.0);
-                double c = ar[x] * inv, m = ag[x] * inv, y = ab[x] * inv, k = ak ? (ak[x] * inv) : 0.0;
-                if (g->has_decode) {
-                    c = g->dec[0] + c * (g->dec[1] - g->dec[0]);
-                    m = g->dec[2] + m * (g->dec[3] - g->dec[2]);
-                    y = g->dec[4] + y * (g->dec[5] - g->dec[4]);
-                    k = g->dec[6] + k * (g->dec[7] - g->dec[6]);
-                }
-                r  = pgb_f2u8((1.0 - c) * (1.0 - k));
-                gr = pgb_f2u8((1.0 - m) * (1.0 - k));
-                b  = pgb_f2u8((1.0 - y) * (1.0 - k));
-            } else if (PGB_UNLIKELY(g->has_decode)) {
-                double inv = 1.0 / ((double)cnt * 255.0);
-                if (g->ncomp == 1) {
-                    r = gr = b = giant_apply_dec(ar[x] * inv, g, 0);
-                } else {
-                    r  = giant_apply_dec(ar[x] * inv, g, 0);
-                    gr = giant_apply_dec(ag[x] * inv, g, 1);
-                    b  = giant_apply_dec(ab[x] * inv, g, 2);
-                }
-            } else {
-                uint32_t half = cnt >> 1;
-                r  = (uint8_t)((ar[x] + half) / cnt);
-                gr = (uint8_t)((ag[x] + half) / cnt);
-                b  = (uint8_t)((ab[x] + half) / cnt);
-            }
-            size_t pidx = (size_t)out_y * (size_t)sw + (size_t)out_x;
-            uint8_t *dp = g->dst->rgba + pidx * 4u;
-            if (fast_opaque) {
-                dp[0] = r; dp[1] = gr; dp[2] = b; dp[3] = 255;
-            } else {
-                float eff = (float)g->alpha;
-                if (g->dst->clip) eff *= g->dst->clip[pidx] * (1.0f / 255.0f);
-                if (g->smask)     eff *= g->smask[pidx] * (1.0f / 255.0f);
-                uint8_t sa = (uint8_t)(eff * 255.0f + 0.5f);
-                pgb_composite_pixel_premul(dp,
-                                           (uint8_t)((r * sa + 127u) / 255u),
-                                           (uint8_t)((gr * sa + 127u) / 255u),
-                                           (uint8_t)((b * sa + 127u) / 255u), sa, g->bm);
-            }
+        size_t pidx = g->swap_xy ? (size_t)along * (size_t)sw + (size_t)across
+                                 : (size_t)across * (size_t)sw + (size_t)along;
+        uint8_t *dp = g->dst->rgba + pidx * 4u;
+        float cov = g->cov_x[x] * g->cov_y[dy];
+        if (plain && cov >= 1.0f) {
+            dp[0] = r; dp[1] = gr; dp[2] = b; dp[3] = 255;
+            continue;
         }
+        float eff = (float)g->alpha * cov;
+        if (g->dst->clip) eff *= g->dst->clip[pidx] * (1.0f / 255.0f);
+        if (g->smask)     eff *= g->smask[pidx] * (1.0f / 255.0f);
+        uint8_t sa = (uint8_t)(eff * 255.0f + 0.5f);
+        pgb_composite_pixel_premul(dp,
+                                   (uint8_t)((r * sa + 127u) / 255u),
+                                   (uint8_t)((gr * sa + 127u) / 255u),
+                                   (uint8_t)((b * sa + 127u) / 255u), sa, g->bm);
     }
 }
 
+/* Bytes that bin row `dy` receives: every source row that touches it, whole */
 static inline uint64_t giant_expected_bytes_dy(const giant_img_ctx *g, int dy) {
-    int by = g->bin_y_cnt;
-    int sy_lo = (int)(((uint64_t)dy * (uint64_t)g->src_h + (uint64_t)by - 1u) / (uint64_t)by);
-    int sy_hi = (int)(((uint64_t)(dy + 1) * (uint64_t)g->src_h + (uint64_t)by - 1u) / (uint64_t)by);
-    if (sy_hi > g->src_h) sy_hi = g->src_h;
-    if (sy_lo >= sy_hi) return 0;
-    return (uint64_t)(sy_hi - sy_lo) * (uint64_t)g->src_row_bytes;
+    int64_t lo = g->edge_y[dy] / PGB_GIANT_ONE, hi = (g->edge_y[dy + 1] + PGB_GIANT_ONE - 1) / PGB_GIANT_ONE;
+    return g->edge_y[dy + 1] > g->edge_y[dy] ? (uint64_t)(hi - lo) * (uint64_t)g->src_row_bytes : 0;
 }
 
 static void giant_flush_worker_to_slot(giant_img_ctx *g, giant_worker_acc *w) {
-    if (w->cur_dy < 0 || w->bytes == 0 || !w->r) return;
+    if (w->cur_dy < 0 || w->bytes == 0 || !w->a.r) return;
     int dy = w->cur_dy;
     int dw = g->bin_x_cnt;
-    bool has_k = (g->ncomp == 4);
 
     pthread_mutex_lock(&g->mu);
     int found = -1, free_idx = -1;
@@ -1205,56 +1189,164 @@ static void giant_flush_worker_to_slot(giant_img_ctx *g, giant_worker_acc *w) {
             }
         }
         if (free_idx >= 0) {
-            found = free_idx;
-            giant_dy_slot *sl = &g->slots[found];
-            if (!sl->r) {
-                sl->r = (uint32_t *)malloc((size_t)dw * sizeof(uint32_t));
-                sl->g = (uint32_t *)malloc((size_t)dw * sizeof(uint32_t));
-                sl->b = (uint32_t *)malloc((size_t)dw * sizeof(uint32_t));
-                sl->c = (uint32_t *)malloc((size_t)dw * sizeof(uint32_t));
-                if (has_k) sl->k = (uint32_t *)malloc((size_t)dw * sizeof(uint32_t));
-            }
-            if (sl->r && sl->g && sl->b && sl->c && (!has_k || sl->k)) {
-                memset(sl->r, 0, (size_t)dw * sizeof(uint32_t));
-                memset(sl->g, 0, (size_t)dw * sizeof(uint32_t));
-                memset(sl->b, 0, (size_t)dw * sizeof(uint32_t));
-                memset(sl->c, 0, (size_t)dw * sizeof(uint32_t));
-                if (has_k) memset(sl->k, 0, (size_t)dw * sizeof(uint32_t));
+            giant_dy_slot *sl = &g->slots[free_idx];
+            bool ready = sl->a.r != NULL;
+            if (ready) giant_acc_clear(&sl->a, dw);
+            else ready = giant_acc_alloc(&sl->a, dw, g->ncomp == 4);
+            if (ready) {
+                found = free_idx;
                 sl->dy = dy;
                 sl->got_bytes = 0;
                 sl->exp_bytes = giant_expected_bytes_dy(g, dy);
-            } else {
-                found = -1;
             }
         }
     }
     if (found >= 0) {
         giant_dy_slot *sl = &g->slots[found];
-        for (int x = 0; x < dw; x++) {
-            sl->r[x] += w->r[x];
-            sl->g[x] += w->g[x];
-            sl->b[x] += w->b[x];
-            sl->c[x] += w->c[x];
-        }
-        if (has_k && sl->k && w->k) {
-            for (int x = 0; x < dw; x++) sl->k[x] += w->k[x];
-        }
+        size_t n = (size_t)dw * (sl->a.k ? 5u : 4u);
+        for (size_t x = 0; x < n; x++) sl->a.r[x] += w->a.r[x];
         sl->got_bytes += w->bytes;
         if (sl->exp_bytes > 0 && sl->got_bytes >= sl->exp_bytes) {
-            giant_write_dst_row(g, sl->dy, sl->r, sl->g, sl->b, sl->k, sl->c);
+            giant_write_dst_row(g, sl->dy, &sl->a);
             sl->dy = -1;
             sl->got_bytes = 0;
         }
     }
     pthread_mutex_unlock(&g->mu);
 
-    memset(w->r, 0, (size_t)dw * sizeof(uint32_t));
-    memset(w->g, 0, (size_t)dw * sizeof(uint32_t));
-    memset(w->b, 0, (size_t)dw * sizeof(uint32_t));
-    memset(w->c, 0, (size_t)dw * sizeof(uint32_t));
-    if (has_k && w->k) memset(w->k, 0, (size_t)dw * sizeof(uint32_t));
+    giant_acc_clear(&w->a, dw);
     w->bytes = 0;
     w->cur_dy = -1;
+}
+
+/* Sum of `n` whole RGB pixels */
+static inline void giant_sum_rgb(const uint8_t *p, int n, uint32_t out[3]) {
+    uint32_t sr = 0, sg = 0, sb = 0;
+#if PGB_ARM64
+    int i = 0;
+    if (n >= 8 && n <= 2048) {
+        uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
+        for (; i + 16 <= n; i += 16, p += 48) {
+            uint8x16x3_t rgb = vld3q_u8(p);
+            vr = vpadalq_u8(vr, rgb.val[0]);
+            vg = vpadalq_u8(vg, rgb.val[1]);
+            vb = vpadalq_u8(vb, rgb.val[2]);
+        }
+        if (i + 8 <= n) {
+            uint8x8x3_t rgb8 = vld3_u8(p);
+            vr = vaddw_u8(vr, rgb8.val[0]);
+            vg = vaddw_u8(vg, rgb8.val[1]);
+            vb = vaddw_u8(vb, rgb8.val[2]);
+            i += 8;
+            p += 24;
+        }
+        sr = vaddlvq_u16(vr);
+        sg = vaddlvq_u16(vg);
+        sb = vaddlvq_u16(vb);
+    } else if (n > 2048) {
+        while (i + 16 <= n) {
+            int blk = n - i;
+            if (blk > 2048) blk = 2048;
+            uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
+            int j = 0;
+            for (; j + 16 <= blk; j += 16, p += 48) {
+                uint8x16x3_t rgb = vld3q_u8(p);
+                vr = vpadalq_u8(vr, rgb.val[0]);
+                vg = vpadalq_u8(vg, rgb.val[1]);
+                vb = vpadalq_u8(vb, rgb.val[2]);
+            }
+            sr += vaddlvq_u16(vr);
+            sg += vaddlvq_u16(vg);
+            sb += vaddlvq_u16(vb);
+            i += j;
+        }
+    }
+    if (i + 4 <= n) {
+        sr += (uint32_t)p[0] + p[3] + p[6] + p[9];
+        sg += (uint32_t)p[1] + p[4] + p[7] + p[10];
+        sb += (uint32_t)p[2] + p[5] + p[8] + p[11];
+        i += 4;
+        p += 12;
+    }
+    for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
+#else
+    int i = 0;
+    for (; i + 4 <= n; i += 4, p += 12) {
+        sr += (uint32_t)p[0] + p[3] + p[6] + p[9];
+        sg += (uint32_t)p[1] + p[4] + p[7] + p[10];
+        sb += (uint32_t)p[2] + p[5] + p[8] + p[11];
+    }
+    for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
+#endif
+    out[0] = sr; out[1] = sg; out[2] = sb;
+}
+
+/* Adds the row bytes [off, end), found at `src`, to the accumulators of one bin row with weight `wy` */
+static void giant_add_row(const giant_img_ctx *g, const giant_acc *a, const uint8_t *src, size_t off, size_t end,
+                          uint64_t wy) {
+    const int nc = g->ncomp, dw = g->bin_x_cnt;
+    const int64_t *edge = g->edge_x;
+    uint64_t *const plane[4] = { a->r, a->g, a->b, a->k };
+    const int64_t px_end = (int64_t)((end + (size_t)nc - 1u) / (size_t)nc);
+    for (int dx = giant_first_bin(edge, dw, (int64_t)(off / (size_t)nc) * PGB_GIANT_ONE); dx < dw; dx++) {
+        int64_t e0 = edge[dx], e1 = edge[dx + 1];
+        int64_t first = e0 / PGB_GIANT_ONE;
+        if (first >= px_end) break;
+        if (e1 <= e0) continue;
+        int64_t last = (e1 - 1) / PGB_GIANT_ONE; /* first and last pixel touched; the ones between are whole */
+        int64_t whole0 = first * PGB_GIANT_ONE == e0 ? first : first + 1;
+        int64_t whole1 = (last + 1) * PGB_GIANT_ONE == e1 ? last + 1 : last;
+        /* Pixels cut by a side of the bin; one that is cut by both counts once */
+        const bool cut0 = whole0 != first || (last == first && whole1 == last);
+        const bool cut1 = whole1 == last && last != first;
+        for (int side = 0; side < 2; side++) {
+            if (side ? !cut1 : !cut0) continue;
+            int64_t px = side ? last : first;
+            int64_t lo = px * PGB_GIANT_ONE, hi = lo + PGB_GIANT_ONE;
+            uint64_t wx = (uint64_t)((e1 < hi ? e1 : hi) - (e0 > lo ? e0 : lo)) * wy;
+            for (int c = 0; c < nc; c++) {
+                size_t at = (size_t)px * (size_t)nc + (size_t)c;
+                if (at < off || at >= end) continue;
+                plane[c][dx] += wx * src[at - off];
+                if (c == 0) a->c[dx] += wx;
+            }
+        }
+        if (whole1 <= whole0) continue;
+        size_t b0 = (size_t)whole0 * (size_t)nc, b1 = (size_t)whole1 * (size_t)nc;
+        if (b0 < off) b0 = off;
+        if (b1 > end) b1 = end;
+        if (b0 >= b1) continue;
+        const uint64_t w = wy * PGB_GIANT_ONE;
+        const uint8_t *p = src + (b0 - off);
+        size_t at = b0;
+        while (at < b1 && at % (size_t)nc != 0) { /* a strip may start in the middle of a pixel */
+            plane[at % (size_t)nc][dx] += w * *p++;
+            at++;
+        }
+        int n = (int)((b1 - at) / (size_t)nc);
+        if (nc == 3) {
+            uint32_t sum[3];
+            giant_sum_rgb(p, n, sum);
+            a->r[dx] += w * sum[0];
+            a->g[dx] += w * sum[1];
+            a->b[dx] += w * sum[2];
+        } else if (nc == 4) {
+            uint32_t sum[4] = { 0, 0, 0, 0 };
+            for (int i = 0; i < n; i++) for (int c = 0; c < 4; c++) sum[c] += p[i * 4 + c];
+            for (int c = 0; c < 4; c++) plane[c][dx] += w * sum[c];
+        } else {
+            uint32_t sum = 0;
+            for (int i = 0; i < n; i++) sum += p[i];
+            a->r[dx] += w * sum;
+        }
+        a->c[dx] += w * (uint64_t)n;
+        p += (size_t)n * (size_t)nc;
+        at += (size_t)n * (size_t)nc;
+        for (; at < b1; at++, p++) { /* ... and end in the middle of another */
+            plane[at % (size_t)nc][dx] += w * *p;
+            if (at % (size_t)nc == 0) a->c[dx] += w;
+        }
+    }
 }
 
 static int giant_img_par_cb(const uint8_t *data, size_t len,
@@ -1262,196 +1354,37 @@ static int giant_img_par_cb(const uint8_t *data, size_t len,
     giant_img_ctx *g = (giant_img_ctx *)v;
     if (wid < 0 || wid >= PGB_GIANT_MAX_WORKERS) wid = 0;
     giant_worker_acc *w = &g->workers[wid];
-    int dw = g->bin_x_cnt, by_cnt = g->bin_y_cnt, sw = g->src_w;
-    bool has_k = (g->ncomp == 4);
-    if (!w->r) {
-        w->r = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
-        w->g = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
-        w->b = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
-        w->c = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
-        if (has_k) w->k = (uint32_t *)calloc((size_t)dw, sizeof(uint32_t));
-        if (!w->r || !w->g || !w->b || !w->c || (has_k && !w->k)) return -1;
+    if (!w->a.r) {
+        if (!giant_acc_alloc(&w->a, g->bin_x_cnt, g->ncomp == 4)) return -1;
         w->cur_dy = -1;
         w->bytes = 0;
     }
-
-    size_t rb = g->src_row_bytes;
-    const int *bx0 = g->bin_x0;
-    const int *bx1 = g->bin_x1;
-    uint64_t pos = byte_offset;
+    const size_t rb = g->src_row_bytes;
+    uint64_t sy = byte_offset / rb;
+    size_t row_off = (size_t)(byte_offset - sy * rb);
     const uint8_t *src = data;
     size_t left = len;
-
-    uint64_t sy_u64 = pos / rb;
-    size_t row_off = (size_t)(pos - sy_u64 * rb);
-    int cur_sy_hi = -1;
-    int cached_dy = -1;
-
-    while (left > 0) {
-        if (sy_u64 >= (uint64_t)g->src_h) break;
-        int sy = (int)sy_u64;
-        if (sy >= cur_sy_hi) {
-            cached_dy = (int)(((uint64_t)sy * (uint64_t)by_cnt) / (uint64_t)g->src_h);
-            cur_sy_hi = (int)(((uint64_t)(cached_dy + 1) * (uint64_t)g->src_h + (uint64_t)by_cnt - 1u) / (uint64_t)by_cnt);
-        }
-        int dy = cached_dy;
+    int dy0 = sy < (uint64_t)g->src_h ? giant_first_bin(g->edge_y, g->bin_y_cnt, (int64_t)sy * PGB_GIANT_ONE) : 0;
+    while (left > 0 && sy < (uint64_t)g->src_h) {
         size_t take = rb - row_off;
         if (take > left) take = left;
-
-        /* Tile/row-level clip & viewport culling: skip invisible rows with zero accumulation work! */
-        if (dy < g->vis_dy0 || dy >= g->vis_dy1) {
-            src += take;
-            left -= take;
-            row_off += take;
-            if (row_off == rb) { row_off = 0; sy_u64++; }
-            continue;
+        /* A source row that crosses a pixel boundary goes, in parts, to both sides of it */
+        int64_t lo = (int64_t)sy * PGB_GIANT_ONE, hi = lo + PGB_GIANT_ONE;
+        while (dy0 + 1 < g->bin_y_cnt && g->edge_y[dy0 + 1] <= lo) dy0++;
+        for (int dy = dy0; dy < g->bin_y_cnt && g->edge_y[dy] < hi; dy++) {
+            int64_t e0 = g->edge_y[dy], e1 = g->edge_y[dy + 1];
+            if (e1 <= e0 || dy < g->vis_dy0 || dy >= g->vis_dy1) continue; /* unseen rows cost nothing */
+            if (dy != w->cur_dy) {
+                if (w->cur_dy >= 0) giant_flush_worker_to_slot(g, w);
+                w->cur_dy = dy;
+            }
+            giant_add_row(g, &w->a, src, row_off, row_off + take, (uint64_t)((e1 < hi ? e1 : hi) - (e0 > lo ? e0 : lo)));
+            w->bytes += take;
         }
-
-        if (dy != w->cur_dy) {
-            if (w->cur_dy >= 0) giant_flush_worker_to_slot(g, w);
-            w->cur_dy = dy;
-        }
-
-        size_t end = row_off + take;
-        const uint8_t *p = src;
-
-        if (g->ncomp == 3) {
-            size_t off = row_off;
-            while (off < end && (off % 3u) != 0) {
-                int sx = (int)(off / 3u);
-                int dx = (int)(((uint64_t)sx * (uint64_t)dw) / (uint64_t)sw);
-                while (dx > 0 && sx < bx0[dx]) dx--;
-                while (dx + 1 < dw && sx >= bx1[dx]) dx++;
-                if ((off % 3u) == 1u) w->g[dx] += *p;
-                else                  w->b[dx] += *p;
-                p++; off++;
-            }
-            int sx = (int)(off / 3u);
-            int sx_end = (int)(end / 3u);
-            if (sx < sx_end) {
-                int dx = (int)(((uint64_t)sx * (uint64_t)dw) / (uint64_t)sw);
-                while (dx > 0 && sx < bx0[dx]) dx--;
-                while (dx + 1 < dw && sx >= bx1[dx]) dx++;
-                while (sx < sx_end) {
-                    int x1 = bx1[dx];
-                    if (x1 > sx_end) x1 = sx_end;
-                    int n = x1 - sx;
-                    uint32_t sr = 0, sg = 0, sb = 0;
-#if PGB_ARM64
-                    int i = 0;
-                    if (n >= 8 && n <= 2048) {
-                        uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
-                        for (; i + 16 <= n; i += 16, p += 48) {
-                            uint8x16x3_t rgb = vld3q_u8(p);
-                            vr = vpadalq_u8(vr, rgb.val[0]);
-                            vg = vpadalq_u8(vg, rgb.val[1]);
-                            vb = vpadalq_u8(vb, rgb.val[2]);
-                        }
-                        if (i + 8 <= n) {
-                            uint8x8x3_t rgb8 = vld3_u8(p);
-                            vr = vaddw_u8(vr, rgb8.val[0]);
-                            vg = vaddw_u8(vg, rgb8.val[1]);
-                            vb = vaddw_u8(vb, rgb8.val[2]);
-                            i += 8;
-                            p += 24;
-                        }
-                        sr = vaddlvq_u16(vr);
-                        sg = vaddlvq_u16(vg);
-                        sb = vaddlvq_u16(vb);
-                    } else if (n > 2048) {
-                        while (i + 16 <= n) {
-                            int blk = n - i;
-                            if (blk > 2048) blk = 2048;
-                            uint16x8_t vr = vdupq_n_u16(0), vg = vdupq_n_u16(0), vb = vdupq_n_u16(0);
-                            int j = 0;
-                            for (; j + 16 <= blk; j += 16, p += 48) {
-                                uint8x16x3_t rgb = vld3q_u8(p);
-                                vr = vpadalq_u8(vr, rgb.val[0]);
-                                vg = vpadalq_u8(vg, rgb.val[1]);
-                                vb = vpadalq_u8(vb, rgb.val[2]);
-                            }
-                            sr += vaddlvq_u16(vr);
-                            sg += vaddlvq_u16(vg);
-                            sb += vaddlvq_u16(vb);
-                            i += j;
-                        }
-                    }
-                    if (i + 4 <= n) {
-                        sr += (uint32_t)p[0] + p[3] + p[6] + p[9];
-                        sg += (uint32_t)p[1] + p[4] + p[7] + p[10];
-                        sb += (uint32_t)p[2] + p[5] + p[8] + p[11];
-                        i += 4;
-                        p += 12;
-                    }
-                    for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
-#else
-                    int i = 0;
-                    for (; i + 4 <= n; i += 4, p += 12) {
-                        sr += (uint32_t)p[0] + p[3] + p[6] + p[9];
-                        sg += (uint32_t)p[1] + p[4] + p[7] + p[10];
-                        sb += (uint32_t)p[2] + p[5] + p[8] + p[11];
-                    }
-                    for (; i < n; i++, p += 3) { sr += p[0]; sg += p[1]; sb += p[2]; }
-#endif
-                    w->r[dx] += sr;
-                    w->g[dx] += sg;
-                    w->b[dx] += sb;
-                    w->c[dx] += (uint32_t)n;
-                    sx = x1;
-                    if (sx == bx1[dx] && dx + 1 < dw) dx++;
-                }
-                off = (size_t)sx_end * 3u;
-            }
-            while (off < end) {
-                int sx2 = (int)(off / 3u);
-                int dx = (int)(((uint64_t)sx2 * (uint64_t)dw) / (uint64_t)sw);
-                while (dx > 0 && sx2 < bx0[dx]) dx--;
-                while (dx + 1 < dw && sx2 >= bx1[dx]) dx++;
-                size_t comp = off % 3u;
-                if (comp == 0u) { w->r[dx] += *p; w->c[dx] += 1u; }
-                else if (comp == 1u) { w->g[dx] += *p; }
-                else { w->b[dx] += *p; }
-                p++; off++;
-            }
-        } else if (g->ncomp == 4) {
-            size_t off = row_off;
-            while (off < end) {
-                int sx2 = (int)(off >> 2);
-                int dx = (int)(((uint64_t)sx2 * (uint64_t)dw) / (uint64_t)sw);
-                while (dx > 0 && sx2 < bx0[dx]) dx--;
-                while (dx + 1 < dw && sx2 >= bx1[dx]) dx++;
-                size_t comp = off & 3u;
-                if (comp == 0u)      { w->r[dx] += *p; w->c[dx] += 1u; }
-                else if (comp == 1u) { w->g[dx] += *p; }
-                else if (comp == 2u) { w->b[dx] += *p; }
-                else                 { w->k[dx] += *p; }
-                p++; off++;
-            }
-        } else {
-            int sx = (int)row_off, sx_end = (int)end;
-            int dx = (int)(((uint64_t)sx * (uint64_t)dw) / (uint64_t)sw);
-            while (dx > 0 && sx < bx0[dx]) dx--;
-            while (dx + 1 < dw && sx >= bx1[dx]) dx++;
-            while (sx < sx_end) {
-                int x1 = bx1[dx];
-                if (x1 > sx_end) x1 = sx_end;
-                int n = x1 - sx;
-                uint32_t sg = 0;
-                for (int i = 0; i < n; i++) sg += *p++;
-                w->r[dx] += sg; w->g[dx] += sg; w->b[dx] += sg; w->c[dx] += (uint32_t)n;
-                sx = x1;
-                if (sx == bx1[dx] && dx + 1 < dw) dx++;
-            }
-        }
-
-        w->bytes += take;
         src += take;
         left -= take;
         row_off += take;
-        if (row_off == rb) {
-            row_off = 0;
-            sy_u64++;
-        }
+        if (row_off == rb) { row_off = 0; sy++; }
     }
     return 0;
 }
@@ -1796,16 +1729,16 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         for (int i = 0; i < PGB_GIANT_MAX_WORKERS; i++) gi.workers[i].cur_dy = -1;
         pthread_mutex_init(&gi.mu, NULL);
 
-        int bx_cnt = gi.bin_x_cnt;
-        gi.bin_x0 = (int *)malloc((size_t)bx_cnt * sizeof(int));
-        gi.bin_x1 = (int *)malloc((size_t)bx_cnt * sizeof(int));
-        for (int dx = 0; dx < bx_cnt; dx++) {
-            int s0 = (int)(((uint64_t)dx * (uint64_t)iw) / (uint64_t)bx_cnt);
-            int s1 = (int)(((uint64_t)(dx + 1) * (uint64_t)iw) / (uint64_t)bx_cnt);
-            if (s1 <= s0) s1 = s0 + 1;
-            if (s1 > (int)iw) s1 = (int)iw;
-            gi.bin_x0[dx] = s0;
-            gi.bin_x1[dx] = s1;
+        const double lead_x = (aa_swap ? gi.flip_y : gi.flip_x) ? (double)ox1 - rx1 : rx0 - (double)ox0;
+        const double lead_y = (aa_swap ? gi.flip_x : gi.flip_y) ? (double)oy1 - ry1 : ry0 - (double)oy0;
+        if (!giant_axis(gi.bin_x_cnt, gi.src_w, aa_swap ? lead_y : lead_x, aa_swap ? ry1 - ry0 : rx1 - rx0,
+                        &gi.edge_x, &gi.cov_x) ||
+            !giant_axis(gi.bin_y_cnt, gi.src_h, aa_swap ? lead_x : lead_y, aa_swap ? rx1 - rx0 : ry1 - ry0,
+                        &gi.edge_y, &gi.cov_y)) {
+            free(gi.edge_x); free(gi.edge_y); free(gi.cov_x); free(gi.cov_y);
+            pthread_mutex_destroy(&gi.mu);
+            free(dec);
+            return -1;
         }
 
         int pred = 1;
@@ -1829,21 +1762,16 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
 
         for (int wi = 0; wi < PGB_GIANT_MAX_WORKERS; wi++) {
             giant_flush_worker_to_slot(&gi, &gi.workers[wi]);
-            free(gi.workers[wi].r); free(gi.workers[wi].g);
-            free(gi.workers[wi].b); free(gi.workers[wi].k); free(gi.workers[wi].c);
+            free(gi.workers[wi].a.r);
         }
         for (int si = 0; si < gi.slots_cap; si++) {
-            if (gi.slots[si].dy >= 0) {
-                giant_write_dst_row(&gi, gi.slots[si].dy,
-                                    gi.slots[si].r, gi.slots[si].g,
-                                    gi.slots[si].b, gi.slots[si].k, gi.slots[si].c);
-            }
-            free(gi.slots[si].r); free(gi.slots[si].g);
-            free(gi.slots[si].b); free(gi.slots[si].k); free(gi.slots[si].c);
+            if (gi.slots[si].dy >= 0) giant_write_dst_row(&gi, gi.slots[si].dy, &gi.slots[si].a);
+            free(gi.slots[si].a.r);
         }
         free(gi.slots);
         pthread_mutex_destroy(&gi.mu);
-        free(gi.bin_x0); free(gi.bin_x1);
+        free(gi.edge_x); free(gi.edge_y);
+        free(gi.cov_x); free(gi.cov_y);
         return 0;
     }
 
@@ -4540,7 +4468,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         switch (os[0]) {
         case 'q':
             /* CoW frame push: NEVER eagerly materialize rc->lt or memcpy(W*H)! */
-            if (rc->stroke_len > 0 || rc->dot_active) flush_stroke_batch(rc);
+            flush_before_state_change(rc);
             if (gs_push_room(rc)) {
                 g = &rc->stk[rc->sp];
                 snprintf(g->saved_font, sizeof(g->saved_font), "%s", rc->font_name);
@@ -4559,7 +4487,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             }
             break;
         case 'Q':
-            if (rc->stroke_len > 0 || rc->dot_active) flush_stroke_batch(rc);
+            flush_before_state_change(rc);
             if (rc->lost_q > 0) {
                 rc->lost_q--;
             } else if (rc->sp > 0) {
