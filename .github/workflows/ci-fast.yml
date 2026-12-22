@@ -32,7 +32,7 @@ jobs:
           cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-v311-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/boquita-v311-bin -DBOQUITAPDF_FUENTE=/tmp/boquita-v311
           cmake --build /tmp/boquita-v311-build --parallel
 
-      - name: Verify Conformidad (52/52 ISO 32000-1)
+      - name: Verify Conformidad (56/56 ISO 32000-1)
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q numpy
@@ -52,13 +52,17 @@ jobs:
           assert len(rows) >= 56 and len(bad) == 0, f"{len(bad)} conformidad failures (total={len(rows)})"
           PY
 
-      - name: Verify Estabilidad (26 hostile + 150 fuzz under ASan + UBSan)
+      - name: Verify Estabilidad (29 hostile + 150 fuzz under ASan + UBSan)
         run: |
           mkdir -p /tmp/pdf-arena/lectores/bin-asan
+          # GCC en Linux ARM64: la pila falsa de ASan no libera sus marcos y cada llamada recorre la tabla entera
+          # (pasa con un programa de diez lineas). Aqui va sin ella; en x86_64 se comprueba igual que siempre.
+          UAR=""
+          if [ "$(uname -sm)" = "Linux aarch64" ]; then UAR="--param asan-use-after-return=0"; fi
           cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-asan-build \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/pdf-arena/lectores/bin-asan \
-            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g $UAR" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
             -DBOQUITAPDF_FUENTE="$PWD"
           cmake --build /tmp/boquita-asan-build --parallel
