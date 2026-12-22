@@ -26,7 +26,12 @@ int pgb_render_page_rgba(pgb_doc *doc, int page_index, int w, int h,
     if (!doc || !out_rgba || w <= 0 || h <= 0) return -1;
     uint32_t bg = (opts && opts->bg_rgba) ? opts->bg_rgba : 0xFFFFFFFFu;
     int nt = (opts && opts->threads > 0) ? opts->threads : pgb_num_cpus();
-    return pgb_render_page_internal(doc, page_index, w, h, bg, nt, out_rgba);
+    int rc = pgb_render_page_internal(doc, page_index, w, h, bg, nt, out_rgba);
+    if (doc->xref_suspect && !doc->repaired && pgb_repair_document(doc) && page_index < doc->page_count) {
+        /* An object was not where the xref said: draw again with the rebuilt table */
+        rc = pgb_render_page_internal(doc, page_index, w, h, bg, nt, out_rgba);
+    }
+    return rc;
 }
 
 int pgb_render_page_rgb(pgb_doc *doc, int page_index, int w, int h,

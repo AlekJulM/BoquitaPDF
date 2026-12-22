@@ -1595,8 +1595,14 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
 /* ============================================================================
  * Object loading & ObjStm LRU cache
  * ============================================================================ */
+static bool endstream_follows(const uint8_t *buf, size_t len, size_t pos) {
+    while (pos < len && is_ws(buf[pos])) pos++;
+    return pos + 9 <= len ? memcmp(buf + pos, "endstream", 9) == 0
+                          : (pos + 6 <= len && memcmp(buf + pos, "endobj", 6) == 0);
+}
+
 static pgb_obj *load_uncompressed_obj(pgb_doc *doc, size_t off, int expected_num, int expected_gen) {
-    if (off >= doc->file_size) return NULL;
+    if (off >= doc->file_size) { doc->xref_suspect = true; return NULL; }
     const uint8_t *buf = doc->map;
     size_t len = doc->file_size;
     size_t pos = off;
@@ -1617,7 +1623,11 @@ static pgb_obj *load_uncompressed_obj(pgb_doc *doc, size_t off, int expected_num
         pos++;
     }
     skip_ws_comments(buf, len, &pos);
-    if (pos + 3 > len || memcmp(buf + pos, "obj", 3) != 0) return NULL;
+    if (pos + 3 > len || memcmp(buf + pos, "obj", 3) != 0 ||
+        (has_num && parsed_num != (uint64_t)expected_num)) {
+        doc->xref_suspect = true;
+        return NULL;
+    }
     pos += 3;
 
     int obj_num = has_num ? (int)parsed_num : expected_num;
@@ -1653,7 +1663,19 @@ static pgb_obj *load_uncompressed_obj(pgb_doc *doc, size_t off, int expected_num
                 const uint8_t *es = (const uint8_t *)memmem(buf + save, len - save, "endstream", 9);
                 dlen = es ? (int64_t)(es - (buf + save)) : 0;
             }
-            if (save + (size_t)dlen > len) dlen = (int64_t)(len - save);
+            if ((uint64_t)dlen > (uint64_t)(len - save) || !endstream_follows(buf, len, save + (size_t)dlen)) {
+                /* /Length lies: trust the real `endstream` keyword instead (§7.3.8.1) */
+                const uint8_t *es = (const uint8_t *)memmem(buf + save, len - save, "endstream", 9);
+                if (!es) es = (const uint8_t *)memmem(buf + save, len - save, "endobj", 6);
+                if (es) {
+                    size_t e = (size_t)(es - buf);
+                    if (e > save && buf[e - 1] == '\n') e--;
+                    if (e > save && buf[e - 1] == '\r') e--;
+                    dlen = (int64_t)(e - save);
+                } else if ((uint64_t)dlen > (uint64_t)(len - save)) {
+                    dlen = (int64_t)(len - save);
+                }
+            }
             stm->u.stm.data_len = (size_t)dlen;
             return stm;
         }
@@ -2582,6 +2604,7 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
 static void build_fast_page_index(pgb_doc *doc) {
     if (doc->fast_index_built) return;
     doc->fast_index_built = true;
+    if (doc->repaired) return; /* rebuilt tables are walked with the plain loader */
     /* Encrypted PDFs route ObjStms through pgb_decode_stream() in load_from_objstm() */
     if (doc->crypt && doc->crypt->active) return;
 
@@ -2814,7 +2837,40 @@ static bool extract_box(const pgb_obj *dict, const char *key, double out[4]) {
     return true;
 }
 
-int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
+static void inherit_from_parents(pgb_doc *doc, int page_num, double mb[4], bool *has_mb,
+                                 double cb[4], bool *has_cb, int *rot, int *res_ref,
+                                 pgb_obj **res_inline) {
+    pgb_obj *node = pgb_load_obj(doc, page_num);
+    bool has_rot = false, has_res = false;
+    for (int depth = 0; node && depth < 64; depth++) {
+        pgb_obj *par = pgb_dict_get(node, "Parent");
+        pgb_obj *up = (par && par->type == PGB_OBJ_REF) ? pgb_load_obj(doc, par->u.ref.num) : NULL;
+        pgb_obj_free(node);
+        node = up;
+        if (!node || node->type != PGB_OBJ_DICT) break;
+        double v[4];
+        if (!*has_mb && extract_box(node, "MediaBox", v)) { memcpy(mb, v, sizeof(v)); *has_mb = true; }
+        if (!*has_cb && extract_box(node, "CropBox", v)) { memcpy(cb, v, sizeof(v)); *has_cb = true; }
+        int64_t r;
+        if (!has_rot && pgb_obj_as_int(pgb_dict_get(node, "Rotate"), &r)) { *rot = (int)r; has_rot = true; }
+        if (!has_res) {
+            for (size_t i = 0; i < node->u.dict.len; i++) {
+                if (strcmp(node->u.dict.items[i].key, "Resources") != 0 || !node->u.dict.items[i].val) continue;
+                if (node->u.dict.items[i].val->type == PGB_OBJ_REF) {
+                    *res_ref = node->u.dict.items[i].val->u.ref.num;
+                } else {
+                    *res_inline = node->u.dict.items[i].val;
+                    node->u.dict.items[i].val = NULL;
+                }
+                has_res = true;
+                break;
+            }
+        }
+    }
+    pgb_obj_free(node);
+}
+
+static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
     memset(out, 0, sizeof(*out));
     if (page_index < 0 || page_index >= doc->page_count) return -1;
 
@@ -2846,8 +2902,14 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
 
     int cur_num = doc->pages_root_num;
     int rem = page_index;
+    if (doc->page_list) {
+        /* Recovered document: the page is known, inheritable attributes come from /Parent */
+        inherit_from_parents(doc, doc->page_list[page_index], inh_mb, &has_mb, inh_cb, &has_cb,
+                             &inh_rot, &inh_res_ref, &inh_res_inline);
+        cur_num = 0;
+    }
     int depth = 0;
-    int target_page_num = -1;
+    int target_page_num = doc->page_list ? doc->page_list[page_index] : -1;
     int brent_anchor = cur_num, brent_power = 1, brent_step = 0;
 
     while (cur_num > 0) {
@@ -2992,6 +3054,12 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
         kids = pgb_resolve(doc, kids, &kids_owned);
         if (!kids || kids->type != PGB_OBJ_ARRAY || kids->u.arr.len == 0) {
             if (kids_owned) pgb_obj_free(kids);
+            if (!pgb_dict_get(node, "Kids") && !t && depth > 0 && rem == 0) {
+                /* Leaf without /Type: it has no /Kids, so it can only be a page */
+                target_page_num = cur_num;
+                pgb_obj_free(node);
+                break;
+            }
             pgb_obj_free(node);
             pgb_obj_free(inh_res_inline);
             return -1;
@@ -3096,6 +3164,14 @@ int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
         doc->last_res_ref = pres ? 0 : inh_res_ref;
     }
     return 0;
+}
+
+int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out) {
+    int rc = resolve_page_tree(doc, page_index, out);
+    if (rc != 0 && page_index >= 0 && page_index < doc->page_count && pgb_repair_document(doc)) {
+        rc = resolve_page_tree(doc, page_index, out);
+    }
+    return rc;
 }
 
 void pgb_page_resolved_free(pgb_page_resolved *pr) {
@@ -3289,38 +3365,9 @@ static void pgb_init_crypt(pgb_doc *doc, const pgb_trailer_crypt *tc) {
 /* ============================================================================
  * Document open & close
  * ============================================================================ */
-pgb_doc *pgb_open_file(const char *path, char *err, size_t err_cap) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        if (err && err_cap) snprintf(err, err_cap, "cannot open file: %s", strerror(errno));
-        return NULL;
-    }
-#if PGB_APPLE
-    fcntl(fd, F_RDAHEAD, 1);
-#endif
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 16) {
-        close(fd);
-        if (err && err_cap) snprintf(err, err_cap, "invalid file size");
-        return NULL;
-    }
-    size_t fsize = (size_t)st.st_size;
-    void *map = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (map == MAP_FAILED) {
-        close(fd);
-        if (err && err_cap) snprintf(err, err_cap, "mmap failed: %s", strerror(errno));
-        return NULL;
-    }
-
-    pgb_doc *doc = (pgb_doc *)calloc(1, sizeof(pgb_doc));
-    if (!doc) { munmap(map, fsize); close(fd); return NULL; }
-    doc->map = (uint8_t *)map;
-    doc->file_size = fsize;
-    doc->fd = fd;
-    doc->last_page_idx = -1;
-    pthread_mutex_init(&doc->cache_mu, NULL);
-
-    /* Find startxref near end of file */
+/* Reads the trailing `startxref` and the whole xref chain. Returns NULL on success or the reason. */
+static const char *read_xref_chain(pgb_doc *doc, pgb_trailer_crypt *tc) {
+    size_t fsize = doc->file_size;
     size_t tail = fsize > 4096 ? 4096 : fsize;
     const uint8_t *tbuf = doc->map + (fsize - tail);
     const uint8_t *sx = NULL;
@@ -3331,52 +3378,38 @@ pgb_doc *pgb_open_file(const char *path, char *err, size_t err_cap) {
         }
         if (i == 0) break;
     }
-    if (!sx) {
-        pgb_close(doc);
-        if (err && err_cap) snprintf(err, err_cap, "startxref not found");
-        return NULL;
-    }
+    if (!sx) return "startxref not found";
     const uint8_t *p = skip_ws_ptr(sx, doc->map + fsize);
     double dxref = 0;
     pgb_fast_parse_double(p, doc->map + fsize, &dxref);
-    if (!isfinite(dxref) || dxref < 0.0 || dxref >= (double)fsize) {
-        pgb_close(doc);
-        if (err && err_cap) snprintf(err, err_cap, "invalid startxref offset");
-        return NULL;
-    }
-    size_t xref_off = (size_t)dxref;
-
+    if (!isfinite(dxref) || dxref < 0.0 || dxref >= (double)fsize) return "invalid startxref offset";
     size_t visited_xrefs[64];
     int n_visited_xrefs = 0;
-    pgb_trailer_crypt tc;
-    memset(&tc, 0, sizeof(tc));
-    if (parse_xref_at(doc, xref_off, true, false, 0, visited_xrefs, &n_visited_xrefs, &tc) != 0 || doc->root_num <= 0) {
-        pgb_obj_free(tc.enc_inline);
-        pgb_close(doc);
-        if (err && err_cap) snprintf(err, err_cap, "failed to parse xref");
-        return NULL;
+    if (parse_xref_at(doc, (size_t)dxref, true, false, 0, visited_xrefs, &n_visited_xrefs, tc) != 0 ||
+        doc->root_num <= 0) {
+        return "failed to parse xref";
     }
+    return NULL;
+}
 
+/* Loads /Root, optional content and the page tree root from an already populated xref. */
+static const char *load_structure(pgb_doc *doc, pgb_trailer_crypt *tc) {
     /* Derive file encryption key (empty user password) BEFORE loading /Root */
-    if (tc.enc_obj_num > 0 || tc.enc_inline) {
-        pgb_init_crypt(doc, &tc);
+    if (!doc->crypt && (tc->enc_obj_num > 0 || tc->enc_inline)) {
+        pgb_init_crypt(doc, tc);
     }
-    pgb_obj_free(tc.enc_inline);
-    tc.enc_inline = NULL;
+    pgb_obj_free(tc->enc_inline);
+    tc->enc_inline = NULL;
 
     pgb_obj *cat = pgb_load_obj(doc, doc->root_num);
     if (!cat || cat->type != PGB_OBJ_DICT) {
         pgb_obj_free(cat);
-        pgb_close(doc);
-        if (err && err_cap) snprintf(err, err_cap, "invalid catalog");
-        return NULL;
+        return "invalid catalog";
     }
     pgb_obj *pages_ref = pgb_dict_get(cat, "Pages");
     if (!pages_ref || pages_ref->type != PGB_OBJ_REF) {
         pgb_obj_free(cat);
-        pgb_close(doc);
-        if (err && err_cap) snprintf(err, err_cap, "missing /Pages");
-        return NULL;
+        return "missing /Pages";
     }
     doc->pages_root_num = pages_ref->u.ref.num;
 
@@ -3432,14 +3465,288 @@ pgb_doc *pgb_open_file(const char *path, char *err, size_t err_cap) {
     pgb_obj *proot = pgb_load_obj(doc, doc->pages_root_num);
     if (!proot || proot->type != PGB_OBJ_DICT) {
         pgb_obj_free(proot);
-        pgb_close(doc);
-        if (err && err_cap) snprintf(err, err_cap, "invalid /Pages root");
-        return NULL;
+        return "invalid /Pages root";
     }
     int64_t cnt = 0;
     pgb_obj_as_int(pgb_dict_get(proot, "Count"), &cnt);
     pgb_obj_free(proot);
     doc->page_count = (int)cnt;
+    return NULL;
+}
+
+/* ============================================================================
+ * Damaged-file recovery: rebuild the xref by scanning the file for `N G obj`
+ * ============================================================================ */
+static void reset_document_tables(pgb_doc *doc) {
+    free(doc->compact_xref); doc->compact_xref = NULL;
+    free(doc->xref_objstm_nums); doc->xref_objstm_nums = NULL; doc->xref_objstm_len = 0;
+    free(doc->xref_esc); doc->xref_esc = NULL; doc->xref_esc_len = 0;
+    free(doc->raw_xref); doc->raw_xref = NULL; doc->raw_xref_len = 0; doc->has_raw_xref = false;
+    free(doc->xref); doc->xref = NULL; doc->xref_cap = 0;
+    doc->xref_index_start = 0; doc->xref_size = 0;
+    free(doc->crypt); doc->crypt = NULL;
+    free(doc->ocg_off); doc->ocg_off = NULL; doc->ocg_off_len = 0;
+    free(doc->ocg_on); doc->ocg_on = NULL; doc->ocg_on_len = 0;
+    doc->ocg_base_off = false;
+    for (int i = 0; i < PGB_OBJSTM_CACHE_SIZE; i++) {
+        free(doc->objstm_cache[i].obj_nums);
+        free(doc->objstm_cache[i].obj_offs);
+        free(doc->objstm_cache[i].data);
+        memset(&doc->objstm_cache[i], 0, sizeof(doc->objstm_cache[i]));
+    }
+    for (int i = 0; i < doc->fast_slabs_len; i++) free(doc->fast_slabs[i]);
+    free(doc->fast_slabs); doc->fast_slabs = NULL; doc->fast_slabs_len = doc->fast_slabs_cap = 0;
+    free(doc->fast_slab_used); doc->fast_slab_used = NULL;
+    free(doc->fast_ht); doc->fast_ht = NULL; doc->fast_ht_mask = 0;
+    free(doc->fast_count_uniq); doc->fast_count_uniq = NULL; doc->fast_count_cap = 0;
+    free(doc->fast_attrs); doc->fast_attrs = NULL; doc->fast_attrs_len = doc->fast_attrs_cap = 0;
+    doc->fast_index_built = false;
+    for (int i = 0; i < doc->tex_cache_len; i++) free(doc->tex_cache[i].rgba);
+    doc->tex_cache_len = 0;
+    for (int i = 0; i < doc->smask_cache_len; i++) free(doc->smask_cache[i].mask);
+    doc->smask_cache_len = 0;
+    pgb_obj_free(doc->last_res_inline); doc->last_res_inline = NULL;
+    doc->last_page_idx = -1; doc->last_page_num = 0; doc->last_res_ref = 0;
+    free(doc->page_list); doc->page_list = NULL;
+    doc->root_num = doc->pages_root_num = doc->page_count = 0;
+}
+
+static bool obj_type_is(const pgb_obj *o, const char *name) {
+    pgb_obj *t = pgb_dict_get(o, "Type");
+    return t && t->type == PGB_OBJ_NAME && strcmp(t->u.name, name) == 0;
+}
+
+static void adopt_trailer_dict(pgb_doc *doc, pgb_obj *d, pgb_trailer_crypt *tc) {
+    pgb_obj *root = pgb_dict_get(d, "Root");
+    if (root && root->type == PGB_OBJ_REF) doc->root_num = root->u.ref.num; /* newest wins */
+    capture_trailer_crypt(d, tc);
+}
+
+/* Reads `N G obj` with its number starting at `pos`; returns the offset after `obj` or 0. */
+static size_t match_obj_header(const uint8_t *buf, size_t len, size_t pos, int *num, int *gen) {
+    uint64_t v[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        size_t s = pos;
+        while (pos < len && buf[pos] >= '0' && buf[pos] <= '9' && pos - s < 10) v[k] = v[k] * 10u + (uint64_t)(buf[pos++] - '0');
+        if (pos == s || pos >= len || !is_ws(buf[pos])) return 0;
+        while (pos < len && is_ws(buf[pos])) pos++;
+    }
+    if (pos + 3 > len || memcmp(buf + pos, "obj", 3) != 0 || v[0] == 0 || v[0] > 8388607u || v[1] > 65535u) return 0;
+    *num = (int)v[0];
+    *gen = (int)v[1];
+    return pos + 3;
+}
+
+typedef struct page_walk { int *items; int len, cap; uint8_t *seen; int max_obj; } page_walk;
+
+static void page_walk_push(page_walk *w, int num) {
+    if (w->len == w->cap) {
+        int nc = w->cap ? w->cap * 2 : 64;
+        int *ni = (int *)realloc(w->items, (size_t)nc * sizeof(int));
+        if (!ni) return;
+        w->items = ni; w->cap = nc;
+    }
+    w->items[w->len++] = num;
+}
+
+static void collect_pages(pgb_doc *doc, int num, int depth, page_walk *w) {
+    if (num <= 0 || num >= w->max_obj || depth > 256 || w->seen[num]) return;
+    w->seen[num] = 1;
+    pgb_obj *o = pgb_load_obj(doc, num);
+    if (!o || o->type != PGB_OBJ_DICT) { pgb_obj_free(o); return; }
+    bool own = false;
+    pgb_obj *kids = pgb_resolve(doc, pgb_dict_get(o, "Kids"), &own);
+    if (kids && kids->type == PGB_OBJ_ARRAY) {
+        for (size_t i = 0; i < kids->u.arr.len; i++) {
+            if (kids->u.arr.items[i]->type == PGB_OBJ_REF) collect_pages(doc, kids->u.arr.items[i]->u.ref.num, depth + 1, w);
+        }
+    } else if (obj_type_is(o, "Page") || (!pgb_dict_get(o, "Type") && depth > 0)) {
+        page_walk_push(w, num);
+    }
+    if (own) pgb_obj_free(kids);
+    pgb_obj_free(o);
+}
+
+bool pgb_repair_document(pgb_doc *doc) {
+    if (doc->repaired) return false;
+    reset_document_tables(doc);
+    doc->repaired = true;
+    const uint8_t *buf = doc->map;
+    size_t len = doc->file_size;
+    pgb_trailer_crypt tc;
+    memset(&tc, 0, sizeof(tc));
+    int *stms = NULL, n_stms = 0, cap_stms = 0;
+
+    /* Pass 1: every `N G obj` and `trailer` outside stream data, in file order (last one wins) */
+    size_t pos = 0;
+    while (pos < len) {
+        uint8_t ch = buf[pos];
+        bool boundary = (pos == 0 || !((buf[pos - 1] >= '0' && buf[pos - 1] <= '9') || buf[pos - 1] == '.' || buf[pos - 1] == '-'));
+        if (ch >= '1' && ch <= '9' && boundary) {
+            int num = 0, gen = 0;
+            size_t body = match_obj_header(buf, len, pos, &num, &gen);
+            if (body) {
+                xref_ensure(doc, num + 1);
+                if (num < doc->xref_cap) doc->xref[num] = (pgb_xref_entry){ 1, (uint64_t)pos, (uint32_t)gen };
+                size_t after = body;
+                pgb_obj *o = pgb_parse_obj_at(buf, len, &after);
+                if (o && o->type == PGB_OBJ_DICT) {
+                    size_t sp = after;
+                    skip_ws_comments(buf, len, &sp);
+                    bool is_stream = sp + 6 <= len && memcmp(buf + sp, "stream", 6) == 0;
+                    if (is_stream && obj_type_is(o, "XRef")) {
+                        adopt_trailer_dict(doc, o, &tc);
+                    } else if (is_stream && obj_type_is(o, "ObjStm")) {
+                        if (n_stms == cap_stms) {
+                            int nc = cap_stms ? cap_stms * 2 : 64;
+                            int *ns = (int *)realloc(stms, (size_t)nc * sizeof(int));
+                            if (ns) { stms = ns; cap_stms = nc; }
+                        }
+                        if (n_stms < cap_stms) stms[n_stms++] = num;
+                    }
+                    if (is_stream) {
+                        const uint8_t *es = (const uint8_t *)memmem(buf + sp, len - sp, "endstream", 9);
+                        after = es ? (size_t)(es - buf) + 9 : sp + 6;
+                    } else {
+                        after = body; /* a broken dictionary may have swallowed the next object */
+                    }
+                } else {
+                    after = body;
+                }
+                pgb_obj_free(o);
+                pos = after;
+                continue;
+            }
+            while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') pos++;
+            continue;
+        }
+        if (ch == 't' && pos + 7 <= len && memcmp(buf + pos, "trailer", 7) == 0) {
+            size_t after = pos + 7;
+            pgb_obj *o = pgb_parse_obj_at(buf, len, &after);
+            if (o && o->type == PGB_OBJ_DICT) adopt_trailer_dict(doc, o, &tc);
+            pgb_obj_free(o);
+            pos += 7;
+            continue;
+        }
+        pos++;
+    }
+
+    /* Pass 2: objects inside object streams (needs decryption, which hides inside pass-1 objects) */
+    if (tc.enc_obj_num > 0 || tc.enc_inline) pgb_init_crypt(doc, &tc);
+    for (int i = 0; i < n_stms; i++) {
+        pgb_obj *stm = pgb_load_obj(doc, stms[i]);
+        int64_t n = 0, first = 0;
+        uint8_t *data = NULL;
+        size_t dlen = 0;
+        uint64_t stm_off = doc->xref[stms[i]].f1;
+        if (stm && stm->type == PGB_OBJ_STREAM &&
+            pgb_obj_as_int(pgb_dict_get(stm, "N"), &n) && pgb_obj_as_int(pgb_dict_get(stm, "First"), &first) &&
+            n > 0 && n <= 2000000 && first > 0 && pgb_decode_stream(doc, stm, 1, &data, &dlen) == 0) {
+            size_t p = 0, end = (uint64_t)first < dlen ? (size_t)first : dlen;
+            for (int64_t k = 0; k < n && p < end; k++) {
+                uint64_t v[2] = {0, 0};
+                for (int j = 0; j < 2; j++) {
+                    while (p < end && is_ws(data[p])) p++;
+                    while (p < end && data[p] >= '0' && data[p] <= '9') {
+                        if (v[j] < 1000000000ULL) v[j] = v[j] * 10u + (uint64_t)(data[p] - '0');
+                        p++;
+                    }
+                    if (p < end && !is_ws(data[p])) p = end;
+                }
+                if (v[0] == 0 || v[0] > 8388607u) continue;
+                xref_ensure(doc, (int)v[0] + 1);
+                if ((int)v[0] >= doc->xref_cap) continue;
+                pgb_xref_entry *e = &doc->xref[v[0]];
+                if (e->type == 1 && e->f1 > stm_off) continue; /* a later plain revision wins */
+                *e = (pgb_xref_entry){ 2, (uint64_t)stms[i], (uint32_t)k };
+            }
+        }
+        free(data);
+        pgb_obj_free(stm);
+    }
+    free(stms);
+
+    /* The catalog named by the trailer may be gone: any object that says /Type /Catalog will do */
+    int found_root = 0, found_pages = 0;
+    pgb_obj *root = pgb_load_obj(doc, doc->root_num);
+    if (root && root->type == PGB_OBJ_DICT && pgb_dict_get(root, "Pages")) found_root = doc->root_num;
+    pgb_obj_free(root);
+    for (int num = 1; num < doc->xref_cap && !found_root; num++) {
+        if (doc->xref[num].type == 0) continue;
+        pgb_obj *o = pgb_load_obj(doc, num);
+        if (o && o->type == PGB_OBJ_DICT) {
+            if (obj_type_is(o, "Catalog")) found_root = num;
+            else if (obj_type_is(o, "Pages") && !pgb_dict_get(o, "Parent")) found_pages = num;
+        }
+        pgb_obj_free(o);
+    }
+    doc->root_num = found_root;
+    const char *why = load_structure(doc, &tc);
+    if (why && found_pages && !doc->pages_root_num) doc->pages_root_num = found_pages;
+
+    /* Trust the leaves that really exist, never the /Count that came with the damage */
+    page_walk w = {0};
+    w.max_obj = doc->xref_cap;
+    w.seen = (uint8_t *)calloc((size_t)doc->xref_cap + 1u, 1);
+    if (w.seen) {
+        collect_pages(doc, doc->pages_root_num, 0, &w);
+        if (w.len == 0) {
+            for (int num = 1; num < doc->xref_cap; num++) {
+                if (doc->xref[num].type == 0) continue;
+                pgb_obj *o = pgb_load_obj(doc, num);
+                if (o && o->type == PGB_OBJ_DICT && obj_type_is(o, "Page")) page_walk_push(&w, num);
+                pgb_obj_free(o);
+            }
+        }
+    }
+    free(w.seen);
+    doc->page_list = w.items;
+    doc->page_count = w.len;
+    doc->xref_suspect = false;
+    return w.len > 0;
+}
+
+pgb_doc *pgb_open_file(const char *path, char *err, size_t err_cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        if (err && err_cap) snprintf(err, err_cap, "cannot open file: %s", strerror(errno));
+        return NULL;
+    }
+#if PGB_APPLE
+    fcntl(fd, F_RDAHEAD, 1);
+#endif
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 16) {
+        close(fd);
+        if (err && err_cap) snprintf(err, err_cap, "invalid file size");
+        return NULL;
+    }
+    size_t fsize = (size_t)st.st_size;
+    void *map = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        if (err && err_cap) snprintf(err, err_cap, "mmap failed: %s", strerror(errno));
+        return NULL;
+    }
+
+    pgb_doc *doc = (pgb_doc *)calloc(1, sizeof(pgb_doc));
+    if (!doc) { munmap(map, fsize); close(fd); return NULL; }
+    doc->map = (uint8_t *)map;
+    doc->file_size = fsize;
+    doc->fd = fd;
+    doc->last_page_idx = -1;
+    pthread_mutex_init(&doc->cache_mu, NULL);
+
+    pgb_trailer_crypt tc;
+    memset(&tc, 0, sizeof(tc));
+    const char *why = read_xref_chain(doc, &tc);
+    if (!why) why = load_structure(doc, &tc);
+    pgb_obj_free(tc.enc_inline);
+    if ((why || doc->page_count <= 0) && !pgb_repair_document(doc)) {
+        pgb_close(doc);
+        if (err && err_cap) snprintf(err, err_cap, "%s", why ? why : "document has no pages");
+        return NULL;
+    }
     return doc;
 }
 
@@ -3619,6 +3926,7 @@ bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj) {
 
 void pgb_close(pgb_doc *doc) {
     if (!doc) return;
+    free(doc->page_list);
     free(doc->crypt);
     free(doc->ocg_off);
     free(doc->ocg_on);

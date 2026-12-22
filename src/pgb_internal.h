@@ -397,6 +397,12 @@ struct pgb_doc {
 
     /* Encryption state (/Encrypt in trailer) */
     pgb_crypt *crypt;
+
+    /* Damaged-file recovery: the xref was rebuilt by scanning the whole file, and
+     * page_list holds the page objects when the page tree could not be trusted. */
+    bool repaired;
+    bool xref_suspect;
+    int *page_list;
 };
 
 /* PDF parsing & resolution */
@@ -435,6 +441,7 @@ typedef struct pgb_page_resolved {
 } pgb_page_resolved;
 
 int pgb_resolve_page(pgb_doc *doc, int page_index, pgb_page_resolved *out);
+bool pgb_repair_document(pgb_doc *doc);
 void pgb_page_resolved_free(pgb_page_resolved *pr);
 
 /* ========================== PostScript Type 4 Compiler & JIT ========================== */
@@ -850,5 +857,13 @@ static inline const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8
     *out = neg ? -v : v;
     return p;
 }
+
+/* Substitute outlines (pgb_std_fonts.c) */
+enum { PGB_STD_CFF_SANS, PGB_STD_CFF_SANS_BOLD, PGB_STD_CFF_SANS_ITALIC, PGB_STD_CFF_SANS_BOLD_ITALIC,
+       PGB_STD_CFF_SERIF, PGB_STD_CFF_SERIF_BOLD, PGB_STD_CFF_SERIF_ITALIC, PGB_STD_CFF_SERIF_BOLD_ITALIC,
+       PGB_STD_CFF_FIXED, PGB_STD_CFF_FIXED_BOLD, PGB_STD_CFF_SYMBOL, PGB_STD_CFF_DINGBATS,
+       PGB_STD_CFF_COUNT };
+typedef struct pgb_std_cff { const uint8_t *data; size_t len; } pgb_std_cff;
+extern const pgb_std_cff pgb_std_cff_fonts[PGB_STD_CFF_COUNT];
 
 #endif /* PGB_INTERNAL_H */
