@@ -766,11 +766,14 @@ static ttf_cache_slot *ttf_cache_get(pgb_doc *doc, const pgb_obj *ff2_stm) {
 
 static bool ttf_find_table(const uint8_t *data, size_t len, const char tag[4],
                            uint32_t *off_out, uint32_t *len_out) {
-    if (len < 12) return false;
-    uint16_t ntab = rd_u16be(data + 4);
-    if (ntab > 256 || 12u + (size_t)ntab * 16u > len) return false;
+    if (len < 16) return false;
+    /* A collection starts with the offsets of its fonts: the first one is used */
+    size_t dir = memcmp(data, "ttcf", 4) == 0 ? rd_u32be(data + 12) : 0;
+    if (dir > len - 12) return false;
+    uint16_t ntab = rd_u16be(data + dir + 4);
+    if (ntab > 256 || dir + 12u + (size_t)ntab * 16u > len) return false;
     for (uint16_t i = 0; i < ntab; i++) {
-        const uint8_t *rec = data + 12u + (size_t)i * 16u;
+        const uint8_t *rec = data + dir + 12u + (size_t)i * 16u;
         if (memcmp(rec, tag, 4) == 0) {
             uint32_t off = rd_u32be(rec + 8);
             uint32_t tlen = rd_u32be(rec + 12);
@@ -845,6 +848,18 @@ static uint16_t ttf_cmap_lookup_sub(const uint8_t *sub, size_t slen, uint32_t cp
         }
     } else if (fmt == 0 && slen >= 262 && cp < 256) {
         return sub[6 + cp];
+    } else if (fmt == 2 && slen >= 526 && cp <= 0xFFFFu) {
+        /* Mixed 8/16 bit: the high byte picks a subheader, number 0 being the one for single bytes */
+        uint32_t hi = cp >> 8, lo = cp & 0xFFu;
+        uint32_t key = rd_u16be(sub + 6 + 2u * (cp < 256 ? lo : hi));
+        if ((cp < 256) != (key == 0)) return 0;
+        size_t sh = 518u + key;
+        if (sh + 8 > slen) return 0;
+        uint32_t first = rd_u16be(sub + sh), cnt = rd_u16be(sub + sh + 2);
+        size_t at = sh + 6 + rd_u16be(sub + sh + 6) + 2u * (lo - first);
+        if (lo < first || lo >= first + cnt || at + 2 > slen) return 0;
+        uint32_t gid = rd_u16be(sub + at);
+        return gid ? (uint16_t)(gid + rd_u16be(sub + sh + 4)) : 0;
     } else if (fmt == 6 && slen >= 10) {
         uint16_t first = rd_u16be(sub + 6), cnt = rd_u16be(sub + 8);
         if (cp >= first && cp < (uint32_t)first + cnt && 10u + (cp - first) * 2u + 2u <= slen) {
@@ -1823,6 +1838,7 @@ static bool render_cff_run(const uint8_t *cff, size_t cff_len,
         const uint8_t *csp; size_t csl;
         if (render_mode != 3 && cff_index_item(&cs_ix, gid, &csp, &csl)) {
             cff_index fd_lsubr = lsubr_ix;
+            pgb_mat gfm = fm;
             if (fd_ix.count > 0) {
                 int fdi = cff_fdselect_lookup(cff, cff_len, dv.fdselect_off, gid);
                 const uint8_t *fdp; size_t fdl;
@@ -1830,6 +1846,12 @@ static bool render_cff_run(const uint8_t *cff, size_t cff_len,
                     cff_dict_vals fdv;
                     memset(&fdv, 0, sizeof(fdv));
                     cff_parse_dict(fdp, fdl, &fdv, false);
+                    if (fdv.has_fm) {
+                        /* Each font of the FDArray may bring its own matrix, on top of the general one */
+                        const double *q = fdv.font_mat;
+                        pgb_mat own = { q[0], q[1], q[2], q[3], q[4], q[5] };
+                        gfm = dv.has_fm ? pgb_mat_mul(own, fm) : own;
+                    }
                     if (fdv.priv_off > 0 && fdv.priv_size > 0 &&
                         (uint64_t)fdv.priv_off + (uint64_t)fdv.priv_size <= cff_len) {
                         cff_parse_dict(cff + fdv.priv_off, (size_t)fdv.priv_size, &fdv, true);
@@ -1856,7 +1878,7 @@ static bool render_cff_run(const uint8_t *cff, size_t cff_len,
             if (gpath.subs_len > 0) {
                 pgb_mat sc = { font_size * th, 0.0, 0.0, font_size,
                                pen_x + items[i].off_x, pen_y + items[i].off_y + trise };
-                pgb_mat g2d = pgb_mat_mul(pgb_mat_mul(fm, sc), t2d);
+                pgb_mat g2d = pgb_mat_mul(pgb_mat_mul(gfm, sc), t2d);
                 append_transformed_path(&dev_path, &gpath, g2d);
             }
             pgb_path_free(&gpath);
@@ -2950,7 +2972,10 @@ static double cid_lookup_w(pgb_doc *doc, const pgb_obj *w_arr, uint32_t cid, dou
         if (next && next->type == PGB_OBJ_ARRAY) {
             if (c1 >= 0 && cid >= (uint32_t)c1 && (size_t)(cid - (uint32_t)c1) < next->u.arr.len) {
                 double w = dw;
-                pgb_obj_as_num(next->u.arr.items[cid - (uint32_t)c1], &w);
+                bool eo = false;
+                pgb_obj *e = pgb_resolve(doc, next->u.arr.items[cid - (uint32_t)c1], &eo);
+                pgb_obj_as_num(e, &w);
+                if (eo) pgb_obj_free(e);
                 if (o1) pgb_obj_free(next);
                 return w;
             }
@@ -3047,6 +3072,47 @@ static void render_substitute_run(const pgb_obj *cidf, const pgb_obj *fd, const 
                             fabs(font_size) * pgb_mat_scale(t2d) * 0.04, nthreads);
     }
     pgb_path_free(&dev_path);
+}
+
+/* Glyph order shared by the usual system fonts (Arial, Times New Roman, Courier New): first glyph, Unicode, count.
+ * It gives a meaning to Identity codes when the font is neither embedded nor described by a ToUnicode map. */
+static const uint16_t k_system_glyphs[][3] = {
+    {3,32,27}, {30,894,1}, {31,60,67}, {98,196,2}, {100,199,1}, {101,201,1}, {102,209,1}, {103,214,1}, {104,220,1},
+    {105,225,1}, {106,224,1}, {107,226,1}, {108,228,1}, {109,227,1}, {110,229,1}, {111,231,1}, {112,233,1},
+    {113,232,1}, {114,234,2}, {116,237,1}, {117,236,1}, {118,238,2}, {120,241,1}, {121,243,1}, {122,242,1},
+    {123,244,1}, {124,246,1}, {125,245,1}, {126,250,1}, {127,249,1}, {128,251,2}, {130,8224,1}, {131,176,1},
+    {132,162,2}, {134,167,1}, {135,8226,1}, {136,182,1}, {137,223,1}, {138,174,1}, {139,169,1}, {140,8482,1},
+    {141,180,1}, {142,168,1}, {143,8800,1}, {144,198,1}, {145,216,1}, {146,8734,1}, {147,177,1}, {148,8804,2},
+    {150,165,1}, {151,181,1}, {152,8706,1}, {153,8721,1}, {154,8719,1}, {156,8747,1}, {157,170,1}, {158,186,1},
+    {159,8486,1}, {160,230,1}, {161,248,1}, {162,191,1}, {163,161,1}, {164,172,1}, {165,8730,1}, {166,402,1},
+    {167,8776,1}, {168,8710,1}, {169,171,1}, {170,187,1}, {171,8230,1}, {179,8220,2}, {181,8216,2}, {200,193,1},
+    {203,205,1}, {207,211,1}, {210,218,1}, {223,711,1}, {224,321,2}, {226,352,2}, {228,381,2}, {233,221,1},
+    {234,253,1}, {252,263,1}, {253,268,2}, {258,258,1}, {260,260,2}, {265,280,4}, {269,313,1}, {275,323,2},
+    {278,328,1}, {283,344,4}, {292,367,1}, {295,377,2}, {298,380,1}, {305,963,2}, {307,966,1}, {308,8215,1},
+    {309,8252,1}, {310,8319,1}, {311,8359,1}, {312,8592,2}, {337,9552,1}, {493,1039,2}, {570,1040,64},
+    {672,1488,27}, {705,1524,1}, {706,8362,1}, {710,64288,1}, {711,64298,1}, {759,1617,1}, {761,1776,1},
+    {763,1778,1}, {775,1652,1}, {777,1764,1}, {778,1780,3}, {782,771,1}, {783,64726,1}, {786,8363,1}, {788,8532,1},
+    {790,768,2}, {792,768,1}, {795,803,1}, {797,64336,2}, {799,64342,4}, {803,64362,3}, {2424,7821,7},
+    {2433,7682,1}, {2678,8045,2}, {2830,1552,1}, {2838,686,1}, {2840,751,1}, {2842,753,3}, {2846,757,1},
+    {2856,767,1}, {2857,848,2}, {2862,853,3}, {2865,861,2}, {2906,7460,1}, {2908,7462,3}, {2912,7466,3},
+    {2916,7470,3}, {2920,7474,3}, {2924,7478,3}, {2928,7482,3}, {2932,7486,3}, {2936,7490,3}, {2940,7494,3},
+    {2944,7498,1}, {2946,7500,1}, {2948,7502,1}, {2950,7504,3}, {2954,7508,3}, {2958,7512,3}, {2962,7516,3},
+    {2966,7520,3}, {2970,7524,3}, {2974,7528,3}, {2978,1537,3}, {2982,1549,1}, {2983,1551,2}, {2986,1554,3},
+    {2990,1623,2}, {2995,1775,1}, {2999,1791,1}, {3002,64290,3}, {3006,64294,3}, {3011,1900,1}, {3014,8223,1},
+    {3015,8244,1}, {3017,7532,3}, {3075,7590,2}, {3079,7594,2}, {3083,7598,2}, {3087,7602,2}, {3091,7606,2},
+    {3095,7610,2}, {3099,7614,2}, {3103,7618,2}, {3107,8337,2}, {3116,1884,1}, {3119,1885,1}, {3120,1885,1},
+    {3123,1886,1}, {3124,1886,1}, {3127,1887,1}, {3128,1887,1}, {3131,1888,1}, {3132,1888,1}, {3135,1889,1},
+    {3136,1889,1}, {3139,1890,1}, {3140,1890,1}, {3143,1891,1}, {3144,1891,1}, {3147,1892,1}, {3148,1892,1},
+    {3153,580,2}, {3157,584,2}, {3161,588,2}, {3165,891,2}, {3169,1274,2}, {3173,1278,2}, {3181,7622,2},
+    {3282,11799,1}, {3316,578,1}, {3379,42785,1}, {3393,1159,1}, {3416,8377,1},
+};
+
+static uint32_t system_glyph_unicode(uint32_t gid) {
+    for (size_t i = 0; i < sizeof(k_system_glyphs) / sizeof(k_system_glyphs[0]); i++) {
+        const uint16_t *r = k_system_glyphs[i];
+        if (gid >= r[0] && gid < (uint32_t)r[0] + r[2]) return r[1] + (gid - r[0]);
+    }
+    return 0;
 }
 
 static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
@@ -3180,9 +3246,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
             items[ng].width = w0;
             if (!embedded) {
                 items[ng].uni = codes_are_unicode ? code : cmap_find(&tu, code, nb);
-                /* Last resort: codes are glyph numbers of a font we do not have, and in the usual TrueType
-                 * fonts printable ASCII starts at glyph 3 */
-                if (!items[ng].uni && cm.is_identity && cid >= 3 && cid <= 97) items[ng].uni = cid + 29;
+                if (!items[ng].uni && cm.is_identity) items[ng].uni = system_glyph_unicode(cid);
             }
             if (cm.wmode == 1) {
                 double w1y = dw2_w1y, vx = 0.5 * w0, vy = dw2_vy;
@@ -3222,6 +3286,12 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
                                                       font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                       r, g, b, alpha, bm, smask,
                                                       render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+                        if (!handled && ttf_len > 4 && memcmp(ttf_data, "OTTO", 4) == 0) {
+                            handled = render_cff_run(ttf_data, ttf_len, items, ng, (c2g == NULL),
+                                                     font_size, tz, trise, tm, ctm, surf,
+                                                     r, g, b, alpha, bm, smask,
+                                                     render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+                        }
                         free(ttf_data);
                     }
                 }

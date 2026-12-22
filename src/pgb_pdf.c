@@ -2924,12 +2924,10 @@ static void walk_spine_seg_task(int seg_idx, int wid, void *v) {
 /* ============================================================================
  * Iterative Page Tree Resolution (handles 1,000,000-deep trees + inheritance!)
  * ============================================================================ */
-static bool extract_box(const pgb_obj *dict, const char *key, double out[4]) {
-    pgb_obj *a = pgb_dict_get(dict, key);
-    if (!a || a->type != PGB_OBJ_ARRAY || a->u.arr.len < 4) return false;
-    for (int i = 0; i < 4; i++) {
-        if (!pgb_obj_as_num(a->u.arr.items[i], &out[i])) return false;
-    }
+static bool extract_box(pgb_doc *doc, const pgb_obj *dict, const char *key, double out[4]) {
+    double v[4];
+    if (pgb_dict_nums(doc, dict, key, v, 4) != 4) return false;
+    memcpy(out, v, sizeof(v));
     return true;
 }
 
@@ -2945,8 +2943,8 @@ static void inherit_from_parents(pgb_doc *doc, int page_num, double mb[4], bool 
         node = up;
         if (!node || node->type != PGB_OBJ_DICT) break;
         double v[4];
-        if (!*has_mb && extract_box(node, "MediaBox", v)) { memcpy(mb, v, sizeof(v)); *has_mb = true; }
-        if (!*has_cb && extract_box(node, "CropBox", v)) { memcpy(cb, v, sizeof(v)); *has_cb = true; }
+        if (!*has_mb && extract_box(doc, node, "MediaBox", v)) { memcpy(mb, v, sizeof(v)); *has_mb = true; }
+        if (!*has_cb && extract_box(doc, node, "CropBox", v)) { memcpy(cb, v, sizeof(v)); *has_cb = true; }
         int64_t r;
         if (!has_rot && pgb_obj_as_int(pgb_dict_get(node, "Rotate"), &r)) { *rot = (int)r; has_rot = true; }
         if (!has_res) {
@@ -3120,9 +3118,9 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
         }
 
         double mb[4];
-        if (extract_box(node, "MediaBox", mb)) { memcpy(inh_mb, mb, sizeof(mb)); has_mb = true; }
+        if (extract_box(doc, node, "MediaBox", mb)) { memcpy(inh_mb, mb, sizeof(mb)); has_mb = true; }
         double cb[4];
-        if (extract_box(node, "CropBox", cb)) { memcpy(inh_cb, cb, sizeof(cb)); has_cb = true; }
+        if (extract_box(doc, node, "CropBox", cb)) { memcpy(inh_cb, cb, sizeof(cb)); has_cb = true; }
         int64_t rot;
         if (pgb_obj_as_int(pgb_dict_get(node, "Rotate"), &rot)) inh_rot = (int)rot;
         pgb_obj *res = pgb_dict_get(node, "Resources");
@@ -3207,9 +3205,9 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
     }
 
     double mb[4];
-    if (extract_box(pdict, "MediaBox", mb)) { memcpy(inh_mb, mb, sizeof(mb)); has_mb = true; }
+    if (extract_box(doc, pdict, "MediaBox", mb)) { memcpy(inh_mb, mb, sizeof(mb)); has_mb = true; }
     double cb[4];
-    if (extract_box(pdict, "CropBox", cb)) { memcpy(inh_cb, cb, sizeof(cb)); has_cb = true; }
+    if (extract_box(doc, pdict, "CropBox", cb)) { memcpy(inh_cb, cb, sizeof(cb)); has_cb = true; }
     if (has_cb) {
         /* Intersect effective inherited/leaf CropBox with MediaBox (ISO 32000-1 §14.11.2) */
         double ix0 = inh_cb[0] > inh_mb[0] ? inh_cb[0] : inh_mb[0];

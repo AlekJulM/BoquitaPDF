@@ -1,4 +1,5 @@
 #include "pgb_internal.h"
+#include <stdarg.h>
 
 /* ============================================================================
  * Content Stream Interpreter, Form XObject Cache, Type 1/2/3 Shadings,
@@ -2044,6 +2045,30 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     if (mk_owned) pgb_obj_free(img_mk);
     pgb_cs_free(rc->doc, cs);
 
+    /* Enlarged samples are flat boxes unless /Interpolate asks for smoothing (§8.9.5.3): repeat each one until
+     * it is no bigger than a device pixel, and the usual resampling only touches the borders */
+    pgb_obj *ip = pgb_dict_get(img_obj, "Interpolate");
+    double kx = hypot(ctm.a, ctm.b) / (double)iw, ky = hypot(ctm.c, ctm.d) / (double)ih;
+    if (!(ip && ip->type == PGB_OBJ_BOOL && ip->u.b) && (kx > 1.5 || ky > 1.5) && kx < 1e5 && ky < 1e5) {
+        int rx = kx > 1.0 ? (int)ceil(kx) : 1, ry = ky > 1.0 ? (int)ceil(ky) : 1;
+        if ((double)iw * rx * (double)ih * ry <= 3.2e7) {
+            pgb_surface big = pgb_surface_create((int)iw * rx, (int)ih * ry, 0);
+            if (big.rgba) {
+                size_t row = (size_t)big.w * 4u;
+                for (int64_t y = 0; y < ih; y++) {
+                    const uint8_t *s = src.rgba + (size_t)y * (size_t)iw * 4u;
+                    uint8_t *d = big.rgba + (size_t)y * (size_t)ry * row, *p = d;
+                    for (int64_t x = 0; x < iw; x++, s += 4) for (int k = 0; k < rx; k++, p += 4) memcpy(p, s, 4);
+                    for (int k = 1; k < ry; k++) memcpy(d + (size_t)k * row, d, row);
+                }
+                pgb_surface_free(&src);
+                src = big;
+                iw = big.w;
+                ih = big.h;
+            }
+        }
+    }
+
     /* Map src pixel (px, py) -> unit square (px/iw, 1 - py/ih) -> ctm */
     pgb_mat img_to_unit = { 1.0 / (double)iw, 0.0, 0.0, -1.0 / (double)ih, 0.0, 1.0 };
     pgb_mat src_to_dst = pgb_mat_mul(img_to_unit, ctm);
@@ -3229,13 +3254,16 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     uint8_t *cached_rgba = (ce && ce->rgba) ? ce->rgba : NULL;
     if (ce) ce->use_count++;
 
-    bool direct_ok = (!is_group && !parent_grp && !force_isolated &&
+    /* Without /Group the content blends straight with the page, so its blend modes must see it (§8.10.1) */
+    bool sees_page = !is_group && !parent_grp && !force_isolated && bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask &&
+                     depth <= 2 && form_may_use_backdrop(doc, form_obj);
+    bool direct_ok = sees_page || (!is_group && !parent_grp && !force_isolated &&
                       bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask &&
                       !cached_rgba &&
                       ((depth <= 1 && too_big_for_cache && bbox_covers_dst) ||
                        (depth == 0 && (!ce || ce->use_count < 2) && bbox_covers_dst)));
     if (direct_ok) {
-        if (!ce && form_obj_num > 0 && !too_big_for_cache && doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
+        if (!sees_page && !ce && form_obj_num > 0 && !too_big_for_cache && doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
             pgb_tex_cache_entry *ne = &doc->tex_cache[doc->tex_cache_len++];
             memset(ne, 0, sizeof(*ne));
             ne->obj_num = form_obj_num;
@@ -3250,6 +3278,20 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         render_ctx sub;
         memset(&sub, 0, sizeof(sub));
     gs_stack_init(&sub);
+        uint8_t *dst_clip = dst->clip, *box_clip = NULL;
+        if (!bbox_covers_dst) {
+            size_t npx = (size_t)dst->w * (size_t)dst->h;
+            box_clip = (uint8_t *)calloc(npx, 1);
+            if (box_clip) {
+                if (dst_clip) memcpy(box_clip, dst_clip, npx);
+                pgb_path box;
+                pgb_path_init(&box);
+                pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
+                pgb_raster_clip_mask(&box, full_ctm, false, dst->w, dst->h, box_clip, dst_clip != NULL);
+                pgb_path_free(&box);
+                dst->clip = box_clip;
+            }
+        }
         sub.doc = doc; sub.surf = dst; sub.resources = res;
         sub.ext_clip = dst->clip;
         sub.page_to_dev = full_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
@@ -3265,7 +3307,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         gs_stack_free(&sub);
         mask_ref_release(sub.clip_ref);
         clear_cached_font(&sub);
-        dst->clip = sub.ext_clip;
+        dst->clip = dst_clip;
+        free(box_clip);
         pgb_path_free(&sub.path);
         pgb_path_free(&sub.text_clip_path);
         if (r_owned) pgb_obj_free(res);
@@ -3371,6 +3414,9 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
                                   alpha, bm, smask, nthreads, depth, false);
 }
 
+/* Stroke colour for the next Type 3 glyph, set by show_type3_text */
+static _Thread_local const float *g_t3_stroke, *g_t3_text_stroke;
+
 /* Runs a self-contained content stream (Type 3 glyph, pattern cell) with a fresh graphics state */
 static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
                       const uint8_t *code, size_t clen, pgb_mat glyph_to_dev,
@@ -3392,6 +3438,11 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     sub.stk[0].fr = sub.stk[0].sr = r;
     sub.stk[0].fg = sub.stk[0].sg = g;
     sub.stk[0].fb = sub.stk[0].sb = b;
+    if (g_t3_stroke) {
+        /* A glyph starts with the whole graphics state of the text, stroke colour included */
+        sub.stk[0].sr = g_t3_stroke[0]; sub.stk[0].sg = g_t3_stroke[1]; sub.stk[0].sb = g_t3_stroke[2];
+        g_t3_stroke = NULL;
+    }
     sub.stk[0].ca = sub.stk[0].CA = alpha;
     sub.stk[0].bm = bm;
     sub.stk[0].smask = smask;
@@ -3414,6 +3465,7 @@ void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
                            const uint8_t *code, size_t clen, pgb_mat glyph_to_dev,
                            pgb_surface *surf, float r, float g, float b, float alpha,
                            pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth) {
+    g_t3_stroke = g_t3_text_stroke;
     exec_cell(doc, resources, code, clen, glyph_to_dev, surf, r, g, b, alpha, bm, smask, nthreads, depth, false);
 }
 
@@ -3998,11 +4050,14 @@ static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *
         if (!obj.rgba) return false;
         obj.clip = rc->surf->clip;
     }
+    const float stroke[3] = { g->sr, g->sg, g->sb }, *outer = g_t3_text_stroke;
+    g_t3_text_stroke = stroke;
     bool ok = pgb_render_font_text(rc->doc, rc->resources, rc->font_name, rc->str_buf, rc->str_len,
                                    rc->font_size, g->tc, g->tw, g->tz, g->trise, rc->tm, g->ctm,
                                    apart ? &obj : rc->surf, g->fr, g->fg, g->fb, apart ? 1.0f : g->ca,
                                    apart ? PGB_BM_NORMAL : g->bm, apart ? NULL : g->smask,
                                    paints ? 0 : 3, adv_x, adv_y, rc->nthreads, rc->depth);
+    g_t3_text_stroke = outer;
     obj.clip = NULL;
     if (ok && pat) {
         paint_alpha_with_pattern(rc, &obj);
@@ -4681,7 +4736,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
                 double fpx2 = rc->font_size * rc->font_size * (t2d.a * t2d.a + t2d.b * t2d.b);
                 int trm = g->text_render_mode;
-                if (trm >= 4 || fpx2 >= 0.1225) {
+                bool t3 = false;
+                if (fpx2 < 0.1225 && fpx2 > 0.0) resolve_cached_font(rc, &t3); /* its /FontMatrix sets the scale */
+                if (trm >= 4 || fpx2 >= 0.1225 || t3) {
                     bool paints = (trm != 3 && trm != 7);
                     if (paints) {
                         materialize_lt_if_active(rc, true);
@@ -7443,6 +7500,145 @@ static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
 }
 
 /* ============================================================================
+ * Annotations without an appearance stream: drawn from their own entries (§12.5.6)
+ * ============================================================================ */
+typedef struct txt_buf { char *s; size_t len, cap; } txt_buf;
+
+static void __attribute__((format(printf, 2, 3))) txt_add(txt_buf *b, const char *fmt, ...) {
+    if (b->len + 512 > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 2048;
+        char *n = (char *)realloc(b->s, cap);
+        if (!n) return;
+        b->s = n;
+        b->cap = cap;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b->s + b->len, b->cap - b->len, fmt, ap);
+    va_end(ap);
+    if (n > 0 && (size_t)n < b->cap - b->len) b->len += (size_t)n;
+}
+
+/* Colour array: its length says the space. An empty or missing one means transparent. */
+static bool annot_color(txt_buf *b, pgb_doc *doc, const pgb_obj *ann, const char *key, bool stroke) {
+    double c[4];
+    int n = pgb_dict_nums(doc, ann, key, c, 4);
+    if (n == 1) txt_add(b, "%.5f %s\n", c[0], stroke ? "G" : "g");
+    else if (n == 3) txt_add(b, "%.5f %.5f %.5f %s\n", c[0], c[1], c[2], stroke ? "RG" : "rg");
+    else if (n == 4) txt_add(b, "%.5f %.5f %.5f %.5f %s\n", c[0], c[1], c[2], c[3], stroke ? "K" : "k");
+    return n == 1 || n >= 3;
+}
+
+static void annot_polyline(txt_buf *b, const double *v, int n) {
+    for (int i = 0; i + 1 < n; i += 2) txt_add(b, "%.4f %.4f %c\n", v[i], v[i + 1], i ? 'l' : 'm');
+}
+
+static void draw_bare_annotation(render_ctx *rc, const pgb_obj *ann, const double rect[4]) {
+    enum { MAX_NUMS = 4096 };
+    pgb_doc *doc = rc->doc;
+    pgb_obj *st = pgb_dict_get(ann, "Subtype");
+    const char *type = st && st->type == PGB_OBJ_NAME ? st->u.name : "";
+    bool markup = !strcmp(type, "Highlight") || !strcmp(type, "Underline") || !strcmp(type, "StrikeOut") || !strcmp(type, "Squiggly");
+    bool box = !strcmp(type, "Square") || !strcmp(type, "Circle");
+    bool poly = !strcmp(type, "Polygon") || !strcmp(type, "PolyLine");
+    bool line = !strcmp(type, "Line"), ink = !strcmp(type, "Ink");
+    if (!markup && !box && !poly && !line && !ink) return;
+
+    double *v = (double *)malloc(MAX_NUMS * sizeof(double));
+    txt_buf b = { NULL, 0, 0 };
+    if (!v) return;
+    pgb_blend_mode bm = PGB_BM_NORMAL;
+    double width = 1.0, border[3], alpha = 1.0;
+    if (pgb_dict_nums(doc, ann, "Border", border, 3) == 3) width = border[2];
+    bool own = false;
+    pgb_obj *bs = pgb_resolve(doc, pgb_dict_get(ann, "BS"), &own);
+    if (bs && bs->type == PGB_OBJ_DICT) {
+        pgb_obj_as_num(pgb_dict_get(bs, "W"), &width);
+        pgb_obj *style = pgb_dict_get(bs, "S");
+        if (style && style->type == PGB_OBJ_NAME && strcmp(style->u.name, "D") == 0) {
+            double d[2] = { 3, 3 };
+            int n = pgb_dict_nums(doc, bs, "D", d, 2);
+            txt_add(&b, "[%.4f %.4f] 0 d\n", d[0], n == 1 ? d[0] : d[1]);
+        }
+    }
+    if (own) pgb_obj_free(bs);
+    pgb_obj_as_num(pgb_dict_get(ann, "CA"), &alpha);
+
+    if (markup) {
+        bool fill = !strcmp(type, "Highlight");
+        int n = pgb_dict_nums(doc, ann, "QuadPoints", v, MAX_NUMS);
+        bool paint = annot_color(&b, doc, ann, "C", !fill);
+        for (int i = 0; paint && i + 8 <= n; i += 8) {
+            /* Corners as every producer writes them: top left, top right, bottom left, bottom right */
+            const double *q = v + i;
+            double hx = q[0] - q[4], hy = q[1] - q[5], h = hypot(hx, hy);
+            if (fill) {
+                txt_add(&b, "%.4f %.4f m %.4f %.4f l %.4f %.4f l %.4f %.4f l h f\n", q[0], q[1], q[2], q[3], q[6], q[7], q[4], q[5]);
+                continue;
+            }
+            double up = !strcmp(type, "StrikeOut") ? 0.45 : 0.1;
+            double x0 = q[4] + hx * up, y0 = q[5] + hy * up, x1 = q[6] + hx * up, y1 = q[7] + hy * up;
+            txt_add(&b, "%.4f w %.4f %.4f m\n", h / 16.0, x0, y0);
+            if (!strcmp(type, "Squiggly")) {
+                double len = hypot(x1 - x0, y1 - y0), step = fmax(h / 8.0, len / 400.0);
+                int k = 1;
+                for (double t = step; step > 0 && t < len; t += step, k++) {
+                    double lift = (k & 1) ? 0.08 : 0.0;
+                    txt_add(&b, "%.4f %.4f l\n", x0 + (x1 - x0) * t / len + hx * lift, y0 + (y1 - y0) * t / len + hy * lift);
+                }
+            }
+            txt_add(&b, "%.4f %.4f l S\n", x1, y1);
+        }
+        if (fill) bm = PGB_BM_MULTIPLY;
+    } else {
+        bool stroke = annot_color(&b, doc, ann, "C", true) && width > 0.0;
+        bool fill = !line && !ink && strcmp(type, "PolyLine") && annot_color(&b, doc, ann, "IC", false);
+        const char *op = fill && stroke ? "B\n" : fill ? "f\n" : stroke ? "S\n" : "n\n";
+        txt_add(&b, "%.4f w\n", width);
+        if (box) {
+            double rd[4] = { 0, 0, 0, 0 };
+            pgb_dict_nums(doc, ann, "RD", rd, 4);
+            double hw = stroke ? width * 0.5 : 0.0;
+            double x0 = rect[0] + rd[0] + hw, y0 = rect[1] + rd[1] + hw, x1 = rect[2] - rd[2] - hw, y1 = rect[3] - rd[3] - hw;
+            if (!strcmp(type, "Square")) {
+                txt_add(&b, "%.4f %.4f %.4f %.4f re %s", x0, y0, x1 - x0, y1 - y0, op);
+            } else {
+                double mx = (x0 + x1) * 0.5, my = (y0 + y1) * 0.5, kx = (x1 - x0) * 0.2761424, ky = (y1 - y0) * 0.2761424;
+                txt_add(&b, "%.4f %.4f m %.4f %.4f %.4f %.4f %.4f %.4f c\n", x1, my, x1, my + ky, mx + kx, y1, mx, y1);
+                txt_add(&b, "%.4f %.4f %.4f %.4f %.4f %.4f c\n", mx - kx, y1, x0, my + ky, x0, my);
+                txt_add(&b, "%.4f %.4f %.4f %.4f %.4f %.4f c\n", x0, my - ky, mx - kx, y0, mx, y0);
+                txt_add(&b, "%.4f %.4f %.4f %.4f %.4f %.4f c h %s", mx + kx, y0, x1, my - ky, x1, my, op);
+            }
+        } else if (ink) {
+            bool lo = false;
+            pgb_obj *list = pgb_resolve(doc, pgb_dict_get(ann, "InkList"), &lo);
+            txt_add(&b, "1 J 1 j\n");
+            for (size_t i = 0; list && list->type == PGB_OBJ_ARRAY && i < list->u.arr.len; i++) {
+                bool so = false;
+                pgb_obj *s = pgb_resolve(doc, list->u.arr.items[i], &so);
+                int n = 0;
+                for (; s && s->type == PGB_OBJ_ARRAY && n < MAX_NUMS && (size_t)n < s->u.arr.len; n++) {
+                    if (!pgb_obj_as_num(s->u.arr.items[n], &v[n])) break;
+                }
+                annot_polyline(&b, v, n);
+                if (so) pgb_obj_free(s);
+            }
+            txt_add(&b, "%s", op);
+            if (lo) pgb_obj_free(list);
+        } else {
+            annot_polyline(&b, v, pgb_dict_nums(doc, ann, line ? "L" : "Vertices", v, line ? 4 : MAX_NUMS));
+            txt_add(&b, "%s%s", !strcmp(type, "Polygon") ? "h " : "", op);
+        }
+    }
+    if (b.len) {
+        exec_cell(doc, NULL, (const uint8_t *)b.s, b.len, rc->page_to_dev, rc->surf, 0, 0, 0,
+                  (float)pgb_clampd(alpha, 0.0, 1.0), bm, NULL, rc->nthreads, 0, false);
+    }
+    free(b.s);
+    free(v);
+}
+
+/* ============================================================================
  * Top-level Page Render Entry Point
  * ============================================================================ */
 int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
@@ -7567,7 +7763,11 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
                             if (rx1 - rx0 > 1e-9 && ry1 - ry0 > 1e-9) {
                                 bool apo = false;
                                 pgb_obj *ap = pgb_resolve(doc, pgb_dict_get(ann, "AP"), &apo);
-                                if (ap && ap->type == PGB_OBJ_DICT) {
+                                if (!ap || ap->type != PGB_OBJ_DICT || !pgb_dict_get(ap, "N")) {
+                                    const double box[4] = { rx0, ry0, rx1, ry1 };
+                                    rc.page_to_dev = page_to_dev;
+                                    draw_bare_annotation(&rc, ann, box);
+                                } else {
                                     pgb_obj *n_ref = pgb_dict_get(ap, "N");
                                     bool no = false;
                                     pgb_obj *n_obj = pgb_resolve(doc, n_ref, &no);
