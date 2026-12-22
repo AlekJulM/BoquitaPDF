@@ -66,6 +66,7 @@ typedef struct pat_dag {
     float uncol_r, uncol_g, uncol_b;
     pat_node *pats;
     int n_pats, pats_cap;
+    bool unsupported;       /* some cell needs the full interpreter */
     bool fast_opaque_rects; /* true iff entire DAG is opaque, rect-only, full-bbox */
 } pat_dag;
 
@@ -257,6 +258,7 @@ static void pat_emit_sub_cmd(pat_node *pn, const pat_sub_tmp *s,
 
 /* Parse a tiling pattern content stream into rect and general polygon fill/stroke/subpattern ops. */
 static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
+    if (dag->unsupported) return -1;
     if (obj_num > 0) {
         int existing = pat_dag_find(dag, obj_num);
         if (existing >= 0) return existing;
@@ -283,6 +285,8 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
         dag->pats = np;
         dag->pats_cap = ncap;
     }
+    int64_t kind = 1;
+    if (pgb_obj_as_int(pgb_dict_get(pobj, "PatternType"), &kind) && kind != 1) dag->unsupported = true;
     int my_idx = dag->n_pats++;
     memset(&dag->pats[my_idx], 0, sizeof(pat_node));
     dag->pats[my_idx].obj_num = obj_num;
@@ -292,13 +296,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
     dag->pats[my_idx].paint_type = (ptype == 2) ? 2 : 1;
 
     double bbox[4] = { 0, 0, 100, 100 };
-    pgb_obj *bb = pgb_dict_get(pobj, "BBox");
-    bool bb_o = false;
-    bb = pgb_resolve(dag->doc, bb, &bb_o);
-    if (bb && bb->type == PGB_OBJ_ARRAY && bb->u.arr.len >= 4) {
-        for (int i = 0; i < 4; i++) pgb_obj_as_num(bb->u.arr.items[i], &bbox[i]);
-    }
-    if (bb_o) pgb_obj_free(bb);
+    pgb_dict_nums(dag->doc, pobj, "BBox", bbox, 4);
     if (bbox[0] > bbox[2]) { double t = bbox[0]; bbox[0] = bbox[2]; bbox[2] = t; }
     if (bbox[1] > bbox[3]) { double t = bbox[1]; bbox[1] = bbox[3]; bbox[3] = t; }
 
@@ -308,18 +306,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
     xstep = fabs(xstep); ystep = fabs(ystep);
 
     pgb_mat mat = pgb_mat_ident();
-    pgb_obj *ma = pgb_dict_get(pobj, "Matrix");
-    bool ma_o = false;
-    ma = pgb_resolve(dag->doc, ma, &ma_o);
-    if (ma && ma->type == PGB_OBJ_ARRAY && ma->u.arr.len >= 6) {
-        pgb_obj_as_num(ma->u.arr.items[0], &mat.a);
-        pgb_obj_as_num(ma->u.arr.items[1], &mat.b);
-        pgb_obj_as_num(ma->u.arr.items[2], &mat.c);
-        pgb_obj_as_num(ma->u.arr.items[3], &mat.d);
-        pgb_obj_as_num(ma->u.arr.items[4], &mat.e);
-        pgb_obj_as_num(ma->u.arr.items[5], &mat.f);
-    }
-    if (ma_o) pgb_obj_free(ma);
+    pgb_dict_mat(dag->doc, pobj, "Matrix", &mat);
 
     memcpy(dag->pats[my_idx].bbox, bbox, sizeof(bbox));
     dag->pats[my_idx].xstep = xstep;
@@ -461,6 +448,8 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
             }
         } else if (olen == 2 && memcmp(os, "cs", 2) == 0) {
             if (!uncolored) g->fill_is_pat = (strcmp(last_name, "Pattern") == 0);
+            if (strcmp(last_name, "Pattern") != 0 && strcmp(last_name, "DeviceRGB") != 0 &&
+                strcmp(last_name, "DeviceGray") != 0) dag->unsupported = true;
         } else if ((olen == 2 && memcmp(os, "sc", 2) == 0) || (olen == 3 && memcmp(os, "scn", 3) == 0)) {
             if (!uncolored) {
                 if (g->fill_is_pat && pat_dict && last_name[0]) {
@@ -468,6 +457,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
                     if (ref && ref->type == PGB_OBJ_REF) {
                         /* Note: pat_dag_load may realloc dag->pats! */
                         g->fill_pat_idx = pat_dag_load(dag, ref->u.ref.num, NULL);
+                        if (g->fill_pat_idx < 0) dag->unsupported = true;
                     }
                 } else if (n_nums >= 3) {
                     g->fr = (float)pgb_clampd(num_stk[n_nums-3], 0.0, 1.0);
@@ -479,6 +469,9 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
                     g->fill_is_pat = false;
                 }
             }
+        } else if (olen == 2 && memcmp(os, "CS", 2) == 0) {
+            if (strcmp(last_name, "DeviceRGB") != 0 && strcmp(last_name, "DeviceGray") != 0) dag->unsupported = true;
+            else if (!uncolored) g->sr = g->sg = g->sb = 0.0f;
         } else if ((olen == 2 && memcmp(os, "SC", 2) == 0) || (olen == 3 && memcmp(os, "SCN", 3) == 0)) {
             if (!uncolored) {
                 if (n_nums >= 3) {
@@ -601,6 +594,11 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
                 pat_sub_free(&subs[k]);
             }
             n_subs = 0;
+        } else if (!(olen == 1 && (os[0] == 'j' || os[0] == 'M' || os[0] == 'i')) &&
+                   !(olen == 2 && memcmp(os, "ri", 2) == 0) &&
+                   !(olen == 1 && os[0] == 'J' && n_nums >= 1 && num_stk[n_nums - 1] == 0.0)) {
+            dag->unsupported = true;
+            break;
         }
         n_nums = 0;
     }
@@ -1311,6 +1309,9 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
                               pgb_surface *dst,
                               double alpha, pgb_blend_mode bm, const uint8_t *smask,
                               int nthreads) {
+    for (size_t i = 0; pat_obj_num > 0 && i < sizeof(doc->pat_general) / sizeof(doc->pat_general[0]); i++) {
+        if (doc->pat_general[i] == pat_obj_num) return 1;
+    }
     pat_dag dag;
     memset(&dag, 0, sizeof(dag));
     dag.doc = doc;
@@ -1319,6 +1320,14 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
     dag.uncol_b = uncol_b;
 
     int root_idx = pat_dag_load(&dag, pat_obj_num, pat_obj);
+    if (dag.unsupported) {
+        pat_dag_free(&dag);
+        if (pat_obj_num > 0) {
+            const int cap = (int)(sizeof(doc->pat_general) / sizeof(doc->pat_general[0]));
+            doc->pat_general[doc->pat_general_len++ % cap] = pat_obj_num;
+        }
+        return 1;
+    }
     if (root_idx < 0 || !dag.pats[root_idx].valid ||
         dag.pats[root_idx].xstep <= 0.0 || dag.pats[root_idx].ystep <= 0.0) {
         pat_dag_free(&dag);

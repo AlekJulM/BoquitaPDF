@@ -3139,6 +3139,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
                     (pgb_dict_get(fd, "FontFile2") || pgb_dict_get(fd, "FontFile3") || pgb_dict_get(fd, "FontFile"));
     pgb_cmap tu;
     memset(&tu, 0, sizeof(tu));
+    bool codes_are_unicode = enc_is_unicode;
     if (!embedded) {
         bool tuo = false;
         pgb_obj *tus = pgb_resolve(doc, pgb_dict_get(font_dict, "ToUnicode"), &tuo);
@@ -3146,6 +3147,8 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
         if (tus && tus->type == PGB_OBJ_STREAM && pgb_decode_stream(doc, tus, 1, &td, &tl) == 0) {
             cmap_parse_stream(&tu, td, tl);
             free(td);
+        } else if (tus && tus->type == PGB_OBJ_NAME) {
+            codes_are_unicode = true; /* /Identity-H used as a ToUnicode map */
         }
         if (tuo) pgb_obj_free(tus);
     }
@@ -3176,7 +3179,10 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
             items[ng].uni = 0;
             items[ng].width = w0;
             if (!embedded) {
-                items[ng].uni = enc_is_unicode ? code : cmap_find(&tu, code, nb);
+                items[ng].uni = codes_are_unicode ? code : cmap_find(&tu, code, nb);
+                /* Last resort: codes are glyph numbers of a font we do not have, and in the usual TrueType
+                 * fonts printable ASCII starts at glyph 3 */
+                if (!items[ng].uni && cm.is_identity && cid >= 3 && cid <= 97) items[ng].uni = cid + 29;
             }
             if (cm.wmode == 1) {
                 double w1y = dw2_w1y, vx = 0.5 * w0, vy = dw2_vy;

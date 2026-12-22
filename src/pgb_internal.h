@@ -325,6 +325,11 @@ typedef struct pgb_crypt {
 #define PGB_SMASK_CACHE_MAX 32
 
 struct pgb_doc {
+    /* Tiling patterns already known to need the full interpreter, and nested cells run so far: a chain of
+     * patterns that use each other several times would otherwise cost exponential time */
+    int pat_general[64];
+    unsigned pat_general_len;
+    int nested_cells;
     uint8_t *map;
     size_t file_size;
     int fd;
@@ -418,6 +423,9 @@ bool pgb_obj_as_int(const pgb_obj *o, int64_t *out);
 pgb_xref_entry pgb_xref_lookup(pgb_doc *doc, int obj_num);
 pgb_obj *pgb_load_obj(pgb_doc *doc, int obj_num);
 pgb_obj *pgb_resolve(pgb_doc *doc, pgb_obj *o, bool *owned);
+/* Numbers of an array entry, direct or not. Returns how many were read; the rest of `out` stays as it was. */
+int pgb_dict_nums(pgb_doc *doc, const pgb_obj *dict, const char *key, double *out, int max);
+bool pgb_dict_mat(pgb_doc *doc, const pgb_obj *dict, const char *key, pgb_mat *out);
 pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos);
 
 /* Decode stream bytes (handles FlateDecode, ASCIIHex, ASCII85, RLE, LZW, CCITT, DCT, PNG Predictors). */

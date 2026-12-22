@@ -57,6 +57,7 @@ typedef struct jx_res {
 
 typedef struct jx_tcomp {
     int x0, y0, x1, y1;
+    int ox0, oy0, ox1, oy1; /* the same at the resolution that is reconstructed */
     int32_t *i;         /* reversible path */
     float *f;           /* irreversible path */
     jx_res res[JPX_MAX_RES];
@@ -67,6 +68,7 @@ typedef struct jx_tcomp {
 
 typedef struct jx_dec {
     int x0, y0, x1, y1, tx0, ty0, tw, th, ntx, nty, nc, nthreads;
+    int reduce;             /* finest resolution levels left out, for images far larger than any page */
     struct { int prec, dx, dy; bool sgn; int x0, y0, w, h; int32_t *px; } c[JPX_MAX_COMPS];
     jx_params main;
     jx_tile *tiles;
@@ -519,7 +521,7 @@ static void t1_task(int idx, int wid, void *v) {
         const jx_block *b = j->b;
         jx_tcomp *tc = j->tc;
         t1_block(t, b, tc->cod->style, tc->maxbp[j->res][j->band], j->orient);
-        size_t stride = (size_t)(tc->x1 - tc->x0);
+        size_t stride = (size_t)(tc->ox1 - tc->ox0);
         float step = tc->step[j->res][j->band] * 0.5f;
         for (int y = 0; y < b->h; y++) {
             size_t o = (size_t)(b->y0 + y) * stride + (size_t)b->x0;
@@ -563,7 +565,11 @@ static bool tcomp_init(jx_dec *d, jx_params *p, int c, jx_tcomp *tc, int tx0, in
     int dx = d->c[c].dx, dy = d->c[c].dy, L = cod->levels;
     tc->x0 = ceil_div(tx0, dx); tc->x1 = ceil_div(tx1, dx);
     tc->y0 = ceil_div(ty0, dy); tc->y1 = ceil_div(ty1, dy);
-    size_t area = (size_t)(tc->x1 - tc->x0) * (size_t)(tc->y1 - tc->y0);
+    if (L < d->reduce) return false;
+    /* Output extent: the highest resolution that is reconstructed */
+    tc->ox0 = ceil_sh(tc->x0, d->reduce); tc->ox1 = ceil_sh(tc->x1, d->reduce);
+    tc->oy0 = ceil_sh(tc->y0, d->reduce); tc->oy1 = ceil_sh(tc->y1, d->reduce);
+    size_t area = (size_t)(tc->ox1 - tc->ox0) * (size_t)(tc->oy1 - tc->oy0);
     if (cod->reversible) tc->i = (int32_t *)calloc(area + 1u, 4);
     else tc->f = (float *)calloc(area + 1u, 4);
     if (!tc->i && !tc->f) return false;
@@ -850,7 +856,7 @@ static void decode_tile(jx_dec *d, int ti) {
     jx_t1_ctx cx = { NULL, 0 };
     for (int round = 0; round < 2; round++) {
         int n = 0;
-        for (int c = 0; c < d->nc; c++) for (int r = 0; r <= tc[c].cod->levels; r++) {
+        for (int c = 0; c < d->nc; c++) for (int r = 0; r <= tc[c].cod->levels - d->reduce; r++) {
             jx_res *R = &tc[c].res[r];
             for (int k = 0; k < R->pw * R->ph; k++) for (int b = 0; b < (r ? 3 : 1); b++) {
                 jx_band_prec *bp = &R->p[k].band[b];
@@ -867,21 +873,21 @@ static void decode_tile(jx_dec *d, int ti) {
     pgb_parallel_for((cx.n + 15) / 16, d->nthreads, t1_task, &cx);
     free(cx.jobs);
     for (int c = 0; c < d->nc; c++) {
-        for (int r = 1; r <= tc[c].cod->levels; r++) {
+        for (int r = 1; r <= tc[c].cod->levels - d->reduce; r++) {
             jx_res *R = &tc[c].res[r];
             int w = R->x1 - R->x0, h = R->y1 - R->y0;
             if (w <= 0 || h <= 0) continue;
-            jx_dwt j = { &tc[c], tc[c].x1 - tc[c].x0, r, false };
+            jx_dwt j = { &tc[c], tc[c].ox1 - tc[c].ox0, r, false };
             pgb_parallel_for((h + 63) / 64, d->nthreads, dwt_task, &j);
             j.vert = true;
             pgb_parallel_for((w + 63) / 64, d->nthreads, dwt_task, &j);
         }
     }
     /* Multiple component transform (Annex G) */
-    size_t n0 = (size_t)(tc[0].x1 - tc[0].x0) * (size_t)(tc[0].y1 - tc[0].y0);
+    size_t n0 = (size_t)(tc[0].ox1 - tc[0].ox0) * (size_t)(tc[0].oy1 - tc[0].oy0);
     bool same = p->mct && d->nc >= 3;
     for (int c = 1; same && c < 3; c++) {
-        same = tc[c].x1 - tc[c].x0 == tc[0].x1 - tc[0].x0 && tc[c].y1 - tc[c].y0 == tc[0].y1 - tc[0].y0 && !tc[c].i == !tc[0].i;
+        same = tc[c].ox1 - tc[c].ox0 == tc[0].ox1 - tc[0].ox0 && tc[c].oy1 - tc[c].oy0 == tc[0].oy1 - tc[0].oy0 && !tc[c].i == !tc[0].i;
     }
     if (same && tc[0].i) {
         for (size_t i = 0; i < n0; i++) {
@@ -899,12 +905,12 @@ static void decode_tile(jx_dec *d, int ti) {
         }
     }
     for (int c = 0; c < d->nc; c++) {
-        int w = tc[c].x1 - tc[c].x0, prec = d->c[c].prec;
+        int w = tc[c].ox1 - tc[c].ox0, prec = d->c[c].prec;
         int32_t shift = d->c[c].sgn ? 0 : (int32_t)1 << (prec - 1);
         int32_t lo = d->c[c].sgn ? -((int32_t)1 << (prec - 1)) : 0, hi = lo + (int32_t)(((int64_t)1 << prec) - 1);
-        for (int y = tc[c].y0; y < tc[c].y1; y++) {
-            int32_t *o = d->c[c].px + (size_t)(y - d->c[c].y0) * (size_t)d->c[c].w + (tc[c].x0 - d->c[c].x0);
-            size_t s = (size_t)(y - tc[c].y0) * (size_t)w;
+        for (int y = tc[c].oy0; y < tc[c].oy1; y++) {
+            int32_t *o = d->c[c].px + (size_t)(y - d->c[c].y0) * (size_t)d->c[c].w + (tc[c].ox0 - d->c[c].x0);
+            size_t s = (size_t)(y - tc[c].oy0) * (size_t)w;
             for (int x = 0; x < w; x++) {
                 int64_t v = tc[c].i ? tc[c].i[s + (size_t)x] : (int64_t)lrintf(pgb_clampf(tc[c].f[s + (size_t)x], -1e9f, 1e9f));
                 v += shift;
@@ -915,6 +921,34 @@ static void decode_tile(jx_dec *d, int ti) {
 done:
     for (int c = 0; c < d->nc; c++) tcomp_free(&tc[c]);
     free(tc);
+}
+
+/* Sizes the output, once the main header has told how many resolutions there are */
+static bool alloc_components(jx_dec *d) {
+    int most = 32;
+    for (int c = 0; c < d->nc; c++) if (d->main.cod[c].levels < most) most = d->main.cod[c].levels;
+    for (;; d->reduce++) {
+        uint64_t total = 0;
+        for (int c = 0; c < d->nc; c++) {
+            total += (uint64_t)ceil_sh(d->c[c].w, d->reduce) * (uint64_t)ceil_sh(d->c[c].h, d->reduce);
+        }
+        if (total <= JPX_MAX_SAMPLES / 4) break;
+        if (d->reduce >= most) {
+            if (total > JPX_MAX_SAMPLES) return false;
+            break;
+        }
+    }
+    for (int c = 0; c < d->nc; c++) {
+        int x1 = ceil_sh((int64_t)d->c[c].x0 + d->c[c].w, d->reduce), y1 = ceil_sh((int64_t)d->c[c].y0 + d->c[c].h, d->reduce);
+        d->c[c].x0 = ceil_sh(d->c[c].x0, d->reduce);
+        d->c[c].y0 = ceil_sh(d->c[c].y0, d->reduce);
+        d->c[c].w = x1 - d->c[c].x0;
+        d->c[c].h = y1 - d->c[c].y0;
+        if (d->c[c].w < 1 || d->c[c].h < 1) return false;
+        d->c[c].px = (int32_t *)calloc((size_t)d->c[c].w * (size_t)d->c[c].h, sizeof(int32_t));
+        if (!d->c[c].px) return false;
+    }
+    return true;
 }
 
 static bool read_codestream(jx_dec *d, const uint8_t *p, size_t len) {
@@ -938,7 +972,6 @@ static bool read_codestream(jx_dec *d, const uint8_t *p, size_t len) {
             int nc = (int)be(b + 34, 2);
             if (nc < 1 || nc > JPX_MAX_COMPS || n < 36u + 3u * (size_t)nc || d->x0 >= d->x1 || d->y0 >= d->y1 ||
                 d->tw <= 0 || d->th <= 0 || d->tx0 > d->x0 || d->ty0 > d->y0) return false;
-            uint64_t total = 0;
             for (int c = 0; c < nc; c++) {
                 const uint8_t *q = b + 36 + 3 * c;
                 d->c[c].prec = (q[0] & 127) + 1;
@@ -951,9 +984,7 @@ static bool read_codestream(jx_dec *d, const uint8_t *p, size_t len) {
                 d->c[c].w = ceil_div(d->x1, q[1]) - d->c[c].x0;
                 d->c[c].h = ceil_div(d->y1, q[2]) - d->c[c].y0;
                 if (d->c[c].w < 1 || d->c[c].h < 1) return false;
-                total += (uint64_t)d->c[c].w * (uint64_t)d->c[c].h;
             }
-            if (total > JPX_MAX_SAMPLES) return false;
             int64_t nx = ((int64_t)d->x1 - d->tx0 + d->tw - 1) / d->tw, ny = ((int64_t)d->y1 - d->ty0 + d->th - 1) / d->th;
             if (nx * ny > 65535) return false;
             d->ntx = (int)nx;
@@ -961,14 +992,11 @@ static bool read_codestream(jx_dec *d, const uint8_t *p, size_t len) {
             d->nc = nc;
             d->tiles = (jx_tile *)calloc((size_t)(nx * ny), sizeof(jx_tile));
             if (!d->tiles) return false;
-            for (int c = 0; c < nc; c++) {
-                d->c[c].px = (int32_t *)calloc((size_t)d->c[c].w * (size_t)d->c[c].h, sizeof(int32_t));
-                if (!d->c[c].px) return false;
-            }
         } else if (!d->nc) {
             return false;
         } else if (m == 0xFF90) { /* SOT */
-            if (n < 8 || !have_cod || !have_qcd) return have_cod && have_qcd;
+            if (n < 8 || !have_cod || !have_qcd) return have_cod && have_qcd && d->c[0].px;
+            if (!d->c[0].px && !alloc_components(d)) return false;
             uint32_t idx = be(b, 2), psot = be(b + 2, 4);
             const uint8_t *stop = psot >= 14 && psot <= (size_t)(end - p) ? p + psot : end;
             const uint8_t *next = stop;
@@ -1012,7 +1040,7 @@ static bool read_codestream(jx_dec *d, const uint8_t *p, size_t len) {
         }
         p = b + n;
     }
-    return d->nc > 0 && have_cod;
+    return d->nc > 0 && have_cod && d->c[0].px;
 }
 
 static int32_t comp_at(const jx_dec *d, int c, int x, int y) {
@@ -1064,6 +1092,8 @@ int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads,
     uint8_t *out = NULL, *alpha = NULL;
     if (!read_codestream(d, cs, cs_len)) goto done;
     for (int i = 0; i < d->ntx * d->nty; i++) if (d->tiles[i].p) decode_tile(d, i);
+    d->x0 = ceil_sh(d->x0, d->reduce); d->x1 = ceil_sh(d->x1, d->reduce);
+    d->y0 = ceil_sh(d->y0, d->reduce); d->y1 = ceil_sh(d->y1, d->reduce);
 
     int w = d->x1 - d->x0, h = d->y1 - d->y0, nch = d->nc;
     if ((uint64_t)w * (uint64_t)h > JPX_MAX_SAMPLES / 4) goto done;

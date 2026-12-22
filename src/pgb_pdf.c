@@ -1083,9 +1083,36 @@ pgb_xref_entry pgb_xref_lookup(pgb_doc *doc, int obj_num) {
 
 static void apply_png_predictor(uint8_t *data, size_t len, int predictor, int colors, int bpc, int columns,
                                 uint8_t **out_data, size_t *out_len) {
-    if (predictor < 10 || columns <= 0 || columns > 2000000 || colors < 1 || colors > 16 || bpc < 1 || bpc > 16) {
-        *out_data = data;
-        *out_len = len;
+    *out_data = data;
+    *out_len = len;
+    if ((predictor < 10 && predictor != 2) || columns <= 0 || columns > 2000000 || colors < 1 || colors > 32 ||
+        (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16)) return;
+    if (predictor == 2) {
+        /* TIFF: every sample is the difference with the same component of the pixel on its left */
+        size_t rb = ((size_t)columns * (size_t)colors * (size_t)bpc + 7) / 8, n = (size_t)columns * (size_t)colors;
+        for (size_t r = 0; r * rb < len; r++) {
+            uint8_t *row = data + r * rb;
+            size_t have = len - r * rb < rb ? len - r * rb : rb;
+            if (bpc == 8) {
+                for (size_t i = (size_t)colors; i < have; i++) row[i] = (uint8_t)(row[i] + row[i - (size_t)colors]);
+            } else if (bpc == 16) {
+                for (size_t i = 2u * (size_t)colors; i + 1 < have; i += 2) {
+                    const uint8_t *q = row + i - 2u * (size_t)colors;
+                    unsigned v = ((unsigned)row[i] << 8 | row[i + 1]) + ((unsigned)q[0] << 8 | q[1]);
+                    row[i] = (uint8_t)(v >> 8);
+                    row[i + 1] = (uint8_t)v;
+                }
+            } else {
+                unsigned prev[32] = {0}, m = (1u << bpc) - 1u;
+                for (size_t i = 0; i < n && i * (size_t)bpc / 8 < have; i++) {
+                    uint8_t *b = row + i * (size_t)bpc / 8;
+                    int sh = 8 - bpc - (int)(i * (size_t)bpc % 8);
+                    unsigned v = ((unsigned)(*b >> sh) + prev[i % (size_t)colors]) & m;
+                    prev[i % (size_t)colors] = v;
+                    *b = (uint8_t)((*b & ~(m << sh)) | v << sh);
+                }
+            }
+        }
         return;
     }
     int bpp = (colors * bpc + 7) / 8;
@@ -1400,7 +1427,7 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
             pgb_obj_as_int(pgb_dict_get(dp, "Columns"), &cols);
             pgb_obj_as_int(pgb_dict_get(dp, "BitsPerComponent"), &bpc);
             pgb_obj_as_int(pgb_dict_get(dp, "Colors"), &colors);
-            if (pred >= 10) apply_png_predictor(raw, raw_len, (int)pred, (int)colors, (int)bpc, (int)cols, &raw, &raw_len);
+            if (pred > 1) apply_png_predictor(raw, raw_len, (int)pred, (int)colors, (int)bpc, (int)cols, &raw, &raw_len);
         }
     } else {
         raw = (uint8_t *)malloc((size_t)slen);
@@ -1786,6 +1813,32 @@ pgb_obj *pgb_resolve(pgb_doc *doc, pgb_obj *o, bool *owned) {
     return o;
 }
 
+int pgb_dict_nums(pgb_doc *doc, const pgb_obj *dict, const char *key, double *out, int max) {
+    bool own = false;
+    pgb_obj *a = pgb_resolve(doc, pgb_dict_get(dict, key), &own);
+    int n = 0;
+    if (a && a->type == PGB_OBJ_ARRAY) {
+        for (; n < max && (size_t)n < a->u.arr.len; n++) {
+            bool e_own = false;
+            pgb_obj *e = pgb_resolve(doc, a->u.arr.items[n], &e_own);
+            double v;
+            bool ok = pgb_obj_as_num(e, &v);
+            if (e_own) pgb_obj_free(e);
+            if (!ok) break;
+            out[n] = v;
+        }
+    }
+    if (own) pgb_obj_free(a);
+    return n;
+}
+
+bool pgb_dict_mat(pgb_doc *doc, const pgb_obj *dict, const char *key, pgb_mat *out) {
+    double v[6];
+    if (pgb_dict_nums(doc, dict, key, v, 6) != 6) return false;
+    *out = (pgb_mat){ v[0], v[1], v[2], v[3], v[4], v[5] };
+    return true;
+}
+
 /* ============================================================================
  * Stream filters (FlateDecode, ASCIIHex, ASCII85, RLE, PNG predictor)
  * ============================================================================ */
@@ -1934,7 +1987,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                  : pgb_inflate_zlib(raw, raw_len, &dec, &dlen, 0);
         free(raw_tmp);
         if (rc != 0) return -1;
-        if (pred >= 10) apply_png_predictor(dec, dlen, pred, colors, bpc, cols, &dec, &dlen);
+        if (pred > 1) apply_png_predictor(dec, dlen, pred, colors, bpc, cols, &dec, &dlen);
         *out_data = dec;
         *out_len = dlen;
         return 0;
@@ -1987,7 +2040,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                 pgb_obj_as_int(pgb_dict_get(dp, "Colors"), &co);
                 pgb_obj_as_int(pgb_dict_get(dp, "BitsPerComponent"), &bp);
                 pgb_obj_as_int(pgb_dict_get(dp, "Columns"), &cl);
-                if (pr >= 10) apply_png_predictor(cur, cur_len, (int)pr, (int)co, (int)bp, (int)cl, &cur, &cur_len);
+                if (pr > 1) apply_png_predictor(cur, cur_len, (int)pr, (int)co, (int)bp, (int)cl, &cur, &cur_len);
             }
         } else if (strcmp(fn, "ASCIIHexDecode") == 0 || strcmp(fn, "AHx") == 0) {
             uint8_t *nxt = (uint8_t *)malloc(cur_len / 2 + 16);
@@ -2021,7 +2074,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                 pgb_obj_as_int(pgb_dict_get(dp, "Colors"), &co);
                 pgb_obj_as_int(pgb_dict_get(dp, "BitsPerComponent"), &bp);
                 pgb_obj_as_int(pgb_dict_get(dp, "Columns"), &cl);
-                if (pr >= 10) apply_png_predictor(cur, cur_len, (int)pr, (int)co, (int)bp, (int)cl, &cur, &cur_len);
+                if (pr > 1) apply_png_predictor(cur, cur_len, (int)pr, (int)co, (int)bp, (int)cl, &cur, &cur_len);
             }
         } else if (strcmp(fn, "RunLengthDecode") == 0 || strcmp(fn, "RL") == 0) {
             size_t cap = cur_len * 2 + 64, o = 0;
