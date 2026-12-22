@@ -104,10 +104,10 @@ Medición de la rama `v5-wip` (semilla `90210417`) en un contenedor Linux x86_64
 | `firmamento/portada` (PostScript tipo 4, trampas sin) | 2.87 | 11.12 |
 | `enigma/portada` (100k rondas Feistel) | 2.63 | 10.06 |
 | `guiones/portada` (10^13 guiones sub-píxel) | 0.05 | 0.14 |
-| `ovillo/portada` (1M aristas con puentes) | 8.68 | 30.75 |
+| `ovillo/portada` (1M aristas con puentes) | 2.84 | 9.50 |
 | `cebolla/portada` (100k recortes anidados) | 0.42 | 1.35 |
 | `helipuerto/portada` (nube de puntos) | 3.27 | 3.99 |
-| **Total** | **33.97** | **109.05** |
+| **Total** | **28.13** | **87.80** |
 
 En los casos que comparte con `v3.1.1` no siempre es más rápida: `babel` y `ovillo` tardan más porque ahora muestrean lo necesario para salir bien.
 

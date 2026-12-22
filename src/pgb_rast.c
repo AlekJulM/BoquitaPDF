@@ -940,10 +940,9 @@ static void band_scan_task(int band_idx, int wid, void *v) {
 /* Exact continuous-X per-pixel winding scanline rasterizer (SUB_Y = 2) for dense self-overlapping
  * paths (ne >= 50000, e.g. ovillo's 333k needles!). Evaluates exact ISO 32000-1 non-zero / even-odd
  * 1D continuous union inside every pixel without x-quantization error or signed-winding overcounting. */
-/* O(m) 1-pass 8-bit bucket sort for packed (q16 << 1 | dir) crossings (L1D-hot, ~8x faster than Shellsort!) */
-static inline void sort_u32_small(uint32_t *a, size_t n) {
-    if (n <= 1) return;
-    if (n <= 24) {
+/* Crossings of one pixel, packed as (q16 << 1 | up). By digits: no branch depends on the data, and they stay in L1 */
+static void sort_crossings(uint32_t *a, uint32_t *tmp, size_t n) {
+    if (n <= 40) {
         for (size_t i = 1; i < n; i++) {
             uint32_t v = a[i];
             size_t j = i;
@@ -952,93 +951,72 @@ static inline void sort_u32_small(uint32_t *a, size_t n) {
         }
         return;
     }
-    if (n <= 192) {
-        /* 5-bit (32-bucket) radix for typical dense-core crossing counts (8x fewer buckets than 256!) */
-        uint16_t cnt[32];
-        uint16_t off[32];
-        uint32_t tmp[192];
-        memset(cnt, 0, sizeof(cnt));
-        for (size_t i = 0; i < n; i++) cnt[(a[i] >> 12) & 31u]++;
-        uint16_t acc = 0;
-        for (int b = 0; b < 32; b++) { off[b] = acc; acc = (uint16_t)(acc + cnt[b]); }
-        uint16_t cur[32];
-        memcpy(cur, off, sizeof(cur));
-        for (size_t i = 0; i < n; i++) tmp[cur[(a[i] >> 12) & 31u]++] = a[i];
-        for (int b = 0; b < 32; b++) {
-            uint16_t c = cnt[b];
-            if (c == 0) continue;
-            uint16_t s = off[b];
-            if (c == 1) {
-                a[s] = tmp[s];
-            } else if (c == 2) {
-                uint32_t u = tmp[s], v = tmp[s + 1];
-                if (u <= v) { a[s] = u; a[s + 1] = v; }
-                else        { a[s] = v; a[s + 1] = u; }
-            } else {
-                memcpy(a + s, tmp + s, (size_t)c * sizeof(uint32_t));
-                for (uint16_t i = 1; i < c; i++) {
-                    uint32_t v = a[s + i];
-                    uint16_t j = i;
-                    while (j > 0 && a[s + j - 1] > v) { a[s + j] = a[s + j - 1]; j--; }
-                    a[s + j] = v;
-                }
-            }
-        }
-        return;
+    uint32_t lo[256] = {0}, hi[256] = {0};
+    for (size_t i = 0; i < n; i++) { lo[(a[i] >> 1) & 255u]++; hi[a[i] >> 9]++; }
+    uint32_t al = 0, ah = 0;
+    for (int b = 0; b < 256; b++) {
+        uint32_t l = lo[b], h = hi[b];
+        lo[b] = al; hi[b] = ah;
+        al += l; ah += h;
     }
-    if (n <= 2048) {
-        uint16_t cnt[256];
-        uint16_t off[256];
-        uint32_t tmp[2048];
-        memset(cnt, 0, sizeof(cnt));
-        for (size_t i = 0; i < n; i++) cnt[(a[i] >> 9) & 255u]++;
-        uint16_t acc = 0;
-        for (int b = 0; b < 256; b++) { off[b] = acc; acc = (uint16_t)(acc + cnt[b]); }
-        uint16_t cur[256];
-        memcpy(cur, off, sizeof(cur));
-        for (size_t i = 0; i < n; i++) tmp[cur[(a[i] >> 9) & 255u]++] = a[i];
-        for (int b = 0; b < 256; b++) {
-            uint16_t c = cnt[b];
-            if (c == 0) continue;
-            uint16_t s = off[b];
-            if (c == 1) {
-                a[s] = tmp[s];
-            } else if (c == 2) {
-                uint32_t u = tmp[s], v = tmp[s + 1];
-                if (u <= v) { a[s] = u; a[s + 1] = v; }
-                else        { a[s] = v; a[s + 1] = u; }
-            } else {
-                memcpy(a + s, tmp + s, (size_t)c * sizeof(uint32_t));
-                for (uint16_t i = 1; i < c; i++) {
-                    uint32_t v = a[s + i];
-                    uint16_t j = i;
-                    while (j > 0 && a[s + j - 1] > v) { a[s + j] = a[s + j - 1]; j--; }
-                    a[s + j] = v;
-                }
-            }
-        }
-        return;
+    for (size_t i = 0; i < n; i++) tmp[lo[(a[i] >> 1) & 255u]++] = a[i];
+    for (size_t i = 0; i < n; i++) a[hi[tmp[i] >> 9]++] = tmp[i];
+}
+
+/* Active edges, by columns so that a whole row of crossings is computed with SIMD */
+typedef struct aet_soa {
+    float *x; /* at y0: every row starts from the vertex, so no error builds up on the way down */
+    float *dxdy, *y0, *y1;
+    int32_t *up;
+    size_t len, cap;
+} aet_soa;
+
+static void aet_free(aet_soa *a) {
+    free(a->x); free(a->dxdy); free(a->y0); free(a->y1); free(a->up);
+    memset(a, 0, sizeof(*a));
+}
+
+static bool aet_reserve(aet_soa *a, size_t need) {
+    if (need <= a->cap) return true;
+    size_t cap = need + need / 2u + 1024u;
+    float **f[4] = { &a->x, &a->dxdy, &a->y0, &a->y1 };
+    for (int i = 0; i < 4; i++) {
+        float *n = (float *)realloc(*f[i], cap * sizeof(float));
+        if (!n) return false;
+        *f[i] = n;
     }
-    static const size_t gaps[] = { 701, 301, 132, 57, 23, 10, 4, 1 };
-    for (size_t g = 0; g < 8; g++) {
-        size_t gap = gaps[g];
-        if (gap >= n) continue;
-        for (size_t i = gap; i < n; i++) {
-            uint32_t v = a[i];
-            size_t j = i;
-            while (j >= gap && a[j - gap] > v) { a[j] = a[j - gap]; j -= gap; }
-            a[j] = v;
-        }
+    int32_t *u = (int32_t *)realloc(a->up, cap * sizeof(int32_t));
+    if (!u) return false;
+    a->up = u;
+    a->cap = cap;
+    return true;
+}
+
+static inline void aet_push(aet_soa *a, const rast_edge *e, float fx0) {
+    size_t n = a->len++;
+    a->x[n] = e->x0 - fx0;
+    a->dxdy[n] = (e->x1 - e->x0) / (e->y1 - e->y0);
+    a->y0[n] = e->y0;
+    a->y1[n] = e->y1;
+    a->up[n] = e->dir > 0;
+}
+
+/* Where each edge crosses fy, in 1/2^fr pixels, with one spare pixel before the first column and one after the last:
+ * what crosses further left counts in the winding, and what does not cross at all goes with the right */
+static void aet_cross(const float *restrict x, const float *restrict dxdy, const float *restrict y0,
+                      const float *restrict y1, int32_t *restrict out, size_t n, float fy, float one, float bw) {
+    const int32_t ione = (int32_t)one;
+    for (size_t i = 0; i < n; i++) {
+        float rx = x[i] + (fy - y0[i]) * dxdy[i];
+        rx = rx > -1.0f ? rx : -1.0f;
+        rx = rx < bw ? rx : bw;
+        rx = y0[i] <= fy ? rx : bw;
+        rx = y1[i] > fy ? rx : bw;
+        out[i] = (int32_t)(rx * one) + ione;
     }
 }
 
-typedef struct aet_edge {
-    float x; /* at y0: every row starts from the vertex, so no error builds up on the way down */
-    float dxdy;
-    float y0;
-    float y1;
-    int8_t dir;
-} aet_edge;
+typedef struct open_px { uint32_t px, start, n; int32_t w; } open_px;
 
 static void exact_scan_band_task(int band_idx, int wid, void *v) {
     (void)wid;
@@ -1060,18 +1038,21 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
     const uint32_t *g_row_idx = c->g_row_idx;
     const int32_t *g_row_max_y1 = c->g_row_max_y1;
 
-    size_t aet_cap = 4096u;
-    aet_edge *aet = (aet_edge *)malloc(aet_cap * sizeof(aet_edge));
-    uint32_t *px_cnt = (uint32_t *)malloc((size_t)(bw + 1) * sizeof(uint32_t));
-    uint32_t *px_off = (uint32_t *)malloc((size_t)(bw + 1) * sizeof(uint32_t));
-    uint32_t *cov_row = (uint32_t *)malloc((size_t)bw * sizeof(uint32_t));
-    if (!aet || !px_cnt || !px_off || !cov_row) {
-        free(aet); free(px_cnt); free(px_off); free(cov_row);
-        return;
-    }
+    /* A pixel where the winding cannot come back to zero is covered whatever the order of its crossings:
+     * only the others are sorted */
+    const int fr = (bw < 32000) ? 16 : 15;
+    const uint32_t unit = 65536u >> fr, qm = (1u << fr) - 1u;
+    aet_soa aet = {0};
+    uint32_t *cov_row = (uint32_t *)malloc((size_t)(bw + 2) * sizeof(uint32_t));
+    /* Neighbouring edges often share the pixel: with even and odd ones counted apart, neither waits for the other */
+    uint64_t (*cnt)[2] = (uint64_t (*)[2])malloc((size_t)(bw + 2) * sizeof(*cnt));
+    open_px *op = (open_px *)malloc((size_t)(bw + 2) * sizeof(open_px));
+    int32_t *cx = NULL;
+    uint32_t *ev = NULL, *tmp = NULL;
+    size_t cx_cap = 0;
+    if (!cov_row || !cnt || !op) goto done;
 
-    size_t aet_len = 0;
-    /* Seed AET with edges starting strictly above by0 that still reach into [by0, by1) (O(1) row skip!) */
+    /* Seed with edges starting strictly above by0 that still reach into [by0, by1) */
     int pre_rows = by0 - c->y_min;
     float fH = (float)c->H;
     float fx0 = (float)x0_b;
@@ -1083,26 +1064,11 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
             const rast_edge *e = &edges[g_row_idx[k]];
             int e_iy1 = (e->y1 < fH) ? (int)ceilf(e->y1) : c->H;
             if (e_iy1 <= by0) continue;
-            if (PGB_UNLIKELY(aet_len >= aet_cap)) {
-                size_t ncap = aet_cap * 2u;
-                aet_edge *na = (aet_edge *)realloc(aet, ncap * sizeof(aet_edge));
-                if (!na) { free(aet); free(px_cnt); free(px_off); free(cov_row); return; }
-                aet = na; aet_cap = ncap;
-            }
-            float dxdy = (e->x1 - e->x0) / (e->y1 - e->y0);
-            aet[aet_len++] = (aet_edge){
-                e->x0 - fx0,
-                dxdy, e->y0, e->y1, (int8_t)e->dir
-            };
+            if (PGB_UNLIKELY(!aet_reserve(&aet, aet.len + 1u))) goto done;
+            aet_push(&aet, e, fx0);
         }
     }
 
-    uint16_t *tmp_col = NULL;
-    uint32_t *tmp_ev  = NULL;
-    uint32_t *cross   = NULL;
-    size_t cross_cap  = 0;
-
-    /* Fast exact AET-direct crossing pass: compute px_cnt and pack events without redundant branch! */
     int sub_y_cnt = c->sub_y_cnt;
     uint32_t full_cq = 65536u * (uint32_t)sub_y_cnt;
     float inv_full_cq = 1.0f / (65536.0f * (float)sub_y_cnt);
@@ -1110,143 +1076,94 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
     for (int r = 0; r < bh; r++) {
         int y = by0 + r;
         int gr = y - c->y_min;
-        /* Add edges starting on exact row y directly from global CSR (zero per-band b_idx!) */
         uint32_t bs = g_row_off[gr], be = g_row_off[gr + 1];
-        if (aet_len + (size_t)(be - bs) > aet_cap) {
-            size_t ncap = aet_cap * 2u;
-            while (ncap < aet_len + (size_t)(be - bs) + 1024u) ncap *= 2u;
-            aet_edge *na = (aet_edge *)realloc(aet, ncap * sizeof(aet_edge));
-            if (!na) break;
-            aet = na; aet_cap = ncap;
-        }
-        for (uint32_t k = bs; k < be; k++) {
-            const rast_edge *e = &edges[g_row_idx[k]];
-            float dxdy = (e->x1 - e->x0) / (e->y1 - e->y0);
-            aet[aet_len++] = (aet_edge){
-                e->x0 - fx0,
-                dxdy, e->y0, e->y1, (int8_t)e->dir
-            };
+        if (!aet_reserve(&aet, aet.len + (size_t)(be - bs))) goto done;
+        for (uint32_t k = bs; k < be; k++) aet_push(&aet, &edges[g_row_idx[k]], fx0);
+        if (aet.len == 0) continue;
+
+        const size_t na = aet.len;
+        if (na > cx_cap) {
+            free(cx); free(ev); free(tmp);
+            cx_cap = aet.cap;
+            cx = (int32_t *)malloc(cx_cap * sizeof(int32_t));
+            ev = (uint32_t *)malloc((cx_cap + 1u) * sizeof(uint32_t));
+            tmp = (uint32_t *)malloc(cx_cap * sizeof(uint32_t));
+            if (!cx || !ev || !tmp) goto done;
         }
 
-        /* Fast skip if this row has no active edges at all */
-        if (aet_len == 0) continue;
-
-        memset(cov_row, 0, (size_t)bw * sizeof(uint32_t));
-
+        memset(cov_row, 0, (size_t)(bw + 2) * sizeof(uint32_t));
         for (int s = 0; s < sub_y_cnt; s++) {
             float fy = (float)y + ((float)s + 0.5f) / (float)sub_y_cnt;
-            if (aet_len > cross_cap) {
-                size_t ncap = aet_len + (aet_len >> 2) + 1024u;
-                free(tmp_col); free(tmp_ev); free(cross);
-                tmp_col = (uint16_t *)malloc(ncap * sizeof(uint16_t));
-                tmp_ev  = (uint32_t *)malloc(ncap * sizeof(uint32_t));
-                cross   = (uint32_t *)malloc(ncap * sizeof(uint32_t));
-                if (!tmp_col || !tmp_ev || !cross) { cross_cap = 0; break; }
-                cross_cap = ncap;
-            }
+            aet_cross(aet.x, aet.dxdy, aet.y0, aet.y1, cx, na, fy, (float)(1 << fr), fbw);
+            memset(cnt, 0, (size_t)(bw + 2) * sizeof(*cnt));
+            const int32_t *up = aet.up;
+            for (size_t i = 0; i < na; i++) cnt[(uint32_t)cx[i] >> fr][i & 1u] += 1u + ((uint64_t)(uint32_t)up[i] << 32);
 
-            memset(px_cnt, 0, (size_t)bw * sizeof(uint32_t));
-            int wind_left = 0;
-            size_t nc = 0;
-            float fy_next = (float)(y + 1);
+            /* Each count becomes where its crossings go: (position << 32 | step); step 0 throws them away */
+            uint64_t left = cnt[0][0] + cnt[0][1];
+            int32_t w = 2 * (int32_t)(left >> 32) - (int32_t)(uint32_t)left;
+            uint32_t pos = 1;
+            size_t no = 0;
+            cnt[0][0] = cnt[0][1] = 0;
+            for (int px = 1; px <= bw; px++) {
+                uint64_t v = cnt[px][0] + cnt[px][1];
+                uint32_t n = (uint32_t)v;
+                int32_t u = (int32_t)(v >> 32), d = (int32_t)n - u;
+                if (n == 0 || (!c->even_odd && (w > d || w + u < 0))) {
+                    if (c->even_odd ? (w & 1) : (w != 0)) cov_row[px] += 65536u;
+                    cnt[px][0] = cnt[px][1] = 0;
+                } else {
+                    op[no++] = (open_px){ (uint32_t)px, pos, n, w };
+                    uint32_t even = (uint32_t)cnt[px][0];
+                    cnt[px][0] = ((uint64_t)pos << 32) | 1u;
+                    cnt[px][1] = ((uint64_t)(pos + even) << 32) | 1u;
+                    pos += n;
+                }
+                w += u - d;
+            }
+            cnt[bw + 1][0] = cnt[bw + 1][1] = 0;
+            if (no == 0) continue;
 
-            size_t keep = 0;
-            bool last_sub = (s == sub_y_cnt - 1);
-            for (size_t i = 0; i < aet_len; i++) {
-                aet_edge ae = aet[i];
-                if (ae.y1 <= fy) continue;
-                if (ae.y0 <= fy) {
-                    float rx = ae.x + (fy - ae.y0) * ae.dxdy;
-                    if (rx < 0.0f) {
-                        wind_left += ae.dir;
-                    } else if (rx < fbw) {
-                        int lx = (int)rx;
-                        if (PGB_UNLIKELY(lx >= bw)) lx = bw - 1;
-                        float frac = rx - (float)lx;
-                        if (PGB_UNLIKELY(frac < 0.0f)) frac = 0.0f;
-                        uint32_t q = (uint32_t)(frac * 65536.0f);
-                        if (q > 65535u) q = 65535u;
-                        tmp_col[nc] = (uint16_t)lx;
-                        tmp_ev[nc]  = (q << 1) | (ae.dir > 0 ? 1u : 0u);
-                        px_cnt[lx]++;
-                        nc++;
-                    }
-                }
-                if (last_sub && ae.y1 > fy_next) {
-                    aet[keep++] = ae;
-                }
+            for (size_t i = 0; i < na; i++) {
+                uint32_t x = (uint32_t)cx[i];
+                uint64_t *slot = &cnt[x >> fr][i & 1u], v = *slot;
+                ev[v >> 32] = ((x & qm) << 1) | (uint32_t)up[i];
+                *slot = v + (v << 32);
             }
-            if (last_sub) aet_len = keep;
-            if (nc == 0) {
-                if (c->even_odd ? ((wind_left & 1) != 0) : (wind_left != 0)) {
-                    for (int lx = 0; lx < bw; lx++) cov_row[lx] += 65536u;
+            const int32_t inside = c->even_odd ? 1 : -1; /* bits of the winding that say so */
+            for (size_t o = 0; o < no; o++) {
+                uint32_t *a = ev + op[o].start, n = op[o].n, prev = 0, cq = 0;
+                int32_t wb = op[o].w;
+                sort_crossings(a, tmp, n);
+                for (uint32_t k = 0; k < n; k++) {
+                    uint32_t q = a[k] >> 1;
+                    cq += (q - prev) & (0u - (uint32_t)((wb & inside) != 0));
+                    wb += (int32_t)((a[k] & 1u) << 1) - 1;
+                    prev = q;
                 }
-                continue;
-            }
-            uint32_t off = 0;
-            for (int lx = 0; lx < bw; lx++) {
-                px_off[lx] = off;
-                off += px_cnt[lx];
-                px_cnt[lx] = px_off[lx];
-            }
-            px_off[bw] = off;
-            for (size_t i = 0; i < nc; i++) {
-                cross[px_cnt[tmp_col[i]]++] = tmp_ev[i];
-            }
-
-            int w = wind_left;
-            if (PGB_LIKELY(!c->even_odd)) {
-                for (int lx = 0; lx < bw; lx++) {
-                    uint32_t cs = px_off[lx], ce = px_off[lx + 1];
-                    if (cs == ce) {
-                        if (w != 0) cov_row[lx] += 65536u;
-                        continue;
-                    }
-                    size_t m = ce - cs;
-                    if (m > 1) sort_u32_small(cross + cs, m);
-                    uint32_t prev_q = 0, cq = 0;
-                    for (uint32_t k = cs; k < ce; k++) {
-                        uint32_t ev = cross[k];
-                        uint32_t q = ev >> 1;
-                        int d = (ev & 1u) ? 1 : -1;
-                        if (w != 0) cq += (q - prev_q);
-                        w += d;
-                        prev_q = q;
-                    }
-                    if (w != 0) cq += (65536u - prev_q);
-                    cov_row[lx] += cq;
-                }
-            } else {
-                for (int lx = 0; lx < bw; lx++) {
-                    uint32_t cs = px_off[lx], ce = px_off[lx + 1];
-                    if (cs == ce) {
-                        if (w & 1) cov_row[lx] += 65536u;
-                        continue;
-                    }
-                    size_t m = ce - cs;
-                    if (m > 1) sort_u32_small(cross + cs, m);
-                    uint32_t prev_q = 0, cq = 0;
-                    for (uint32_t k = cs; k < ce; k++) {
-                        uint32_t ev = cross[k];
-                        uint32_t q = ev >> 1;
-                        int d = (ev & 1u) ? 1 : -1;
-                        if (w & 1) cq += (q - prev_q);
-                        w += d;
-                        prev_q = q;
-                    }
-                    if (w & 1) cq += (65536u - prev_q);
-                    cov_row[lx] += cq;
-                }
+                if (wb & inside) cq += (1u << fr) - prev;
+                cov_row[op[o].px] += cq * unit;
             }
         }
 
+        /* Edges that end in this row */
+        size_t keep = 0;
+        const float y_next = (float)(y + 1);
+        for (size_t i = 0; i < na; i++) {
+            aet.x[keep] = aet.x[i]; aet.dxdy[keep] = aet.dxdy[i];
+            aet.y0[keep] = aet.y0[i]; aet.y1[keep] = aet.y1[i]; aet.up[keep] = aet.up[i];
+            keep += aet.y1[i] > y_next;
+        }
+        aet.len = keep;
+
+        const uint32_t *cov = cov_row + 1;
         /* Emit row y */
         if (c->out_mask) {
             uint8_t *mrow = c->out_mask + (size_t)y * (size_t)W;
             if (x0_b > 0) memset(mrow, 0, (size_t)x0_b);
             if (x1_b < W) memset(mrow + x1_b, 0, (size_t)(W - x1_b));
             for (int lx = 0; lx < bw; lx++) {
-                uint32_t m = (cov_row[lx] * 255u + (full_cq / 2u)) / full_cq;
+                uint32_t m = (cov[lx] * 255u + (full_cq / 2u)) / full_cq;
                 if (m > 255u) m = 255u;
                 int x = x0_b + lx;
                 if (c->mask_intersect) mrow[x] = (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u);
@@ -1263,7 +1180,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
                 memcpy(&solid_u32, spx, 4);
             }
             for (int lx = 0; lx < bw; lx++) {
-                uint32_t cq = cov_row[lx];
+                uint32_t cq = cov[lx];
                 if (cq == 0) continue;
                 int x = x0_b + lx;
                 if (fast_solid && cq >= full_cq) {
@@ -1279,8 +1196,9 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
         }
     }
 
-    free(tmp_col); free(tmp_ev); free(cross);
-    free(aet); free(px_cnt); free(px_off); free(cov_row);
+done:
+    aet_free(&aet);
+    free(cov_row); free(cnt); free(op); free(cx); free(ev); free(tmp);
 }
 
 /* Parallel solid opaque/alpha rect fill band task for huge fills (e.g. 4000px zoom background!) */
