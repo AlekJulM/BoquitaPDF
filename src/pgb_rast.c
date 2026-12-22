@@ -1,4 +1,7 @@
 #include "pgb_internal.h"
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 /* ============================================================================
  * PDF Blend Modes & Premultiplied RGBA8 Surface Compositing (ISO 32000-1 §11.3)
@@ -290,6 +293,45 @@ static inline void blend_unpremul_cov(uint8_t *dst, float r, float g, float b, f
     uint8_t sg = (uint8_t)(g * alpha * 255.0f + 0.5f);
     uint8_t sb = (uint8_t)(b * alpha * 255.0f + 0.5f);
     pgb_composite_pixel_premul(dst, sr, sg, sb, sa, bm);
+}
+
+/* blend_unpremul_cov in Normal mode over `n` pixels with one and the same coverage */
+static void blend_span_unpremul(uint8_t *dst, int n, float r, float g, float b, float alpha) {
+    if (alpha <= 1e-6f) return;
+    if (alpha > 1.0f) alpha = 1.0f;
+    uint8_t sa = (uint8_t)(alpha * 255.0f + 0.5f);
+    if (sa == 0) return;
+    const uint8_t src[4] = { (uint8_t)(r * alpha * 255.0f + 0.5f), (uint8_t)(g * alpha * 255.0f + 0.5f),
+                             (uint8_t)(b * alpha * 255.0f + 0.5f), sa };
+    const uint16_t inv = (uint16_t)(255u - sa);
+    uint8_t s16[16];
+    for (int i = 0; i < 16; i++) s16[i] = src[i & 3];
+    int k = 0;
+    for (; k + 4 <= n; k += 4, dst += 16) {
+#if defined(__SSE2__)
+        const __m128i zero = _mm_setzero_si128(), vi = _mm_set1_epi16((short)inv), half = _mm_set1_epi16(128);
+        __m128i d = _mm_loadu_si128((const __m128i *)dst);
+        __m128i lo = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(d, zero), vi), half);
+        __m128i hi = _mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(d, zero), vi), half);
+        lo = _mm_srli_epi16(_mm_add_epi16(lo, _mm_srli_epi16(lo, 8)), 8);
+        hi = _mm_srli_epi16(_mm_add_epi16(hi, _mm_srli_epi16(hi, 8)), 8);
+        _mm_storeu_si128((__m128i *)dst,
+                         _mm_add_epi8(_mm_packus_epi16(lo, hi), _mm_loadu_si128((const __m128i *)s16)));
+#elif PGB_ARM64
+        const uint8x8_t vi = vdup_n_u8((uint8_t)inv);
+        uint8x16_t d = vld1q_u8(dst);
+        uint16x8_t lo = vaddq_u16(vmull_u8(vget_low_u8(d), vi), vdupq_n_u16(128));
+        uint16x8_t hi = vaddq_u16(vmull_u8(vget_high_u8(d), vi), vdupq_n_u16(128));
+        uint8x16_t q = vcombine_u8(vshrn_n_u16(vsraq_n_u16(lo, lo, 8), 8), vshrn_n_u16(vsraq_n_u16(hi, hi, 8), 8));
+        vst1q_u8(dst, vaddq_u8(q, vld1q_u8(s16)));
+#else
+        for (int i = 0; i < 16; i++) {
+            uint16_t t = (uint16_t)(dst[i] * inv + 128u);
+            dst[i] = (uint8_t)(s16[i] + (uint8_t)((uint16_t)(t + (t >> 8)) >> 8));
+        }
+#endif
+    }
+    for (; k < n; k++, dst += 4) pgb_composite_pixel_premul(dst, src[0], src[1], src[2], sa, PGB_BM_NORMAL);
 }
 
 /* Parallel affine surface compositing (bilinear sampling + blend mode + optional smask) */
@@ -1285,6 +1327,11 @@ static void rect_fill_band_task(int bidx, int wid, void *v) {
             }
         } else {
             for (int x = c->ix0; x < c->ix1; x++) {
+                if (x == c->in_x0 && c->in_x1 > x) { /* whole columns: the same coverage all along */
+                    blend_span_unpremul(drow + x * 4, c->in_x1 - x, c->r, c->g, c->b, cov_y * c->alpha);
+                    x = c->in_x1 - 1;
+                    continue;
+                }
                 float cx0 = (float)x > c->rx0 ? (float)x : c->rx0;
                 float cx1 = (float)(x + 1) < c->rx1 ? (float)(x + 1) : c->rx1;
                 float cov = (cx1 - cx0) * cov_y;
@@ -1401,6 +1448,11 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                         }
                     } else {
                         for (int x = ix0; x < ix1; x++) {
+                            if (fast_norm && x == in_x0 && in_x1 > x) {
+                                blend_span_unpremul(drow + x * 4, in_x1 - x, r, g, b, cov_y * alpha);
+                                x = in_x1 - 1;
+                                continue;
+                            }
                             float cx0 = (float)x > rx0 ? (float)x : rx0;
                             float cx1 = (float)(x + 1) < rx1 ? (float)(x + 1) : rx1;
                             float cov = (cx1 - cx0) * cov_y;

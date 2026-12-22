@@ -595,6 +595,7 @@ typedef struct render_ctx {
     bool dot_active;
     uint8_t dot_r, dot_g, dot_b;
     int dot_y0, dot_y1;
+    int dot_x0, dot_x1;
 
     /* Reusable parallel IR slice pool (eliminates 2,500+ realloc/free cycles on abismo/cebolla) */
     struct ir_slice *ir_pool;
@@ -846,6 +847,8 @@ static void flush_dot_batch(render_ctx *rc) {
     int W = rc->surf->w, H = rc->surf->h;
     int y0 = rc->dot_y0 < 0 ? 0 : rc->dot_y0;
     int y1 = rc->dot_y1 > H ? H : rc->dot_y1;
+    int x0 = rc->dot_x0 < 0 ? 0 : rc->dot_x0;
+    int x1 = rc->dot_x1 > W ? W : rc->dot_x1;
     uint8_t cr = rc->dot_r, cg = rc->dot_g, cb = rc->dot_b;
     const gs_state *g = &rc->stk[rc->sp];
     const uint8_t *clip = (!g->clip_is_rect) ? rc->surf->clip : NULL;
@@ -853,7 +856,7 @@ static void flush_dot_batch(render_ctx *rc) {
         uint16_t *mrow = rc->dot_mask + (size_t)y * (size_t)W;
         uint8_t *drow = rc->surf->rgba + (size_t)y * (size_t)W * 4u;
         const uint8_t *crow = clip ? (clip + (size_t)y * (size_t)W) : NULL;
-        for (int x = 0; x < W; x++) {
+        for (int x = x0; x < x1; x++) {
             uint16_t m = mrow[x];
             if (!m) continue;
             mrow[x] = 0;
@@ -883,6 +886,8 @@ static void flush_dot_batch(render_ctx *rc) {
     rc->dot_active = false;
     rc->dot_y0 = H;
     rc->dot_y1 = 0;
+    rc->dot_x0 = W;
+    rc->dot_x1 = 0;
     rc->surf_is_uniform = false;
 }
 
@@ -3606,6 +3611,7 @@ static bool try_stroke_zero_len_dots(render_ctx *rc, const gs_state *g) {
             rc->dot_mask = (uint16_t *)calloc((size_t)W * (size_t)H, sizeof(uint16_t));
             if (!rc->dot_mask) return false;
             rc->dot_y0 = H; rc->dot_y1 = 0;
+            rc->dot_x0 = W; rc->dot_x1 = 0;
         }
         rc->dot_active = true;
         rc->dot_r = cr; rc->dot_g = cg; rc->dot_b = cb;
@@ -3619,6 +3625,7 @@ static bool try_stroke_zero_len_dots(render_ctx *rc, const gs_state *g) {
                             &cgx0, &cgx1, &cgy0, &cgy1);
         bool iso = ctm_is_isotropic(g->ctm);
         double r_u = (g->lw > 0.0) ? (0.5 * g->lw) : (0.025 / (g->ctm_scale + 1e-18));
+        float reach4 = iso ? r4 : (float)(4.0 * r_u * (fabs(g->ctm.a) + fabs(g->ctm.c)));
         for (size_t si = 0; si < rc->path.subs_len; si++) {
             const pgb_subpath *sp = &rc->path.subs[si];
             /* ISO 32000-1 §8.5.3.2: a lone unclosed moveto produces NO mark */
@@ -3626,6 +3633,10 @@ static bool try_stroke_zero_len_dots(render_ctx *rc, const gs_state *g) {
             const pgb_pt pt = rc->path.pts[sp->start];
             float scx = ma4 * pt.x + mc4 * pt.y + me4;
             float scy = mb4 * pt.x + md4 * pt.y + mf4;
+            /* columns touched, with a pixel to spare: colours that change at every dot must not sweep the whole page */
+            float lo = (scx - reach4) * 0.25f - 1.0f, hi = (scx + reach4) * 0.25f + 2.0f;
+            if (lo < (float)rc->dot_x0) rc->dot_x0 = lo > 0.0f ? (int)lo : 0;
+            if (hi > (float)rc->dot_x1) rc->dot_x1 = hi < (float)W ? (int)hi + 1 : W;
             if (PGB_LIKELY(iso)) {
                 stamp_dot_4x4_subpx(rc->dot_mask, W, scx, scy, r4, r2_16,
                                     cgx0, cgx1, cgy0, cgy1, &rc->dot_y0, &rc->dot_y1);
@@ -7499,6 +7510,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     if (cy0 < cy1) {
                         rc->dot_active = true;
                         rc->dot_r = cr; rc->dot_g = cg; rc->dot_b = cb;
+                        rc->dot_x0 = 0; rc->dot_x1 = W;
                         if (cy0 < rc->dot_y0) rc->dot_y0 = cy0;
                         if (cy1 > rc->dot_y1) rc->dot_y1 = cy1;
                         size_t off = (size_t)cy0 * (size_t)W;
