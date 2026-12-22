@@ -38,6 +38,8 @@ struct pgb_cs {
     int hival;
     double wp[3], gamma[3], mat[9], range[4];
     double adapt[9];        /* XYZ under wp -> linear sRGB */
+    pgb_icc *icc;           /* CMYK: its profile, NULL for that of DeviceCMYK. RGB and gray: only if it is not like sRGB */
+    bool icc_owned;
 };
 
 typedef struct color_cache_entry { int num; bool is_fn; void *ptr; } color_cache_entry;
@@ -383,13 +385,15 @@ static void xyz_to_rgb(const pgb_cs *cs, double X, double Y, double Z, float rgb
 void pgb_cs_to_rgb(const pgb_cs *cs, const double *c, float rgb[3]) {
     switch (cs->kind) {
     case PGB_CS_GRAY:
+        if (cs->icc) { pgb_icc_matrix(cs->icc, c, rgb); break; }
         rgb[0] = rgb[1] = rgb[2] = (float)pgb_clampd(c[0], 0.0, 1.0);
         break;
     case PGB_CS_RGB:
+        if (cs->icc) { pgb_icc_matrix(cs->icc, c, rgb); break; }
         for (int i = 0; i < 3; i++) rgb[i] = (float)pgb_clampd(c[i], 0.0, 1.0);
         break;
     case PGB_CS_CMYK:
-        for (int i = 0; i < 3; i++) rgb[i] = (float)pgb_clampd((1.0 - c[i]) * (1.0 - c[3]), 0.0, 1.0);
+        pgb_icc_cmyk(cs->icc, c, rgb);
         break;
     case PGB_CS_CALGRAY: {
         double y = pow(pgb_clampd(c[0], 0.0, 1.0), cs->gamma[0]);
@@ -432,6 +436,7 @@ void pgb_cs_to_rgb(const pgb_cs *cs, const double *c, float rgb[3]) {
     }
 }
 
+const pgb_icc *pgb_cs_profile(const pgb_cs *cs) { return cs->icc; }
 int pgb_cs_components(const pgb_cs *cs) { return cs->n; }
 pgb_cs_kind pgb_cs_get_kind(const pgb_cs *cs) { return cs->kind; }
 const pgb_cs *pgb_cs_base(const pgb_cs *cs) { return cs->base; }
@@ -455,6 +460,7 @@ static void cs_destroy(pgb_doc *doc, pgb_cs *cs) {
     pgb_cs_free(doc, cs->base);
     pgb_fn_free(doc, cs->tint);
     free(cs->palette);
+    if (cs->icc_owned) pgb_icc_free(cs->icc);
     free(cs);
 }
 
@@ -506,6 +512,27 @@ static bool cs_load_indexed(pgb_doc *doc, const pgb_obj *res, const pgb_obj *a, 
     return true;
 }
 
+/* The profile of an ICCBased space, read once per document. It is kept in the cache inside a space of its own, under the
+ * number of its stream with the sign changed */
+static pgb_icc *icc_of_stream(pgb_doc *doc, const pgb_obj *raw, pgb_obj *stm, int n) {
+    const int num = raw->type == PGB_OBJ_REF ? raw->u.ref.num : 0;
+    if (num <= 0 || !doc || !stm || stm->type != PGB_OBJ_STREAM) return NULL;
+    pgb_cs *hold = (pgb_cs *)cache_find(doc, -num, false);
+    if (hold) return hold->n == n ? hold->icc : NULL;
+    hold = (pgb_cs *)calloc(1, sizeof(pgb_cs));
+    if (!hold) return NULL;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (pgb_decode_stream(doc, stm, 1, &data, &len) == 0) {
+        hold->icc = n == 4 ? pgb_icc_load_cmyk(data, len) : pgb_icc_load_matrix(data, len, n);
+    }
+    free(data);
+    hold->icc_owned = true;
+    hold->n = n;
+    cache_add(doc, -num, false, hold);
+    return hold->icc;
+}
+
 static bool cs_load_array(pgb_doc *doc, const pgb_obj *res, const pgb_obj *a, pgb_cs *cs, int depth) {
     if (a->u.arr.len < 1 || a->u.arr.items[0]->type != PGB_OBJ_NAME) return false;
     const char *tag = a->u.arr.items[0]->u.name;
@@ -547,6 +574,7 @@ static bool cs_load_array(pgb_doc *doc, const pgb_obj *res, const pgb_obj *a, pg
         } else {
             if (n != 1 && n != 3 && n != 4 && ac) n = ac->n;
             ok = cs_set_device(cs, n == 1 ? "G" : (n == 4 ? "CMYK" : "RGB"));
+            if (ok) cs->icc = icc_of_stream(doc, a->u.arr.items[1], d, cs->n);
         }
         pgb_cs_free(doc, ac);
     } else if (d && (!strcmp(tag, "CalRGB") || !strcmp(tag, "CalGray") || !strcmp(tag, "Lab"))) {

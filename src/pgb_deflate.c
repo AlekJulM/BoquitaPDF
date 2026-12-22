@@ -538,8 +538,10 @@ static ptrdiff_t skip_zlib_header(const uint8_t *src, size_t len) {
 /* ============================================================================
  * Single-thread fast inflate (either dynamic-growing buffer or fixed buffer)
  * ============================================================================ */
+/* What came out before the error is good, so it is counted in before_error */
+#define PGB_INFLATE_FAIL do { if (before_error) *before_error = pos; return -1; } while (0)
 static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
-                                  uint8_t **buf_ptr, size_t *cap_ptr, bool growable) {
+                                  uint8_t **buf_ptr, size_t *cap_ptr, bool growable, size_t *before_error) {
     pthread_once(&g_fixed_once, init_fixed_tables);
     pgb_bitr br;
     bitr_init(&br, src, src_len, 0);
@@ -552,7 +554,7 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
 
     for (;;) {
         bitr_refill(&br);
-        if (br.bits < 3) return -1;
+        if (br.bits < 3) PGB_INFLATE_FAIL;
         uint32_t bfinal = (uint32_t)(br.buf & 1u);
         uint32_t btype  = (uint32_t)((br.buf >> 1) & 3u);
         br.buf >>= 3;
@@ -564,20 +566,20 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
             br.p -= (br.bits >> 3);
             br.bits = 0;
             br.buf = 0;
-            if (br.p + 4 > br.end) return -1;
+            if (br.p + 4 > br.end) PGB_INFLATE_FAIL;
             uint16_t len  = (uint16_t)(br.p[0] | (br.p[1] << 8));
             uint16_t nlen = (uint16_t)(br.p[2] | (br.p[3] << 8));
             br.p += 4;
-            if ((uint16_t)(len ^ 0xFFFFu) != nlen) return -1;
-            if (br.p + len > br.end) return -1;
+            if ((uint16_t)(len ^ 0xFFFFu) != nlen) PGB_INFLATE_FAIL;
+            if (br.p + len > br.end) PGB_INFLATE_FAIL;
             if (pos + len > cap) {
-                if (!growable) return -1;
-                if (pos + len > 512ULL * 1024ULL * 1024ULL) return -1;
+                if (!growable) PGB_INFLATE_FAIL;
+                if (pos + len > 512ULL * 1024ULL * 1024ULL) PGB_INFLATE_FAIL;
                 size_t ncap = cap ? cap * 2 : 65536;
                 while (ncap < pos + len + 64) ncap *= 2;
                 if (ncap > 512ULL * 1024ULL * 1024ULL + 65536ULL) ncap = 512ULL * 1024ULL * 1024ULL + 65536ULL;
                 uint8_t *nb = (uint8_t *)realloc(out, ncap);
-                if (!nb) return -1;
+                if (!nb) PGB_INFLATE_FAIL;
                 *buf_ptr = out = nb; *cap_ptr = cap = ncap; /* the caller frees it, also after an error */
             }
             memcpy(out + pos, br.p, len);
@@ -589,7 +591,7 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                 hl = &g_fixed_lit;
                 hd = &g_fixed_dist;
             } else {
-                if (!read_dynamic_tables(&br, &dyn_lit, &dyn_dist)) return -1;
+                if (!read_dynamic_tables(&br, &dyn_lit, &dyn_dist)) PGB_INFLATE_FAIL;
                 hl = &dyn_lit;
                 hd = &dyn_dist;
             }
@@ -601,14 +603,14 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                 if (PGB_UNLIKELY(pos + 320 > cap)) {
                     if (!growable) {
                         /* Only fail if we actually overflow cap */
-                        if (pos >= cap) return -1;
+                        if (pos >= cap) PGB_INFLATE_FAIL;
                     } else {
-                        if (pos + 320 > 512ULL * 1024ULL * 1024ULL) return -1;
+                        if (pos + 320 > 512ULL * 1024ULL * 1024ULL) PGB_INFLATE_FAIL;
                         size_t ncap = cap ? cap * 2 : 65536;
                         while (ncap < pos + 65536) ncap *= 2;
                         if (ncap > 512ULL * 1024ULL * 1024ULL + 65536ULL) ncap = 512ULL * 1024ULL * 1024ULL + 65536ULL;
                         uint8_t *nb = (uint8_t *)realloc(out, ncap);
-                        if (!nb) return -1;
+                        if (!nb) PGB_INFLATE_FAIL;
                         *buf_ptr = out = nb; *cap_ptr = cap = ncap; /* the caller frees it, also after an error */
                     }
                 }
@@ -713,7 +715,7 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                     }
                     br.buf = bitbuf; br.bits = bitsleft; br.p = ip;
                     pos = (size_t)(op - out);
-                    if (err_hit) return -1;
+                    if (err_hit) PGB_INFLATE_FAIL;
                     if (eob_hit) goto block_done;
                 }
 
@@ -721,20 +723,20 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                 bitr_refill(&br);
                 uint32_t e = ltab[br.buf & PGB_FAST_MASK];
                 if (e & HUFF_SUB_FLAG) {
-                    if (br.bits < PGB_FAST_BITS) return -1;
+                    if (br.bits < PGB_FAST_BITS) PGB_INFLATE_FAIL;
                     br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
                     uint32_t sub_off = (e >> 8) & 0xFFFFu;
                     uint32_t sb = e & 0xFFu;
                     e = ltab[sub_off + (br.buf & ((1u << sb) - 1u))];
                 }
-                if (e & HUFF_BAD_FLAG) return -1;
+                if (e & HUFF_BAD_FLAG) PGB_INFLATE_FAIL;
                 int l = e & 0xFF;
-                if (br.bits < l) return -1;
+                if (br.bits < l) PGB_INFLATE_FAIL;
                 br.buf >>= l; br.bits -= l;
 
                 if (e & HUFF_EOB_FLAG) goto block_done;
                 if ((int32_t)e < 0) {
-                    if (pos >= cap) return -1;
+                    if (pos >= cap) PGB_INFLATE_FAIL;
                     out[pos++] = (uint8_t)(e >> 8);
                     continue;
                 }
@@ -742,38 +744,38 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                 size_t mlen = (e >> 8) & 0xFFFFu;
                 if (le) {
                     if (br.bits < le) bitr_refill(&br);
-                    if (br.bits < le) return -1;
+                    if (br.bits < le) PGB_INFLATE_FAIL;
                     mlen += (size_t)(br.buf & ((1ULL << le) - 1ULL));
                     br.buf >>= le; br.bits -= le;
                 }
                 bitr_refill(&br);
                 uint32_t de = dtab[br.buf & PGB_DIST_MASK];
                 if (de & HUFF_SUB_FLAG) {
-                    if (br.bits < PGB_DIST_BITS) return -1;
+                    if (br.bits < PGB_DIST_BITS) PGB_INFLATE_FAIL;
                     br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
                     uint32_t sub_off = (de >> 8) & 0xFFFFu;
                     uint32_t sb = de & 0xFFu;
                     de = dtab[sub_off + (br.buf & ((1u << sb) - 1u))];
                 }
-                if (de & HUFF_BAD_FLAG) return -1;
+                if (de & HUFF_BAD_FLAG) PGB_INFLATE_FAIL;
                 int dl = de & 0xFF;
-                if (br.bits < dl) return -1;
+                if (br.bits < dl) PGB_INFLATE_FAIL;
                 br.buf >>= dl; br.bits -= dl;
                 int dex = (de >> 24) & 0xFu;
                 size_t dist = (de >> 8) & 0xFFFFu;
                 if (dex) {
                     if (br.bits < dex) bitr_refill(&br);
-                    if (br.bits < dex) return -1;
+                    if (br.bits < dex) PGB_INFLATE_FAIL;
                     dist += (size_t)(br.buf & ((1ULL << dex) - 1ULL));
                     br.buf >>= dex; br.bits -= dex;
                 }
-                if (dist == 0 || dist > pos) return -1;
+                if (dist == 0 || dist > pos) PGB_INFLATE_FAIL;
                 if (pos + mlen > cap) {
-                    if (!growable) return -1;
+                    if (!growable) PGB_INFLATE_FAIL;
                     size_t ncap = cap ? cap * 2 : 65536;
                     while (ncap < pos + mlen + 64) ncap *= 2;
                     uint8_t *nb = (uint8_t *)realloc(out, ncap);
-                    if (!nb) return -1;
+                    if (!nb) PGB_INFLATE_FAIL;
                     *buf_ptr = out = nb; *cap_ptr = cap = ncap; /* the caller frees it, also after an error */
                 }
                 for (size_t i = 0; i < mlen; i++) out[pos + i] = out[pos + i - dist];
@@ -781,7 +783,7 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
             }
         block_done:;
         } else {
-            return -1;
+            PGB_INFLATE_FAIL;
         }
         if (bfinal) break;
     }
@@ -790,6 +792,7 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
     *cap_ptr = cap;
     return (ptrdiff_t)pos;
 }
+#undef PGB_INFLATE_FAIL
 
 int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
                      uint8_t **out_data, size_t *out_len, size_t size_hint) {
@@ -842,7 +845,10 @@ int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
     if (cap > 64 * 1024 * 1024 && size_hint == 0) cap = 64 * 1024 * 1024;
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) return -1;
-    ptrdiff_t n = inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, true);
+    size_t before_error = 0;
+    ptrdiff_t n = inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, true, &before_error);
+    /* Cut short or damaged further on: the good part is worth more than nothing */
+    if (n < 0 && before_error > 0) n = (ptrdiff_t)before_error;
     if (n < 0) {
         free(buf);
         return -1;
@@ -858,7 +864,7 @@ ptrdiff_t pgb_inflate_zlib_into(const uint8_t *src, size_t src_len,
     if (off < 0) return -1;
     uint8_t *buf = dst;
     size_t cap = dst_cap;
-    return inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, false);
+    return inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, false, NULL);
 }
 
 /* ============================================================================

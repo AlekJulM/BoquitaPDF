@@ -531,7 +531,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
                             int nthreads) {
     if (!sh_obj || sh_obj->type != PGB_OBJ_STREAM) return -1;
     pgb_cs *mcs = pgb_cs_load(doc, NULL, pgb_dict_get(sh_obj, "ColorSpace"));
-    bool rgb8 = (!mcs || pgb_cs_get_kind(mcs) == PGB_CS_RGB) && !pgb_dict_get(sh_obj, "Function");
+    bool rgb8 = (!mcs || (pgb_cs_get_kind(mcs) == PGB_CS_RGB && !pgb_cs_profile(mcs))) && !pgb_dict_get(sh_obj, "Function");
     pgb_cs_free(doc, mcs);
     int64_t bcomp = 8, bcoord = 16;
     pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerComponent"), &bcomp);

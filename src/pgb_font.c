@@ -172,6 +172,25 @@ static const char *lookup_encoding_name(pgb_doc *doc, pgb_obj *enc_raw, uint8_t 
     return lookup_encoding_name_base(doc, enc_raw, code, k_enc_winansi, buf, buf_cap);
 }
 
+/* A number of an array, also when it is a reference */
+static bool array_num(pgb_doc *doc, const pgb_obj *arr, size_t i, double *out) {
+    bool o = false;
+    pgb_obj *v = pgb_resolve(doc, arr->u.arr.items[i], &o);
+    bool ok = pgb_obj_as_num(v, out);
+    if (o) pgb_obj_free(v);
+    return ok;
+}
+
+/* Width of the codes that /Widths leaves out (ISO 32000-1 Table 122: 0 unless the descriptor says otherwise) */
+static double missing_width(pgb_doc *doc, const pgb_obj *font_dict) {
+    double w = 0.0;
+    bool fo = false;
+    pgb_obj *fd = pgb_resolve_kept(doc, pgb_dict_get(font_dict, "FontDescriptor"), &fo);
+    if (fd && fd->type == PGB_OBJ_DICT) pgb_obj_as_num(pgb_dict_get(fd, "MissingWidth"), &w);
+    if (fo) pgb_obj_free(fd);
+    return w;
+}
+
 static bool lookup_pdf_width_opt(pgb_doc *doc, const pgb_obj *font_dict, uint8_t code, double *out_w) {
     int64_t fc = 0;
     if (!pgb_obj_as_int(pgb_dict_get(font_dict, "FirstChar"), &fc)) return false;
@@ -182,8 +201,10 @@ static bool lookup_pdf_width_opt(pgb_doc *doc, const pgb_obj *font_dict, uint8_t
     bool found = false;
     if (warr && warr->type == PGB_OBJ_ARRAY) {
         int idx = (int)code - (int)fc;
-        if (idx >= 0 && (size_t)idx < warr->u.arr.len) {
-            if (pgb_obj_as_num(warr->u.arr.items[idx], out_w)) found = true;
+        found = idx >= 0 && (size_t)idx < warr->u.arr.len && array_num(doc, warr, (size_t)idx, out_w);
+        if (!found && warr->u.arr.len > 0) {
+            *out_w = missing_width(doc, font_dict);
+            found = true;
         }
     }
     if (wo) pgb_obj_free(warr);
@@ -395,6 +416,24 @@ static std14_id match_std14_font(const char *base_name, int64_t flags) {
     return STD14_HELV;
 }
 
+/* Helvetica, Arial, Times and Courier in any style: the substitute has their very widths and shape, so it is never fitted */
+static bool is_metric_twin(const char *p) {
+    static const char *const family[] = { "Helvetica", "Arial", "TimesNewRoman", "Times", "CourierNew", "Courier" };
+    static const char *const style[] = { "BoldOblique", "BoldItalic", "Bold", "Italic", "Oblique", "Roman", "PSMT", "PS", "MT", "-", "," };
+    if (strlen(p) > 7 && p[6] == '+') p += 7;
+    for (size_t i = 0; i < sizeof(family) / sizeof(family[0]); i++) {
+        size_t n = strlen(family[i]);
+        if (strncmp(p, family[i], n) != 0) continue;
+        const char *q = p + n;
+        for (size_t k = 0; *q && k < sizeof(style) / sizeof(style[0]); k++) {
+            n = strlen(style[k]);
+            if (strncmp(q, style[k], n) == 0) { q += n; k = (size_t)-1; }
+        }
+        if (!*q) return true;
+    }
+    return false;
+}
+
 static double std14_glyph_width(std14_id id, uint32_t cp) {
     if (id == STD14_COURIER || id == STD14_COURIER_BOLD ||
         id == STD14_COURIER_OBL || id == STD14_COURIER_BOLDOBL) {
@@ -473,6 +512,7 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
         if (fo) pgb_obj_free(fdsc);
     }
     std14_id sid = match_std14_font(bname, flags);
+    const bool twin = is_metric_twin(bname);
     pgb_obj *enc_raw = font_dict ? pgb_dict_get(font_dict, "Encoding") : NULL;
     double th = tz * 0.01;
     pgb_mat t2d = pgb_mat_mul(tm, ctm);
@@ -492,6 +532,8 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
         }
     }
 
+    const double miss_w = has_warr && warr->u.arr.len > 0 ? missing_width(doc, font_dict) : -1.0;
+
     /* Ultra-fast microscopic label path (e.g. abismo < 1.2 px labels when not clipping!) */
     if (!need_clip && tj.n == 0 && render_mode == 0 && dev_h < 1.2 && dev_h > 1e-6 && surf) {
         double pen_x = 0.0;
@@ -500,7 +542,9 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
             if (has_warr) {
                 int idx = (int)str[i] - (int)fc;
                 if (idx >= 0 && (size_t)idx < warr->u.arr.len) {
-                    pgb_obj_as_num(warr->u.arr.items[idx], &w);
+                    array_num(doc, warr, (size_t)idx, &w);
+                } else if (miss_w >= 0.0) {
+                    w = miss_w;
                 }
             }
             double tx = (w * 0.001 * font_size + tc + (str[i] == 0x20 ? tw : 0.0)) * th;
@@ -515,8 +559,8 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
 
     pgb_obj *sub_o = font_dict ? pgb_dict_get(font_dict, "Subtype") : NULL;
     bool is_tt = sub_o && sub_o->type == PGB_OBJ_NAME && strcmp(sub_o->u.name, "TrueType") == 0;
-    const char *const *implicit = (sid == STD14_SYMBOL || sid == STD14_ZAPF) ? NULL
-                                  : (is_tt ? k_enc_winansi : k_enc_standard);
+    const char *const *implicit = sid == STD14_SYMBOL ? NULL : sid == STD14_ZAPF ? k_enc_dingbats
+                                  : (is_tt && enc_raw ? k_enc_winansi : k_enc_standard);
 
     pgb_path dev_path;
     pgb_path_init(&dev_path);
@@ -531,16 +575,19 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
         uint32_t cp = gn ? glyph_name_to_unicode(gn) : (uint32_t)code;
         double own_w = (cp >= 32 && cp <= 126 && implicit) ? std14_glyph_width(sid, cp)
                                                            : (have_gl ? gl.width : std14_glyph_width(sid, cp));
+        if (gn && strcmp(gn, ".notdef") == 0) own_w = std14_glyph_width(sid, ' '); /* blank, as wide as a space */
         double w = own_w;
         bool from_pdf = false;
         if (has_warr) {
             int idx = (int)code - (int)fc;
             if (idx >= 0 && (size_t)idx < warr->u.arr.len) {
-                from_pdf = pgb_obj_as_num(warr->u.arr.items[idx], &w);
+                from_pdf = array_num(doc, warr, (size_t)idx, &w);
+            } else if (miss_w >= 0.0) {
+                w = miss_w;
             }
         }
         if (render_mode != 3 && have_gl && gl.path) {
-            sub_glyph_append(&dev_path, &gl, sid, from_pdf ? w : 0.0,
+            sub_glyph_append(&dev_path, &gl, sid, from_pdf && !twin ? w : 0.0,
                              (pgb_mat){ 0.001 * font_size * th, 0.0, 0.0, 0.001 * font_size, pen_x, trise }, t2d);
         }
         pen_x += ((w * 0.001 + tj_take(&tj, i + 1u)) * font_size + tc + (code == 0x20 ? tw : 0.0)) * th;
@@ -655,6 +702,7 @@ typedef struct ttf_font {
     uint32_t glyf_off, glyf_len;
     uint32_t cmap_off, cmap_len;
     uint32_t hmtx_off, hmtx_len;
+    uint32_t post_off, post_len;
 } ttf_font;
 
 typedef struct ttf_cache_slot {
@@ -803,11 +851,13 @@ static bool ttf_init(ttf_font *tf, const uint8_t *data, size_t len) {
     if (!ttf_find_table(data, len, "maxp", &maxp_o, &maxp_l) || maxp_l < 6) return false;
     if (!ttf_find_table(data, len, "loca", &tf->loca_off, &tf->loca_len)) return false;
     if (!ttf_find_table(data, len, "glyf", &tf->glyf_off, &tf->glyf_len)) return false;
+    tf->glyf_len = (uint32_t)(len - tf->glyf_off); /* some directories give it short; the glyphs are there all the same */
     tf->units_per_em = rd_u16be(data + head_o + 18);
     if (tf->units_per_em == 0) return false;
     tf->loca_fmt = rd_i16be(data + head_o + 50);
     tf->num_glyphs = rd_u16be(data + maxp_o + 4);
     ttf_find_table(data, len, "cmap", &tf->cmap_off, &tf->cmap_len);
+    ttf_find_table(data, len, "post", &tf->post_off, &tf->post_len);
     uint32_t hhea_o, hhea_l;
     if (ttf_find_table(data, len, "hhea", &hhea_o, &hhea_l) && hhea_l >= 36 &&
         ttf_find_table(data, len, "hmtx", &tf->hmtx_off, &tf->hmtx_len)) {
@@ -910,8 +960,35 @@ static uint16_t ttf_cmap_lookup(const ttf_font *tf, uint32_t cp) {
     return gid;
 }
 
-static bool ttf_build_glyph_path(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path, int depth) {
-    if (gid >= tf->num_glyphs || depth > 8) return false;
+/* Glyph with this name in the post table (formats 1 and 2) */
+static uint16_t ttf_post_lookup(const ttf_font *tf, const char *name) {
+    if (tf->post_len < 32) return 0;
+    const uint8_t *p = tf->data + tf->post_off, *end = p + tf->post_len;
+    uint32_t fmt = rd_u32be(p);
+    if (fmt != 0x00010000u && fmt != 0x00020000u) return 0;
+    uint32_t want = 258;
+    for (uint32_t i = 0; i < 258 && want == 258; i++) if (strcmp(name, k_mac_glyph_names[i]) == 0) want = i;
+    if (fmt == 0x00010000u) return want < tf->num_glyphs && want < 258 ? (uint16_t)want : 0;
+    if (tf->post_len < 34) return 0;
+    uint32_t n = rd_u16be(p + 32);
+    if (34u + 2u * n > tf->post_len) return 0;
+    if (want == 258) {
+        size_t nl = strlen(name);
+        const uint8_t *q = p + 34 + 2u * n;
+        uint32_t k = 258;
+        for (; q < end; q += 1u + q[0], k++) {
+            if (q[0] == nl && (size_t)(end - q) > nl && memcmp(q + 1, name, nl) == 0) break;
+        }
+        if (q >= end) return 0;
+        want = k;
+    }
+    for (uint32_t g = 0; g < n; g++) if (rd_u16be(p + 34 + 2u * g) == want) return (uint16_t)g;
+    return 0;
+}
+
+/* The description of a glyph: its box and then its contours or components */
+static bool ttf_glyph_data(const ttf_font *tf, uint16_t gid, const uint8_t **g, const uint8_t **gend) {
+    if (gid >= tf->num_glyphs) return false;
     uint32_t goff0 = 0, goff1 = 0;
     if (tf->loca_fmt == 0) {
         if ((size_t)(gid + 1) * 2u + 2u > tf->loca_len) return false;
@@ -922,12 +999,40 @@ static bool ttf_build_glyph_path(const ttf_font *tf, uint16_t gid, pgb_mat m, pg
         goff0 = rd_u32be(tf->data + tf->loca_off + (size_t)gid * 4u);
         goff1 = rd_u32be(tf->data + tf->loca_off + (size_t)(gid + 1) * 4u);
     }
+    if (goff1 < goff0) goff1 = tf->glyf_len; /* glyphs out of order: this one may take up to the end */
     if (goff0 >= goff1 || goff1 > tf->glyf_len || goff1 - goff0 < 10) return false;
+    *g = tf->data + tf->glyf_off + goff0;
+    *gend = tf->data + tf->glyf_off + goff1;
+    return true;
+}
 
-    const uint8_t *g = tf->data + tf->glyf_off + goff0;
-    const uint8_t *gend = tf->data + tf->glyf_off + goff1;
+/* How far the hmtx table moves the left edge of the glyph from where its outline says */
+static double ttf_left_shift(const ttf_font *tf, uint16_t gid, int depth) {
+    const uint8_t *g, *end;
+    if (tf->num_hmetrics == 0 || depth > 8 || !ttf_glyph_data(tf, gid, &g, &end)) return 0.0;
+    if (rd_i16be(g) < 0) {
+        /* A composite glyph can take the metrics of one of its parts (USE_MY_METRICS) */
+        uint16_t fl = 0x0020u;
+        for (const uint8_t *p = g + 10; (fl & 0x0020u) && p + 4 <= end;) {
+            fl = rd_u16be(p);
+            if (fl & 0x0200u) return ttf_left_shift(tf, rd_u16be(p + 2), depth + 1);
+            p += 4 + ((fl & 0x0001u) ? 4 : 2) + ((fl & 0x0008u) ? 2 : (fl & 0x0040u) ? 4 : (fl & 0x0080u) ? 8 : 0);
+        }
+    }
+    size_t at = gid < tf->num_hmetrics ? gid * 4u + 2u : tf->num_hmetrics * 4u + (size_t)(gid - tf->num_hmetrics) * 2u;
+    return at + 2u <= tf->hmtx_len ? (double)(rd_i16be(tf->data + tf->hmtx_off + at) - rd_i16be(g + 2)) : 0.0;
+}
+
+static bool ttf_build_glyph_path(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path, int depth) {
+    const uint8_t *g, *gend;
+    if (depth > 8 || !ttf_glyph_data(tf, gid, &g, &gend)) return false;
     int16_t ncontours = rd_i16be(g);
     const uint8_t *p = g + 10;
+    if (depth == 0) {
+        double dx = ttf_left_shift(tf, gid, 0);
+        m.e += dx * m.a;
+        m.f += dx * m.b;
+    }
 
     if (ncontours > 0) {
         if (ncontours > 4096 || p + (size_t)ncontours * 2u + 2u > gend) return false;
@@ -1146,6 +1251,7 @@ typedef struct glyph_run_item {
     bool has_adv;
     uint32_t uni;   /* composite fonts without a font program: what the code means */
     double width;   /* and how wide the PDF says it is, in thousandths */
+    bool vertical;
 } glyph_run_item;
 
 static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_data, size_t ttf_len,
@@ -1388,7 +1494,7 @@ typedef struct cs2_ctx {
     double cx, cy;
     bool open;
     int n_stems;
-    bool has_width;
+    bool has_width, past_width; /* the width can only come with the first operator that clears the stack */
     double width_delta;
     double stk[48];
     int sp;
@@ -1508,9 +1614,16 @@ static void cs2_seac_part(cs2_ctx *c, int code, double x, double y) {
     uint16_t gid = cff_find_gid_by_name(c->cff, c->cff_len, c->str_ix, c->charset_off, c->cs_ix->count, nm);
     const uint8_t *d; size_t l;
     if (gid == 0 || !cff_index_item(c->cs_ix, gid, &d, &l)) return;
-    c->sp = 0; c->n_stems = 0; c->has_width = false; c->done = false; c->open = false;
+    c->sp = 0; c->n_stems = 0; c->has_width = c->past_width = false; c->done = false; c->open = false;
     c->cx = x; c->cy = y;
     cs2_exec(c, d, l, 0);
+}
+
+static int cs2_take_width(cs2_ctx *c, bool extra_arg) {
+    bool take = extra_arg && !c->past_width;
+    c->past_width = true;
+    if (take) { c->width_delta = c->stk[0]; c->has_width = true; }
+    return take;
 }
 
 static void cs2_exec(cs2_ctx *c, const uint8_t *p, size_t len, int depth) {
@@ -1553,29 +1666,29 @@ static void cs2_exec(cs2_ctx *c, const uint8_t *p, size_t len, int depth) {
 
         int i0 = 0;
         if (b0 == 1 || b0 == 3 || b0 == 18 || b0 == 23) {
-            if (!c->has_width && (c->sp & 1)) { c->width_delta = c->stk[0]; c->has_width = true; i0 = 1; }
+            i0 = cs2_take_width(c, (c->sp & 1) != 0);
             c->n_stems += (c->sp - i0) / 2;
             c->sp = 0;
         } else if (b0 == 19 || b0 == 20) {
-            if (!c->has_width && (c->sp & 1)) { c->width_delta = c->stk[0]; c->has_width = true; i0 = 1; }
+            i0 = cs2_take_width(c, (c->sp & 1) != 0);
             c->n_stems += (c->sp - i0) / 2;
             int mbytes = (c->n_stems + 7) / 8;
             if (p + mbytes <= end) p += mbytes; else p = end;
             c->sp = 0;
         } else if (b0 == 21) {
-            if (!c->has_width && c->sp > 2) { c->width_delta = c->stk[0]; c->has_width = true; i0 = 1; }
+            i0 = cs2_take_width(c, c->sp > 2);
             if (c->sp - i0 >= 2) {
                 if (c->open) pgb_path_close(c->path);
-                c->cx += c->stk[i0]; c->cy += c->stk[i0 + 1];
+                c->cx += c->stk[c->sp - 2]; c->cy += c->stk[c->sp - 1];
                 pgb_path_moveto(c->path, c->cx, c->cy);
                 c->open = true;
             }
             c->sp = 0;
         } else if (b0 == 22 || b0 == 4) {
-            if (!c->has_width && c->sp > 1) { c->width_delta = c->stk[0]; c->has_width = true; i0 = 1; }
+            i0 = cs2_take_width(c, c->sp > 1);
             if (c->sp - i0 >= 1) {
                 if (c->open) pgb_path_close(c->path);
-                if (b0 == 22) c->cx += c->stk[i0]; else c->cy += c->stk[i0];
+                if (b0 == 22) c->cx += c->stk[c->sp - 1]; else c->cy += c->stk[c->sp - 1];
                 pgb_path_moveto(c->path, c->cx, c->cy);
                 c->open = true;
             }
@@ -1668,7 +1781,7 @@ static void cs2_exec(cs2_ctx *c, const uint8_t *p, size_t len, int depth) {
             }
             c->sp = 0;
         } else if (b0 == 14) {
-            if (!c->has_width && (c->sp == 1 || c->sp == 5)) { c->width_delta = c->stk[0]; c->has_width = true; }
+            cs2_take_width(c, c->sp == 1 || c->sp == 5);
             if (c->open) { pgb_path_close(c->path); c->open = false; }
             if (c->sp >= 4 && c->cs_ix && c->seac_depth == 0) {
                 double adx = c->stk[c->sp - 4], ady = c->stk[c->sp - 3];
@@ -2674,6 +2787,7 @@ static uint8_t *t1_strip_pfb(const uint8_t *d, size_t len, size_t *out_len) {
 
 static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_obj *ff_stm,
                               const uint8_t *t1, size_t t1_len,
+                              const glyph_run_item *items, /* of a composite font: glyph numbers and advances, `len` of them */
                               const uint8_t *str, size_t len,
                               double font_size, double tc, double tw, double tz, double trise,
                               pgb_mat tm, pgb_mat ctm, pgb_surface *surf,
@@ -2808,16 +2922,21 @@ static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_
     pgb_obj *enc_raw = pgb_dict_get(font_dict, "Encoding");
     double th = tz * 0.01;
     pgb_mat t2d = pgb_mat_mul(tm, ctm);
-    double pen_x = 0.0;
+    double pen_x = 0.0, pen_y = 0.0;
     pgb_path dev_path;
     pgb_path_init(&dev_path);
     dev_path.px_tol = GLYPH_PX_TOL;
 
     for (size_t i = 0; i < len; i++) {
-        char gname[64];
-        const char *gn = lookup_encoding_name_base(doc, enc_raw, str[i], NULL, gname, sizeof(gname));
-        if (!gn) gn = benc ? benc->name[str[i]] : k_enc_standard[str[i]];
-        const t1_glyph *found = t1_find_glyph(glyphs, nglyphs, gn);
+        const t1_glyph *found = NULL;
+        if (items) {
+            if (items[i].gid < nglyphs) found = &glyphs[items[i].gid];
+        } else {
+            char gname[64];
+            const char *gn = lookup_encoding_name_base(doc, enc_raw, str[i], NULL, gname, sizeof(gname));
+            if (!gn) gn = benc ? benc->name[str[i]] : k_enc_standard[str[i]];
+            found = t1_find_glyph(glyphs, nglyphs, gn);
+        }
         double gw_cs = 0.0;
         if (found) {
             pgb_path gpath;
@@ -2835,19 +2954,25 @@ static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_
             if (render_mode != 3) {
                 pgb_path_ensure_flat(&gpath);
                 if (gpath.subs_len > 0) {
-                    pgb_mat sc = { font_size * th, 0.0, 0.0, font_size, pen_x, trise };
+                    pgb_mat sc = { font_size * th, 0.0, 0.0, font_size, pen_x + (items ? items[i].off_x : 0.0),
+                                   pen_y + (items ? items[i].off_y : 0.0) + trise };
                     pgb_mat g2d = pgb_mat_mul(pgb_mat_mul(fm, sc), t2d);
                     append_transformed_path(&dev_path, &gpath, g2d);
                 }
             }
             pgb_path_free(&gpath);
         }
+        if (items) {
+            pen_x += items[i].adv_x;
+            pen_y += items[i].adv_y;
+            continue;
+        }
         double gw = (gw_cs > 0.0 ? gw_cs : 600.0) * fm.a, pdf_w = 0.0;
         if (lookup_pdf_width_opt(doc, font_dict, str[i], &pdf_w)) gw = pdf_w * 0.001;
         pen_x += ((gw + tj_take(&tj, i + 1u)) * font_size + tc + (str[i] == 0x20 ? tw : 0.0)) * th;
     }
     if (out_adv_x) *out_adv_x = pen_x;
-    if (out_adv_y) *out_adv_y = 0.0;
+    if (out_adv_y) *out_adv_y = pen_y;
 
     if (dev_path.subs_len > 0) {
         double dev_h = fabs(font_size) * pgb_mat_scale(t2d);
@@ -3178,9 +3303,21 @@ static bool cmap_decode_next(const pgb_cmap *cm, const uint8_t *str, size_t len,
     }
 
     if (matched_nb == 0) {
-        /* Fallback: if no codespace ranges were specified, treat as 2-byte big-endian; else skip 1 byte */
-        if (cm->n_cs == 0 && *pos + 2u <= len) matched_nb = 2;
-        else matched_nb = 1;
+        /* No range has this code: skip as many bytes as the range whose first byte fits, and show .notdef */
+        size_t skip = cm->n_cs == 0 ? 2 : 1;
+        for (int i = 0; i < cm->n_cs; i++) {
+            if (str[*pos] < cm->cs[i].lo[0] || str[*pos] > cm->cs[i].hi[0]) continue;
+            skip = cm->cs[i].nbytes;
+            break;
+        }
+        if (*pos + skip > len) skip = cm->n_cs == 0 ? 1 : len - *pos;
+        matched_nb = (uint8_t)skip;
+        if (cm->n_cs > 0) {
+            *pos += skip;
+            *out_nbytes = matched_nb;
+            *out_code = *out_cid = 0;
+            return true;
+        }
     }
 
     uint32_t code = 0;
@@ -3286,6 +3423,13 @@ static void cid_lookup_w2(pgb_doc *doc, const pgb_obj *w2_arr, uint32_t cid,
 }
 
 /* Draws a run of a composite font that is not embedded, one substitute glyph per Unicode value. */
+/* Signs that lie along the line: in vertical writing they turn with it (UAX #50) */
+static bool turns_with_line(uint32_t u) {
+    return (u >= 0x2013 && u <= 0x2015) || u == 0x2025 || u == 0x2026 || (u >= 0x3008 && u <= 0x3011) ||
+           (u >= 0x3014 && u <= 0x301C) || u == 0x30FC || u == 0xFF08 || u == 0xFF09 || u == 0xFF1D || u == 0xFF3B ||
+           u == 0xFF3D || (u >= 0xFF5B && u <= 0xFF5E);
+}
+
 static void render_substitute_run(const pgb_obj *cidf, const pgb_obj *fd, const glyph_run_item *items, size_t ng,
                                   double font_size, double th, double trise, pgb_mat tm, pgb_mat ctm,
                                   pgb_surface *surf, float r, float g, float b, float alpha,
@@ -3305,7 +3449,14 @@ static void render_substitute_run(const pgb_obj *cidf, const pgb_obj *fd, const 
         if (items[i].uni != 0 && sub_font_glyph(sid, NULL, items[i].uni, -1, &gl)) {
             pgb_mat g2t = { 0.001 * font_size * th, 0.0, 0.0, 0.001 * font_size,
                             px + items[i].off_x, py + items[i].off_y + trise };
-            sub_glyph_append(&dev_path, &gl, sid, items[i].width, g2t, t2d);
+            /* A quarter turn around the middle of the em box, which goes from -120 to 880 */
+            const pgb_mat turn = { 0.0, -1.0, 1.0, 0.0, 120.0, 880.0 };
+            const uint32_t u = items[i].uni;
+            const bool turned = items[i].vertical && turns_with_line(u);
+            if (turned) g2t = pgb_mat_mul(turn, g2t);
+            /* Ideographs and kana are square in every font: other widths only set them apart */
+            const bool square = turned || (u >= 0x2E80 && !(u >= 0xFF61 && u <= 0xFFDC));
+            sub_glyph_append(&dev_path, &gl, sid, square ? 0.0 : items[i].width, g2t, t2d);
         }
         px += items[i].adv_x;
         py += items[i].adv_y;
@@ -3350,12 +3501,48 @@ static const uint16_t k_system_glyphs[][3] = {
     {3282,11799,1}, {3316,578,1}, {3379,42785,1}, {3393,1159,1}, {3416,8377,1},
 };
 
-static uint32_t system_glyph_unicode(uint32_t gid) {
-    for (size_t i = 0; i < sizeof(k_system_glyphs) / sizeof(k_system_glyphs[0]); i++) {
-        const uint16_t *r = k_system_glyphs[i];
+/* The same for Calibri, whose glyphs follow another order */
+static const uint16_t k_calibri_glyphs[][3] = {
+    {1,32,1}, {4,65,1}, {5,192,2}, {9,196,1}, {17,66,2}, {21,268,1}, {24,68,1}, {28,69,1}, {29,200,2}, {32,282,1},
+    {38,70,2}, {44,72,1}, {47,73,1}, {48,204,2}, {58,74,1}, {60,75,1}, {62,76,1}, {68,77,2}, {75,79,1}, {76,210,1},
+    {80,214,1}, {87,80,1}, {89,81,2}, {92,344,1}, {94,83,1}, {97,352,1}, {100,84,1}, {104,85,1}, {109,220,1},
+    {115,86,2}, {121,88,2}, {124,221,1}, {127,90,1}, {129,381,1}, {258,97,1}, {259,224,2}, {263,228,1}, {268,261,1},
+    {271,98,2}, {273,263,1}, {275,269,1}, {282,100,1}, {286,101,1}, {287,232,2}, {290,283,1}, {295,281,1},
+    {296,102,1}, {336,103,1}, {346,104,1}, {349,105,1}, {350,236,2}, {361,106,1}, {364,107,1}, {367,108,1},
+    {371,322,1}, {373,109,2}, {381,111,1}, {382,242,2}, {386,246,1}, {393,112,1}, {395,113,2}, {398,345,1},
+    {400,115,1}, {401,347,1}, {403,353,1}, {410,116,1}, {437,117,1}, {442,252,1}, {448,118,2}, {454,120,2},
+    {457,253,1}, {460,122,1}, {462,382,1}, {463,380,1}, {853,44,1}, {855,58,1}, {856,46,1}, {876,47,1}, {878,45,1},
+    {882,45,1}, {894,40,2}, {896,91,1}, {897,93,1}, {923,64,1}, {940,163,1}, {1004,48,10}, {1081,37,1}, {1085,43,1},
+    {1086,45,1},
+};
+
+static uint32_t system_glyph_unicode(const pgb_obj *base_font, uint32_t gid) {
+    static const char *const heavy[] = { "arialblack", "arial-black", NULL };
+    if (base_font && base_font->type == PGB_OBJ_NAME && gid >= 226 && gid <= 292 && has_any_word(base_font->u.name, heavy)) {
+        /* Arial Black drops some signs, which moves the letters of central Europe */
+        static const uint16_t own[][2] = { {226,321}, {227,322}, {263,260}, {264,261}, {291,346}, {292,347} };
+        for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) if (own[i][0] == gid) return own[i][1];
+    }
+    static const char *const calibri[] = { "calibri", NULL };
+    const bool cal = base_font && base_font->type == PGB_OBJ_NAME && has_any_word(base_font->u.name, calibri);
+    const uint16_t (*tab)[3] = cal ? k_calibri_glyphs : k_system_glyphs;
+    const size_t n = cal ? sizeof(k_calibri_glyphs) / sizeof(tab[0]) : sizeof(k_system_glyphs) / sizeof(tab[0]);
+    for (size_t i = 0; i < n; i++) {
+        const uint16_t *r = tab[i];
         if (gid >= r[0] && gid < (uint32_t)r[0] + r[2]) return r[1] + (gid - r[0]);
     }
     return 0;
+}
+
+typedef enum { PROGRAM_TRUETYPE, PROGRAM_CFF, PROGRAM_TYPE1, PROGRAM_UNKNOWN } font_program;
+
+/* Producers often store a program under the key of another kind, so the first bytes decide */
+static font_program font_program_kind(const uint8_t *d, size_t n) {
+    if (n < 4) return PROGRAM_UNKNOWN;
+    if (memcmp(d, "OTTO", 4) == 0 || (d[0] == 1 && d[1] == 0 && d[2] >= 4 && d[3] >= 1 && d[3] <= 4)) return PROGRAM_CFF;
+    if (rd_u32be(d) == 0x00010000u || memcmp(d, "true", 4) == 0) return PROGRAM_TRUETYPE;
+    if ((d[0] == '%' && d[1] == '!') || (d[0] == 0x80 && d[1] == 1)) return PROGRAM_TYPE1;
+    return PROGRAM_UNKNOWN;
 }
 
 static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
@@ -3420,7 +3607,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
 
     /* 3. Read /DW, /W, /DW2, /W2, /CIDToGIDMap */
     double dw = 1000.0;
-    pgb_obj_as_num(pgb_dict_get(cidf, "DW"), &dw);
+    const bool has_dw = pgb_obj_as_num(pgb_dict_get(cidf, "DW"), &dw);
 
     bool wo = false;
     pgb_obj *w_arr = pgb_resolve_kept(doc, pgb_dict_get(cidf, "W"), &wo);
@@ -3458,7 +3645,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
         pgb_obj *tus = pgb_resolve_kept(doc, pgb_dict_get(font_dict, "ToUnicode"), &tuo);
         uint8_t *td = NULL; size_t tl = 0;
         if (tus && tus->type == PGB_OBJ_STREAM && pgb_decode_stream(doc, tus, 1, &td, &tl) == 0) {
-            cmap_parse_stream(&tu, td, tl);
+            if (memmem(td, tl, "beginbf", 7)) cmap_parse_stream(&tu, td, tl); /* CIDs are not text */
             free(td);
         } else if (tus && tus->type == PGB_OBJ_NAME) {
             codes_are_unicode = true; /* /Identity-H used as a ToUnicode map */
@@ -3491,11 +3678,12 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
             items[ng].gid = gid;
             items[ng].has_adv = true;
             items[ng].uni = 0;
-            items[ng].width = w0;
+            items[ng].vertical = cm.wmode == 1;
+            items[ng].width = w0 == dw && !has_dw ? 0.0 : w0; /* a width nobody wrote says nothing about the font */
             if (enc_is_unicode) items[ng].uni = code;
             if (!embedded) {
                 items[ng].uni = codes_are_unicode ? code : cmap_find(&tu, code, nb);
-                if (!items[ng].uni && cm.is_identity) items[ng].uni = system_glyph_unicode(cid);
+                if (!items[ng].uni && cm.is_identity) items[ng].uni = system_glyph_unicode(pgb_dict_get(cidf, "BaseFont"), cid);
             }
             if (cm.wmode == 1) {
                 double w1y = dw2_w1y, vx = 0.5 * w0, vy = dw2_vy;
@@ -3552,15 +3740,29 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
             }
             if (ff2o) pgb_obj_free(ff2);
         }
+        if (!ff3) ff3 = pgb_dict_get(fd, "FontFile");
         if (!handled && ff3) {
             bool ff3o = false; ff3 = pgb_resolve_kept(doc, ff3, &ff3o);
             if (ff3 && ff3->type == PGB_OBJ_STREAM) {
                 uint8_t *cff_data = NULL; size_t cff_len = 0;
                 if (pgb_decode_stream(doc, ff3, 1, &cff_data, &cff_len) == 0) {
-                    handled = render_cff_run(cff_data, cff_len, items, ng, (c2g == NULL),
-                                             font_size, tz, trise, tm, ctm, surf,
-                                             r, g, b, alpha, bm, smask,
-                                             render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+                    font_program kind = font_program_kind(cff_data, cff_len);
+                    if (kind == PROGRAM_TRUETYPE) {
+                        handled = render_truetype_run(cff_data, cff_len, items, ng,
+                                                      font_size, tc, tw, tz, trise, tm, ctm, surf,
+                                                      r, g, b, alpha, bm, smask,
+                                                      render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+                    } else if (kind == PROGRAM_TYPE1) {
+                        handled = render_type1_text(doc, font_dict, ff3, cff_data, cff_len, items, str, ng,
+                                                    font_size, tc, tw, tz, trise, tm, ctm, surf,
+                                                    r, g, b, alpha, bm, smask,
+                                                    render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+                    } else {
+                        handled = render_cff_run(cff_data, cff_len, items, ng, (c2g == NULL),
+                                                 font_size, tz, trise, tm, ctm, surf,
+                                                 r, g, b, alpha, bm, smask,
+                                                 render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+                    }
                     free(cff_data);
                 }
             }
@@ -3590,6 +3792,198 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
     if (co) pgb_obj_free(cidf);
     if (do_) pgb_obj_free(desc);
     cmap_free(&cm);
+    return handled;
+}
+
+/* Old Chinese programs wrote simple fonts whose text is GBK, one or two bytes a character. What gives them away is the name
+ * of the font, which is in GBK too: Song, Kai, Hei, Fang, Li or You */
+static bool font_is_gbk(const pgb_obj *font) {
+    static const char *const names[] = { "\xCB\xCE", "\xBF\xAC", "\xBA\xDA", "\xB7\xC2", "\xC1\xA5", "\xD3\xD7" };
+    pgb_obj *bf = pgb_dict_get(font, "BaseFont");
+    if (!bf || bf->type != PGB_OBJ_NAME) return false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) if (strstr(bf->u.name, names[i])) return true;
+    return false;
+}
+
+static bool render_gbk_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *fd, const uint8_t *str, size_t len,
+                            double font_size, double tc, double tw, double tz, double trise,
+                            pgb_mat tm, pgb_mat ctm, pgb_surface *surf, float r, float g, float b, float alpha,
+                            pgb_blend_mode bm, const uint8_t *smask, int render_mode, pgb_path *clip_out,
+                            double *out_adv_x, int nthreads) {
+    glyph_run_item *items = len <= 1048576u ? (glyph_run_item *)calloc(len, sizeof(glyph_run_item)) : NULL;
+    if (!items) return false;
+    pgb_cmap cm;
+    memset(&cm, 0, sizeof(cm));
+    cm.is_identity = true;
+    cm.charset = CJK_GBK;
+    tj_cursor tj = tj_begin();
+    bool wo = false;
+    pgb_obj *widths = pgb_resolve_kept(doc, pgb_dict_get(font, "Widths"), &wo);
+    int64_t first = 0;
+    pgb_obj_as_int(pgb_dict_get(font, "FirstChar"), &first);
+    const double th = tz * 0.01;
+    size_t ng = 0, pos = 0;
+    double total = 0.0;
+    while (pos < len) {
+        uint32_t cid = 0, code = 0;
+        uint8_t nb = 0;
+        const uint8_t c0 = str[pos];
+        if (!cmap_decode_next(&cm, str, len, &pos, &cid, &nb, &code)) break;
+        double w = nb == 1 ? 500.0 : 1000.0;
+        if (nb == 1 && widths && widths->type == PGB_OBJ_ARRAY && c0 >= first && (size_t)(c0 - first) < widths->u.arr.len) {
+            array_num(doc, widths, (size_t)(c0 - first), &w);
+        }
+        items[ng].uni = code;
+        items[ng].width = w;
+        items[ng].adv_x = ((w * 0.001 + tj_take(&tj, pos)) * font_size + tc + (nb == 1 && c0 == 32 ? tw : 0.0)) * th;
+        total += items[ng++].adv_x;
+    }
+    if (wo) pgb_obj_free(widths);
+    if (out_adv_x) *out_adv_x = total;
+    if (render_mode != 3) {
+        render_substitute_run(font, fd, items, ng, font_size, th, trise, tm, ctm, surf, r, g, b, alpha, bm, smask,
+                              render_mode, clip_out, nthreads);
+    }
+    free(items);
+    return true;
+}
+
+/* Simple font with a TrueType program. False when the stream holds something else */
+static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *stm,
+                                 const uint8_t *str, size_t len,
+                                 double font_size, double tc, double tw, double tz, double trise,
+                                 pgb_mat tm, pgb_mat ctm, pgb_surface *surf,
+                                 float fr, float fg, float fb, float fa,
+                                 pgb_blend_mode bm, const uint8_t *smask,
+                                 int render_mode, pgb_path *clip_out,
+                                 double *out_adv_x, double *out_adv_y, int nthreads) {
+    if (len == 0 || len > 1048576u) return false;
+    bool handled = false;
+    ttf_cache_slot *cslot = ttf_cache_get(doc, stm);
+    uint8_t *owned_ttf = NULL;
+    size_t owned_len = 0;
+    ttf_font tf_local;
+    const ttf_font *tf_p = NULL;
+    const uint8_t *ttf_data = NULL;
+    size_t ttf_len = 0;
+    if (cslot) {
+        tf_p = &cslot->tf;
+        ttf_data = cslot->data;
+        ttf_len = cslot->len;
+    } else if (pgb_decode_stream(doc, stm, 1, &owned_ttf, &owned_len) == 0) {
+        if (ttf_init(&tf_local, owned_ttf, owned_len)) {
+            tf_p = &tf_local;
+            ttf_data = owned_ttf;
+            ttf_len = owned_len;
+        }
+    }
+    if (tf_p) {
+        glyph_run_item stk[256];
+        memset(&stk[0], 0, sizeof(stk[0]));
+        glyph_run_item *items = (len <= 256u)
+            ? stk : (glyph_run_item *)malloc(len * sizeof(glyph_run_item));
+        if (items) {
+            tj_cursor tj = tj_begin();
+            pgb_obj *enc_raw = pgb_dict_get(font, "Encoding");
+            double th = tz * 0.01;
+            const double miss_w = pgb_dict_get(font, "Widths") ? missing_width(doc, font) : -1.0;
+            /* Pre-resolve /Widths once per font_dict (massive win on abismo/infinito!) */
+            int64_t fc = 0;
+            bool has_warr = false, wo = false;
+            pgb_obj *warr = NULL;
+            /* Only a kept object can be told by its address: that of a freed one comes back as another */
+            const bool kept = cslot && pgb_obj_is_kept(doc, font);
+            if (cslot && !kept) cslot->last_fdict = NULL;
+            if (kept && cslot->last_fdict == font) {
+                /* reuse cached pdf_w[] */
+            } else if (pgb_obj_as_int(pgb_dict_get(font, "FirstChar"), &fc)) {
+                pgb_obj *w_raw = pgb_dict_get(font, "Widths");
+                if (w_raw) {
+                    warr = pgb_resolve_kept(doc, w_raw, &wo);
+                    has_warr = (warr && warr->type == PGB_OBJ_ARRAY);
+                }
+                if (cslot) {
+                    cslot->last_fdict = font;
+                    cslot->first_char = (int)fc;
+                    memset(cslot->pdf_w_ok, 0, sizeof(cslot->pdf_w_ok));
+                    if (has_warr) {
+                        for (size_t wi = 0; wi < warr->u.arr.len; wi++) {
+                            int code_i = (int)fc + (int)wi;
+                            if (code_i >= 0 && code_i < 256) {
+                                double wv = 0.0;
+                                if (array_num(doc, warr, (size_t)wi, &wv)) {
+                                    cslot->pdf_w[code_i] = wv;
+                                    cslot->pdf_w_ok[code_i] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            bool gid_cache = kept && enc_raw;
+            if (gid_cache && cslot->gid_fdict != font) {
+                cslot->gid_fdict = font;
+                memset(cslot->code_gid_ok, 0, sizeof(cslot->code_gid_ok));
+            }
+            for (size_t i = 0; i < len; i++) {
+                uint8_t ch = str[i];
+                uint16_t gid = 0;
+                if (cslot && !enc_raw && ch < 128u && cslot->ascii_cached[ch]) {
+                    gid = cslot->ascii_gid[ch];
+                } else if (gid_cache && cslot->code_gid_ok[ch]) {
+                    gid = cslot->code_gid[ch];
+                } else {
+                    char gname[64];
+                    const char *gn = lookup_encoding_name(doc, enc_raw, ch, gname, sizeof(gname));
+                    uint32_t cp = gn ? glyph_name_to_unicode(gn) : (uint32_t)ch;
+                    gid = cp ? ttf_cmap_lookup(tf_p, cp) : 0;
+                    if (gid == 0 && gn && enc_raw) gid = ttf_post_lookup(tf_p, gn);
+                    if (gid == 0 && cp != (uint32_t)ch) {
+                        gid = ttf_cmap_lookup(tf_p, (uint32_t)ch);
+                    }
+                    if (cslot && !enc_raw && ch < 128u) {
+                        cslot->ascii_gid[ch] = gid;
+                        cslot->ascii_cached[ch] = true;
+                    }
+                    if (gid_cache) {
+                        cslot->code_gid[ch] = gid;
+                        cslot->code_gid_ok[ch] = 1;
+                    }
+                }
+                items[i].gid = gid;
+                items[i].off_x = 0.0;
+                items[i].off_y = 0.0;
+                double pdf_w = 0.0;
+                bool have_w = false;
+                if (cslot && cslot->last_fdict == font && cslot->pdf_w_ok[ch]) {
+                    pdf_w = cslot->pdf_w[ch];
+                    have_w = true;
+                } else if (has_warr) {
+                    int widx = (int)ch - (int)fc;
+                    if (widx >= 0 && (size_t)widx < warr->u.arr.len) {
+                        have_w = array_num(doc, warr, (size_t)widx, &pdf_w);
+                    }
+                }
+                if (!have_w && miss_w >= 0.0) { pdf_w = miss_w; have_w = true; }
+                double shift = tj_take(&tj, i + 1u) * font_size;
+                if (have_w) {
+                    items[i].adv_x = (pdf_w * 0.001 * font_size + shift + tc + (ch == 0x20 ? tw : 0.0)) * th;
+                } else {
+                    double ttf_w = ttf_advance_width(tf_p, gid) * (font_size / (double)tf_p->units_per_em);
+                    items[i].adv_x = (ttf_w + shift + tc + (ch == 0x20 ? tw : 0.0)) * th;
+                }
+                items[i].adv_y = 0.0;
+                items[i].has_adv = true;
+            }
+            if (wo) pgb_obj_free(warr);
+            handled = render_truetype_run_cached(cslot, ttf_data, ttf_len, items, len,
+                                                 font_size, tc, tw, tz, trise, tm, ctm, surf,
+                                                 fr, fg, fb, fa, bm, smask,
+                                                 render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+            if (items != stk) free(items);
+        }
+    }
+    free(owned_ttf);
     return handled;
 }
 
@@ -3634,160 +4028,43 @@ static bool render_font_dict_impl(pgb_doc *doc, const pgb_obj *page_res, const p
             pgb_obj *ff3 = pgb_dict_get(fd, "FontFile3");
             pgb_obj *ff1 = pgb_dict_get(fd, "FontFile");
 
-            if (ff2) {
-                bool o2 = false; ff2 = pgb_resolve_kept(doc, ff2, &o2);
-                if (ff2 && ff2->type == PGB_OBJ_STREAM && len > 0 && len <= 1048576u) {
-                    ttf_cache_slot *cslot = ttf_cache_get(doc, ff2);
-                    uint8_t *owned_ttf = NULL;
-                    size_t owned_len = 0;
-                    ttf_font tf_local;
-                    const ttf_font *tf_p = NULL;
-                    const uint8_t *ttf_data = NULL;
-                    size_t ttf_len = 0;
-                    if (cslot) {
-                        tf_p = &cslot->tf;
-                        ttf_data = cslot->data;
-                        ttf_len = cslot->len;
-                    } else if (pgb_decode_stream(doc, ff2, 1, &owned_ttf, &owned_len) == 0) {
-                        if (ttf_init(&tf_local, owned_ttf, owned_len)) {
-                            tf_p = &tf_local;
-                            ttf_data = owned_ttf;
-                            ttf_len = owned_len;
-                        }
-                    }
-                    if (tf_p) {
-                        glyph_run_item stk[256];
-                        memset(&stk[0], 0, sizeof(stk[0]));
-                        glyph_run_item *items = (len <= 256u)
-                            ? stk : (glyph_run_item *)malloc(len * sizeof(glyph_run_item));
-                        if (items) {
-                            tj_cursor tj = tj_begin();
-                            pgb_obj *enc_raw = pgb_dict_get(font, "Encoding");
-                            double th = tz * 0.01;
-                            /* Pre-resolve /Widths once per font_dict (massive win on abismo/infinito!) */
-                            int64_t fc = 0;
-                            bool has_warr = false, wo = false;
-                            pgb_obj *warr = NULL;
-                            /* Only a kept object can be told by its address: that of a freed one comes back as another */
-                            const bool kept = cslot && pgb_obj_is_kept(doc, font);
-                            if (cslot && !kept) cslot->last_fdict = NULL;
-                            if (kept && cslot->last_fdict == font) {
-                                /* reuse cached pdf_w[] */
-                            } else if (pgb_obj_as_int(pgb_dict_get(font, "FirstChar"), &fc)) {
-                                pgb_obj *w_raw = pgb_dict_get(font, "Widths");
-                                if (w_raw) {
-                                    warr = pgb_resolve_kept(doc, w_raw, &wo);
-                                    has_warr = (warr && warr->type == PGB_OBJ_ARRAY);
-                                }
-                                if (cslot) {
-                                    cslot->last_fdict = font;
-                                    cslot->first_char = (int)fc;
-                                    memset(cslot->pdf_w_ok, 0, sizeof(cslot->pdf_w_ok));
-                                    if (has_warr) {
-                                        for (size_t wi = 0; wi < warr->u.arr.len; wi++) {
-                                            int code_i = (int)fc + (int)wi;
-                                            if (code_i >= 0 && code_i < 256) {
-                                                double wv = 0.0;
-                                                if (pgb_obj_as_num(warr->u.arr.items[wi], &wv)) {
-                                                    cslot->pdf_w[code_i] = wv;
-                                                    cslot->pdf_w_ok[code_i] = 1;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            bool gid_cache = kept && enc_raw;
-                            if (gid_cache && cslot->gid_fdict != font) {
-                                cslot->gid_fdict = font;
-                                memset(cslot->code_gid_ok, 0, sizeof(cslot->code_gid_ok));
-                            }
-                            for (size_t i = 0; i < len; i++) {
-                                uint8_t ch = str[i];
-                                uint16_t gid = 0;
-                                if (cslot && !enc_raw && ch < 128u && cslot->ascii_cached[ch]) {
-                                    gid = cslot->ascii_gid[ch];
-                                } else if (gid_cache && cslot->code_gid_ok[ch]) {
-                                    gid = cslot->code_gid[ch];
-                                } else {
-                                    char gname[64];
-                                    const char *gn = lookup_encoding_name(doc, enc_raw, ch, gname, sizeof(gname));
-                                    uint32_t cp = gn ? glyph_name_to_unicode(gn) : (uint32_t)ch;
-                                    gid = cp ? ttf_cmap_lookup(tf_p, cp) : 0;
-                                    if (gid == 0 && cp != (uint32_t)ch) {
-                                        gid = ttf_cmap_lookup(tf_p, (uint32_t)ch);
-                                    }
-                                    if (cslot && !enc_raw && ch < 128u) {
-                                        cslot->ascii_gid[ch] = gid;
-                                        cslot->ascii_cached[ch] = true;
-                                    }
-                                    if (gid_cache) {
-                                        cslot->code_gid[ch] = gid;
-                                        cslot->code_gid_ok[ch] = 1;
-                                    }
-                                }
-                                items[i].gid = gid;
-                                items[i].off_x = 0.0;
-                                items[i].off_y = 0.0;
-                                double pdf_w = 0.0;
-                                bool have_w = false;
-                                if (cslot && cslot->last_fdict == font && cslot->pdf_w_ok[ch]) {
-                                    pdf_w = cslot->pdf_w[ch];
-                                    have_w = true;
-                                } else if (has_warr) {
-                                    int widx = (int)ch - (int)fc;
-                                    if (widx >= 0 && (size_t)widx < warr->u.arr.len) {
-                                        have_w = pgb_obj_as_num(warr->u.arr.items[widx], &pdf_w);
-                                    }
-                                }
-                                double shift = tj_take(&tj, i + 1u) * font_size;
-                                if (have_w) {
-                                    items[i].adv_x = (pdf_w * 0.001 * font_size + shift + tc + (ch == 0x20 ? tw : 0.0)) * th;
-                                } else {
-                                    double ttf_w = ttf_advance_width(tf_p, gid) * (font_size / (double)tf_p->units_per_em);
-                                    items[i].adv_x = (ttf_w + shift + tc + (ch == 0x20 ? tw : 0.0)) * th;
-                                }
-                                items[i].adv_y = 0.0;
-                                items[i].has_adv = true;
-                            }
-                            if (wo) pgb_obj_free(warr);
-                            handled = render_truetype_run_cached(cslot, ttf_data, ttf_len, items, len,
-                                                                 font_size, tc, tw, tz, trise, tm, ctm, surf,
-                                                                 fr, fg, fb, fa, bm, smask,
-                                                                 render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
-                            if (items != stk) free(items);
-                        }
-                    }
-                    free(owned_ttf);
-                }
-                if (o2) pgb_obj_free(ff2);
-            } else if (ff3) {
-                bool o3 = false; ff3 = pgb_resolve_kept(doc, ff3, &o3);
-                if (ff3 && ff3->type == PGB_OBJ_STREAM) {
-                    uint8_t *cff_data = NULL; size_t cff_len = 0;
-                    if (pgb_decode_stream(doc, ff3, 1, &cff_data, &cff_len) == 0) {
-                        handled = render_cff_text(doc, font, cff_data, cff_len, str, len,
-                                                  font_size, tc, tw, tz, trise, tm, ctm, surf,
-                                                  fr, fg, fb, fa, bm, smask,
-                                                  render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
-                        free(cff_data);
-                    }
-                }
-                if (o3) pgb_obj_free(ff3);
-            } else if (ff1) {
-                bool o1 = false; ff1 = pgb_resolve_kept(doc, ff1, &o1);
-                if (ff1 && ff1->type == PGB_OBJ_STREAM) {
-                    uint8_t *t1_data = NULL; size_t t1_len = 0;
-                    if (pgb_decode_stream(doc, ff1, 1, &t1_data, &t1_len) == 0) {
-                        handled = render_type1_text(doc, font, ff1, t1_data, t1_len, str, len,
-                                                    font_size, tc, tw, tz, trise, tm, ctm, surf,
-                                                    fr, fg, fb, fa, bm, smask,
-                                                    render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
-                        free(t1_data);
-                    }
-                }
-                if (o1) pgb_obj_free(ff1);
+            bool so = false;
+            pgb_obj *stm = pgb_resolve_kept(doc, ff2 ? ff2 : ff3 ? ff3 : ff1, &so);
+            if (!stm && font_is_gbk(font)) {
+                handled = render_gbk_text(doc, font, fd, str, len, font_size, tc, tw, tz, trise, tm, ctm, surf,
+                                          fr, fg, fb, fa, bm, smask, render_mode, clip_out, out_adv_x, nthreads);
             }
+            if (stm && stm->type == PGB_OBJ_STREAM) {
+                if (ff2) {
+                    handled = render_truetype_text(doc, font, stm, str, len,
+                                                       font_size, tc, tw, tz, trise, tm, ctm, surf,
+                                                       fr, fg, fb, fa, bm, smask,
+                                                       render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+                }
+                uint8_t *data = NULL; size_t dlen = 0;
+                if (!handled && pgb_decode_stream(doc, stm, 1, &data, &dlen) == 0) {
+                    font_program kind = font_program_kind(data, dlen);
+                    if (kind == PROGRAM_UNKNOWN) kind = ff2 ? PROGRAM_TRUETYPE : ff3 ? PROGRAM_CFF : PROGRAM_TYPE1;
+                    if (kind == PROGRAM_TRUETYPE && !ff2) {
+                        handled = render_truetype_text(doc, font, stm, str, len,
+                                                       font_size, tc, tw, tz, trise, tm, ctm, surf,
+                                                       fr, fg, fb, fa, bm, smask,
+                                                       render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+                    } else if (kind == PROGRAM_CFF) {
+                        handled = render_cff_text(doc, font, data, dlen, str, len,
+                                                       font_size, tc, tw, tz, trise, tm, ctm, surf,
+                                                       fr, fg, fb, fa, bm, smask,
+                                                       render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+                    } else if (kind == PROGRAM_TYPE1) {
+                        handled = render_type1_text(doc, font, stm, data, dlen, NULL, str, len,
+                                                       font_size, tc, tw, tz, trise, tm, ctm, surf,
+                                                       fr, fg, fb, fa, bm, smask,
+                                                       render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
+                    }
+                    free(data);
+                }
+            }
+            if (so) pgb_obj_free(stm);
         }
         if (fdo) pgb_obj_free(fd);
 

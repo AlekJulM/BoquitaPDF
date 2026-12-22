@@ -3607,6 +3607,29 @@ static const char *read_xref_chain(pgb_doc *doc, pgb_trailer_crypt *tc) {
     return NULL;
 }
 
+pgb_obj *pgb_acroform(pgb_doc *doc) {
+    if (doc->acroform_tried) return doc->acroform;
+    doc->acroform_tried = true;
+    pgb_obj *cat = pgb_load_obj(doc, doc->root_num);
+    for (size_t i = 0; cat && cat->type == PGB_OBJ_DICT && i < cat->u.dict.len; i++) {
+        pgb_obj *v = cat->u.dict.items[i].val;
+        if (strcmp(cat->u.dict.items[i].key, "AcroForm") != 0 || !v) continue;
+        if (v->type == PGB_OBJ_REF) {
+            doc->acroform = pgb_load_obj(doc, v->u.ref.num);
+        } else {
+            doc->acroform = v;
+            cat->u.dict.items[i].val = NULL;
+        }
+        break;
+    }
+    pgb_obj_free(cat);
+    if (doc->acroform && doc->acroform->type != PGB_OBJ_DICT) {
+        pgb_obj_free(doc->acroform);
+        doc->acroform = NULL;
+    }
+    return doc->acroform;
+}
+
 /* Loads /Root, optional content and the page tree root from an already populated xref. */
 static const char *load_structure(pgb_doc *doc, pgb_trailer_crypt *tc) {
     /* Derive file encryption key (empty user password) BEFORE loading /Root */
@@ -4165,6 +4188,7 @@ void pgb_close(pgb_doc *doc) {
     for (int i = 0; i < doc->fast_slabs_len; i++) free(doc->fast_slabs[i]);
     free(doc->fast_slabs);
     free(doc->fast_slab_used);
+    pgb_obj_free(doc->acroform);
     free(doc->fast_ht);
     free(doc->fast_count_uniq);
     free(doc->fast_attrs);

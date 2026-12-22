@@ -19,6 +19,9 @@ typedef struct pgb_mask_ref {
 #define PGB_MASK_BYTES_MAX ((size_t)1 << 30)
 static atomic_size_t g_mask_bytes;
 
+/* First character of a font name that is an object number: the fonts of /ExtGState have no name */
+#define FONT_BY_NUMBER '\x01'
+
 static inline pgb_mask_ref *mask_ref_alloc(size_t n) {
     pgb_mask_ref *m = (pgb_mask_ref *)malloc(sizeof(pgb_mask_ref) + n);
     if (m) {
@@ -178,15 +181,18 @@ static inline void pgb_blend_rgb_f(pgb_blend_mode bm,
 
 /* Parametric (F, A, R) Transparency Group Plane (ISO 32000-1 §11.4.5-6 / Theorem 6) */
 typedef struct pgb_group_plane {
-    int x0, y0, w, h;
+    int x0, y0, w, h; /* the origin is in pixels of the surface it was opened on: that of the page or of the enclosing group */
     bool isolated;
     bool knockout;
+    bool gray;      /* the blending space is DeviceGray */
     float *P0;      /* 3*w*h premultiplied initial backdrop RGB */
     float *alpha0;  /* w*h initial backdrop alpha */
     float *R;       /* 3*w*h premultiplied group result RGB */
     float *A;       /* w*h group alpha */
     float *F;       /* w*h group shape */
 } pgb_group_plane;
+
+static inline float gray_of(float r, float g, float b) { return 0.3f * r + 0.59f * g + 0.11f * b; } /* §10.3.2 */
 
 static pgb_group_plane *group_plane_create(int x0, int y0, int w, int h,
                                            bool isolated, bool knockout,
@@ -212,10 +218,10 @@ static pgb_group_plane *group_plane_create(int x0, int y0, int w, int h,
     if (!isolated) {
         if (parent_grp) {
             for (int y = 0; y < h; y++) {
-                int py = y0 + y - parent_grp->y0;
+                int py = y0 + y;
                 if (py < 0 || py >= parent_grp->h) continue;
                 for (int x = 0; x < w; x++) {
-                    int px = x0 + x - parent_grp->x0;
+                    int px = x0 + x;
                     if (px < 0 || px >= parent_grp->w) continue;
                     size_t si = (size_t)py * (size_t)parent_grp->w + (size_t)px;
                     size_t di = (size_t)y * (size_t)w + (size_t)x;
@@ -287,6 +293,7 @@ static void group_commit_object(pgb_group_plane *gp, const pgb_surface *obj_surf
             sg = pgb_clampf((float)obj_surf->rgba[i * 4u + 1u] * inv, 0.0f, 1.0f);
             sb = pgb_clampf((float)obj_surf->rgba[i * 4u + 2u] * inv, 0.0f, 1.0f);
         }
+        if (gp->gray) sr = sg = sb = gray_of(sr, sg, sb);
         float q = q_const;
         if (smask) q *= (float)smask[i] * (1.0f / 255.0f);
         float a = f * q;
@@ -347,10 +354,10 @@ static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *d
         /* Nested group -> fold (F, A, R) into enclosing group plane via Theorem 6 recurrence */
         bool ko = parent_grp->knockout;
         for (int y = 0; y < gp->h; y++) {
-            int py = gp->y0 + y - parent_grp->y0;
+            int py = gp->y0 + y;
             if (py < 0 || py >= parent_grp->h) continue;
             for (int x = 0; x < gp->w; x++) {
-                int px = gp->x0 + x - parent_grp->x0;
+                int px = gp->x0 + x;
                 if (px < 0 || px >= parent_grp->w) continue;
                 size_t si = (size_t)y * (size_t)gp->w + (size_t)x;
                 float fg = gp->F[si];
@@ -365,6 +372,7 @@ static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *d
                 float sr = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 0u] / ag, 0.0f, 1.0f) : 0.0f;
                 float sg = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 1u] / ag, 0.0f, 1.0f) : 0.0f;
                 float sb = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 2u] / ag, 0.0f, 1.0f) : 0.0f;
+                if (parent_grp->gray) sr = sg = sb = gray_of(sr, sg, sb);
 
                 float cur_F = parent_grp->F[di], cur_A = parent_grp->A[di];
                 float cur_Rr = parent_grp->R[di * 3u + 0u], cur_Rg = parent_grp->R[di * 3u + 1u], cur_Rb = parent_grp->R[di * 3u + 2u];
@@ -579,7 +587,7 @@ typedef struct render_ctx {
     int n_arr_nums;
     bool in_array;
     char prev_name[64];
-    char last_name[64];
+    char last_name[256];
     uint8_t str_buf[4096];
     size_t str_len;
     bool has_str;
@@ -1037,6 +1045,7 @@ typedef struct giant_img_ctx {
     int bin_x_cnt, bin_y_cnt; /* equals (dst_w, dst_h) if !swap_xy, else (dst_h, dst_w) */
     int vis_dy0, vis_dy1;     /* inclusive..exclusive live dy range after viewport/clip-rect cull */
     int ncomp;                /* 1 (Gray), 3 (RGB), or 4 (CMYK) */
+    const pgb_icc *icc;       /* profile of the samples, or NULL */
     size_t src_row_bytes;
     bool swap_xy;             /* true for 90/270-degree axis-aligned dihedral orientations */
     bool flip_x;              /* flip along source X -> target axis */
@@ -1128,9 +1137,21 @@ static void giant_write_dst_row(const giant_img_ctx *g, int dy, const giant_acc 
             double inv = 1.0 / ((double)cnt * 255.0);
             double c = giant_dec(g, 0, (double)a->r[x] * inv), m = giant_dec(g, 1, (double)a->g[x] * inv);
             double y = giant_dec(g, 2, (double)a->b[x] * inv), k = giant_dec(g, 3, (double)a->k[x] * inv);
-            r  = pgb_f2u8((1.0 - c) * (1.0 - k));
-            gr = pgb_f2u8((1.0 - m) * (1.0 - k));
-            b  = pgb_f2u8((1.0 - y) * (1.0 - k));
+            const double ink[4] = { c, m, y, k };
+            float rgb[3];
+            pgb_icc_cmyk(g->icc, ink, rgb);
+            r  = pgb_f2u8(rgb[0]);
+            gr = pgb_f2u8(rgb[1]);
+            b  = pgb_f2u8(rgb[2]);
+        } else if (g->icc) {
+            double inv = 1.0 / ((double)cnt * 255.0);
+            const double v[3] = { giant_dec(g, 0, (double)a->r[x] * inv), giant_dec(g, 1, (double)a->g[x] * inv),
+                                  giant_dec(g, 2, (double)a->b[x] * inv) };
+            float rgb[3];
+            pgb_icc_matrix(g->icc, v, rgb);
+            r  = pgb_f2u8(rgb[0]);
+            gr = pgb_f2u8(rgb[1]);
+            b  = pgb_f2u8(rgb[2]);
         } else if (g->has_decode) {
             double inv = 1.0 / ((double)cnt * 255.0);
             r  = pgb_f2u8(giant_dec(g, 0, (double)a->r[x] * inv));
@@ -1439,10 +1460,9 @@ static bool eval_named_cs_rgb(render_ctx *rc, const char *cs_name,
     }
     if (strcmp(cs_name, "DeviceCMYK") == 0) {
         if (n_comps >= 4) {
-            double c = comps[0], m = comps[1], y = comps[2], k = comps[3];
-            *or_ = (float)pgb_clampd((1.0 - c) * (1.0 - k), 0.0, 1.0);
-            *og_ = (float)pgb_clampd((1.0 - m) * (1.0 - k), 0.0, 1.0);
-            *ob_ = (float)pgb_clampd((1.0 - y) * (1.0 - k), 0.0, 1.0);
+            float rgb[3];
+            pgb_icc_cmyk(NULL, comps, rgb);
+            *or_ = rgb[0]; *og_ = rgb[1]; *ob_ = rgb[2];
             return true;
         }
         return false;
@@ -1473,6 +1493,8 @@ static void image_samples_to_rgba(const pgb_cs *cs, const uint8_t *data, size_t 
     uint32_t *memo_key = memo_ok ? (uint32_t *)malloc(MEMO * sizeof(uint32_t)) : NULL;
     uint32_t *memo_val = memo_ok ? (uint32_t *)calloc(MEMO, sizeof(uint32_t)) : NULL; /* 0 = empty (alpha is 255) */
     if (!memo_key || !memo_val) memo_ok = false;
+    const float *cmyk = cs && pgb_cs_get_kind(cs) == PGB_CS_CMYK && (size_t)iw * (size_t)ih > 40000u
+                        ? pgb_icc_fast_table(pgb_cs_profile(cs)) : NULL;
     for (int y = 0; y < ih; y++) {
         size_t roff = (size_t)y * row_bytes;
         if (roff >= len) break;
@@ -1507,7 +1529,9 @@ static void image_samples_to_rgba(const pgb_cs *cs, const uint8_t *data, size_t 
             for (int c = 0; c < ncomp; c++) {
                 cv[c] = dec[c * 2] + (double)raw[c] * inv_max * (dec[c * 2 + 1] - dec[c * 2]);
             }
-            if (cs) {
+            if (cmyk) {
+                pgb_icc_fast_cmyk(cmyk, cv, rgb);
+            } else if (cs) {
                 pgb_cs_to_rgb(cs, cv, rgb);
             } else {
                 for (int c = 0; c < 3; c++) rgb[c] = (float)cv[ncomp >= 3 ? c : 0];
@@ -1532,6 +1556,22 @@ static bool stream_is_mask(pgb_doc *doc, const pgb_obj *stm) {
     bool yes = im && im->type == PGB_OBJ_BOOL && im->u.b;
     if (own) pgb_obj_free(im);
     return yes;
+}
+
+/* The colour that the samples of an image were blended with beforehand (§11.6.5.3) */
+static bool image_matte(pgb_doc *doc, const pgb_obj *mask, const pgb_cs *cs, int ncomp, float rgb[3]) {
+    bool own = false;
+    pgb_obj *arr = pgb_resolve(doc, pgb_dict_get(mask, "Matte"), &own);
+    const bool ok = arr && arr->type == PGB_OBJ_ARRAY && arr->u.arr.len >= 1;
+    if (ok) {
+        double v[PGB_FN_MAX_OUT] = {0};
+        int n = arr->u.arr.len > PGB_FN_MAX_OUT ? PGB_FN_MAX_OUT : (int)arr->u.arr.len;
+        for (int i = 0; i < n; i++) pgb_obj_as_num(arr->u.arr.items[i], &v[i]);
+        if (cs && n >= ncomp) pgb_cs_to_rgb(cs, v, rgb);
+        else for (int c = 0; c < 3; c++) rgb[c] = (float)pgb_clampd(v[n >= 3 ? c : 0], 0.0, 1.0);
+    }
+    if (own) pgb_obj_free(arr);
+    return ok;
 }
 
 static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, bool stroke, uint8_t *mask);
@@ -1616,6 +1656,26 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         iw = info.w;
         ih = info.h;
         bpc = 8;
+        if (cs && ncomp > info.ncomp && pgb_cs_get_kind(cs) == PGB_CS_TINT) {
+            /* Colorants without a channel are taken as zero */
+            size_t px = (size_t)iw * (size_t)ih;
+            uint8_t *full = (uint8_t *)calloc(px, (size_t)ncomp);
+            for (size_t i = 0; full && i < px; i++) memcpy(full + i * (size_t)ncomp, dec + i * (size_t)info.ncomp, (size_t)info.ncomp);
+            if (full) {
+                free(dec);
+                dec = full;
+                dlen = px * (size_t)ncomp;
+                info.ncomp = ncomp;
+            }
+        }
+        int64_t in_data = 0;
+        pgb_obj_as_int(pgb_dict_get(img_obj, "SMaskInData"), &in_data);
+        if (in_data > 0 && !info.alpha && ((cs && info.ncomp == ncomp + 1) || (!cs && info.ncomp == 2))) {
+            /* No box says which channel is the opacity: it is the one the colour space leaves over */
+            size_t px = (size_t)iw * (size_t)ih;
+            info.alpha = (uint8_t *)malloc(px);
+            for (size_t i = 0; info.alpha && i < px; i++) info.alpha[i] = dec[(i + 1) * (size_t)info.ncomp - 1u];
+        }
         if (!cs || ncomp != info.ncomp) {
             pgb_cs *dev = pgb_cs_device(info.ncomp == 2 ? 1 : info.ncomp > 4 ? 3 : info.ncomp);
             pgb_cs_free(rc->doc, cs);
@@ -1675,6 +1735,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
 
     if (!rc->grp && bpc == 8 && cs_simple && !has_img_mask && axis_aligned && total_px >= 4000000ULL &&
         dw >= 1 && dh >= 1 && dw <= 16384 && dh <= 16384) {
+        const pgb_icc *icc = cs ? pgb_cs_profile(cs) : NULL; /* it outlives the space */
         pgb_cs_free(rc->doc, cs);
         free(info.alpha);
         if (ox1 <= 0 || ox0 >= rc->surf->w || oy1 <= 0 || oy0 >= rc->surf->h) { free(dec); return 0; }
@@ -1690,6 +1751,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         gi.bin_x_cnt = aa_swap ? dh : dw;
         gi.bin_y_cnt = aa_swap ? dw : dh;
         gi.ncomp = ncomp;
+        gi.icc = icc;
         gi.src_row_bytes = (size_t)iw * (size_t)ncomp;
         if (!aa_swap) {
             gi.flip_x = (ctm.a < 0.0);
@@ -1830,7 +1892,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
                 }
             }
         }
-    } else if (bpc == 8 && cs_simple && decode_identity && (ncomp == 1 || ncomp == 3)) {
+    } else if (bpc == 8 && cs_simple && decode_identity && (ncomp == 1 || ncomp == 3) && !(cs && pgb_cs_profile(cs))) {
         size_t npx = (size_t)iw * (size_t)ih;
         for (size_t i = 0; i < npx && i * (size_t)ncomp + (size_t)ncomp <= dlen; i++) {
             if (has_ck_mask) {
@@ -1859,9 +1921,14 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     if (info.alpha) {
         int64_t in_data = 0;
         pgb_obj_as_int(pgb_dict_get(img_obj, "SMaskInData"), &in_data);
+        float matte[3];
+        const bool undo = in_data == 2 && image_matte(rc->doc, img_obj, cs, ncomp, matte);
         for (size_t i = 0; in_data > 0 && i < (size_t)total_px; i++) {
             uint32_t a = info.alpha[i];
             uint8_t *px = src.rgba + i * 4u;
+            for (int c = 0; undo && a > 0 && c < 3; c++) {
+                px[c] = pgb_f2u8(matte[c] + ((float)px[c] / 255.0f - matte[c]) * 255.0f / (float)a);
+            }
             for (int c = 0; c < 4; c++) px[c] = (uint8_t)((px[c] * a + 127u) / 255u);
         }
         free(info.alpha);
@@ -1911,31 +1978,9 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             }
             if (smdo) pgb_obj_free(sdec);
 
-            bool has_matte = false;
-            float mr = 0.0f, mg = 0.0f, mb = 0.0f;
-            bool mato = false;
-            pgb_obj *matte = pgb_resolve(rc->doc, pgb_dict_get(img_sm, "Matte"), &mato);
-            if (matte && matte->type == PGB_OBJ_ARRAY && matte->u.arr.len >= 1) {
-                double mv[PGB_FN_MAX_OUT] = {0};
-                int mnc = (int)matte->u.arr.len;
-                if (mnc > PGB_FN_MAX_OUT) mnc = PGB_FN_MAX_OUT;
-                for (int i = 0; i < mnc; i++) pgb_obj_as_num(matte->u.arr.items[i], &mv[i]);
-                if (cs && mnc >= ncomp) {
-                    float mrgb[3];
-                    pgb_cs_to_rgb(cs, mv, mrgb);
-                    mr = mrgb[0]; mg = mrgb[1]; mb = mrgb[2];
-                    has_matte = true;
-                } else if (mnc >= 3) {
-                    mr = (float)pgb_clampd(mv[0], 0.0, 1.0);
-                    mg = (float)pgb_clampd(mv[1], 0.0, 1.0);
-                    mb = (float)pgb_clampd(mv[2], 0.0, 1.0);
-                    has_matte = true;
-                } else {
-                    mr = mg = mb = (float)pgb_clampd(mv[0], 0.0, 1.0);
-                    has_matte = true;
-                }
-            }
-            if (mato) pgb_obj_free(matte);
+            float matte[3] = { 0.0f, 0.0f, 0.0f };
+            const bool has_matte = image_matte(rc->doc, img_sm, cs, ncomp, matte);
+            const float mr = matte[0], mg = matte[1], mb = matte[2];
 
             uint8_t *sdata = NULL; size_t slen = 0;
             pgb_image_info si = { false, 0, 0, 0, NULL };
@@ -2173,7 +2218,7 @@ static bool clip_px_box(const pgb_surface *surf, px_box *b) {
 /* True when a single exponential function writes straight into gray or RGB, the closed form the band tasks use. */
 static bool shading_is_plain(render_ctx *rc, const pgb_obj *sh, const pdf_func_t2 *f2) {
     pgb_cs *cs = pgb_cs_load(rc->doc, rc->resources, pgb_dict_get(sh, "ColorSpace"));
-    bool ok = cs && ((pgb_cs_get_kind(cs) == PGB_CS_RGB && f2->n_out == 3) ||
+    bool ok = cs && !pgb_cs_profile(cs) && ((pgb_cs_get_kind(cs) == PGB_CS_RGB && f2->n_out == 3) ||
                      (pgb_cs_get_kind(cs) == PGB_CS_GRAY && f2->n_out == 1));
     pgb_cs_free(rc->doc, cs);
     return ok;
@@ -2457,7 +2502,7 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
             pgb_cs *cs = pgb_cs_load(rc->doc, rc->resources, pgb_dict_get(sh, "ColorSpace"));
             int64_t ftype = 0;
             if (fobj) pgb_obj_as_int(pgb_dict_get(fobj, "FunctionType"), &ftype);
-            bool ps_direct = ftype == 4 && (!cs || pgb_cs_get_kind(cs) == PGB_CS_RGB || pgb_cs_get_kind(cs) == PGB_CS_GRAY);
+            bool ps_direct = ftype == 4 && (!cs || (!pgb_cs_profile(cs) && (pgb_cs_get_kind(cs) == PGB_CS_RGB || pgb_cs_get_kind(cs) == PGB_CS_GRAY)));
             if (!ps_direct) {
                 shade_function_plane(rc, sh, cs, dom, dev_to_dom);
             }
@@ -2703,6 +2748,46 @@ static void collect_neutral_gs_from_resources(render_ctx *rc) {
     if (gd_o) pgb_obj_free(gsd);
 }
 
+/* /D [[lengths] phase] and /Font [reference size] (Table 58) */
+static void extgstate_dash_and_font(render_ctx *rc, const pgb_obj *gs) {
+    gs_state *st = &rc->stk[rc->sp];
+    bool o = false, lo = false;
+    pgb_obj *a = pgb_resolve(rc->doc, pgb_dict_get(gs, "D"), &o);
+    if (a && a->type == PGB_OBJ_ARRAY && a->u.arr.len >= 2) {
+        pgb_obj *len = pgb_resolve(rc->doc, a->u.arr.items[0], &lo);
+        if (len && len->type == PGB_OBJ_ARRAY) {
+            int n = 0;
+            for (; n < 32 && (size_t)n < len->u.arr.len; n++) {
+                if (!pgb_obj_as_num(len->u.arr.items[n], &st->dash[n])) break;
+            }
+            st->dash_len = n;
+            st->dash_phase = 0.0;
+            pgb_obj_as_num(a->u.arr.items[1], &st->dash_phase);
+        }
+        if (lo) pgb_obj_free(len);
+    }
+    if (o) pgb_obj_free(a);
+    a = pgb_resolve(rc->doc, pgb_dict_get(gs, "Font"), &o);
+    double size;
+    if (a && a->type == PGB_OBJ_ARRAY && a->u.arr.len >= 2 && a->u.arr.items[0]->type == PGB_OBJ_REF &&
+        pgb_obj_as_num(a->u.arr.items[1], &size)) {
+        snprintf(rc->font_name, sizeof(rc->font_name), "%c%d", FONT_BY_NUMBER, a->u.arr.items[0]->u.ref.num);
+        rc->font_size = size;
+    }
+    if (o) pgb_obj_free(a);
+}
+
+/* A group that paints nothing, not even with other objects: no more than q and Q */
+static bool form_is_blank(pgb_doc *doc, const pgb_obj *form, int nthreads) {
+    uint8_t *code = NULL;
+    size_t n = 0;
+    if (form->u.stm.data_len > 64 || pgb_decode_stream(doc, form, nthreads, &code, &n) != 0) return false;
+    bool blank = true;
+    for (size_t i = 0; i < n && blank; i++) blank = strchr("qQ \r\n\t\f", code[i]) != NULL;
+    free(code);
+    return blank;
+}
+
 static void apply_extgstate(render_ctx *rc, const char *gs_name) {
     if (!rc->resources || !gs_name || !gs_name[0]) return;
     if (is_cached_neutral_gs(rc, gs_name)) return;
@@ -2723,6 +2808,7 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
         if (pgb_obj_as_num(pgb_dict_get(gs, "LC"), &v)) { st->line_cap = (int)v; touched = true; }
         if (pgb_obj_as_num(pgb_dict_get(gs, "LJ"), &v)) { st->line_join = (int)v; touched = true; }
         if (pgb_obj_as_num(pgb_dict_get(gs, "ML"), &v) && v >= 1.0) { st->miter_limit = v; touched = true; }
+        extgstate_dash_and_font(rc, gs);
         pgb_obj *bm = pgb_dict_get(gs, "BM");
         if (bm && bm->type == PGB_OBJ_NAME) { st->bm = pgb_parse_blend_mode(bm->u.name); touched = true; }
         else if (bm && bm->type == PGB_OBJ_ARRAY && bm->u.arr.len > 0 && bm->u.arr.items[0]->type == PGB_OBJ_NAME) {
@@ -2746,7 +2832,13 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                 int gnum = (gref && gref->type == PGB_OBJ_REF) ? gref->u.ref.num : 0;
                 bool gr_owned = false;
                 pgb_obj *gform = pgb_resolve(rc->doc, gref, &gr_owned);
-                if (gform && gform->type == PGB_OBJ_STREAM) {
+                if (gform && gform->type == PGB_OBJ_STREAM && is_lum && !pgb_dict_get(sm, "BC") &&
+                    form_is_blank(rc->doc, gform, rc->nthreads)) {
+                    /* Editors leave these behind: to the letter they would hide everything, and no reader does */
+                    mask_ref_release(st->smask_ref);
+                    st->smask_ref = NULL;
+                    st->smask = NULL;
+                } else if (gform && gform->type == PGB_OBJ_STREAM) {
                     /* Parse /BC backdrop color (ISO 32000-1 §11.6.5.2-3) */
                     double bc[4] = { 0.0, 0.0, 0.0, 0.0 };
                     int bc_len = 0;
@@ -2823,9 +2915,9 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                                     if (bc_len == 1) {
                                         br = bg = bb = (float)pgb_clampd(bc[0], 0.0, 1.0);
                                     } else if (bc_len >= 4) {
-                                        br = (float)pgb_clampd((1.0 - bc[0]) * (1.0 - bc[3]), 0.0, 1.0);
-                                        bg = (float)pgb_clampd((1.0 - bc[1]) * (1.0 - bc[3]), 0.0, 1.0);
-                                        bb = (float)pgb_clampd((1.0 - bc[2]) * (1.0 - bc[3]), 0.0, 1.0);
+                                        float rgb[3];
+                                        pgb_icc_cmyk(NULL, bc, rgb);
+                                        br = rgb[0]; bg = rgb[1]; bb = rgb[2];
                                     } else if (bc_len >= 3) {
                                         br = (float)pgb_clampd(bc[0], 0.0, 1.0);
                                         bg = (float)pgb_clampd(bc[1], 0.0, 1.0);
@@ -2959,6 +3051,16 @@ static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, do
     }
 }
 
+/* A form or pattern without /Resources uses those of its page (§7.8.3) */
+static pgb_obj *form_resources(pgb_doc *doc, const pgb_obj *obj, bool *owned) {
+    *owned = false;
+    pgb_obj *res = pgb_resolve(doc, pgb_dict_get(obj, "Resources"), owned);
+    if (res && res->type == PGB_OBJ_DICT) return res;
+    if (*owned) pgb_obj_free(res);
+    *owned = false;
+    return (pgb_obj *)(uintptr_t)doc->page_res;
+}
+
 static bool extgstate_dict_has_non_normal_bm(pgb_doc *doc, const pgb_obj *res) {
     bool go = false;
     pgb_obj *gsd = pgb_resolve(doc, pgb_dict_get(res, "ExtGState"), &go);
@@ -2993,7 +3095,7 @@ static bool form_may_use_backdrop_rec(pgb_doc *doc, const pgb_obj *form_obj,
                                       int *visited, int *n_vis, int depth) {
     if (depth > 24) return true;
     bool ro = false;
-    pgb_obj *res = pgb_resolve(doc, pgb_dict_get(form_obj, "Resources"), &ro);
+    pgb_obj *res = form_resources(doc, form_obj, &ro);
     if (!res || res->type != PGB_OBJ_DICT) {
         if (ro) pgb_obj_free(res);
         return false;
@@ -3121,6 +3223,29 @@ static pgb_obj *missing_font(pgb_obj *dict, pgb_kv items[2], pgb_obj *type, pgb_
     return dict;
 }
 
+/* A font that the current resources lack: those of the page and then of the nodes above it may have it */
+static pgb_obj *font_from_above(pgb_doc *doc, const char *name, bool *owned) {
+    pgb_obj *node = NULL, *found = NULL;
+    for (int depth = 0; depth < 64 && !found; depth++) {
+        const pgb_obj *res = depth == 0 ? doc->page_res : node ? pgb_dict_get(node, "Resources") : NULL;
+        bool ro = false, fo = false;
+        pgb_obj *rd = pgb_resolve(doc, (pgb_obj *)(uintptr_t)res, &ro);
+        pgb_obj *fonts = rd && rd->type == PGB_OBJ_DICT ? pgb_resolve(doc, pgb_dict_get(rd, "Font"), &fo) : NULL;
+        pgb_obj *f = fonts && fonts->type == PGB_OBJ_DICT ? pgb_dict_get(fonts, name) : NULL;
+        if (f && f->type == PGB_OBJ_REF) found = pgb_resolve_kept(doc, f, owned);
+        if (fo) pgb_obj_free(fonts);
+        if (ro) pgb_obj_free(rd);
+        pgb_obj *up = depth == 0 ? NULL : pgb_dict_get(node, "Parent");
+        pgb_obj *next = depth == 0 ? pgb_load_obj(doc, doc->page_obj_num)
+                                   : up && up->type == PGB_OBJ_REF ? pgb_load_obj(doc, up->u.ref.num) : NULL;
+        pgb_obj_free(node);
+        node = next;
+        if (!node || node->type != PGB_OBJ_DICT) break;
+    }
+    pgb_obj_free(node);
+    return found;
+}
+
 static pgb_obj *resolve_cached_font(render_ctx *rc, bool *out_is_t3) {
     if (!rc->resources || !rc->font_name[0]) {
         if (out_is_t3) *out_is_t3 = false;
@@ -3148,9 +3273,13 @@ static pgb_obj *resolve_cached_font(render_ctx *rc, bool *out_is_t3) {
     rc->cached_font_owned = false;
     rc->cached_font_is_t3 = false;
     snprintf(rc->cached_font_name, sizeof(rc->cached_font_name), "%s", rc->font_name);
-    if (rc->cached_fdict_obj) {
+    pgb_obj by_number = { .type = PGB_OBJ_REF };
+    bool numbered = rc->font_name[0] == FONT_BY_NUMBER;
+    if (numbered) by_number.u.ref.num = atoi(rc->font_name + 1);
+    if (rc->cached_fdict_obj || numbered || rc->doc->page_res) {
         bool f_o = false;
-        pgb_obj *fo = pgb_resolve_kept(rc->doc, pgb_dict_get(rc->cached_fdict_obj, rc->font_name), &f_o);
+        pgb_obj *fo = pgb_resolve_kept(rc->doc, numbered ? &by_number : pgb_dict_get(rc->cached_fdict_obj, rc->font_name), &f_o);
+        if (!fo && !numbered) fo = font_from_above(rc->doc, rc->font_name, &f_o);
         rc->cached_font_obj = fo;
         rc->cached_font_owned = f_o;
         if (fo && fo->type == PGB_OBJ_DICT) {
@@ -3172,6 +3301,22 @@ static bool text_is_tiny(render_ctx *rc, double a, double b) {
     bool t3 = false;
     if (px2 > 0.0) resolve_cached_font(rc, &t3);
     return !t3;
+}
+
+/* Tf. A name too long to keep is replaced by the number of its object */
+static void select_font(render_ctx *rc) {
+    size_t n = strlen(rc->last_name);
+    if (n < sizeof(rc->font_name)) {
+        memcpy(rc->font_name, rc->last_name, n + 1);
+        return;
+    }
+    memcpy(rc->font_name, rc->last_name, sizeof(rc->font_name) - 1);
+    rc->font_name[sizeof(rc->font_name) - 1] = '\0';
+    bool fo = false;
+    pgb_obj *fonts = rc->resources ? pgb_resolve(rc->doc, pgb_dict_get(rc->resources, "Font"), &fo) : NULL;
+    pgb_obj *f = fonts && fonts->type == PGB_OBJ_DICT ? pgb_dict_get(fonts, rc->last_name) : NULL;
+    if (f && f->type == PGB_OBJ_REF) snprintf(rc->font_name, sizeof(rc->font_name), "%c%d", FONT_BY_NUMBER, f->u.ref.num);
+    if (fo) pgb_obj_free(fonts);
 }
 
 static bool resources_have_type3(render_ctx *rc) {
@@ -3212,7 +3357,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     pgb_obj *grp = pgb_resolve(doc, pgb_dict_get(form_obj, "Group"), &grp_o);
     bool is_group = (grp != NULL && grp->type == PGB_OBJ_DICT);
     bool grp_isolated = force_isolated;
-    bool grp_knockout = false;
+    bool grp_knockout = false, grp_gray = false;
     if (is_group) {
         if (!force_isolated) {
             pgb_obj *io = pgb_dict_get(grp, "I");
@@ -3220,6 +3365,10 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         }
         pgb_obj *ko = pgb_dict_get(grp, "K");
         if (ko && ko->type == PGB_OBJ_BOOL) grp_knockout = ko->u.b;
+        /* Only an isolated group chooses its blending space; the others take that of their parent (Table 147) */
+        pgb_cs *space = grp_isolated ? pgb_cs_load(doc, NULL, pgb_dict_get(grp, "CS")) : NULL;
+        grp_gray = space && pgb_cs_components(space) == 1 && pgb_cs_get_kind(space) != PGB_CS_INDEXED;
+        pgb_cs_free(doc, space);
     }
     if (grp_o) pgb_obj_free(grp);
 
@@ -3249,14 +3398,14 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         pgb_group_plane *gp = group_plane_create(gx0, gy0, gw, gh, grp_isolated, grp_knockout,
                                                  dst, parent_grp);
         if (!gp) return -1;
+        gp->gray = grp_gray;
 
         pgb_surface sub_surf = { gw, gh, NULL, NULL, false };
         pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)gx0, -(double)gy0 };
         pgb_mat sub_ctm = pgb_mat_mul(full_ctm, shift);
 
-        pgb_obj *res = pgb_dict_get(form_obj, "Resources");
         bool r_owned = false;
-        res = pgb_resolve(doc, res, &r_owned);
+        pgb_obj *res = form_resources(doc, form_obj, &r_owned);
 
         uint8_t *code = NULL; size_t clen = 0;
         if (pgb_decode_stream(doc, form_obj, nthreads, &code, &clen) == 0) {
@@ -3291,7 +3440,17 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     int max_dim = dst->w > dst->h ? dst->w : dst->h;
     if (max_dim < 64) max_dim = 64;
     int cw, ch;
-    if (fabs(full_ctm.b) < 1e-6 && fabs(full_ctm.c) < 1e-6 &&
+    /* A box much larger than the page would spread the texture over what is not seen: only the visible part is drawn,
+     * pixel for pixel. It cannot be kept, so forms that reach each other many times go back to the texture */
+    int wx0 = (int)floor(fmax(bminx, 0.0)), wy0 = (int)floor(fmax(bminy, 0.0));
+    int wx1 = (int)ceil(fmin(bmaxx, dst->w)), wy1 = (int)ceil(fmin(bmaxy, dst->h));
+    if (wx1 <= wx0 || wy1 <= wy0) return 0;
+    bool window = (proj_w > 1.05 * max_dim || proj_h > 1.05 * max_dim) && doc->window_groups < 1000;
+    if (window) {
+        doc->window_groups++;
+        cw = wx1 - wx0;
+        ch = wy1 - wy0;
+    } else if (fabs(full_ctm.b) < 1e-6 && fabs(full_ctm.c) < 1e-6 &&
         fabs(proj_w - (double)dst->w) < 1.5 && fabs(proj_h - (double)dst->h) < 1.5) {
         cw = dst->w;
         ch = dst->h;
@@ -3301,12 +3460,12 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
 
     bool bbox_covers_dst = (bminx <= 0.5 && bminy <= 0.5 &&
                             bmaxx >= (double)dst->w - 0.5 && bmaxy >= (double)dst->h - 0.5);
-    bool too_big_for_cache = !group_texture_fits(doc, cw, ch);
+    bool too_big_for_cache = window || !group_texture_fits(doc, cw, ch);
 
     /* Check Form XObject texture cache with Theorem 9 minimax reuse threshold:
      *  - depth == 0 (top-level page Form, e.g. envolver / pergamino): B = 2 (render direct on 1st use, cache on 2nd!)
      *  - depth >= 1 (nested Form DAG, e.g. fractal): B = 1 (cache on 1st use to keep O(d) DAG complexity!) */
-    pgb_tex_cache_entry *ce = find_tex_cache_entry(doc, form_obj_num, cw, ch);
+    pgb_tex_cache_entry *ce = window ? NULL : find_tex_cache_entry(doc, form_obj_num, cw, ch);
     uint8_t *cached_rgba = (ce && ce->rgba) ? ce->rgba : NULL;
     if (ce) ce->use_count++;
 
@@ -3328,9 +3487,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             ne->use_count = 1;
             ne->rgba = NULL;
         }
-        pgb_obj *res = pgb_dict_get(form_obj, "Resources");
         bool r_owned = false;
-        res = pgb_resolve(doc, res, &r_owned);
+        pgb_obj *res = form_resources(doc, form_obj, &r_owned);
         render_ctx sub;
         memset(&sub, 0, sizeof(sub));
     gs_stack_init(&sub);
@@ -3384,10 +3542,22 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             0.0, -(double)ch / bh,
             -bbox[0] * (double)cw / bw, bbox[3] * (double)ch / bh
         };
+        if (window) {
+            const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)wx0, -(double)wy0 };
+            form_to_tex = pgb_mat_mul(full_ctm, shift);
+            tex.clip = (uint8_t *)calloc((size_t)cw * (size_t)ch, 1);
+            if (tex.clip) {
+                pgb_path box;
+                pgb_path_init(&box);
+                pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
+                pgb_raster_clip_mask(&box, form_to_tex, false, cw, ch, tex.clip, false);
+                pgb_path_free(&box);
+            }
+        }
+        uint8_t *box_clip = tex.clip;
 
-        pgb_obj *res = pgb_dict_get(form_obj, "Resources");
         bool r_owned = false;
-        res = pgb_resolve(doc, res, &r_owned);
+        pgb_obj *res = form_resources(doc, form_obj, &r_owned);
 
         uint8_t *code = NULL; size_t clen = 0;
         if (pgb_decode_stream(doc, form_obj, nthreads, &code, &clen) == 0) {
@@ -3395,11 +3565,12 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             memset(&sub, 0, sizeof(sub));
             gs_stack_init(&sub);
             sub.doc = doc; sub.surf = &tex; sub.resources = res;
+            sub.ext_clip = box_clip;
             sub.page_to_dev = form_to_tex; sub.nthreads = nthreads; sub.depth = depth + 1;
             gs_init_default(&sub.stk[0], form_to_tex);
             pgb_path_init(&sub.path);
             pgb_path_init(&sub.text_clip_path);
-            if (is_group && depth == 1 && (uint64_t)cw * (uint64_t)ch <= 4194304ULL) {
+            if (is_group && !window && depth == 1 && (uint64_t)cw * (uint64_t)ch <= 4194304ULL) {
                 sub.lt = pgb_clip_lt_create(cw, ch, 0x00000000u, nthreads);
                 sub.surf_is_uniform = true;
             }
@@ -3415,12 +3586,19 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             gs_stack_free(&sub);
             mask_ref_release(sub.clip_ref);
             clear_cached_font(&sub);
-            tex.clip = NULL;
             pgb_path_free(&sub.path);
             pgb_path_free(&sub.text_clip_path);
             free(code);
         }
+        tex.clip = NULL;
+        free(box_clip);
         if (r_owned) pgb_obj_free(res);
+        if (grp_gray && tex.rgba) {
+            uint8_t *px = tex.rgba;
+            for (size_t i = (size_t)cw * (size_t)ch; i > 0; i--, px += 4) {
+                px[0] = px[1] = px[2] = (uint8_t)(gray_of(px[0], px[1], px[2]) + 0.5f);
+            }
+        }
 
         if (form_obj_num > 0 && !too_big_for_cache) {
             if (ce && ce->rgba) {
@@ -3446,7 +3624,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         0.0, -bh / (double)ch,
         bbox[0], bbox[3]
     };
-    pgb_mat tex_to_dst = pgb_mat_mul(tex_to_form, full_ctm);
+    pgb_mat tex_to_dst = window ? (pgb_mat){ 1.0, 0.0, 0.0, 1.0, (double)wx0, (double)wy0 } : pgb_mat_mul(tex_to_form, full_ctm);
     if (parent_grp) {
         pgb_surface obj = pgb_surface_create(dst->w, dst->h, 0);
         if (obj.rgba) {
@@ -3821,7 +3999,7 @@ static void render_tiling_general(render_ctx *rc, const pgb_obj *po, pgb_mat bas
     t.uncolored = paint == 2;
     if (t.uncolored) { t.r = r; t.g = g; t.b = b; }
     bool own = false;
-    pgb_obj *res = pgb_resolve(rc->doc, pgb_dict_get(po, "Resources"), &own);
+    pgb_obj *res = form_resources(rc->doc, po, &own);
     t.res = res ? res : rc->resources;
 
     double u0 = 1e300, v0 = 1e300, u1 = -1e300, v1 = -1e300;
@@ -4412,9 +4590,9 @@ static bool set_color_by_count(render_ctx *rc, bool stroke, int n) {
         set_rgb(g, stroke, (float)pgb_clampd(v[0], 0.0, 1.0), (float)pgb_clampd(v[1], 0.0, 1.0),
                 (float)pgb_clampd(v[2], 0.0, 1.0));
     } else {
-        double k = 1.0 - v[3];
-        set_rgb(g, stroke, (float)pgb_clampd((1.0 - v[0]) * k, 0.0, 1.0), (float)pgb_clampd((1.0 - v[1]) * k, 0.0, 1.0),
-                (float)pgb_clampd((1.0 - v[2]) * k, 0.0, 1.0));
+        float rgb[3];
+        pgb_icc_cmyk(NULL, v, rgb);
+        set_rgb(g, stroke, rgb[0], rgb[1], rgb[2]);
     }
     return true;
 }
@@ -4435,7 +4613,7 @@ static void set_color_space(render_ctx *rc, bool stroke) {
     if (rc->uncolored) return;
     gs_state *g = &rc->stk[rc->sp];
     char *name = stroke ? g->stroke_cs_name : g->fill_cs_name;
-    snprintf(name, sizeof(g->fill_cs_name), "%s", rc->last_name);
+    snprintf(name, sizeof(g->fill_cs_name), "%.63s", rc->last_name);
     pgb_cs *cs = load_named_cs(rc, rc->last_name);
     bool pat = cs && pgb_cs_get_kind(cs) == PGB_CS_PATTERN;
     if (stroke) { g->stroke_is_pat = pat; g->stroke_pat_name[0] = '\0'; }
@@ -4460,7 +4638,7 @@ static void set_color(render_ctx *rc, bool stroke) {
     int nn = rc->n_nums;
     if (stroke ? g->stroke_is_pat : g->fill_is_pat) {
         if (!rc->last_name[0]) return;
-        snprintf(stroke ? g->stroke_pat_name : g->fill_pat_name, sizeof(g->fill_pat_name), "%s", rc->last_name);
+        snprintf(stroke ? g->stroke_pat_name : g->fill_pat_name, sizeof(g->fill_pat_name), "%.63s", rc->last_name);
         if (stroke) { g->stroke_pat_res = rc->resources; g->stroke_pat_base = rc->page_to_dev; }
         else { g->fill_pat_res = rc->resources; g->fill_pat_base = rc->page_to_dev; }
         if (nn == 0) return;
@@ -4770,7 +4948,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             commit_text_clip(rc);
         } else if (memcmp(os, "Tf", 2) == 0 && nn >= 1) {
             rc->font_size = N[nn - 1];
-            snprintf(rc->font_name, sizeof(rc->font_name), "%s", rc->last_name);
+            select_font(rc);
         } else if (memcmp(os, "Tr", 2) == 0 && nn >= 1) {
             int rm = (int)N[nn - 1];
             if (rm >= 0 && rm <= 7) g->text_render_mode = rm;
@@ -5413,7 +5591,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             continue;
         }
         if (c == '/') {
-            memcpy(rc->prev_name, rc->last_name, sizeof(rc->prev_name));
+            memcpy(rc->prev_name, rc->last_name, sizeof(rc->prev_name) - 1); /* the last byte stays zero */
             p++;
             size_t k = 0;
             while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' && *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') {
@@ -5668,7 +5846,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 continue;
             case (('T' << 8) | 'f'):
                 if (nn >= 1) rc->font_size = rc->nums[nn - 1];
-                snprintf(rc->font_name, sizeof(rc->font_name), "%s", rc->last_name);
+                select_font(rc);
                 rc->n_nums = 0;
                 continue;
             case (('B' << 8) | 'I'): {
@@ -7887,6 +8065,351 @@ static void draw_bare_annotation(render_ctx *rc, const pgb_obj *ann, const doubl
 }
 
 /* ============================================================================
+ * Form fields whose appearance is left to the reader (§12.7.3.3, §12.7.4)
+ * ============================================================================ */
+typedef struct form_field {
+    pgb_doc *doc;
+    const pgb_obj *widget;
+    pgb_obj *form, *dr, *font; /* AcroForm, its default resources and the font of the text */
+    bool dr_own, font_own;
+    char color[128];           /* what /DA says besides the font */
+    char font_name[64];
+    double size;
+} form_field;
+
+/* Entry of the field or, if it is inheritable, of the first ancestor that has it */
+static pgb_obj *field_entry(pgb_doc *doc, const pgb_obj *widget, const char *key, bool *owned) {
+    *owned = false;
+    pgb_obj *own = pgb_dict_get(widget, key);
+    if (own) return pgb_resolve(doc, own, owned);
+    pgb_obj *up = pgb_dict_get(widget, "Parent"), *node = NULL;
+    for (int depth = 0; depth < 32 && up && up->type == PGB_OBJ_REF; depth++) {
+        pgb_obj *next = pgb_load_obj(doc, up->u.ref.num);
+        pgb_obj_free(node);
+        node = next;
+        if (!node || node->type != PGB_OBJ_DICT) break;
+        for (size_t i = 0; i < node->u.dict.len; i++) {
+            pgb_kv *kv = &node->u.dict.items[i];
+            if (strcmp(kv->key, key) != 0 || !kv->val) continue;
+            pgb_obj *found = kv->val;
+            if (found->type == PGB_OBJ_REF) {
+                found = pgb_resolve(doc, found, owned);
+            } else {
+                kv->val = NULL;
+                *owned = true;
+            }
+            pgb_obj_free(node);
+            return found;
+        }
+        up = pgb_dict_get(node, "Parent");
+    }
+    pgb_obj_free(node);
+    return NULL;
+}
+
+static int64_t field_int(pgb_doc *doc, const pgb_obj *widget, const char *key, int64_t def) {
+    bool o = false;
+    pgb_obj *v = field_entry(doc, widget, key, &o);
+    int64_t n = def;
+    if (!pgb_obj_as_int(v, &n)) n = def;
+    if (o) pgb_obj_free(v);
+    return n;
+}
+
+/* A text string in one byte per character. UTF-16 beyond Latin-1 has no place in the simple fonts of a form */
+static char *field_string(const pgb_obj *s, size_t *len) {
+    *len = 0;
+    if (!s || (s->type != PGB_OBJ_STRING && s->type != PGB_OBJ_NAME)) return NULL;
+    const uint8_t *b = s->type == PGB_OBJ_NAME ? (const uint8_t *)s->u.name : s->u.str.bytes;
+    size_t n = s->type == PGB_OBJ_NAME ? strlen(s->u.name) : s->u.str.len;
+    char *out = (char *)malloc(n + 1);
+    if (!out) return NULL;
+    if (n >= 2 && b[0] == 0xFE && b[1] == 0xFF) {
+        for (size_t i = 2; i + 1 < n; i += 2) out[(*len)++] = b[i] ? '?' : (char)b[i + 1];
+    } else {
+        memcpy(out, b, n);
+        *len = n;
+    }
+    out[*len] = '\0';
+    return out;
+}
+
+static double field_text_width(const form_field *f, const char *s, size_t n, double size) {
+    if (n == 0) return 0.0;
+    double ax = 0.0, ay = 0.0;
+    const pgb_mat id = pgb_mat_ident();
+    pgb_render_font_text_ex(f->doc, f->font, (const uint8_t *)s, n, size, 0, 0, 100, 0, id, id, NULL, 0, 0, 0, 0,
+                            PGB_BM_NORMAL, NULL, 3, NULL, &ax, &ay);
+    return ax;
+}
+
+/* Splits /DA into the font, its size and the rest */
+static void field_default_appearance(form_field *f) {
+    bool o = false;
+    pgb_obj *da = field_entry(f->doc, f->widget, "DA", &o);
+    if (!da && f->form) da = pgb_resolve(f->doc, pgb_dict_get(f->form, "DA"), &o);
+    size_t n = 0;
+    char *s = field_string(da, &n);
+    if (o) pgb_obj_free(da);
+    char tok[8][64];
+    int nt = 0;
+    size_t cl = 0;
+    for (char *p = s; p && *p;) {
+        while (*p && (unsigned char)*p <= ' ') p++;
+        size_t k = 0;
+        for (; (unsigned char)*p > ' '; p++) if (k + 1 < sizeof(tok[0])) tok[nt][k++] = *p;
+        tok[nt][k] = '\0';
+        if (k == 0) break;
+        const char *t = tok[nt];
+        bool number = strchr("+-.0123456789", t[0]) != NULL;
+        if (strcmp(t, "Tf") == 0 && nt >= 2) {
+            snprintf(f->font_name, sizeof(f->font_name), "%s", tok[nt - 2] + (tok[nt - 2][0] == '/'));
+            f->size = strtod(tok[nt - 1], NULL);
+            nt = 0;
+        } else if (!strcmp(t, "g") || !strcmp(t, "rg") || !strcmp(t, "k")) {
+            cl = 0;
+            for (int i = 0; i <= nt; i++) {
+                int w = snprintf(f->color + cl, sizeof(f->color) - cl, "%s ", tok[i]);
+                if (w > 0 && (size_t)w < sizeof(f->color) - cl) cl += (size_t)w;
+            }
+            nt = 0;
+        } else if (number || t[0] == '/') {
+            if (++nt == 8) nt = 0;
+        } else {
+            nt = 0;
+        }
+    }
+    free(s);
+}
+
+static void field_show(txt_buf *b, const char *s, size_t n, double x, double y) {
+    txt_add(b, "1 0 0 1 %.4f %.4f Tm <", x, y);
+    for (size_t i = 0; i < n; i++) txt_add(b, "%02X", (unsigned char)s[i]);
+    txt_add(b, "> Tj\n");
+}
+
+/* Export value or display text (`shown`) of an option */
+static char *option_text(pgb_doc *doc, pgb_obj *item, bool shown, size_t *len) {
+    bool o = false, so = false;
+    pgb_obj *it = pgb_resolve(doc, item, &o);
+    char *out = NULL;
+    *len = 0;
+    if (it && it->type == PGB_OBJ_ARRAY) {
+        if (it->u.arr.len > 0) {
+            pgb_obj *s = pgb_resolve(doc, it->u.arr.items[shown && it->u.arr.len > 1 ? 1 : 0], &so);
+            out = field_string(s, len);
+            if (so) pgb_obj_free(s);
+        }
+    } else {
+        out = field_string(it, len);
+    }
+    if (o) pgb_obj_free(it);
+    return out;
+}
+
+static bool field_value_is(pgb_doc *doc, const pgb_obj *v, const char *s, size_t n) {
+    if (v && v->type == PGB_OBJ_ARRAY) {
+        for (size_t i = 0; i < v->u.arr.len; i++) {
+            bool o = false;
+            pgb_obj *e = pgb_resolve(doc, v->u.arr.items[i], &o);
+            bool same = e && e->type != PGB_OBJ_ARRAY && field_value_is(doc, e, s, n);
+            if (o) pgb_obj_free(e);
+            if (same) return true;
+        }
+        return false;
+    }
+    size_t l = 0;
+    char *t = field_string(v, &l);
+    bool same = t && l == n && memcmp(t, s, n) == 0;
+    free(t);
+    return same;
+}
+
+/* Is option k selected? /I decides if it is there (Table 231), else the first option worth /V */
+static bool option_selected(pgb_doc *doc, const pgb_obj *idx, const pgb_obj *v, pgb_obj *opt, size_t k) {
+    if (idx && idx->type == PGB_OBJ_ARRAY && idx->u.arr.len > 0) {
+        for (size_t i = 0; i < idx->u.arr.len; i++) {
+            int64_t n = -1;
+            if (pgb_obj_as_int(idx->u.arr.items[i], &n) && n == (int64_t)k) return true;
+        }
+        return false;
+    }
+    if (!v) return false;
+    size_t n = 0;
+    char *s = option_text(doc, opt->u.arr.items[k], false, &n);
+    bool sel = s && field_value_is(doc, v, s, n);
+    free(s);
+    for (size_t i = 0; sel && i < k; i++) { /* a repeated export value selects only its first option */
+        size_t m = 0;
+        char *t = option_text(doc, opt->u.arr.items[i], false, &m);
+        if (t && m == n && field_value_is(doc, v, t, m)) {
+            char *again = option_text(doc, opt->u.arr.items[k], false, &n);
+            if (again && memcmp(again, t, m) == 0) sel = false;
+            free(again);
+        }
+        free(t);
+    }
+    return sel;
+}
+
+/* Lines of a multiline text, broken at the ends of line and at the spaces where it no longer fits */
+static void field_paragraph(const form_field *f, txt_buf *b, const char *s, size_t n, double x, double y, double wide,
+                            double size, double lead, int64_t quad) {
+    size_t i = 0;
+    while (i <= n) {
+        size_t end = i, fit = i;
+        while (end < n && s[end] != '\r' && s[end] != '\n') end++;
+        if (field_text_width(f, s + i, end - i, size) <= wide) {
+            fit = end;
+        } else {
+            for (size_t k = i + 1; k <= end; k++) {
+                if (k < end && s[k] != ' ') continue;
+                if (field_text_width(f, s + i, k - i, size) > wide) break;
+                fit = k;
+            }
+            if (fit == i) for (fit = i + 1; fit < end && field_text_width(f, s + i, fit + 1 - i, size) <= wide;) fit++;
+        }
+        double w = quad ? field_text_width(f, s + i, fit - i, size) : 0.0;
+        field_show(b, s + i, fit - i, x + (quad == 1 ? (wide - w) * 0.5 : quad == 2 ? wide - w : 0.0), y);
+        y -= lead;
+        if (fit < end) {
+            i = fit + (s[fit] == ' ');
+        } else {
+            if (end >= n) break;
+            i = end + 1 + (s[end] == '\r' && end + 1 < n && s[end + 1] == '\n');
+        }
+    }
+}
+
+/* Draws the field from its value. False when it has none to draw */
+static bool draw_form_field(render_ctx *rc, const pgb_obj *ann, const double rect[4], bool has_ap) {
+    pgb_doc *doc = rc->doc;
+    pgb_obj *st = pgb_dict_get(ann, "Subtype");
+    if (!st || st->type != PGB_OBJ_NAME || strcmp(st->u.name, "Widget") != 0) return false;
+    form_field f = { .doc = doc, .widget = ann, .color = "0 g ", .size = 0.0 };
+    f.form = pgb_acroform(doc);
+    pgb_obj *need = f.form ? pgb_dict_get(f.form, "NeedAppearances") : NULL;
+    const bool rebuild = need && need->type == PGB_OBJ_BOOL && need->u.b;
+    bool fto = false, vo = false, io = false, oo = false, mo = false, bso = false, fmo = false;
+    pgb_obj *ft = field_entry(doc, ann, "FT", &fto);
+    pgb_obj *v = field_entry(doc, ann, "V", &vo);
+    const char *type = ft && ft->type == PGB_OBJ_NAME ? ft->u.name : "";
+    const bool text = strcmp(type, "Tx") == 0, choice = strcmp(type, "Ch") == 0;
+    bool done = false;
+    const int64_t ff = field_int(doc, ann, "Ff", 0);
+    pgb_obj *idx = choice ? field_entry(doc, ann, "I", &io) : NULL;
+    pgb_obj *opt = choice ? field_entry(doc, ann, "Opt", &oo) : NULL;
+    if (opt && opt->type != PGB_OBJ_ARRAY) { if (oo) pgb_obj_free(opt); opt = NULL; oo = false; }
+    size_t n = 0;
+    char *s = field_string(v && v->type == PGB_OBJ_ARRAY && v->u.arr.len ? v->u.arr.items[0] : v, &n);
+    const bool combo = (ff & (1 << 17)) != 0, list = choice && !combo && opt;
+    if ((!text && !choice) || (has_ap && (!rebuild || (n == 0 && !list)))) goto out;
+    done = true;
+
+    f.dr = f.form ? pgb_resolve(doc, pgb_dict_get(f.form, "DR"), &f.dr_own) : NULL;
+    field_default_appearance(&f);
+    pgb_obj *fonts = f.dr && f.dr->type == PGB_OBJ_DICT ? pgb_resolve(doc, pgb_dict_get(f.dr, "Font"), &fmo) : NULL;
+    if (fonts && f.font_name[0]) f.font = pgb_resolve(doc, pgb_dict_get(fonts, f.font_name), &f.font_own);
+    if (f.font && f.font->type != PGB_OBJ_DICT) { if (f.font_own) pgb_obj_free(f.font); f.font = NULL; f.font_own = false; }
+
+    double w = rect[2] - rect[0], h = rect[3] - rect[1], bw = 1.0;
+    pgb_obj *mk = pgb_resolve(doc, pgb_dict_get(ann, "MK"), &mo);
+    pgb_obj *bs = pgb_resolve(doc, pgb_dict_get(ann, "BS"), &bso);
+    if (bs) pgb_obj_as_num(pgb_dict_get(bs, "W"), &bw);
+    int64_t turn = 0;
+    if (mk) pgb_obj_as_int(pgb_dict_get(mk, "R"), &turn);
+    turn = ((turn % 360) + 360) % 360;
+    txt_buf b = { NULL, 0, 0 };
+    if (mk && mk->type == PGB_OBJ_DICT) {
+        if (annot_color(&b, doc, mk, "BG", false)) txt_add(&b, "%.4f %.4f %.4f %.4f re f\n", rect[0], rect[1], w, h);
+        if (bw > 0.0 && annot_color(&b, doc, mk, "BC", true)) {
+            txt_add(&b, "%.4f w %.4f %.4f %.4f %.4f re S\n", bw, rect[0] + bw * 0.5, rect[1] + bw * 0.5, w - bw, h - bw);
+        }
+    }
+    if (turn == 90) txt_add(&b, "0 1 -1 0 %.4f %.4f cm\n", rect[2], rect[1]);
+    else if (turn == 180) txt_add(&b, "-1 0 0 -1 %.4f %.4f cm\n", rect[2], rect[3]);
+    else if (turn == 270) txt_add(&b, "0 -1 1 0 %.4f %.4f cm\n", rect[0], rect[3]);
+    else txt_add(&b, "1 0 0 1 %.4f %.4f cm\n", rect[0], rect[1]);
+    if (turn == 90 || turn == 270) { double t = w; w = h; h = t; }
+    txt_add(&b, "%.4f %.4f %.4f %.4f re W n\n", bw, bw, w - 2 * bw, h - 2 * bw);
+
+    const double pad = 2.0 * bw, wide = w - 2.0 * pad;
+    const bool multi = text && (ff & (1 << 12)) != 0;
+    int64_t quad = field_int(doc, ann, "Q", 0);
+    if (quad == 0 && f.form) pgb_obj_as_int(pgb_dict_get(f.form, "Q"), &quad);
+    if (list) {
+        const double size = f.size > 0.0 ? f.size : 12.0, lead = size * 1.15;
+        const double top = h - bw;
+        int64_t first = field_int(doc, ann, "TI", 0);
+        for (size_t k = first > 0 ? (size_t)first : 0, row = 0; k < opt->u.arr.len; k++, row++) {
+            double y = top - (double)(row + 1) * lead;
+            if (y + lead < 0.0) break;
+            if (option_selected(doc, idx, v, opt, k)) {
+                txt_add(&b, "0.6 0.757 0.855 rg %.4f %.4f %.4f %.4f re f\n", bw, y, w - 2 * bw, lead);
+            }
+            size_t m = 0;
+            char *t = option_text(doc, opt->u.arr.items[k], true, &m);
+            txt_add(&b, "%s BT /%s %.4f Tf ", f.color, f.font_name[0] ? f.font_name : "Helv", size);
+            if (t) field_show(&b, t, m, pad, y + lead * 0.5 - size * 0.32);
+            txt_add(&b, "ET\n");
+            free(t);
+        }
+    } else if (n > 0) {
+        if (opt) { /* the value is what gets exported: show the text that goes with it */
+            for (size_t k = 0; k < opt->u.arr.len; k++) {
+                if (!option_selected(doc, idx, v, opt, k)) continue;
+                size_t m = 0;
+                char *t = option_text(doc, opt->u.arr.items[k], true, &m);
+                if (t) { free(s); s = t; n = m; }
+                break;
+            }
+        }
+        if (text && (ff & (1 << 13)) != 0) memset(s, '*', n);
+        int64_t cells = text && (ff & (1 << 24)) != 0 && !multi ? field_int(doc, ann, "MaxLen", 0) : 0;
+        if (cells > 1000) cells = 0;
+        double size = f.size;
+        if (size <= 0.0) {
+            size = multi ? 12.0 : pgb_clampd((h - 2.0 * bw) / 1.15, 1.0, 1000.0);
+            double tw = multi || cells > 0 ? 0.0 : field_text_width(&f, s, n, 1.0);
+            if (tw > 0.0 && tw * size > wide && wide > 0.0) size = wide / tw;
+        }
+        txt_add(&b, "%s BT /%s %.4f Tf ", f.color, f.font_name[0] ? f.font_name : "Helv", size);
+        if (multi) {
+            field_paragraph(&f, &b, s, n, pad, h - pad - size * 0.93, wide, size, size * 1.15, quad);
+        } else {
+            const double y = h * 0.5 - size * 0.32;
+            if (cells > 0) {
+                for (size_t k = 0; k < n && k < (size_t)cells; k++) {
+                    double cw = w / (double)cells;
+                    field_show(&b, s + k, 1, cw * ((double)k + 0.5) - 0.5 * field_text_width(&f, s + k, 1, size), y);
+                }
+            } else {
+                double tw = quad ? field_text_width(&f, s, n, size) : 0.0;
+                field_show(&b, s, n, pad + (quad == 1 ? (wide - tw) * 0.5 : quad == 2 ? wide - tw : 0.0), y);
+            }
+        }
+        txt_add(&b, "ET\n");
+    }
+    if (b.len) {
+        exec_cell(doc, f.dr, (const uint8_t *)b.s, b.len, rc->page_to_dev, rc->surf, 0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL,
+                  rc->nthreads, 0, false);
+    }
+    free(b.s);
+    if (bso) pgb_obj_free(bs);
+    if (mo) pgb_obj_free(mk);
+    if (f.font_own) pgb_obj_free(f.font);
+    if (fmo) pgb_obj_free(fonts);
+    if (f.dr_own) pgb_obj_free(f.dr);
+out:
+    free(s);
+    if (oo) pgb_obj_free(opt);
+    if (io) pgb_obj_free(idx);
+    if (vo) pgb_obj_free(v);
+    if (fto) pgb_obj_free(ft);
+    return done;
+}
+
+/* ============================================================================
  * Top-level Page Render Entry Point
  * ============================================================================ */
 static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
@@ -7944,6 +8467,9 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     memset(&rc, 0, sizeof(rc));
     gs_stack_init(&rc);
     doc->nested_cells = 0;
+    doc->window_groups = 0;
+    doc->page_res = res;
+    doc->page_obj_num = pr.page_obj_num;
     rc.doc = doc;
     rc.surf = &surf;
     rc.resources = res;
@@ -8011,9 +8537,12 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
                             if (rx1 - rx0 > 1e-9 && ry1 - ry0 > 1e-9) {
                                 bool apo = false;
                                 pgb_obj *ap = pgb_resolve(doc, pgb_dict_get(ann, "AP"), &apo);
-                                if (!ap || ap->type != PGB_OBJ_DICT || !pgb_dict_get(ap, "N")) {
-                                    const double box[4] = { rx0, ry0, rx1, ry1 };
-                                    rc.page_to_dev = page_to_dev;
+                                const double box[4] = { rx0, ry0, rx1, ry1 };
+                                const bool has_ap = ap && ap->type == PGB_OBJ_DICT && pgb_dict_get(ap, "N");
+                                rc.page_to_dev = page_to_dev;
+                                if (draw_form_field(&rc, ann, box, has_ap)) {
+                                    /* done: a field drawn from its value */
+                                } else if (!has_ap) {
                                     draw_bare_annotation(&rc, ann, box);
                                 } else {
                                     pgb_obj *n_ref = pgb_dict_get(ap, "N");
@@ -8085,6 +8614,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     clear_cached_font(&rc);
     pgb_path_free(&rc.path);
     pgb_path_free(&rc.text_clip_path);
+    doc->page_res = NULL;
     pgb_page_resolved_free(&pr);
     return 0;
 }

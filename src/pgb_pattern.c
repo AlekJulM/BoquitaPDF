@@ -433,18 +433,16 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
             }
         } else if (olen == 1 && os[0] == 'k' && n_nums >= 4) {
             if (!uncolored) {
-                double c = num_stk[n_nums-4], m = num_stk[n_nums-3], y = num_stk[n_nums-2], k = num_stk[n_nums-1];
-                g->fr = (float)pgb_clampd((1.0 - c) * (1.0 - k), 0.0, 1.0);
-                g->fg = (float)pgb_clampd((1.0 - m) * (1.0 - k), 0.0, 1.0);
-                g->fb = (float)pgb_clampd((1.0 - y) * (1.0 - k), 0.0, 1.0);
+                float rgb[3];
+                pgb_icc_cmyk(NULL, num_stk + n_nums - 4, rgb);
+                g->fr = rgb[0]; g->fg = rgb[1]; g->fb = rgb[2];
                 g->fill_is_pat = false;
             }
         } else if (olen == 1 && os[0] == 'K' && n_nums >= 4) {
             if (!uncolored) {
-                double c = num_stk[n_nums-4], m = num_stk[n_nums-3], y = num_stk[n_nums-2], k = num_stk[n_nums-1];
-                g->sr = (float)pgb_clampd((1.0 - c) * (1.0 - k), 0.0, 1.0);
-                g->sg = (float)pgb_clampd((1.0 - m) * (1.0 - k), 0.0, 1.0);
-                g->sb = (float)pgb_clampd((1.0 - y) * (1.0 - k), 0.0, 1.0);
+                float rgb[3];
+                pgb_icc_cmyk(NULL, num_stk + n_nums - 4, rgb);
+                g->sr = rgb[0]; g->sg = rgb[1]; g->sb = rgb[2];
             }
         } else if (olen == 2 && memcmp(os, "cs", 2) == 0) {
             if (!uncolored) g->fill_is_pat = (strcmp(last_name, "Pattern") == 0);

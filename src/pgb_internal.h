@@ -331,6 +331,11 @@ struct pgb_doc {
     int pat_general[64];
     unsigned pat_general_len;
     int nested_cells;
+    int window_groups;            /* groups drawn only in the part that is seen, on this page */
+    const pgb_obj *page_res;      /* resources of the page being drawn */
+    int page_obj_num;
+    pgb_obj *acroform;            /* loaded when the first form field is drawn */
+    bool acroform_tried;
     uint8_t *map;
     size_t file_size;
     int fd;
@@ -431,6 +436,21 @@ pgb_obj *pgb_resolve(pgb_doc *doc, pgb_obj *o, bool *owned);
 pgb_obj *pgb_resolve_kept(pgb_doc *doc, pgb_obj *o, bool *owned);
 bool pgb_obj_is_kept(pgb_doc *doc, const pgb_obj *o);
 /* Numbers of an array entry, direct or not. Returns how many were read; the rest of `out` stays as it was. */
+/* CMYK through ICC profiles. NULL stands for the profile of DeviceCMYK */
+typedef struct pgb_icc pgb_icc;
+pgb_icc *pgb_icc_load_cmyk(const uint8_t *data, size_t len);
+/* RGB and gray profiles made of curves and a matrix. NULL also when the result would be that of sRGB */
+pgb_icc *pgb_icc_load_matrix(const uint8_t *data, size_t len, int n);
+void pgb_icc_matrix(const pgb_icc *f, const double *c, float rgb[3]);
+void pgb_icc_free(pgb_icc *f);
+void pgb_icc_cmyk(const pgb_icc *f, const double c[4], float rgb[3]);
+/* For large images: the same conversion resampled to sRGB. The table belongs to the profile */
+#define PGB_CMYK_FAST 16
+const float *pgb_icc_fast_table(const pgb_icc *f);
+void pgb_icc_fast_cmyk(const float *table, const double c[4], float rgb[3]);
+
+/* The interactive form of the document or NULL. It belongs to the document */
+pgb_obj *pgb_acroform(pgb_doc *doc);
 int pgb_dict_nums(pgb_doc *doc, const pgb_obj *dict, const char *key, double *out, int max);
 bool pgb_dict_mat(pgb_doc *doc, const pgb_obj *dict, const char *key, pgb_mat *out);
 pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos);
@@ -848,6 +868,7 @@ void pgb_fn_eval(const pgb_fn *f, const double *in, int n_in, double *out /* [PG
 pgb_cs *pgb_cs_load(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw);
 pgb_cs *pgb_cs_device(int ncomp); /* 1, 3 or 4 components; NULL otherwise */
 void pgb_cs_free(pgb_doc *doc, pgb_cs *cs);
+const pgb_icc *pgb_cs_profile(const pgb_cs *cs);
 int pgb_cs_components(const pgb_cs *cs);
 pgb_cs_kind pgb_cs_get_kind(const pgb_cs *cs);
 const pgb_cs *pgb_cs_base(const pgb_cs *cs);
