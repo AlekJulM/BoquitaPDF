@@ -45,7 +45,7 @@ typedef struct pat_node {
     double bbox[4];
     double xstep, ystep;
     double inv_xstep, inv_ystep;
-    double cutoff_px;   /* 0.60 * min(xstep, ystep) */
+    double cutoff_px;   /* pixel size, in pattern units, from which a cell is just its average colour: two cells per pixel */
     pgb_mat matrix;     /* pattern space -> parent space */
     pgb_mat inv_matrix; /* parent space -> pattern space */
     double inv_scale;   /* precomputed pgb_mat_scale(inv_matrix) */
@@ -313,7 +313,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
     dag->pats[my_idx].ystep = ystep;
     dag->pats[my_idx].inv_xstep = xstep > 0.0 ? 1.0 / xstep : 0.0;
     dag->pats[my_idx].inv_ystep = ystep > 0.0 ? 1.0 / ystep : 0.0;
-    dag->pats[my_idx].cutoff_px = 0.60 * fmin(xstep, ystep);
+    dag->pats[my_idx].cutoff_px = 2.0 * fmin(xstep, ystep);
     dag->pats[my_idx].full_bbox = (fabs(xstep - (bbox[2] - bbox[0])) < 1e-6 &&
                                    fabs(ystep - (bbox[3] - bbox[1])) < 1e-6);
     dag->pats[my_idx].matrix = mat;
@@ -976,6 +976,12 @@ static inline uint32_t pat_pack_rgba(float r, float g, float b) {
     return rr | (gg << 8) | (bb << 16) | 0xFF000000u;
 }
 
+/* Consecutive Fibonacci numbers */
+#ifndef PAT_LATTICE_N
+#define PAT_LATTICE_N 55
+#define PAT_LATTICE_STEP 34
+#endif
+
 typedef struct pat_quad_ctx {
     const pat_dag *dag;
     int start_pat;
@@ -1223,39 +1229,21 @@ static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, 
         return;
     }
 
-    /* 1x1 boundary pixel: exact 4x4 regular quadrature in double precision! */
-    static const double k4[4] = { 0.125, 0.375, 0.625, 0.875 };
-    if (PGB_LIKELY(dag->fast_opaque_rects)) {
-        double sr = 0.0, sg = 0.0, sb = 0.0;
-        for (int sy_i = 0; sy_i < 4; sy_i++) {
-            double py = (double)y0 + k4[sy_i];
-            double cy = d2p.c * py + d2p.e, cv = d2p.d * py + d2p.f;
-            for (int sx_i = 0; sx_i < 4; sx_i++) {
-                double px = (double)x0 + k4[sx_i];
-                float rgb[3] = { 0.0f, 0.0f, 0.0f };
-                sample_pattern_pt_fast(dag, cur_pat, d2p.a * px + cy, d2p.b * px + cv, px_sz, depth, rgb);
-                sr += (double)rgb[0]; sg += (double)rgb[1]; sb += (double)rgb[2];
-            }
-        }
-        pat_fill_tile_solid(c, x0, y0, x1, y1,
-                            (float)(sr * 0.0625), (float)(sg * 0.0625),
-                            (float)(sb * 0.0625), 1.0f);
-        return;
-    }
+    /* Boundary pixel: Fibonacci lattice. No two points share a row or a column, so an edge at any angle gets
+     * PAT_LATTICE_N different coverages (a regular 4x4 grid only has 5 for an upright one) */
     double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
-    for (int sy_i = 0; sy_i < 4; sy_i++) {
-        double py = (double)y0 + k4[sy_i];
-        double cy = d2p.c * py + d2p.e, cv = d2p.d * py + d2p.f;
-        for (int sx_i = 0; sx_i < 4; sx_i++) {
-            double px = (double)x0 + k4[sx_i];
-            float rgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            sample_pattern_pt_depth(dag, cur_pat, d2p.a * px + cy, d2p.b * px + cv, px_sz, depth, rgba);
-            sr += (double)rgba[0]; sg += (double)rgba[1]; sb += (double)rgba[2]; sa += (double)rgba[3];
-        }
+    const double inv_n = 1.0 / PAT_LATTICE_N;
+    for (int k = 0, t = 0; k < PAT_LATTICE_N; k++) {
+        double px = (double)x0 + (k + 0.5) * inv_n, py = (double)y0 + (t + 0.5) * inv_n;
+        t += PAT_LATTICE_STEP;
+        if (t >= PAT_LATTICE_N) t -= PAT_LATTICE_N;
+        double x = d2p.a * px + d2p.c * py + d2p.e, y = d2p.b * px + d2p.d * py + d2p.f;
+        float v[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        if (PGB_LIKELY(dag->fast_opaque_rects)) sample_pattern_pt_fast(dag, cur_pat, x, y, px_sz, depth, v);
+        else sample_pattern_pt_depth(dag, cur_pat, x, y, px_sz, depth, v);
+        sr += v[0]; sg += v[1]; sb += v[2]; sa += v[3];
     }
-    pat_fill_tile_solid(c, x0, y0, x1, y1,
-                        (float)(sr * 0.0625), (float)(sg * 0.0625),
-                        (float)(sb * 0.0625), (float)(sa * 0.0625));
+    pat_fill_tile_solid(c, x0, y0, x1, y1, (float)(sr * inv_n), (float)(sg * inv_n), (float)(sb * inv_n), (float)(sa * inv_n));
 }
 
 static void pat_quad_strip_task(int strip_idx, int wid, void *v) {
