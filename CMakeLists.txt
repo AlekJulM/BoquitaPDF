@@ -56,6 +56,11 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         if(COMPILER_HAS_AVX2)
             target_compile_options(boquitapdf PRIVATE $<$<CONFIG:Release>:-mavx2 -mfma>)
         endif()
+        # The function evaluator lives in one tight loop: its speed changed 10 % with where the linker put it
+        check_c_compiler_flag("-falign-functions=64 -falign-loops=64" COMPILER_HAS_ALIGN)
+        if(COMPILER_HAS_ALIGN)
+            set_source_files_properties(src/pgb_ps.c PROPERTIES COMPILE_OPTIONS "-falign-functions=64;-falign-loops=64")
+        endif()
     endif()
 endif()
 

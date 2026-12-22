@@ -578,7 +578,7 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                 if (ncap > 512ULL * 1024ULL * 1024ULL + 65536ULL) ncap = 512ULL * 1024ULL * 1024ULL + 65536ULL;
                 uint8_t *nb = (uint8_t *)realloc(out, ncap);
                 if (!nb) return -1;
-                out = nb; cap = ncap;
+                *buf_ptr = out = nb; *cap_ptr = cap = ncap; /* the caller frees it, also after an error */
             }
             memcpy(out + pos, br.p, len);
             br.p += len;
@@ -609,7 +609,7 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                         if (ncap > 512ULL * 1024ULL * 1024ULL + 65536ULL) ncap = 512ULL * 1024ULL * 1024ULL + 65536ULL;
                         uint8_t *nb = (uint8_t *)realloc(out, ncap);
                         if (!nb) return -1;
-                        out = nb; cap = ncap;
+                        *buf_ptr = out = nb; *cap_ptr = cap = ncap; /* the caller frees it, also after an error */
                     }
                 }
 
@@ -774,7 +774,7 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                     while (ncap < pos + mlen + 64) ncap *= 2;
                     uint8_t *nb = (uint8_t *)realloc(out, ncap);
                     if (!nb) return -1;
-                    out = nb; cap = ncap;
+                    *buf_ptr = out = nb; *cap_ptr = cap = ncap; /* the caller frees it, also after an error */
                 }
                 for (size_t i = 0; i < mlen; i++) out[pos + i] = out[pos + i - dist];
                 pos += mlen;
@@ -3168,12 +3168,17 @@ cleanup:
     return final_rc;
 }
 
+/* Smaller than this, a stream is inflated in one go. With one thread too the big ones go in waves: whole they may
+ * not fit in memory */
+#define SMALL_STREAM    (1536u * 1024u)
+#define SMALL_STREAM_1T (16u * 1024u * 1024u)
+
 int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
                                      int nthreads,
                                      pgb_inflate_chunk_cb cb, void *ctx) {
     pthread_once(&g_fixed_once, init_fixed_tables);
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
-    if (nt <= 1 || src_len < 1536 * 1024) {
+    if (src_len < (nt > 1 ? SMALL_STREAM : SMALL_STREAM_1T)) {
         uint8_t *data = NULL;
         size_t len = 0;
         if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
@@ -3192,7 +3197,7 @@ int pgb_inflate_zlib_parallel_stream_fd(int fd, size_t file_off, size_t src_len,
     pthread_once(&g_fixed_once, init_fixed_tables);
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
     if (fd < 0 || src_len < 16) return -1;
-    if (nt <= 1 || src_len < 1536 * 1024) {
+    if (src_len < (nt > 1 ? SMALL_STREAM : SMALL_STREAM_1T)) {
         uint8_t *raw = (uint8_t *)malloc(src_len);
         if (!raw) return -1;
         if (!pread_full(fd, raw, src_len, (off_t)file_off)) { free(raw); return -1; }
@@ -3217,7 +3222,7 @@ int pgb_inflate_zlib_parallel_stream_par(const uint8_t *src, size_t src_len,
                                          pgb_inflate_par_cb par_cb, void *ctx) {
     pthread_once(&g_fixed_once, init_fixed_tables);
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
-    if (nt <= 1 || src_len < 1536 * 1024) {
+    if (src_len < (nt > 1 ? SMALL_STREAM : SMALL_STREAM_1T)) {
         uint8_t *data = NULL;
         size_t len = 0;
         if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
@@ -3236,7 +3241,7 @@ int pgb_inflate_zlib_parallel_stream_fd_par(int fd, size_t file_off, size_t src_
     pthread_once(&g_fixed_once, init_fixed_tables);
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
     if (fd < 0 || src_len < 16) return -1;
-    if (nt <= 1 || src_len < 1536 * 1024) {
+    if (src_len < (nt > 1 ? SMALL_STREAM : SMALL_STREAM_1T)) {
         uint8_t *raw = (uint8_t *)malloc(src_len);
         if (!raw) return -1;
         if (!pread_full(fd, raw, src_len, (off_t)file_off)) { free(raw); return -1; }
@@ -3261,7 +3266,7 @@ int pgb_inflate_zlib_parallel_stream_wave(const uint8_t *src, size_t src_len,
                                           pgb_inflate_wave_cb wave_cb, void *ctx) {
     pthread_once(&g_fixed_once, init_fixed_tables);
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
-    if (nt <= 1 || src_len < 1536 * 1024) {
+    if (src_len < (nt > 1 ? SMALL_STREAM : SMALL_STREAM_1T)) {
         uint8_t *data = NULL;
         size_t len = 0;
         if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
@@ -3281,7 +3286,7 @@ int pgb_inflate_zlib_parallel_stream_fd_wave(int fd, size_t file_off, size_t src
     pthread_once(&g_fixed_once, init_fixed_tables);
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
     if (fd < 0 || src_len < 16) return -1;
-    if (nt <= 1 || src_len < 1536 * 1024) {
+    if (src_len < (nt > 1 ? SMALL_STREAM : SMALL_STREAM_1T)) {
         uint8_t *raw = (uint8_t *)malloc(src_len);
         if (!raw) return -1;
         if (!pread_full(fd, raw, src_len, (off_t)file_off)) { free(raw); return -1; }
