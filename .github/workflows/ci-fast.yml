@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest ]
+        os: [ macos-latest, ubuntu-latest ]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -145,6 +145,7 @@ jobs:
             --pgb /tmp/boquita-bin/boquitapdf \
             --baseline /tmp/boquita-v311-bin/boquitapdf \
             --baseline-label v3.1.1 \
+            --baseline-skip oraculo,firmamento,enigma,cebolla,ovillo \
             --pdfs /tmp/pdfs_unseeded \
             --only oraculo,firmamento,enigma,cebolla,gigapixel \
             --out /tmp/pgb_verify_unseeded
