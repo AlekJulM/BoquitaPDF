@@ -1,0 +1,52 @@
+name: Banco macOS
+
+on:
+  push:
+    branches: [ v5-wip ]
+    paths: [ .github/workflows/banco-macos.yml ]
+
+jobs:
+  banco:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-26, macos-15 ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Banco
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu; sysctl hw.perflevel0.logicalcpu || true
+          git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
+          AD=/tmp/pdf-arena/medir/adaptadores/boquitapdf
+          for v in A B C D; do
+            rm -rf /tmp/src$v; cp -R "$PWD" /tmp/src$v
+            case $v in B|D) sed -i '' 's/PGB_HAVE_ZLIB=1/PGB_SIN_ZLIB=1/' /tmp/src$v/CMakeLists.txt;; esac
+            case $v in C|D)
+              sed -i '' 's/^#if PGB_APPLE$/#if PGB_APPLE \&\& !defined(PGB_POOL)/' /tmp/src$v/src/pgb_threads.c
+              sed -i '' '1s/^/#define PGB_POOL 1\n/' /tmp/src$v/src/pgb_threads.c
+              sed -i '' 's/^#include <unistd.h>$/#include <unistd.h>\n#include <sys\/sysctl.h>/' /tmp/src$v/src/pgb_threads.c
+              sed -i '' 's/^    tls_in_pool = 1;\n    pthread_mutex_lock/&/; s/^    int wid_unused;//; s/^static void \*pgb_pool_worker_main(void \*arg) {$/&\n    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);/' /tmp/src$v/src/pgb_threads.c;;
+            esac
+            cmake -S $AD -B /tmp/b$v -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/bin$v -DBOQUITAPDF_FUENTE=/tmp/src$v > /tmp/c$v.log 2>&1 || tail -20 /tmp/c$v.log
+            cmake --build /tmp/b$v --parallel > /tmp/m$v.log 2>&1 || grep -E "error" /tmp/m$v.log | head
+          done
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/full --niveles 10 --semilla 42
+          cat > /tmp/alt.py <<'PY'
+          import subprocess,json,os,statistics as st,hashlib
+          F='/tmp/full/singularidad_abismo.pdf';V='ABCD';r={v:[[],[],[]] for v in V};h={}
+          for i in range(12):
+              for v in (V if i%2 else V[::-1]):
+                  p=subprocess.Popen([f'/tmp/bin{v}/boquitapdf',F,'1000','/tmp/o'+v,'1'],stdout=subprocess.PIPE,text=True)
+                  o=p.stdout.read();_,_,u=os.wait4(p.pid,0);p.returncode=0
+                  if i==0: h[v]=hashlib.md5(open(f'/tmp/o{v}_p1.ppm','rb').read()).hexdigest()[:8];continue
+                  r[v][0].append([json.loads(l)['s'] for l in o.splitlines() if '"pagina"' in l][0]*1000);r[v][1].append(u.ru_utime*1000);r[v][2].append(u.ru_stime*1000)
+          for v in V: print('BANCO',v,h[v],'reloj med %.0f min %.0f | usuario %.0f | sistema %.0f'%(st.median(r[v][0]),min(r[v][0]),st.median(r[v][1]),st.median(r[v][2])),flush=True)
+          PY
+          /tmp/venv/bin/python3 /tmp/alt.py
+          for v in A D; do
+            (for i in 1 2 3; do /tmp/bin$v/boquitapdf /tmp/full/singularidad_abismo.pdf 1000 /tmp/s 1 > /dev/null; done) & sleep 0.2
+            sample boquitapdf 1 1 -file /tmp/s$v.txt > /dev/null 2>&1 || true; wait
+            echo "PERFIL $v"; sed -n '/Sort by top of stack/,/Binary Images/p' /tmp/s$v.txt | head -28
+          done
