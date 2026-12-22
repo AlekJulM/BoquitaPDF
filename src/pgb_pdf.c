@@ -1832,14 +1832,29 @@ static bool pdf_pread_full(int fd, uint8_t *buf, size_t len, off_t off) {
     return true;
 }
 
+bool pgb_image_self_described(pgb_doc *doc, const pgb_obj *stm_obj) {
+    bool own = false;
+    pgb_obj *f = pgb_resolve(doc, pgb_dict_get(stm_obj, "Filter"), &own);
+    const pgb_obj *l = f && f->type == PGB_OBJ_ARRAY && f->u.arr.len ? f->u.arr.items[f->u.arr.len - 1] : f;
+    bool r = l && l->type == PGB_OBJ_NAME && (strcmp(l->u.name, "DCTDecode") == 0 || strcmp(l->u.name, "DCT") == 0 ||
+                                              strcmp(l->u.name, "JPXDecode") == 0);
+    if (own) pgb_obj_free(f);
+    return r;
+}
+
 int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
                       int nthreads, uint8_t **out_data, size_t *out_len) {
+    return pgb_decode_image(doc, stm_obj, nthreads, NULL, out_data, out_len);
+}
+
+int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_image_info *info,
+                     uint8_t **out_data, size_t *out_len) {
     if (!stm_obj || stm_obj->type != PGB_OBJ_STREAM) return -1;
     size_t raw_off = stm_obj->u.stm.data_off;
     size_t raw_len = stm_obj->u.stm.data_len;
     uint8_t *raw_tmp = NULL;
-    const uint8_t *raw = doc->map + raw_off;
-    if (raw_len >= 64 * 1024 && doc->fd >= 0) {
+    const uint8_t *raw = stm_obj->u.stm.mem ? stm_obj->u.stm.mem : doc->map + raw_off;
+    if (raw_len >= 64 * 1024 && doc->fd >= 0 && !stm_obj->u.stm.mem) {
         raw_tmp = (uint8_t *)malloc(raw_len);
         if (raw_tmp) {
             if (pdf_pread_full(doc->fd, raw_tmp, raw_len, (off_t)raw_off)) {
@@ -1854,7 +1869,7 @@ int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
     pgb_obj *flt = pgb_dict_get(stm_obj, "Filter");
 
     /* ISO 32000-1 §7.6: Decrypt stream bytes BEFORE filter decoding (unless Identity/XRef/unencrypted Metadata) */
-    if (doc->crypt && doc->crypt->active && raw_len > 0 &&
+    if (doc->crypt && doc->crypt->active && raw_len > 0 && !stm_obj->u.stm.mem &&
         stm_obj->u.stm.obj_num != doc->crypt->enc_obj_num) {
         bool skip_dec = false;
         pgb_obj *tp = pgb_dict_get(stm_obj, "Type");
@@ -2032,6 +2047,7 @@ int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
             free(cur); cur = nxt; cur_len = o;
         } else if (strcmp(fn, "CCITTFaxDecode") == 0 || strcmp(fn, "CCF") == 0) {
             int64_t kv = 0, cols = 1728, rows = 0;
+            pgb_ccitt_params cp = { 0, 1728, false, true };
             bool black_is_1 = false;
             if (dp) {
                 pgb_obj_as_int(pgb_dict_get(dp, "K"), &kv);
@@ -2039,21 +2055,48 @@ int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
                 pgb_obj_as_int(pgb_dict_get(dp, "Rows"), &rows);
                 pgb_obj *b1 = pgb_dict_get(dp, "BlackIs1");
                 if (b1 && b1->type == PGB_OBJ_BOOL) black_is_1 = b1->u.b;
+                b1 = pgb_dict_get(dp, "EncodedByteAlign");
+                if (b1 && b1->type == PGB_OBJ_BOOL) cp.byte_align = b1->u.b;
+                b1 = pgb_dict_get(dp, "EndOfBlock");
+                if (b1 && b1->type == PGB_OBJ_BOOL) cp.end_of_block = b1->u.b;
             }
             if (rows <= 0) pgb_obj_as_int(pgb_dict_get(stm_obj, "Height"), &rows);
+            cp.k = kv < 0 ? -1 : (kv > 0 ? 1 : 0);
+            cp.columns = cols > 0 && cols <= 100000 ? (int)cols : 1728;
             uint8_t *nxt = NULL; size_t nlen = 0;
-            if (pgb_decode_ccitt(cur, cur_len, (int)kv, (int)cols, (int)rows, black_is_1, &nxt, &nlen) != 0) {
+            if (pgb_decode_ccitt(cur, cur_len, &cp, rows > 100000 ? 0 : (int)rows, black_is_1, &nxt, &nlen) != 0) {
                 free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
             }
+            free(cur); cur = nxt; cur_len = nlen;
+        } else if (strcmp(fn, "JBIG2Decode") == 0) {
+            int64_t iw = 0, ih = 0;
+            pgb_obj_as_int(pgb_dict_get(stm_obj, "Width"), &iw);
+            pgb_obj_as_int(pgb_dict_get(stm_obj, "Height"), &ih);
+            uint8_t *gl = NULL, *nxt = NULL;
+            size_t gl_len = 0, nlen = 0;
+            bool gl_owned = false;
+            pgb_obj *go = dp ? pgb_resolve(doc, pgb_dict_get(dp, "JBIG2Globals"), &gl_owned) : NULL;
+            if (go && go->type == PGB_OBJ_STREAM && go != stm_obj) pgb_decode_stream(doc, go, nthreads, &gl, &gl_len);
+            if (gl_owned) pgb_obj_free(go);
+            int jr = iw > 0 && ih > 0 && iw <= 100000 && ih <= 100000
+                         ? pgb_decode_jbig2(cur, cur_len, gl, gl_len, (int)iw, (int)ih, &nxt, &nlen) : -1;
+            free(gl);
+            if (jr != 0) { free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1; }
             free(cur); cur = nxt; cur_len = nlen;
         } else if (strcmp(fn, "Crypt") == 0) {
             /* Already decrypted (or skipped for /Identity) prior to filter pipeline */
             continue;
+        } else if (strcmp(fn, "JPXDecode") == 0) {
+            uint8_t *nxt = NULL; size_t nlen = 0;
+            if (pgb_decode_jpx(cur, cur_len, info && info->raw_index, nthreads, info, &nxt, &nlen) != 0) {
+                free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
+            }
+            free(cur); cur = nxt; cur_len = nlen;
         } else if (strcmp(fn, "DCTDecode") == 0 || strcmp(fn, "DCT") == 0) {
             int64_t ct = -1;
             if (dp) pgb_obj_as_int(pgb_dict_get(dp, "ColorTransform"), &ct);
             uint8_t *nxt = NULL; size_t nlen = 0;
-            if (pgb_decode_dct(cur, cur_len, (int)ct, &nxt, &nlen) != 0) {
+            if (pgb_decode_dct(cur, cur_len, (int)ct, info, &nxt, &nlen) != 0) {
                 free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;

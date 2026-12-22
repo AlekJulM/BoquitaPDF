@@ -612,4 +612,11 @@ static pgb_cs *cs_load(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw, int
     return cs;
 }
 
+pgb_cs *pgb_cs_device(int ncomp) {
+    pgb_obj name;
+    memset(&name, 0, sizeof(name));
+    name.type = PGB_OBJ_NAME;
+    name.u.name = ncomp == 1 ? "DeviceGray" : ncomp == 3 ? "DeviceRGB" : "DeviceCMYK";
+    return ncomp == 1 || ncomp == 3 || ncomp == 4 ? cs_load(NULL, NULL, &name, 0) : NULL;
+}
 pgb_cs *pgb_cs_load(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw) { return cs_load(doc, res, raw, 0); }

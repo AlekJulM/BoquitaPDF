@@ -232,6 +232,7 @@ struct pgb_obj {
             pgb_obj *dict;
             size_t data_off; /* offset in file mmap */
             size_t data_len; /* raw encoded length */
+            const uint8_t *mem; /* inline image data (borrowed, never encrypted); NULL when it lives in the file */
             int obj_num;
             int gen;
         } stm;
@@ -420,15 +421,36 @@ pgb_obj *pgb_resolve(pgb_doc *doc, pgb_obj *o, bool *owned);
 pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos);
 
 /* Decode stream bytes (handles FlateDecode, ASCIIHex, ASCII85, RLE, LZW, CCITT, DCT, PNG Predictors). */
+/* What a self-describing image codec (DCT, JPX) says about its own data: 8-bit interleaved samples */
+typedef struct pgb_image_info {
+    bool raw_index;         /* in: keep sample values unscaled, for Indexed colour spaces */
+    int w, h, ncomp;        /* out: 0 when the last filter does not describe the image */
+    uint8_t *alpha;         /* out: opacity channel of the codestream, owned by the caller */
+} pgb_image_info;
 int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
                       int nthreads, uint8_t **out_data, size_t *out_len);
+int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_image_info *info,
+                     uint8_t **out_data, size_t *out_len);
+bool pgb_image_self_described(pgb_doc *doc, const pgb_obj *stm_obj); /* last filter is DCT or JPX */
 int pgb_decode_ascii85(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len);
 int pgb_decode_lzw(const uint8_t *src, size_t len, int early_change,
                    uint8_t **out_data, size_t *out_len);
-int pgb_decode_ccitt(const uint8_t *src, size_t len, int k_param,
-                     int columns, int rows, bool black_is_1,
-                     uint8_t **out_data, size_t *out_len);
-int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform,
+#define PGB_FILTER_MAX_OUT (64ULL * 1024ULL * 1024ULL) /* bytes one image or text filter may produce */
+
+typedef struct pgb_ccitt_params {
+    int k;                  /* < 0 Group 4, 0 Group 3 1-D, > 0 Group 3 2-D */
+    int columns;
+    bool byte_align, end_of_block;
+} pgb_ccitt_params;
+int pgb_ccitt_lines(const uint8_t *src, size_t len, const pgb_ccitt_params *p,
+                    uint8_t *out, size_t stride, int rows, size_t *consumed);
+int pgb_decode_ccitt(const uint8_t *src, size_t len, const pgb_ccitt_params *params,
+                     int rows, bool black_is_1, uint8_t **out_data, size_t *out_len);
+int pgb_decode_jbig2(const uint8_t *src, size_t len, const uint8_t *globals, size_t globals_len,
+                     int width, int height, uint8_t **out_data, size_t *out_len);
+int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_image_info *info,
+                   uint8_t **out_data, size_t *out_len);
+int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads, pgb_image_info *info,
                    uint8_t **out_data, size_t *out_len);
 bool pgb_ocg_is_hidden(const pgb_doc *doc, int ocg_num);
 bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj);
@@ -877,6 +899,7 @@ int pgb_fn_outputs(const pgb_fn *f);
 void pgb_fn_eval(const pgb_fn *f, const double *in, int n_in, double *out /* [PGB_FN_MAX_OUT] */);
 
 pgb_cs *pgb_cs_load(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw);
+pgb_cs *pgb_cs_device(int ncomp); /* 1, 3 or 4 components; NULL otherwise */
 void pgb_cs_free(pgb_doc *doc, pgb_cs *cs);
 int pgb_cs_components(const pgb_cs *cs);
 pgb_cs_kind pgb_cs_get_kind(const pgb_cs *cs);

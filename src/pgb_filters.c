@@ -9,7 +9,6 @@
  * All bounds-checked for adversarial/fuzzed streams (zero UB, capped output).
  * ============================================================================ */
 
-#define PGB_FILTER_MAX_OUT (64ULL * 1024ULL * 1024ULL)
 
 /* ============================================================================
  * 1. ASCII85Decode
@@ -180,255 +179,6 @@ int pgb_decode_lzw(const uint8_t *src, size_t len, int early_change,
 
     *out_data = out;
     *out_len = o;
-    return 0;
-}
-
-/* ============================================================================
- * 3. CCITTFaxDecode (ITU-T T.6 Group 4 K<0 and T.4 1D K==0)
- * ============================================================================ */
-typedef struct ccitt_code {
-    uint16_t code;
-    uint8_t len;
-    int16_t run;
-} ccitt_code;
-
-static const ccitt_code k_ccitt_white[] = {
-    /* Terminating 0..63 */
-    {0x35,8,0},{0x07,6,1},{0x07,4,2},{0x08,4,3},{0x0B,4,4},{0x0C,4,5},{0x0E,4,6},{0x0F,4,7},
-    {0x13,5,8},{0x14,5,9},{0x07,5,10},{0x08,5,11},{0x08,6,12},{0x03,6,13},{0x34,6,14},{0x35,6,15},
-    {0x2A,6,16},{0x2B,6,17},{0x27,7,18},{0x0C,7,19},{0x08,7,20},{0x17,7,21},{0x03,7,22},{0x04,7,23},
-    {0x28,7,24},{0x2B,7,25},{0x13,7,26},{0x24,7,27},{0x18,7,28},{0x02,8,29},{0x03,8,30},{0x1A,8,31},
-    {0x1B,8,32},{0x12,8,33},{0x13,8,34},{0x14,8,35},{0x15,8,36},{0x16,8,37},{0x17,8,38},{0x28,8,39},
-    {0x29,8,40},{0x2A,8,41},{0x2B,8,42},{0x2C,8,43},{0x2D,8,44},{0x04,8,45},{0x05,8,46},{0x0A,8,47},
-    {0x0B,8,48},{0x52,8,49},{0x53,8,50},{0x54,8,51},{0x55,8,52},{0x24,8,53},{0x25,8,54},{0x58,8,55},
-    {0x59,8,56},{0x5A,8,57},{0x5B,8,58},{0x4A,8,59},{0x4B,8,60},{0x32,8,61},{0x33,8,62},{0x34,8,63},
-    /* Make-up 64..1728 */
-    {0x1B,5,64},{0x12,5,128},{0x17,6,192},{0x37,7,256},{0x36,8,320},{0x37,8,384},{0x64,8,448},{0x65,8,512},
-    {0x68,8,576},{0x67,8,640},{0xCC,9,704},{0xCD,9,768},{0xD2,9,832},{0xD3,9,896},{0xD4,9,960},{0xD5,9,1024},
-    {0xD6,9,1088},{0xD7,9,1152},{0xD8,9,1216},{0xD9,9,1280},{0xDA,9,1344},{0xDB,9,1408},{0x98,9,1472},{0x99,9,1536},
-    {0x9A,9,1600},{0x18,6,1664},{0x9B,9,1728},
-    /* Common extended make-up 1792..2560 */
-    {0x08,11,1792},{0x0C,11,1856},{0x0D,11,1920},{0x12,12,1984},{0x13,12,2048},{0x14,12,2112},
-    {0x15,12,2176},{0x16,12,2240},{0x17,12,2304},{0x1C,12,2368},{0x1D,12,2432},{0x1E,12,2496},{0x1F,12,2560}
-};
-
-static const ccitt_code k_ccitt_black[] = {
-    /* Terminating 0..63 */
-    {0x37,10,0},{0x02,3,1},{0x03,2,2},{0x02,2,3},{0x03,3,4},{0x03,4,5},{0x02,4,6},{0x03,5,7},
-    {0x05,6,8},{0x04,6,9},{0x04,7,10},{0x05,7,11},{0x07,7,12},{0x04,8,13},{0x07,8,14},{0x18,9,15},
-    {0x17,10,16},{0x18,10,17},{0x08,10,18},{0x67,11,19},{0x68,11,20},{0x6C,11,21},{0x37,11,22},{0x28,11,23},
-    {0x17,11,24},{0x18,11,25},{0xCA,12,26},{0xCB,12,27},{0xCC,12,28},{0xCD,12,29},{0x68,12,30},{0x69,12,31},
-    {0x6A,12,32},{0x6B,12,33},{0xD2,12,34},{0xD3,12,35},{0xD4,12,36},{0xD5,12,37},{0xD6,12,38},{0xD7,12,39},
-    {0x6C,12,40},{0x6D,12,41},{0xDA,12,42},{0xDB,12,43},{0x54,12,44},{0x55,12,45},{0x56,12,46},{0x57,12,47},
-    {0x64,12,48},{0x65,12,49},{0x52,12,50},{0x53,12,51},{0x24,12,52},{0x37,12,53},{0x38,12,54},{0x27,12,55},
-    {0x28,12,56},{0x58,12,57},{0x59,12,58},{0x2B,12,59},{0x2C,12,60},{0x5A,12,61},{0x66,12,62},{0x67,12,63},
-    /* Make-up 64..1728 */
-    {0x0F,10,64},{0xC8,12,128},{0xC9,12,192},{0x5B,12,256},{0x33,12,320},{0x34,12,384},{0x35,12,448},
-    {0x6C,13,512},{0x6D,13,576},{0x4A,13,640},{0x4B,13,704},{0x4C,13,768},{0x4D,13,832},{0x72,13,896},
-    {0x73,13,960},{0x74,13,1024},{0x75,13,1088},{0x76,13,1152},{0x77,13,1216},{0x52,13,1280},{0x53,13,1344},
-    {0x54,13,1408},{0x55,13,1472},{0x5A,13,1536},{0x5B,13,1600},{0x64,13,1664},{0x65,13,1728},
-    /* Common extended make-up 1792..2560 */
-    {0x08,11,1792},{0x0C,11,1856},{0x0D,11,1920},{0x12,12,1984},{0x13,12,2048},{0x14,12,2112},
-    {0x15,12,2176},{0x16,12,2240},{0x17,12,2304},{0x1C,12,2368},{0x1D,12,2432},{0x1E,12,2496},{0x1F,12,2560}
-};
-
-typedef struct msb_bitr {
-    const uint8_t *src;
-    size_t len;
-    size_t byte_pos;
-    uint64_t buf;
-    int bits;
-} msb_bitr;
-
-static inline void msb_refill(msb_bitr *br) {
-    while (br->bits <= 56 && br->byte_pos < br->len) {
-        br->buf = (br->buf << 8) | br->src[br->byte_pos++];
-        br->bits += 8;
-    }
-}
-
-static inline uint32_t msb_peek(msb_bitr *br, int n) {
-    msb_refill(br);
-    if (br->bits < n) {
-        return (uint32_t)((br->buf << (n - br->bits)) & ((1ULL << n) - 1ULL));
-    }
-    return (uint32_t)((br->buf >> (br->bits - n)) & ((1ULL << n) - 1ULL));
-}
-
-static inline void msb_drop(msb_bitr *br, int n) {
-    if (n > br->bits) br->bits = 0;
-    else br->bits -= n;
-}
-
-static int ccitt_read_run(msb_bitr *br, int is_black) {
-    const ccitt_code *tab = is_black ? k_ccitt_black : k_ccitt_white;
-    size_t ntab = is_black ? (sizeof(k_ccitt_black) / sizeof(k_ccitt_black[0]))
-                           : (sizeof(k_ccitt_white) / sizeof(k_ccitt_white[0]));
-    int total = 0;
-    for (int iter = 0; iter < 64; iter++) {
-        msb_refill(br);
-        if (br->bits == 0) return -1;
-        int matched = -1;
-        for (size_t i = 0; i < ntab; i++) {
-            int l = tab[i].len;
-            if (l <= br->bits && msb_peek(br, l) == tab[i].code) {
-                msb_drop(br, l);
-                matched = tab[i].run;
-                break;
-            }
-        }
-        if (matched < 0) return -1;
-        total += matched;
-        if (matched < 64) return total;
-    }
-    return total;
-}
-
-int pgb_decode_ccitt(const uint8_t *src, size_t len, int k_param,
-                     int columns, int rows, bool black_is_1,
-                     uint8_t **out_data, size_t *out_len) {
-    if (columns <= 0) columns = 1728;
-    if (columns > 65536) return -1;
-    bool know_rows = (rows > 0);
-    if (rows <= 0) rows = 4096;
-    if (rows > 65536) return -1;
-
-    size_t row_bytes = (size_t)(columns + 7) / 8u;
-    if ((uint64_t)row_bytes * (uint64_t)rows > PGB_FILTER_MAX_OUT) return -1;
-
-    uint8_t *out = (uint8_t *)malloc(row_bytes * (size_t)rows);
-    uint8_t *ref_line = (uint8_t *)calloc((size_t)columns + 2u, 1); /* 0 = white, 1 = black */
-    uint8_t *cur_line = (uint8_t *)calloc((size_t)columns + 2u, 1);
-    if (!out || !ref_line || !cur_line) {
-        free(out); free(ref_line); free(cur_line); return -1;
-    }
-
-    msb_bitr br = { src, len, 0, 0, 0 };
-    int out_rows = 0;
-
-    for (int r = 0; r < rows; r++) {
-        msb_refill(&br);
-        if (br.bits == 0) break;
-        /* Check for EOFB (000000000001) */
-        if (br.bits >= 12 && msb_peek(&br, 12) == 0x001u) {
-            if (k_param < 0) break;
-            msb_drop(&br, 12);
-            msb_refill(&br);
-            if (br.bits == 0) break;
-        }
-
-        memset(cur_line, 0, (size_t)columns);
-        if (k_param < 0) {
-            /* Group 4 (T.6) 2D line decode */
-            int a0 = -1;
-            int color = 0; /* 0 = white, 1 = black */
-            bool ok = true;
-            while (a0 < columns) {
-                msb_refill(&br);
-                if (br.bits == 0) { ok = false; break; }
-
-                /* Find b1 (first changing element on ref_line strictly right of a0 with color != current)
-                 * and b2 (next changing element on ref_line after b1) */
-                int b1 = columns, b2 = columns;
-                int scan = (a0 < 0) ? 0 : (a0 + 1);
-                if (a0 < 0) {
-                    /* Imaginary white pixel at -1: first black pixel at >= 0 is b1 */
-                    for (int x = 0; x < columns; x++) {
-                        if (ref_line[x] != 0) { b1 = x; break; }
-                    }
-                } else {
-                    for (int x = scan; x < columns; x++) {
-                        if (ref_line[x] != ref_line[x - 1] && ref_line[x] != color) {
-                            b1 = x; break;
-                        }
-                    }
-                }
-                if (b1 < columns) {
-                    for (int x = b1 + 1; x < columns; x++) {
-                        if (ref_line[x] != ref_line[b1]) { b2 = x; break; }
-                    }
-                }
-
-                /* Decode 2D mode */
-                int a1 = -1;
-                if (msb_peek(&br, 1) == 1u) {
-                    msb_drop(&br, 1); a1 = b1; /* V(0) */
-                } else if (br.bits >= 3 && msb_peek(&br, 3) == 0x3u) {
-                    msb_drop(&br, 3); a1 = b1 + 1; /* VR(1) */
-                } else if (br.bits >= 3 && msb_peek(&br, 3) == 0x2u) {
-                    msb_drop(&br, 3); a1 = b1 - 1; /* VL(1) */
-                } else if (br.bits >= 4 && msb_peek(&br, 4) == 0x1u) {
-                    /* Pass mode */
-                    msb_drop(&br, 4);
-                    int s = a0 < 0 ? 0 : a0;
-                    int e = b2 > columns ? columns : b2;
-                    if (color && e > s) memset(cur_line + s, 1, (size_t)(e - s));
-                    a0 = b2;
-                    continue;
-                } else if (br.bits >= 3 && msb_peek(&br, 3) == 0x1u) {
-                    /* Horizontal mode: H + run(color) + run(!color) */
-                    msb_drop(&br, 3);
-                    int r1 = ccitt_read_run(&br, color);
-                    int r2 = ccitt_read_run(&br, 1 - color);
-                    if (r1 < 0 || r2 < 0) { ok = false; break; }
-                    int s = a0 < 0 ? 0 : a0;
-                    int e1 = s + r1; if (e1 > columns) e1 = columns;
-                    if (color && e1 > s) memset(cur_line + s, 1, (size_t)(e1 - s));
-                    int e2 = e1 + r2; if (e2 > columns) e2 = columns;
-                    if (!color && e2 > e1) memset(cur_line + e1, 1, (size_t)(e2 - e1));
-                    a0 = e2;
-                    continue;
-                } else if (br.bits >= 6 && msb_peek(&br, 6) == 0x3u) {
-                    msb_drop(&br, 6); a1 = b1 + 2; /* VR(2) */
-                } else if (br.bits >= 6 && msb_peek(&br, 6) == 0x2u) {
-                    msb_drop(&br, 6); a1 = b1 - 2; /* VL(2) */
-                } else if (br.bits >= 7 && msb_peek(&br, 7) == 0x3u) {
-                    msb_drop(&br, 7); a1 = b1 + 3; /* VR(3) */
-                } else if (br.bits >= 7 && msb_peek(&br, 7) == 0x2u) {
-                    msb_drop(&br, 7); a1 = b1 - 3; /* VL(3) */
-                } else {
-                    ok = false;
-                    break;
-                }
-
-                if (a1 < 0) a1 = 0;
-                if (a1 > columns) a1 = columns;
-                int s = a0 < 0 ? 0 : a0;
-                if (a1 < s) a1 = s;
-                if (color && a1 > s) memset(cur_line + s, 1, (size_t)(a1 - s));
-                a0 = a1;
-                color = 1 - color;
-            }
-            if (!ok && out_rows > 0 && !know_rows) break;
-        } else {
-            /* Group 3 1D (K == 0) */
-            int x = 0, color = 0;
-            while (x < columns) {
-                int run = ccitt_read_run(&br, color);
-                if (run < 0) break;
-                int e = x + run; if (e > columns) e = columns;
-                if (color && e > x) memset(cur_line + x, 1, (size_t)(e - x));
-                x = e;
-                color = 1 - color;
-            }
-        }
-
-        /* Pack cur_line (0=white, 1=black) into PDF bitmap bits (BlackIs1=false -> white=1, black=0) */
-        uint8_t *dst = out + (size_t)out_rows * row_bytes;
-        memset(dst, 0, row_bytes);
-        for (int x = 0; x < columns; x++) {
-            int bit = black_is_1 ? (cur_line[x] != 0) : (cur_line[x] == 0);
-            if (bit) dst[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
-        }
-        memcpy(ref_line, cur_line, (size_t)columns);
-        out_rows++;
-    }
-
-    free(ref_line);
-    free(cur_line);
-    if (out_rows == 0) { free(out); return -1; }
-    *out_data = out;
-    *out_len = (size_t)out_rows * row_bytes;
     return 0;
 }
 
@@ -794,7 +544,7 @@ static void jpeg_write_mcu(uint8_t *out, int w, int h, int ncomp,
     }
 }
 
-int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform,
+int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_image_info *info,
                    uint8_t **out_data, size_t *out_len) {
     if (len < 4 || src[0] != 0xFF || src[1] != 0xD8) return -1;
     pthread_once(&g_jpeg_cos_once, jpeg_init_cos_tab);
@@ -859,7 +609,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform,
             w = (mp[3] << 8) | mp[4];
             ncomp = mp[5];
             mp += 6;
-            if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > 16777216ULL || ncomp < 1 || ncomp > 4) goto fail;
+            if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > 100000000ULL || ncomp < 1 || ncomp > 4) goto fail;
             if (mp + ncomp * 3 > mend) goto fail;
             max_h = 1; max_v = 1;
             for (int i = 0; i < ncomp; i++) {
@@ -1149,6 +899,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform,
 
 done_decode:
     for (int c = 0; c < 4; c++) free(coeffs[c]);
+    if (info) { info->w = w; info->h = h; info->ncomp = ncomp; }
     *out_data = out;
     *out_len = out_sz;
     return 0;
