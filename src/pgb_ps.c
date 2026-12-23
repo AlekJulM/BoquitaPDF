@@ -28,8 +28,7 @@ typedef enum ps_op {
     PS_DUP, PS_EXCH, PS_POP, PS_COPY, PS_INDEX, PS_ROLL,
     PS_IF, PS_IFELSE,
     PS_REPEAT_LOOP,
-    PS_REPEAT_SEQ,
-    PS_KEYED_MOD_LOOP
+    PS_REPEAT_SEQ
 } ps_op;
 
 typedef enum ssa_op {
@@ -125,59 +124,6 @@ typedef struct ps_seq_loop {
     ps_seq_jit2_fn jit2_fn;
 } ps_seq_loop;
 
-typedef void (*ps_keyed_neon5_fn)(int16_t *xy, const int16_t *c_tile, uint32_t n_pairs, const int16_t *consts);
-typedef void (*ps_keyed_neon5_dual_fn)(int16_t *xy_neon, const int16_t *c_tile, uint32_t n_pairs,
-                                       const int16_t *consts, uint64_t *xy_sc,
-                                       const uint64_t *const *A_ptrs);
-
-typedef struct ps_keyed_loop {
-    int64_t p;
-    int n_rounds;
-    int32_t *keys;
-    int32_t *lin_c;
-    int32_t *quad_q;
-    int16_t *lin_c_centered;
-    int16_t *c_keys;
-    int16_t *shift_kappa;
-    int16_t *shift_c;
-    int16_t m;
-    int16_t b_mod;
-    int16_t bound_B;
-    int16_t shift_b;
-    int shift_s;
-    bool has_linear;
-    bool simd_round_ok;
-    bool neon5_ok;
-    bool shift_ok;
-    /* Universal 16-bit Montgomery SIMD tier (covers ALL odd p in [3, 16383]) */
-    bool mont_ok;
-    bool mont_use_shift;
-    bool mont_lazy2;
-    int mont_shift_s;
-    int16_t mont_p_inv;
-    int16_t mont_m;
-    int32_t mont_R;
-    int32_t mont_R_inv;
-    int16_t *mont_k_hat;
-    int16_t *mont_c_k;
-    int16_t *mont_c_hat;
-    int16_t *mont_c_mc;
-    void *jit_mem;
-    size_t jit_size;
-    ps_keyed_neon5_fn jit_neon5_fn;
-    void *jit_mixed_mem;
-    size_t jit_mixed_size;
-    ps_keyed_neon5_fn jit_mixed_fn;
-    void *jit_mont_mem;
-    size_t jit_mont_size;
-    ps_keyed_neon5_fn jit_mont_fn;
-    uint64_t *sc_table;
-    const uint64_t **sc_A_ptrs;
-    void *jit_dual_mem;
-    size_t jit_dual_size;
-    ps_keyed_neon5_dual_fn jit_dual_fn;
-} ps_keyed_loop;
-
 typedef struct ps_inst {
     ps_op op;
     double val;
@@ -197,12 +143,8 @@ struct pgb_ps_func {
     int n_loops;
     ps_seq_loop *seqs;
     int n_seqs;
-    ps_keyed_loop *keyed_loops;
-    int n_keyed_loops;
     /* Fast batch flag: straight prefix pushes -> 1 rerolled loop -> tail */
     int main_loop_pc;
-    /* Fast batch flag: straight non-branching prefix -> PS_KEYED_MOD_LOOP -> tail */
-    int main_keyed_pc;
     /* Certified single-slot pure epilogue memoization (e.g. escape-count -> RGB palette!) */
     int epilogue_pc;
     int epilogue_slot;
@@ -1754,6 +1696,31 @@ static inline double fast_cos_deg(double deg) {
     return (qu & 2u) ? -res : res;
 }
 
+/* The same for |deg| < 1e12, without branches. `turn`: 1 for the cosine */
+static PGB_ALWAYS_INLINE double sin_deg_small(double deg, uint64_t turn) {
+    const double qd = rint(deg * (1.0 / 90.0)), low = qd + 6755399441055744.0; /* its last bits are those of qd */
+    uint64_t qu;
+    memcpy(&qu, &low, 8);
+    qu += turn;
+    const double r = (deg - qd * 90.0) * (M_PI / 180.0), r2 = r * r, r4 = r2 * r2, r8 = r4 * r4;
+    const double sr = r * ((1.0 + r2 * -1.66666666666666657415e-01)
+                         + r4 * (8.33333333333333321769e-03 + r2 * -1.98412698412698412525e-04)
+                         + r8 * ((2.75573192239858925106e-06 + r2 * -2.50521083854417202242e-08)
+                               + r4 * (1.60590438368216133406e-10 + r2 * -7.64716373181981641227e-13)));
+    const double cr = (1.0 + r2 * -5.00000000000000000000e-01)
+                    + r4 * (4.16666666666666643537e-02 + r2 * -1.38888888888888894189e-03)
+                    + r8 * ((2.48015873015873015657e-05 + r2 * -2.75573192239858925106e-07)
+                          + r4 * (2.08767569878681001869e-09 + r2 * -1.14707455977297245290e-11));
+    uint64_t bits, a, b;
+    memcpy(&a, &sr, 8);
+    memcpy(&b, &cr, 8);
+    const uint64_t odd = 0u - (qu & 1u);
+    bits = ((a & ~odd) | (b & odd)) ^ ((qu & 2u) << 62);
+    double out;
+    memcpy(&out, &bits, 8);
+    return out;
+}
+
 static inline bool exec_ssa_step_once(const ps_rerolled_loop *L, double *slots) {
     double reg[128];
     const ssa_node *nodes = L->nodes;
@@ -2153,8 +2120,6 @@ typedef struct ps_builder {
     int n_loops, loops_cap;
     ps_seq_loop *seqs;
     int n_seqs, seqs_cap;
-    ps_keyed_loop *keyed_loops;
-    int n_keyed_loops, keyed_cap;
     ps_raw_cache_entry cache[128];
     int cache_len;
 } ps_builder;
@@ -2238,1450 +2203,6 @@ static bool compile_range(ps_builder *pb, const ps_tok *toks, int a, int b) {
     return true;
 }
 
-/* ============================================================================
- * Straight-Line Keyed Modular Recurrence Lifter, Finite Domain Certifier &
- * Unified ARM64 NEON / AVX2 Backend (Quotient Split + Universal Montgomery16)
- *   Detects straight-line sequences equivalent (under exact integer bivariate
- *   polynomial normalization + stack simulation) to ANY degree-<=2 Feistel round:
- *     (X, Y) -> (Y, (X + q_i * Y^2 + c_i * Y + k_i) mod p)
- *   for arbitrary Pluma rewrites, arbitrary modulus p >= 2, and arbitrary keys.
- * ============================================================================ */
-typedef struct km_val {
-    uint8_t kind;   /* 0=lower untouched slot, 1=exact int poly in (X,Y), 2=mod_res */
-    int16_t slot;
-    int64_t c[6];   /* [0]=1, [1]=X, [2]=Y, [3]=X^2, [4]=XY, [5]=Y^2 */
-    int64_t mod_p;
-    int64_t mod_q;
-    int64_t mod_c;
-    int64_t mod_k;
-} km_val;
-
-static inline bool km_in_range(int64_t v) {
-    return v >= -(1LL << 46) && v <= (1LL << 46);
-}
-
-static inline bool km_is_const(const km_val *v) {
-    return v->kind == 1 && v->c[1] == 0 && v->c[2] == 0 &&
-           v->c[3] == 0 && v->c[4] == 0 && v->c[5] == 0;
-}
-
-static inline bool km_is_Y(const km_val *v) {
-    return v->kind == 1 && v->c[0] == 0 && v->c[1] == 0 && v->c[2] == 1 &&
-           v->c[3] == 0 && v->c[4] == 0 && v->c[5] == 0;
-}
-
-static inline int km_deg(const km_val *v) {
-    if (v->c[3] || v->c[4] || v->c[5]) return 2;
-    if (v->c[1] || v->c[2]) return 1;
-    return 0;
-}
-
-static bool km_mul(const km_val *a, const km_val *b, km_val *out) {
-    if (a->kind != 1 || b->kind != 1) return false;
-    if (km_deg(a) + km_deg(b) > 2) return false;
-    __int128 r[6];
-    r[0] = (__int128)a->c[0] * b->c[0];
-    r[1] = (__int128)a->c[0] * b->c[1] + (__int128)a->c[1] * b->c[0];
-    r[2] = (__int128)a->c[0] * b->c[2] + (__int128)a->c[2] * b->c[0];
-    r[3] = (__int128)a->c[0] * b->c[3] + (__int128)a->c[3] * b->c[0] + (__int128)a->c[1] * b->c[1];
-    r[4] = (__int128)a->c[0] * b->c[4] + (__int128)a->c[4] * b->c[0] + (__int128)a->c[1] * b->c[2] + (__int128)a->c[2] * b->c[1];
-    r[5] = (__int128)a->c[0] * b->c[5] + (__int128)a->c[5] * b->c[0] + (__int128)a->c[2] * b->c[2];
-    memset(out, 0, sizeof(*out));
-    out->kind = 1;
-    for (int k = 0; k < 6; k++) {
-        if (r[k] < -((__int128)1 << 46) || r[k] > ((__int128)1 << 46)) return false;
-        out->c[k] = (int64_t)r[k];
-    }
-    return true;
-}
-
-static bool try_lift_keyed_mod_round(const ps_tok *toks, int start_i, int end_b, int depth,
-                                     int *out_next_i, int64_t *out_p,
-                                     int32_t *out_q, int32_t *out_c, int32_t *out_k) {
-    if (depth < 2 || depth > 16 || start_i >= end_b) return false;
-    km_val stk[64];
-    int sp = depth;
-    for (int s = 0; s < depth - 2; s++) {
-        memset(&stk[s], 0, sizeof(km_val));
-        stk[s].kind = 0;
-        stk[s].slot = (int16_t)s;
-    }
-    memset(&stk[depth - 2], 0, sizeof(km_val));
-    stk[depth - 2].kind = 1; stk[depth - 2].c[1] = 1; /* X */
-    memset(&stk[depth - 1], 0, sizeof(km_val));
-    stk[depth - 1].kind = 1; stk[depth - 1].c[2] = 1; /* Y */
-
-    int limit = start_i + 160;
-    if (limit > end_b) limit = end_b;
-    int mod_at = -1;
-
-    for (int i = start_i; i < limit; i++) {
-        const ps_tok *t = &toks[i];
-        if (t->kind == 1) {
-            if (sp >= 64) return false;
-            double v = t->num;
-            if (!isfinite(v) || fabs(v) > 4e12 || trunc(v) != v) return false;
-            km_val kv;
-            memset(&kv, 0, sizeof(kv));
-            kv.kind = 1;
-            kv.c[0] = (int64_t)v;
-            stk[sp++] = kv;
-        } else if (t->kind == 0) {
-            switch (t->op) {
-            case PS_DUP:
-                if (sp < 1 || sp >= 64) return false;
-                stk[sp] = stk[sp - 1]; sp++;
-                break;
-            case PS_POP:
-                if (sp < 1) return false;
-                sp--;
-                break;
-            case PS_EXCH:
-                if (sp < 2) return false;
-                { km_val tmp = stk[sp - 1]; stk[sp - 1] = stk[sp - 2]; stk[sp - 2] = tmp; }
-                break;
-            case PS_INDEX:
-                if (sp < 2 || !km_is_const(&stk[sp - 1])) return false;
-                {
-                    int64_t idx = stk[--sp].c[0];
-                    if (idx < 0 || idx >= sp || sp >= 64) return false;
-                    stk[sp] = stk[sp - 1 - (int)idx]; sp++;
-                }
-                break;
-            case PS_COPY:
-                if (sp < 1 || !km_is_const(&stk[sp - 1])) return false;
-                {
-                    int64_t n = stk[--sp].c[0];
-                    if (n < 0 || n > sp || sp + n > 64) return false;
-                    for (int k = 0; k < (int)n; k++) stk[sp + k] = stk[sp - (int)n + k];
-                    sp += (int)n;
-                }
-                break;
-            case PS_ROLL:
-                if (sp < 2 || !km_is_const(&stk[sp - 1]) || !km_is_const(&stk[sp - 2])) return false;
-                {
-                    int64_t j = stk[--sp].c[0];
-                    int64_t n = stk[--sp].c[0];
-                    if (n < 0 || n > sp) return false;
-                    if (n > 1) {
-                        j %= n; if (j < 0) j += n;
-                        km_val tmp[64];
-                        for (int k = 0; k < (int)n; k++) tmp[(k + (int)j) % (int)n] = stk[sp - (int)n + k];
-                        for (int k = 0; k < (int)n; k++) stk[sp - (int)n + k] = tmp[k];
-                    }
-                }
-                break;
-            case PS_ADD:
-                if (sp < 2 || stk[sp - 2].kind != 1 || stk[sp - 1].kind != 1) return false;
-                for (int k = 0; k < 6; k++) {
-                    int64_t s = stk[sp - 2].c[k] + stk[sp - 1].c[k];
-                    if (!km_in_range(s)) return false;
-                    stk[sp - 2].c[k] = s;
-                }
-                sp--;
-                break;
-            case PS_SUB:
-                if (sp < 2 || stk[sp - 2].kind != 1 || stk[sp - 1].kind != 1) return false;
-                for (int k = 0; k < 6; k++) {
-                    int64_t s = stk[sp - 2].c[k] - stk[sp - 1].c[k];
-                    if (!km_in_range(s)) return false;
-                    stk[sp - 2].c[k] = s;
-                }
-                sp--;
-                break;
-            case PS_NEG:
-                if (sp < 1 || stk[sp - 1].kind != 1) return false;
-                for (int k = 0; k < 6; k++) stk[sp - 1].c[k] = -stk[sp - 1].c[k];
-                break;
-            case PS_MUL:
-                if (sp < 2) return false;
-                {
-                    km_val prod;
-                    if (!km_mul(&stk[sp - 2], &stk[sp - 1], &prod)) return false;
-                    stk[sp - 2] = prod;
-                    sp--;
-                }
-                break;
-            case PS_DIV:
-            case PS_IDIV:
-                if (sp < 2 || stk[sp - 2].kind != 1 || !km_is_const(&stk[sp - 1]) || stk[sp - 1].c[0] != 1) return false;
-                sp--;
-                break;
-            case PS_CVR:
-                if (sp < 1 || stk[sp - 1].kind != 1) return false;
-                break;
-            case PS_ABS:
-                if (sp < 1 || stk[sp - 1].kind != 1) return false;
-                for (int k = 0; k < 6; k++) if (stk[sp - 1].c[k] < 0) return false;
-                break;
-            case PS_MOD:
-                if (sp < 2 || mod_at >= 0) return false;
-                if (stk[sp - 2].kind != 1 || !km_is_const(&stk[sp - 1])) return false;
-                {
-                    int64_t p = stk[sp - 1].c[0];
-                    if (p < 2 || p >= (1LL << 30)) return false;
-                    const km_val *a = &stk[sp - 2];
-                    /* Certify dividend a(X,Y) >= 0 on X,Y in [0, p-1] and fits exact binary64 integers */
-                    __int128 pm1 = (__int128)(p - 1);
-                    __int128 pm1_2 = pm1 * pm1;
-                    __int128 min_v = (__int128)a->c[0];
-                    if (a->c[1] < 0) min_v += (__int128)a->c[1] * pm1;
-                    if (a->c[2] < 0) min_v += (__int128)a->c[2] * pm1;
-                    if (a->c[3] < 0) min_v += (__int128)a->c[3] * pm1_2;
-                    if (a->c[4] < 0) min_v += (__int128)a->c[4] * pm1_2;
-                    if (a->c[5] < 0) min_v += (__int128)a->c[5] * pm1_2;
-                    if (min_v < 0) return false;
-                    __int128 max_abs = (__int128)llabs(a->c[0]) +
-                                       ((__int128)llabs(a->c[1]) + llabs(a->c[2])) * pm1 +
-                                       ((__int128)llabs(a->c[3]) + llabs(a->c[4]) + llabs(a->c[5])) * pm1_2;
-                    if (max_abs >= ((__int128)1 << 52)) return false;
-
-                    int64_t r1 = a->c[1] % p; if (r1 < 0) r1 += p;
-                    int64_t r3 = a->c[3] % p; if (r3 < 0) r3 += p;
-                    int64_t r4 = a->c[4] % p; if (r4 < 0) r4 += p;
-                    if (r1 != 1 || r3 != 0 || r4 != 0) return false;
-                    int64_t rq = a->c[5] % p; if (rq < 0) rq += p;
-                    int64_t rc = a->c[2] % p; if (rc < 0) rc += p;
-                    int64_t rk = a->c[0] % p; if (rk < 0) rk += p;
-
-                    km_val res;
-                    memset(&res, 0, sizeof(res));
-                    res.kind = 2;
-                    res.mod_p = p;
-                    res.mod_q = rq;
-                    res.mod_c = rc;
-                    res.mod_k = rk;
-                    stk[sp - 2] = res;
-                    sp--;
-                    mod_at = i;
-                }
-                break;
-            default:
-                return false;
-            }
-        } else {
-            return false;
-        }
-
-        if (mod_at >= 0) {
-            if (sp == depth && km_is_Y(&stk[depth - 2]) && stk[depth - 1].kind == 2) {
-                bool lower_ok = true;
-                for (int s = 0; s < depth - 2; s++) {
-                    if (stk[s].kind != 0 || stk[s].slot != s) { lower_ok = false; break; }
-                }
-                if (lower_ok) {
-                    *out_next_i = i + 1;
-                    *out_p = stk[depth - 1].mod_p;
-                    *out_q = (int32_t)stk[depth - 1].mod_q;
-                    *out_c = (int32_t)stk[depth - 1].mod_c;
-                    *out_k = (int32_t)stk[depth - 1].mod_k;
-                    return true;
-                }
-            }
-            if (i - mod_at >= 32) return false;
-        }
-    }
-    return false;
-}
-
-static inline int64_t j_round_half_up(int64_t a) {
-    int64_t num = a + 16384;
-    return (num >= 0) ? (num / 32768) : -((-num + 32767) / 32768);
-}
-
-static int32_t mod_inv_i32(int32_t a, int32_t m) {
-    int32_t t = 0, nt = 1, r = m, nr = a % m;
-    if (nr < 0) nr += m;
-    while (nr != 0) {
-        int32_t q = r / nr;
-        int32_t tmp = t - q * nt; t = nt; nt = tmp;
-        tmp = r - q * nr; r = nr; nr = tmp;
-    }
-    if (r != 1) return 0;
-    return (t < 0) ? (t + m) : t;
-}
-
-/* Universal 16-bit Montgomery SIMD certifier: covers ALL odd p in [3, 16383]
- * for arbitrary mixed quadratic (y*y) and linear (c_r*y) Feistel rounds! */
-static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_linear) {
-    K->mont_ok = false;
-    K->mont_use_shift = false;
-    K->mont_lazy2 = false;
-    K->mont_shift_s = 0;
-    K->mont_k_hat = NULL;
-    K->mont_c_k = NULL;
-    K->mont_c_hat = NULL;
-    K->mont_c_mc = NULL;
-    if (!K->simd_round_ok || (K->p & 1) == 0 || K->p < 3 || K->p >= 16384 || K->n_rounds <= 0)
-        return false;
-    if (has_linear && !K->lin_c_centered) return false;
-    int32_t p = (int32_t)K->p;
-    int32_t half_p = p / 2;
-
-    uint16_t p_inv = 1;
-    for (int it = 0; it < 4; it++) p_inv = (uint16_t)((uint32_t)p_inv * (uint16_t)(2u - (uint32_t)(uint16_t)p * p_inv));
-    if ((uint16_t)((uint16_t)p * p_inv) != 1u) return false;
-
-#if PGB_ARM64
-    const int r_shift = 15;
-    const int32_t R_mod_p = 32768 % p;
-#else
-    const int r_shift = 16;
-    const int32_t R_mod_p = 65536 % p;
-#endif
-    int32_t R_inv = mod_inv_i32(R_mod_p, p);
-    if (R_inv <= 0) return false;
-
-    int32_t m_bar = (32768 + half_p) / p;
-    if (m_bar < 1 || m_bar >= 32768) return false;
-
-    int16_t *kh = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
-    int16_t *ch = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
-    int16_t *ck = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
-    int16_t *cmc = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
-    if (!kh || !ch || !ck || !cmc) { free(kh); free(ch); free(ck); free(cmc); return false; }
-
-    int32_t k_max_abs = 0, c_max_abs = 0;
-    for (int i = 0; i < K->n_rounds; i++) {
-        int32_t ki = (int32_t)(((int64_t)K->keys[i] * R_mod_p) % p);
-        if (ki < 0) ki += p;
-        int32_t k_cen = (ki > half_p) ? (ki - p) : ki;
-        kh[i] = (int16_t)k_cen;
-        uint16_t cval = (uint16_t)(0u - (uint16_t)((uint32_t)(uint16_t)kh[i] * (uint32_t)p_inv));
-        ck[i] = (int16_t)cval;
-        int32_t ak = k_cen < 0 ? -k_cen : k_cen;
-        if (ak > k_max_abs) k_max_abs = ak;
-
-        if (K->quad_q[i] == 0) {
-            int32_t ci = (int32_t)(((int64_t)K->lin_c[i] * R_mod_p) % p);
-            if (ci < 0) ci += p;
-            int32_t c_cen_hat = (ci > half_p) ? (ci - p) : ci;
-            ch[i] = (int16_t)c_cen_hat;
-            int32_t ac = c_cen_hat < 0 ? -c_cen_hat : c_cen_hat;
-            if (ac > c_max_abs) c_max_abs = ac;
-            int32_t lc0 = (int32_t)K->lin_c_centered[i];
-            int32_t mc = (32768 * lc0 + (lc0 >= 0 ? half_p : -half_p)) / p;
-            cmc[i] = (int16_t)mc;
-        } else {
-            ch[i] = 0;
-            cmc[i] = 0;
-        }
-    }
-
-    int s_pow = 1;
-    while (s_pow < 15 && (1 << s_pow) < p) s_pow++;
-
-    /* Tier 1B-fast: Lazy-2 Montgomery16 (skip final reduction on even pairs, reduce on odd pairs!).
-     * On AVX2 (r_shift=16): shift-reduced + Shoup 3-mul linear (~4.0 muls/round avg, 0 spills!).
-     * On ARM64 (r_shift=15): sqrdmulh(m_bar) on odd pairs (~4.5 muls/round avg, 0 fails for 3001..4093!). */
-    {
-        bool lazy_use_sh = (r_shift == 16 && s_pow >= 1 && s_pow <= 14);
-        int32_t D = lazy_use_sh ? (1 << s_pow) : 0;
-        int32_t B0 = lazy_use_sh ? (p + 1024) : (p + 64);
-        if (B0 > 12000) B0 = p;
-        for (int fp = 0; fp < 10; fp++) {
-            if (B0 < half_p || B0 >= 16384) break;
-            int64_t y_lims[3] = { B0, 0, 0 };
-            int64_t t_vals[3] = { 0, 0, 0 };
-            bool ok_step = true;
-            for (int st = 0; st < 3; st++) {
-                int64_t Y = y_lims[st];
-                if (Y >= 16384) { ok_step = false; break; }
-                int64_t tm = 0;
-                if (has_quad) {
-                    if (Y * Y >= (1LL << 29)) { ok_step = false; break; }
-                    int64_t tq = (Y * Y) / (1LL << r_shift)
-                               + ((r_shift == 15) ? (int64_t)p : (int64_t)((p + 1) / 2)) + 1;
-                    if (tq > tm) tm = tq;
-                }
-                if (has_linear) {
-                    /* Shoup 3-mul exact bound (used on both AVX2 and ARM64 NEON):
-                     * |c*Y - q*p| <= (0.5 + Y/65536)*p + 1 */
-                    int64_t tl = (int64_t)((p + 1) / 2) + (Y * (int64_t)p) / 65536 + 2;
-                    if (tl > 30000) { ok_step = false; break; }
-                    if (tl > tm) tm = tl;
-                }
-                t_vals[st] = tm;
-                if (st == 0) y_lims[1] = (int64_t)B0 + (int64_t)k_max_abs + tm;       /* B1x */
-                else if (st == 1) y_lims[2] = (int64_t)B0 + (int64_t)k_max_abs + tm;  /* B1y */
-            }
-            if (!ok_step) break;
-            int64_t B1x = y_lims[1], B1y = y_lims[2];
-            int64_t r2x = B1x + (int64_t)k_max_abs + t_vals[2];
-            int64_t r2y = B1y + (int64_t)k_max_abs + t_vals[0];
-            int64_t rmax = (r2x > r2y) ? r2x : r2y;
-            if (B1x >= 16384 || B1y >= 16384 || rmax > 32767) break;
-            if (!lazy_use_sh && rmax * (int64_t)m_bar + 16384 >= (1LL << 30)) break;
-
-            int64_t g_max = 0;
-            for (int64_t r = -rmax; r <= rmax; r++) {
-                int64_t g;
-                if (lazy_use_sh) {
-                    int64_t h = (r >= 0) ? (r >> s_pow) : -((-r + D - 1) >> s_pow);
-                    g = r - (int64_t)p * h;
-                } else {
-                    g = r - (int64_t)p * j_round_half_up(r * (int64_t)m_bar);
-                }
-                int64_t ag = g < 0 ? -g : g;
-                if (ag > g_max) g_max = ag;
-            }
-            if (g_max <= B0) {
-                K->mont_ok = true;
-                K->mont_lazy2 = true;
-                K->mont_use_shift = lazy_use_sh;
-                K->mont_shift_s = lazy_use_sh ? s_pow : 0;
-                K->mont_p_inv = (int16_t)p_inv;
-                K->mont_m = (int16_t)m_bar;
-                K->mont_R = R_mod_p;
-                K->mont_R_inv = R_inv;
-                K->mont_k_hat = kh;
-                K->mont_c_k = ck;
-                K->mont_c_hat = ch;
-                K->mont_c_mc = cmc;
-                return true;
-            }
-            if (g_max >= 16384) break;
-            B0 = (int32_t)g_max;
-        }
-    }
-
-    /* Fast shift-reduced Montgomery16 (every round): replaces final mulhrs/sqrdmulh with 1-op VPSRAW / SSRA! */
-    if (s_pow >= 1 && s_pow <= 14) {
-        int32_t D = 1 << s_pow;
-        int32_t B = p + 1024;
-        if (B > 12000) B = p;
-        for (int fp = 0; fp < 8; fp++) {
-            if (B < half_p || B >= 16384) break;
-            int64_t M_max = 0;
-            if (has_quad && B > M_max) M_max = B;
-            if (has_linear && c_max_abs > M_max) M_max = c_max_abs;
-            if (M_max * (int64_t)B >= (1LL << 29)) break;
-            int64_t t_max = (M_max * (int64_t)B) / (1LL << r_shift)
-                          + ((r_shift == 15) ? (int64_t)p : (int64_t)((p + 1) / 2)) + 1;
-            int64_t r_max = (r_shift == 15) ? ((int64_t)B + t_max) : ((int64_t)B + t_max + (int64_t)k_max_abs);
-            if (t_max > 32767 || (int64_t)B + t_max > 32767 || r_max > 32767) break;
-
-            int64_t g_max = 0;
-            for (int64_t r = -r_max; r <= r_max; r++) {
-                int64_t h = (r >= 0) ? (r >> s_pow) : -((-r + D - 1) >> s_pow);
-                int64_t g = r - (int64_t)p * h;
-                int64_t ag = g < 0 ? -g : g;
-                if (r_shift == 15) ag += k_max_abs;
-                if (ag > g_max) g_max = ag;
-            }
-            if (g_max <= B) {
-                K->mont_ok = true;
-                K->mont_use_shift = true;
-                K->mont_shift_s = s_pow;
-                K->mont_p_inv = (int16_t)p_inv;
-                K->mont_m = (int16_t)m_bar;
-                K->mont_R = R_mod_p;
-                K->mont_R_inv = R_inv;
-                K->mont_k_hat = kh;
-                K->mont_c_k = ck;
-                K->mont_c_hat = ch;
-                K->mont_c_mc = cmc;
-                return true;
-            }
-            if (g_max >= 16384) break;
-            B = (int32_t)g_max;
-        }
-    }
-
-    int32_t B = p + 64;
-    if (B > 12000) B = p;
-    for (int fp = 0; fp < 8; fp++) {
-        if (B < half_p || B >= 16384) break;
-        int64_t M_max = 0;
-        if (has_quad && B > M_max) M_max = B;
-        if (has_linear && c_max_abs > M_max) M_max = c_max_abs;
-        if (M_max * (int64_t)B >= (1LL << 29)) break;
-        int64_t t_max = (M_max * (int64_t)B) / (1LL << r_shift)
-                      + ((r_shift == 15) ? (int64_t)p : (int64_t)((p + 1) / 2)) + 1;
-        int64_t r_max = (int64_t)B + t_max + (int64_t)k_max_abs;
-        if (t_max > 32767 || (int64_t)B + t_max > 32767 || r_max > 32767) break;
-        if (r_max * (int64_t)m_bar + 16384 >= (1LL << 30)) break;
-
-        int64_t g_max = 0;
-        for (int64_t r = -r_max; r <= r_max; r++) {
-            int64_t g = r - (int64_t)p * j_round_half_up(r * (int64_t)m_bar);
-            int64_t ag = g < 0 ? -g : g;
-            if (ag > g_max) g_max = ag;
-        }
-        if (g_max <= B) {
-            K->mont_ok = true;
-            K->mont_p_inv = (int16_t)p_inv;
-            K->mont_m = (int16_t)m_bar;
-            K->mont_R = R_mod_p;
-            K->mont_R_inv = R_inv;
-            K->mont_k_hat = kh;
-            K->mont_c_k = ck;
-            K->mont_c_hat = ch;
-            K->mont_c_mc = cmc;
-            return true;
-        }
-        if (g_max >= 16384) break;
-        B = (int32_t)g_max;
-    }
-    free(kh);
-    free(ch);
-    free(ck);
-    free(cmc);
-    return false;
-}
-
-/* Astra Report 2 §1.4 + Quotient Split + Mixed Quad/Linear finite acceptance certifier */
-static bool certify_neon5_domain(ps_keyed_loop *K) {
-    K->neon5_ok = false;
-    K->shift_ok = false;
-    K->mont_ok = false;
-    K->mont_use_shift = false;
-    K->mont_lazy2 = false;
-    K->c_keys = NULL;
-    K->shift_kappa = NULL;
-    K->shift_c = NULL;
-    K->lin_c_centered = NULL;
-    K->mont_k_hat = NULL;
-    K->mont_c_k = NULL;
-    K->mont_c_hat = NULL;
-    K->mont_c_mc = NULL;
-    K->has_linear = false;
-    K->simd_round_ok = false;
-    if (K->p < 3 || K->n_rounds <= 0) return false;
-
-    bool has_quad = false, has_linear = false, all_simd = true;
-    int32_t p = (int32_t)K->p;
-    int32_t k_star = p / 2;
-    int32_t c_max_abs = 0;
-    for (int i = 0; i < K->n_rounds; i++) {
-        if (K->quad_q[i] == 1 && K->lin_c[i] == 0) {
-            has_quad = true;
-        } else if (K->quad_q[i] == 0) {
-            has_linear = true;
-            int32_t ci = K->lin_c[i] % p;
-            if (ci < 0) ci += p;
-            int32_t cc = (ci > k_star) ? (ci - p) : ci;
-            int32_t ac = cc < 0 ? -cc : cc;
-            if (ac > c_max_abs) c_max_abs = ac;
-        } else {
-            all_simd = false;
-            break;
-        }
-    }
-    K->has_linear = has_linear;
-    K->simd_round_ok = all_simd;
-    if (!all_simd || (K->p & 1) == 0 || K->p >= 32768) return false;
-
-    uint16_t p_inv = 1;
-    for (int it = 0; it < 4; it++) p_inv = (uint16_t)((uint32_t)p_inv * (uint16_t)(2u - (uint32_t)(uint16_t)p * p_inv));
-    if ((uint16_t)((uint16_t)p * p_inv) != 1u) return false;
-
-    if (has_linear) {
-        int16_t *lc = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
-        if (!lc) return false;
-        for (int i = 0; i < K->n_rounds; i++) {
-            int32_t ci = K->lin_c[i] % p;
-            if (ci < 0) ci += p;
-            int32_t cc = (ci > k_star) ? (ci - p) : ci;
-            lc[i] = (K->quad_q[i] == 0) ? (int16_t)cc : 0;
-        }
-        K->lin_c_centered = lc;
-    }
-
-    int16_t *ck = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
-    if (!ck) return false;
-    int32_t c_min = 32767, c_max = -32768;
-    for (int i = 0; i < K->n_rounds; i++) {
-        int32_t ki = (K->keys[i] > k_star) ? (K->keys[i] - p) : K->keys[i];
-        int16_t ci = (int16_t)(uint16_t)((int32_t)ki * (int32_t)p_inv);
-        ck[i] = ci;
-        if (ci < c_min) c_min = ci;
-        if (ci > c_max) c_max = ci;
-    }
-
-    int32_t m0 = (32768 + p / 2) / p;
-    int32_t cands[3] = { m0, m0 - 1, m0 + 1 };
-    for (int ci = 0; ci < 3; ci++) {
-        int32_t m = cands[ci];
-        if (m < 1 || m >= 32768) continue;
-        int64_t b = (int64_t)m * (int64_t)p;
-        int32_t B = k_star + (p / 2) + (int32_t)llabs(32768 - b) + 1;
-        for (int fp = 0; fp < 6; fp++) {
-            if (B < k_star || B >= 32768) break;
-            if (has_quad && j_round_half_up((int64_t)B * (int64_t)B) >= 32768) break;
-            if (has_linear) {
-                int64_t plim = (int64_t)c_max_abs * (int64_t)B;
-                if (j_round_half_up(plim) >= 32768 || j_round_half_up(-plim) <= -32768) break;
-            }
-            int64_t f_min = (1LL << 60), f_max = -(1LL << 60);
-            if (has_quad) {
-                for (int64_t y = 0; y <= B; y++) {
-                    int64_t y2 = y * y;
-                    int64_t fv = y2 - b * j_round_half_up(y2);
-                    if (fv < f_min) f_min = fv;
-                    if (fv > f_max) f_max = fv;
-                }
-            }
-            if (has_linear) {
-                int64_t plim = (int64_t)c_max_abs * (int64_t)B;
-                int64_t q_lo = j_round_half_up(-plim);
-                int64_t q_hi = j_round_half_up(plim);
-                int64_t delta = 32768 - b;
-                int64_t lf_min = (delta >= 0 ? delta * q_lo : delta * q_hi) - 16384;
-                int64_t lf_max = (delta >= 0 ? delta * q_hi : delta * q_lo) + 16383;
-                if (lf_min < f_min) f_min = lf_min;
-                if (lf_max > f_max) f_max = lf_max;
-            }
-            int64_t r_min = f_min - B;
-            int64_t r_max = f_max + B;
-            if (r_min < -32768 || r_max > 32767) break;
-            int64_t h_min = j_round_half_up(-(int64_t)m * r_max);
-            int64_t h_max = j_round_half_up(-(int64_t)m * r_min);
-            if ((int64_t)c_min + h_min < -32768 || (int64_t)c_max + h_max > 32767) break;
-            int64_t g_max = 0;
-            for (int64_t r = r_min; r <= r_max; r++) {
-                int64_t g = r + (int64_t)p * j_round_half_up(-(int64_t)m * r);
-                int64_t ag = g < 0 ? -g : g;
-                if (ag > g_max) g_max = ag;
-            }
-            int64_t req_B = g_max + k_star;
-            if (req_B <= B) {
-                K->c_keys = ck;
-                K->m = (int16_t)m;
-                K->b_mod = (int16_t)(uint16_t)b;
-                K->bound_B = (int16_t)B;
-                K->neon5_ok = true;
-                break;
-            }
-            if (req_B >= 32768) break;
-            B = (int32_t)req_B;
-        }
-        if (K->neon5_ok) break;
-    }
-
-    /* Astra Pass 1 §2A Quotient Split Lemma verifier: exact closed-interval proof for
-     * power-of-two second quotient D = 2^s (SSRA on ARM64 NEON, VPSRAW on x86_64 AVX2). */
-    if (K->p >= 3 && K->p < 16384) {
-        int32_t kmin = 0, kmax = 0;
-        for (int i = 0; i < K->n_rounds; i++) {
-            int32_t ki = K->keys[i] % p;
-            if (ki < 0) ki += p;
-            int32_t kap = (ki == 0) ? 0 : (ki - p);
-            if (kap < kmin) kmin = kap;
-            if (kap > kmax) kmax = kap;
-        }
-        for (int s = 14; s >= 1; s--) {
-            int32_t D = 1 << s;
-            int32_t ms = 32768 >> s;
-            int64_t bs = (int64_t)ms * (int64_t)p;
-            if (bs < 16384 || bs > 49152) continue;
-            int32_t Bs = p + 64;
-            for (int fp = 0; fp < 6; fp++) {
-                if (Bs < p || Bs >= 32768) break;
-                if (has_quad && j_round_half_up((int64_t)Bs * (int64_t)Bs) >= 32768) break;
-                if (has_linear) {
-                    int64_t plim = (int64_t)c_max_abs * (int64_t)Bs;
-                    if (j_round_half_up(plim) >= 32768 || j_round_half_up(-plim) <= -32768) break;
-                }
-                int64_t f_min = (1LL << 60), f_max = -(1LL << 60);
-                if (has_quad) {
-                    for (int64_t y = 0; y <= Bs; y++) {
-                        int64_t y2 = y * y;
-                        int64_t fv = y2 - bs * j_round_half_up(y2);
-                        if (fv < f_min) f_min = fv;
-                        if (fv > f_max) f_max = fv;
-                    }
-                }
-                if (has_linear) {
-                    int64_t plim = (int64_t)c_max_abs * (int64_t)Bs;
-                    int64_t q_lo = j_round_half_up(-plim);
-                    int64_t q_hi = j_round_half_up(plim);
-                    int64_t delta = 32768 - bs;
-                    int64_t lf_min = (delta >= 0 ? delta * q_lo : delta * q_hi) - 16384;
-                    int64_t lf_max = (delta >= 0 ? delta * q_hi : delta * q_lo) + 16383;
-                    if (lf_min < f_min) f_min = lf_min;
-                    if (lf_max > f_max) f_max = lf_max;
-                }
-                int64_t r_min = f_min - Bs;
-                int64_t r_max = f_max + Bs;
-                if (r_min < -32768 || r_max > 32767) break;
-                int64_t z_min = (1LL << 60), z_max = -(1LL << 60);
-                for (int64_t r = r_min; r <= r_max; r++) {
-                    int64_t h = (r >= 0) ? (r >> s) : -((-r + D - 1) >> s);
-                    int64_t g = r - (int64_t)p * h;
-                    if (g < z_min) z_min = g;
-                    if (g > z_max) z_max = g;
-                }
-                int64_t lo = z_min + kmin;
-                int64_t hi = z_max + kmax;
-                int64_t req_B = (-lo > hi) ? -lo : hi;
-                if (req_B <= Bs) {
-                    int16_t *sk = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
-                    int16_t *sc = (int16_t *)malloc((size_t)K->n_rounds * sizeof(int16_t));
-                    if (sk && sc) {
-                        for (int i = 0; i < K->n_rounds; i++) {
-                            int32_t ki = K->keys[i] % p;
-                            if (ki < 0) ki += p;
-                            int32_t kap = (ki == 0) ? 0 : (ki - p);
-                            sk[i] = (int16_t)kap;
-                            /* -p * C == kap (mod 65536) -> C = (-p_inv * kap) mod 65536 */
-                            uint16_t cval = (uint16_t)(0u - (uint16_t)((uint32_t)(uint16_t)kap * (uint32_t)p_inv));
-                            sc[i] = (int16_t)cval;
-                        }
-                        K->shift_kappa = sk;
-                        K->shift_c = sc;
-                        K->shift_s = s;
-                        K->shift_b = (int16_t)(uint16_t)bs;
-                        K->shift_ok = true;
-                        break;
-                    }
-                    free(sk); free(sc);
-                    break;
-                }
-                if (req_B >= 32768) break;
-                Bs = (int32_t)req_B;
-            }
-            if (K->shift_ok) break;
-        }
-    }
-
-    if (!K->neon5_ok) free(ck);
-
-    /* Universal Tier 1B Montgomery16 certifier (covers ALL odd p in [3, 16383] where shift/neon5 fail) */
-    if (!K->shift_ok) {
-        certify_mont16_domain(K, has_quad, has_linear);
-    }
-    return K->neon5_ok || K->shift_ok || K->mont_ok;
-}
-
-#if PGB_APPLE && PGB_ARM64
-static bool jit_compile_keyed_neon5(ps_keyed_loop *K) {
-    if (K->has_linear || (!K->neon5_ok && !K->shift_ok)) return false;
-    bool use_shift = K->shift_ok;
-    uint32_t ssra_base = use_shift ? (0x4F001400u | ((uint32_t)(32 - K->shift_s) << 16)) : 0u;
-    uint32_t code[1024];
-    arm64_emit em = { code, 0, 1024 };
-
-    /* Save callee-saved d8..d15 */
-    a64(&em, 0x6DBC27E8u); /* stp d8,  d9,  [sp, #-64]! */
-    a64(&em, 0x6D012FEAu); /* stp d10, d11, [sp, #16]   */
-    a64(&em, 0x6D0237ECu); /* stp d12, d13, [sp, #32]   */
-    a64(&em, 0x6D033FEEu); /* stp d14, d15, [sp, #48]   */
-
-    /* Load replicated constants v28=b_mod, v29=-m, v30=p from [x3] */
-    a64(&em, 0x3DC00060u | (0u << 10) | 28u);
-    a64(&em, 0x3DC00060u | (1u << 10) | 29u);
-    a64(&em, 0x3DC00060u | (2u << 10) | 30u);
-
-    /* Load 12 X vectors (v0..v11) and 12 Y vectors (v12..v23) from [x0] */
-    for (uint32_t r = 0; r < 24; r++) {
-        a64(&em, 0x3DC00000u | (r << 10) | r);
-    }
-
-    a64(&em, 0xAA0103E9u); /* mov x9, x1  */
-    a64(&em, 0x2A0203EAu); /* mov w10, w2 */
-    int br_done = em.len;
-    a64(&em, 0x3400000Au); /* cbz w10, done_lbl */
-
-    int pair_loop = em.len;
-    for (int half = 0; half < 2; half++) {
-        uint32_t d_base = (half == 0) ? 0u : 12u;
-        uint32_t y_base = (half == 0) ? 12u : 0u;
-        for (uint32_t g = 0; g < 3; g++) {
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t yj = y_base + 4u * g + i;
-                uint32_t ti = 24u + i;
-                a64(&em, 0x6E60B400u | (yj << 16) | (yj << 5) | ti); /* sqrdmulh ti.8h, yj.8h, yj.8h */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                uint32_t yj = y_base + 4u * g + i;
-                a64(&em, 0x4E609400u | (yj << 16) | (yj << 5) | dj); /* mla dj.8h, yj.8h, yj.8h */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                uint32_t ti = 24u + i;
-                a64(&em, 0x6E609400u | (28u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v28.8h */
-            }
-            if (g < 2) a64(&em, 0x4C402538u); /* ld1 {v24.8h-v27.8h}, [x9] */
-            else       a64(&em, 0x4CDF2538u); /* ld1 {v24.8h-v27.8h}, [x9], #64 */
-            if (use_shift) {
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t dj = d_base + 4u * g + i;
-                    uint32_t ti = 24u + i;
-                    a64(&em, ssra_base | (dj << 5) | ti); /* ssra ti.8h, dj.8h, #s */
-                }
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t dj = d_base + 4u * g + i;
-                    uint32_t ti = 24u + i;
-                    a64(&em, 0x6E609400u | (30u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v30.8h */
-                }
-            } else {
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t dj = d_base + 4u * g + i;
-                    uint32_t ti = 24u + i;
-                    a64(&em, 0x6E408400u | (29u << 16) | (dj << 5) | ti); /* sqrdmlah ti.8h, dj.8h, v29.8h */
-                }
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t dj = d_base + 4u * g + i;
-                    uint32_t ti = 24u + i;
-                    a64(&em, 0x4E609400u | (30u << 16) | (ti << 5) | dj); /* mla dj.8h, ti.8h, v30.8h */
-                }
-            }
-        }
-    }
-    a64(&em, 0x7100054Au); /* subs w10, w10, #1 */
-    {
-        int disp = pair_loop - em.len;
-        a64(&em, 0x54000001u | (((uint32_t)disp & 0x7FFFFu) << 5)); /* b.ne pair_loop */
-    }
-
-    int done_lbl = em.len;
-    em.buf[br_done] |= ((uint32_t)(done_lbl - br_done) & 0x7FFFFu) << 5;
-
-    for (uint32_t r = 0; r < 24; r++) {
-        a64(&em, 0x3D800000u | (r << 10) | r);
-    }
-
-    a64(&em, 0x6D433FEEu); /* ldp d14, d15, [sp, #48] */
-    a64(&em, 0x6D4237ECu); /* ldp d12, d13, [sp, #32] */
-    a64(&em, 0x6D412FEAu); /* ldp d10, d11, [sp, #16] */
-    a64(&em, 0x6CC427E8u); /* ldp d8,  d9,  [sp], #64 */
-    a64(&em, 0xD65F03C0u); /* ret */
-
-    size_t sz = (size_t)em.len * 4u;
-    size_t alloc_sz = (sz + 4095u) & ~4095u;
-    void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-    if (mem == MAP_FAILED) return false;
-    pthread_jit_write_protect_np(0);
-    memcpy(mem, code, sz);
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(mem, sz);
-    K->jit_mem = mem;
-    K->jit_size = alloc_sz;
-    K->jit_neon5_fn = (ps_keyed_neon5_fn)mem;
-    return true;
-}
-
-/* Astra Pass 2 §5: Dual-issue 118-sample ARM64 JIT running 12 NEON vectors
- * (96 pixels, 5-op Quotient Split SSRA or SQRDMLAH) AND 11 scalar L1D-table chains
- * (22 scalar pixels per dual batch = 118 pixels/batch) simultaneously across
- * Firestorm's 4 NEON pipes + 6 scalar ALU / 3 load pipes! */
-static bool jit_compile_keyed_neon5_dual(ps_keyed_loop *K) {
-    if (K->has_linear || (!K->neon5_ok && !K->shift_ok) || K->p < 3 || K->p > 8192 || K->n_rounds < 4) return false;
-    bool use_shift = K->shift_ok;
-    uint32_t ssra_base = use_shift ? (0x4F001400u | ((uint32_t)(32 - K->shift_s) << 16)) : 0u;
-
-    int32_t p = (int32_t)K->p;
-    int32_t tlen = 3 * p - 2;
-    uint64_t *tbl = (uint64_t *)malloc((size_t)tlen * sizeof(uint64_t));
-    const uint64_t **aptrs = (const uint64_t **)malloc((size_t)K->n_rounds * sizeof(uint64_t *));
-    if (!tbl || !aptrs) { free(tbl); free(aptrs); return false; }
-    for (int32_t t = 0; t < tlen; t++) {
-        uint32_t r = (uint32_t)(t % p);
-        uint32_t r2 = (uint32_t)(((uint64_t)r * r) % (uint32_t)p);
-        tbl[t] = (uint64_t)r | ((uint64_t)r2 << 32);
-    }
-    for (int i = 0; i < K->n_rounds; i++) {
-        int32_t ki = K->keys[i] % p;
-        if (ki < 0) ki += p;
-        aptrs[i] = &tbl[ki];
-    }
-
-    uint32_t code[1024];
-    arm64_emit em = { code, 0, 1024 };
-
-    /* 160-byte aligned stack frame: [sp+0..63]=d8..d15, [sp+64..143]=x19..x28, [sp+144]=x0 */
-    a64(&em, 0x6DB627E8u); /* stp d8,  d9,  [sp, #-160]! (-160/8 = -20 = 0x6C) */
-    a64(&em, 0x6D012FEAu); /* stp d10, d11, [sp, #16]  */
-    a64(&em, 0x6D0237ECu); /* stp d12, d13, [sp, #32]  */
-    a64(&em, 0x6D033FEEu); /* stp d14, d15, [sp, #48]  */
-    a64(&em, 0xA90453F3u); /* stp x19, x20, [sp, #64]  */
-    a64(&em, 0xA9055BF5u); /* stp x21, x22, [sp, #80]  */
-    a64(&em, 0xA90663F7u); /* stp x23, x24, [sp, #96]  */
-    a64(&em, 0xA9076BF9u); /* stp x25, x26, [sp, #112] */
-    a64(&em, 0xA90873FBu); /* stp x27, x28, [sp, #128] */
-    a64(&em, 0xF9000000u | (18u << 10) | (31u << 5) | 0u); /* str x0, [sp, #144] */
-
-    /* Load NEON replicated constants from [x3], copy x1->x9, w2->w10 BEFORE loading SX/SY! */
-    a64(&em, 0x3DC00060u | (0u << 10) | 28u);
-    a64(&em, 0x3DC00060u | (1u << 10) | 29u);
-    a64(&em, 0x3DC00060u | (2u << 10) | 30u);
-    for (uint32_t r = 0; r < 24; r++) {
-        a64(&em, 0x3DC00000u | (r << 10) | r);
-    }
-    a64(&em, 0xAA0103E9u); /* mov x9, x1  */
-    a64(&em, 0x2A0203EAu); /* mov w10, w2 */
-
-    /* 11 scalar pixel pairs (22 samples per dual batch!) in GP regs disjoint from {x4,x5,x9,x10,x16,x17,x18,x29..x31} */
-    static const uint32_t sx[11] = { 1, 2, 3, 6, 7, 8, 11, 12, 13, 14, 0 };
-    static const uint32_t sy[11] = { 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
-    for (uint32_t k = 0; k < 11; k++) {
-        a64(&em, 0xF9400000u | (k << 10) | (4u << 5) | sx[k]);           /* ldr sx[k], [x4, #k*8] */
-        a64(&em, 0xF9400000u | ((11u + k) << 10) | (4u << 5) | sy[k]);   /* ldr sy[k], [x4, #(11+k)*8] */
-    }
-
-    int br_done = em.len;
-    a64(&em, 0x3400000Au); /* cbz w10, done_lbl */
-
-    int pair_loop = em.len;
-    for (int half = 0; half < 2; half++) {
-        uint32_t d_base = (half == 0) ? 0u : 12u;
-        uint32_t y_base = (half == 0) ? 12u : 0u;
-
-        /* Start scalar round 0 (updates sx[0..10] from sx[k] + (sy[k]>>32)) */
-        a64(&em, 0xF8408400u | (5u << 5) | 16u); /* ldr x16, [x5], #8 */
-
-        /* Hoist all 12 independent MLA ops first (zero temp regs!) staggered with g=0 sqrdmulh
-         * so g=0..2 never stall on intra-group serial dependence! */
-        for (uint32_t i = 0; i < 4; i++) {
-            uint32_t yj = y_base + i;
-            a64(&em, 0x6E60B400u | (yj << 16) | (yj << 5) | (24u + i)); /* sqrdmulh g=0 */
-        }
-        for (uint32_t k = 0; k < 4; k++) {
-            a64(&em, 0x8B408000u | (sy[k] << 16) | (sx[k] << 5) | 17u);
-            a64(&em, 0xF8605800u | (17u << 16) | (16u << 5) | sx[k]);
-        }
-        for (uint32_t i = 0; i < 12; i++) {
-            uint32_t dj = d_base + i, yj = y_base + i;
-            a64(&em, 0x4E609400u | (yj << 16) | (yj << 5) | dj); /* mla all 12 vectors! */
-        }
-
-        for (uint32_t g = 0; g < 3; g++) {
-            if (g > 0) {
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t yj = y_base + 4u * g + i;
-                    a64(&em, 0x6E60B400u | (yj << 16) | (yj << 5) | (24u + i)); /* sqrdmulh g */
-                }
-            }
-            if (g == 1) {
-                for (uint32_t k = 4; k < 11; k++) {
-                    a64(&em, 0x8B408000u | (sy[k] << 16) | (sx[k] << 5) | 17u);
-                    a64(&em, 0xF8605800u | (17u << 16) | (16u << 5) | sx[k]);
-                }
-            } else if (g == 2) {
-                /* Start scalar round 1 (updates sy[0..10] from sy[k] + (sx[k]>>32)) */
-                a64(&em, 0xF8408400u | (5u << 5) | 16u); /* ldr x16, [x5], #8 */
-                for (uint32_t k = 0; k < 6; k++) {
-                    a64(&em, 0x8B408000u | (sx[k] << 16) | (sy[k] << 5) | 17u);
-                    a64(&em, 0xF8605800u | (17u << 16) | (16u << 5) | sy[k]);
-                }
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                uint32_t ti = 24u + i;
-                a64(&em, 0x6E609400u | (28u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v28.8h */
-            }
-            if (g < 2) a64(&em, 0x4C402538u); /* ld1 {v24.8h-v27.8h}, [x9] */
-            else       a64(&em, 0x4CDF2538u); /* ld1 {v24.8h-v27.8h}, [x9], #64 */
-            if (use_shift) {
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t dj = d_base + 4u * g + i;
-                    uint32_t ti = 24u + i;
-                    a64(&em, ssra_base | (dj << 5) | ti); /* ssra ti.8h, dj.8h, #s */
-                }
-                if (g == 2) {
-                    for (uint32_t k = 6; k < 11; k++) {
-                        a64(&em, 0x8B408000u | (sx[k] << 16) | (sy[k] << 5) | 17u);
-                        a64(&em, 0xF8605800u | (17u << 16) | (16u << 5) | sy[k]);
-                    }
-                }
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t dj = d_base + 4u * g + i;
-                    uint32_t ti = 24u + i;
-                    a64(&em, 0x6E609400u | (30u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v30.8h */
-                }
-            } else {
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t dj = d_base + 4u * g + i;
-                    uint32_t ti = 24u + i;
-                    a64(&em, 0x6E408400u | (29u << 16) | (dj << 5) | ti); /* sqrdmlah ti.8h, dj.8h, v29.8h */
-                }
-                if (g == 2) {
-                    for (uint32_t k = 6; k < 11; k++) {
-                        a64(&em, 0x8B408000u | (sx[k] << 16) | (sy[k] << 5) | 17u);
-                        a64(&em, 0xF8605800u | (17u << 16) | (16u << 5) | sy[k]);
-                    }
-                }
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t dj = d_base + 4u * g + i;
-                    uint32_t ti = 24u + i;
-                    a64(&em, 0x4E609400u | (30u << 16) | (ti << 5) | dj); /* mla dj.8h, ti.8h, v30.8h */
-                }
-            }
-        }
-    }
-    a64(&em, 0x7100054Au); /* subs w10, w10, #1 */
-    {
-        int disp = pair_loop - em.len;
-        a64(&em, 0x54000001u | (((uint32_t)disp & 0x7FFFFu) << 5)); /* b.ne pair_loop */
-    }
-
-    int done_lbl = em.len;
-    em.buf[br_done] |= ((uint32_t)(done_lbl - br_done) & 0x7FFFFu) << 5;
-
-    for (uint32_t k = 0; k < 11; k++) {
-        a64(&em, 0xF9000000u | (k << 10) | (4u << 5) | sx[k]);           /* str sx[k], [x4, #k*8] */
-        a64(&em, 0xF9000000u | ((11u + k) << 10) | (4u << 5) | sy[k]);   /* str sy[k], [x4, #(11+k)*8] */
-    }
-    a64(&em, 0xF9400000u | (18u << 10) | (31u << 5) | 0u); /* ldr x0, [sp, #144] */
-    for (uint32_t r = 0; r < 24; r++) {
-        a64(&em, 0x3D800000u | (r << 10) | r);
-    }
-
-    a64(&em, 0xA94873FBu); /* ldp x27, x28, [sp, #128] */
-    a64(&em, 0xA9476BF9u); /* ldp x25, x26, [sp, #112] */
-    a64(&em, 0xA94663F7u); /* ldp x23, x24, [sp, #96]  */
-    a64(&em, 0xA9455BF5u); /* ldp x21, x22, [sp, #80]  */
-    a64(&em, 0xA94453F3u); /* ldp x19, x20, [sp, #64]  */
-    a64(&em, 0x6D433FEEu); /* ldp d14, d15, [sp, #48]  */
-    a64(&em, 0x6D4237ECu); /* ldp d12, d13, [sp, #32]  */
-    a64(&em, 0x6D412FEAu); /* ldp d10, d11, [sp, #16]  */
-    a64(&em, 0x6CCA27E8u); /* ldp d8,  d9,  [sp], #160 (+160/8 = +20 = 0x14) */
-    a64(&em, 0xD65F03C0u); /* ret */
-
-    size_t sz = (size_t)em.len * 4u;
-    size_t alloc_sz = (sz + 4095u) & ~4095u;
-    void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-    if (mem == MAP_FAILED) { free(tbl); free(aptrs); return false; }
-    pthread_jit_write_protect_np(0);
-    memcpy(mem, code, sz);
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(mem, sz);
-    K->sc_table = tbl;
-    K->sc_A_ptrs = aptrs;
-    K->jit_dual_mem = mem;
-    K->jit_dual_size = alloc_sz;
-    K->jit_dual_fn = (ps_keyed_neon5_dual_fn)mem;
-    return true;
-}
-
-/* Branchless 64-sample (8-vector, 4-wide ILP) ARM64 NEON Quotient-Split JIT for mixed
- * quadratic (y*y) + linear (c_r*y) Feistel rounds when shift_ok is certified.
- * ABI: x0=xy[128] (8 X + 8 Y vecs), x1=r_tile (48B/round: [shift_c, m_and, m_or]),
- *      w2=n_pairs, x3=consts ([shift_b, 0, p]). */
-static bool jit_compile_keyed_neon5_mixed(ps_keyed_loop *K) {
-    if (!K->shift_ok || !K->has_linear) return false;
-    uint32_t ssra_base = 0x4F001400u | ((uint32_t)(32 - K->shift_s) << 16);
-    uint32_t code[1024];
-    arm64_emit em = { code, 0, 1024 };
-
-    a64(&em, 0x6DBC27E8u); /* stp d8,  d9,  [sp, #-64]! */
-    a64(&em, 0x6D012FEAu); /* stp d10, d11, [sp, #16]   */
-    a64(&em, 0x6D0237ECu); /* stp d12, d13, [sp, #32]   */
-    a64(&em, 0x6D033FEEu); /* stp d14, d15, [sp, #48]   */
-
-    /* v28 = shift_b, v30 = p */
-    a64(&em, 0x3DC00060u | (0u << 10) | 28u);
-    a64(&em, 0x3DC00060u | (2u << 10) | 30u);
-
-    /* Load 8 X vecs (v0..v7) and 8 Y vecs (v8..v15) from [x0] */
-    for (uint32_t r = 0; r < 16; r++) {
-        a64(&em, 0x3DC00000u | (r << 10) | r);
-    }
-
-    a64(&em, 0xAA0103E9u); /* mov x9, x1  */
-    a64(&em, 0x2A0203EAu); /* mov w10, w2 */
-    int br_done = em.len;
-    a64(&em, 0x3400000Au); /* cbz w10, done_lbl */
-
-    int pair_loop = em.len;
-    for (int half = 0; half < 2; half++) {
-        uint32_t d_base = (half == 0) ? 0u : 8u;
-        uint32_t y_base = (half == 0) ? 8u : 0u;
-        /* Load per-round replicated v24=shift_c, v25=m_and, v26=m_or; advance x9 += 48 */
-        a64(&em, 0x3DC00000u | (0u << 10) | (9u << 5) | 24u);
-        a64(&em, 0x3DC00000u | (1u << 10) | (9u << 5) | 25u);
-        a64(&em, 0x3DC00000u | (2u << 10) | (9u << 5) | 26u);
-        a64(&em, 0x9100C129u); /* add x9, x9, #48 */
-
-        for (uint32_t g = 0; g < 2; g++) {
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t yj = y_base + 4u * g + i;
-                uint32_t mi = 16u + i;
-                a64(&em, 0x4E201C00u | (25u << 16) | (yj << 5) | mi); /* and mi.16b, yj.16b, v25.16b */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t mi = 16u + i;
-                a64(&em, 0x4EA01C00u | (26u << 16) | (mi << 5) | mi); /* orr mi.16b, mi.16b, v26.16b */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t yj = y_base + 4u * g + i;
-                uint32_t mi = 16u + i, ti = 20u + i;
-                a64(&em, 0x6E60B400u | (mi << 16) | (yj << 5) | ti); /* sqrdmulh ti.8h, yj.8h, mi.8h */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                uint32_t yj = y_base + 4u * g + i;
-                uint32_t mi = 16u + i;
-                a64(&em, 0x4E609400u | (mi << 16) | (yj << 5) | dj); /* mla dj.8h, yj.8h, mi.8h */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                uint32_t ti = 20u + i;
-                a64(&em, 0x6E609400u | (28u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v28.8h */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t ti = 20u + i;
-                a64(&em, 0x4EA01C00u | (24u << 16) | (24u << 5) | ti); /* mov ti.16b, v24.16b */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                uint32_t ti = 20u + i;
-                a64(&em, ssra_base | (dj << 5) | ti); /* ssra ti.8h, dj.8h, #s */
-            }
-            for (uint32_t i = 0; i < 4; i++) {
-                uint32_t dj = d_base + 4u * g + i;
-                uint32_t ti = 20u + i;
-                a64(&em, 0x6E609400u | (30u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v30.8h */
-            }
-        }
-    }
-    a64(&em, 0x7100054Au); /* subs w10, w10, #1 */
-    {
-        int disp = pair_loop - em.len;
-        a64(&em, 0x54000001u | (((uint32_t)disp & 0x7FFFFu) << 5)); /* b.ne pair_loop */
-    }
-
-    int done_lbl = em.len;
-    em.buf[br_done] |= ((uint32_t)(done_lbl - br_done) & 0x7FFFFu) << 5;
-
-    for (uint32_t r = 0; r < 16; r++) {
-        a64(&em, 0x3D800000u | (r << 10) | r);
-    }
-
-    a64(&em, 0x6D433FEEu);
-    a64(&em, 0x6D4237ECu);
-    a64(&em, 0x6D412FEAu);
-    a64(&em, 0x6CC427E8u);
-    a64(&em, 0xD65F03C0u);
-
-    if (em.len >= em.cap) return false;
-    size_t sz = (size_t)em.len * 4u;
-    size_t alloc_sz = (sz + 4095u) & ~4095u;
-    void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-    if (mem == MAP_FAILED) return false;
-    pthread_jit_write_protect_np(0);
-    memcpy(mem, code, sz);
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(mem, sz);
-    K->jit_mixed_mem = mem;
-    K->jit_mixed_size = alloc_sz;
-    K->jit_mixed_fn = (ps_keyed_neon5_fn)mem;
-    return true;
-}
-
-/* Universal 64-sample (8-vector, 4-wide ILP) ARM64 NEON 16-bit Montgomery (R=32768) JIT.
- * Handles EVERY odd modulus p in [3, 16383] and ANY mix of quadratic + linear Feistel rounds!
- * ABI: x0=xy[128] (8 X_hat + 8 Y_hat vecs), x1=r_tile (48B/round: [k_hat, m_and, m_or]),
- *      w2=n_pairs, x3=consts ([p_inv, m_bar, p]). */
-static bool jit_compile_keyed_mont16(ps_keyed_loop *K) {
-    if (!K->mont_ok) return false;
-    bool use_lazy2 = K->mont_lazy2;
-    bool use_sh = !use_lazy2 && K->mont_use_shift;
-    uint32_t ssra_base = use_sh ? (0x4F001400u | ((uint32_t)(32 - K->mont_shift_s) << 16)) : 0u;
-    uint32_t code[1024];
-    arm64_emit em = { code, 0, 1024 };
-
-    a64(&em, 0x6DBC27E8u); /* stp d8,  d9,  [sp, #-64]! */
-    a64(&em, 0x6D012FEAu); /* stp d10, d11, [sp, #16]   */
-    a64(&em, 0x6D0237ECu); /* stp d12, d13, [sp, #32]   */
-    a64(&em, 0x6D033FEEu); /* stp d14, d15, [sp, #48]   */
-
-    /* v28 = p_inv, v29 = m_bar, v30 = p */
-    a64(&em, 0x3DC00060u | (0u << 10) | 28u);
-    a64(&em, 0x3DC00060u | (1u << 10) | 29u);
-    a64(&em, 0x3DC00060u | (2u << 10) | 30u);
-
-    for (uint32_t r = 0; r < 16; r++) {
-        a64(&em, 0x3DC00000u | (r << 10) | r);
-    }
-
-    a64(&em, 0xAA0103E9u); /* mov x9, x1  */
-    a64(&em, 0x2A0203EAu); /* mov w10, w2 */
-    int br_done = em.len;
-    a64(&em, 0x3400000Au); /* cbz w10, done_lbl */
-
-    int pair_loop = em.len;
-    int n_subpairs = use_lazy2 ? 2 : 1;
-    for (int sp = 0; sp < n_subpairs; sp++) {
-        bool do_reduce = !use_lazy2 || (sp == 1);
-        for (int half = 0; half < 2; half++) {
-            uint32_t d_base = (half == 0) ? 0u : 8u;
-            uint32_t y_base = (half == 0) ? 8u : 0u;
-            a64(&em, 0x3DC00000u | (0u << 10) | (9u << 5) | 24u); /* v24 = k_hat (or mont_c_k) */
-            if (K->has_linear) {
-                a64(&em, 0x3DC00000u | (1u << 10) | (9u << 5) | 25u); /* v25 = m_and */
-                a64(&em, 0x3DC00000u | (2u << 10) | (9u << 5) | 26u); /* v26 = m_or  */
-            }
-            a64(&em, 0x9100C129u); /* add x9, x9, #48 */
-
-            for (uint32_t g = 0; g < 2; g++) {
-                if (K->has_linear) {
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t yj = y_base + 4u * g + i;
-                        uint32_t mi = 16u + i;
-                        a64(&em, 0x4E201C00u | (25u << 16) | (yj << 5) | mi); /* and mi, yj, v25 */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t mi = 16u + i;
-                        a64(&em, 0x4EA01C00u | (26u << 16) | (mi << 5) | mi); /* orr mi, mi, v26 */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t yj = y_base + 4u * g + i;
-                        uint32_t mi = 16u + i, ti = 20u + i;
-                        a64(&em, 0x4E609C00u | (yj << 16) | (mi << 5) | ti); /* mul ti.8h, mi.8h, yj.8h */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t yj = y_base + 4u * g + i;
-                        uint32_t mi = 16u + i;
-                        a64(&em, 0x6E60B400u | (yj << 16) | (mi << 5) | mi); /* sqrdmulh mi.8h, mi.8h, yj.8h */
-                    }
-                } else {
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t yj = y_base + 4u * g + i;
-                        uint32_t ti = 20u + i;
-                        a64(&em, 0x4E609C00u | (yj << 16) | (yj << 5) | ti); /* mul ti.8h, yj.8h, yj.8h */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t yj = y_base + 4u * g + i;
-                        uint32_t mi = 16u + i;
-                        a64(&em, 0x6E60B400u | (yj << 16) | (yj << 5) | mi); /* sqrdmulh mi.8h, yj.8h, yj.8h */
-                    }
-                }
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t ti = 20u + i;
-                    a64(&em, 0x4E609C00u | (28u << 16) | (ti << 5) | ti); /* mul ti.8h, ti.8h, v28(p_inv) */
-                }
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t ti = 20u + i;
-                    a64(&em, 0x6E60B400u | (30u << 16) | (ti << 5) | ti); /* sqrdmulh ti.8h, ti.8h, v30(p) */
-                }
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t mi = 16u + i, ti = 20u + i;
-                    a64(&em, 0x6E608400u | (ti << 16) | (mi << 5) | mi); /* sub mi.8h, mi.8h, ti.8h */
-                }
-                if (!do_reduce) {
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t dj = d_base + 4u * g + i;
-                        a64(&em, 0x4E608400u | (24u << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, v24(k_hat) */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t dj = d_base + 4u * g + i;
-                        uint32_t mi = 16u + i;
-                        a64(&em, 0x4E608400u | (mi << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, mi.8h */
-                    }
-                } else if (use_sh) {
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t dj = d_base + 4u * g + i;
-                        uint32_t mi = 16u + i;
-                        a64(&em, 0x4E608400u | (mi << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, mi.8h */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t ti = 20u + i;
-                        a64(&em, 0x4EA01C00u | (24u << 16) | (24u << 5) | ti); /* mov ti.16b, v24(mont_c_k) */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t dj = d_base + 4u * g + i;
-                        uint32_t ti = 20u + i;
-                        a64(&em, ssra_base | (dj << 5) | ti); /* ssra ti.8h, dj.8h, #s */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t dj = d_base + 4u * g + i;
-                        uint32_t ti = 20u + i;
-                        a64(&em, 0x6E609400u | (30u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v30(p) */
-                    }
-                } else {
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t dj = d_base + 4u * g + i;
-                        a64(&em, 0x4E608400u | (24u << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, v24(k_hat) */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t dj = d_base + 4u * g + i;
-                        uint32_t mi = 16u + i;
-                        a64(&em, 0x4E608400u | (mi << 16) | (dj << 5) | dj); /* add dj.8h, dj.8h, mi.8h */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t dj = d_base + 4u * g + i;
-                        uint32_t ti = 20u + i;
-                        a64(&em, 0x6E60B400u | (29u << 16) | (dj << 5) | ti); /* sqrdmulh ti.8h, dj.8h, v29(m_bar) */
-                    }
-                    for (uint32_t i = 0; i < 4; i++) {
-                        uint32_t dj = d_base + 4u * g + i;
-                        uint32_t ti = 20u + i;
-                        a64(&em, 0x6E609400u | (30u << 16) | (ti << 5) | dj); /* mls dj.8h, ti.8h, v30(p) */
-                    }
-                }
-            }
-        }
-    }
-    a64(&em, 0x7100054Au); /* subs w10, w10, #1 */
-    {
-        int disp = pair_loop - em.len;
-        a64(&em, 0x54000001u | (((uint32_t)disp & 0x7FFFFu) << 5)); /* b.ne pair_loop */
-    }
-
-    int done_lbl = em.len;
-    em.buf[br_done] |= ((uint32_t)(done_lbl - br_done) & 0x7FFFFu) << 5;
-
-    for (uint32_t r = 0; r < 16; r++) {
-        a64(&em, 0x3D800000u | (r << 10) | r);
-    }
-
-    a64(&em, 0x6D433FEEu);
-    a64(&em, 0x6D4237ECu);
-    a64(&em, 0x6D412FEAu);
-    a64(&em, 0x6CC427E8u);
-    a64(&em, 0xD65F03C0u);
-
-    if (em.len >= em.cap) return false;
-    size_t sz = (size_t)em.len * 4u;
-    size_t alloc_sz = (sz + 4095u) & ~4095u;
-    void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-    if (mem == MAP_FAILED) return false;
-    pthread_jit_write_protect_np(0);
-    memcpy(mem, code, sz);
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(mem, sz);
-    K->jit_mont_mem = mem;
-    K->jit_mont_size = alloc_sz;
-    K->jit_mont_fn = (ps_keyed_neon5_fn)mem;
-    return true;
-}
-#endif
-
-static void exec_keyed_loop_scalar(const ps_keyed_loop *K, double *top2) {
-    int64_t x = (int64_t)top2[0];
-    int64_t y = (int64_t)top2[1];
-    int64_t p = K->p;
-    const int32_t *keys = K->keys;
-    const int32_t *lin_c = K->lin_c;
-    const int32_t *quad_q = K->quad_q;
-    int nr = K->n_rounds;
-    if (K->simd_round_ok && p < 32768 && x >= 0 && x < p && y >= 0 && y < p) {
-        uint32_t ux = (uint32_t)x, uy = (uint32_t)y, up = (uint32_t)p;
-        uint64_t inv = ((1ULL << 48) + (uint64_t)up - 1u) / (uint64_t)up;
-        for (int i = 0; i < nr; i++) {
-            uint32_t mul_term = quad_q[i] ? (uy * uy) : ((uint32_t)lin_c[i] * uy);
-            uint32_t a = ux + mul_term + (uint32_t)keys[i];
-            uint32_t q = (uint32_t)(((uint64_t)a * inv) >> 48);
-            uint32_t r = a - q * up;
-            if ((int32_t)r < 0) r += up;
-            if (r >= up) r -= up;
-            ux = uy;
-            uy = r;
-        }
-        top2[0] = (double)ux;
-        top2[1] = (double)uy;
-        return;
-    }
-    for (int i = 0; i < nr; i++) {
-        __int128 acc = (__int128)x + (__int128)quad_q[i] * y * y + (__int128)lin_c[i] * y + (__int128)keys[i];
-        int64_t nxt = (int64_t)(acc % p);
-        if (nxt < 0) nxt += p;
-        x = y;
-        y = nxt;
-    }
-    top2[0] = (double)x;
-    top2[1] = (double)y;
-}
-
-static void free_keyed_loop(ps_keyed_loop *K) {
-    free(K->keys);
-    free(K->lin_c);
-    free(K->quad_q);
-    free(K->lin_c_centered);
-    free(K->c_keys);
-    free(K->shift_kappa);
-    free(K->shift_c);
-    free(K->mont_k_hat);
-    free(K->mont_c_k);
-    free(K->mont_c_hat);
-    free(K->mont_c_mc);
-    free(K->sc_table);
-    free(K->sc_A_ptrs);
-    if (K->jit_mem) munmap(K->jit_mem, K->jit_size);
-    if (K->jit_mixed_mem) munmap(K->jit_mixed_mem, K->jit_mixed_size);
-    if (K->jit_mont_mem) munmap(K->jit_mont_mem, K->jit_mont_size);
-    if (K->jit_dual_mem) munmap(K->jit_dual_mem, K->jit_dual_size);
-}
-
-static bool compile_straight_keyed(ps_builder *pb, const ps_tok *toks, int a, int b, int n_in) {
-    int i = a, depth = n_in;
-    while (i < b) {
-        if (toks[i].kind == 2) {
-            return compile_range(pb, toks, i, b);
-        }
-        if (depth >= 2 && depth <= 16) {
-            int next_i = 0;
-            int64_t p0 = 0;
-            int32_t q0 = 0, c0 = 0, k0 = 0;
-            if (try_lift_keyed_mod_round(toks, i, b, depth, &next_i, &p0, &q0, &c0, &k0)) {
-                int cap = 256, n_rounds = 0;
-                int32_t *keys = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
-                int32_t *lin_c = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
-                int32_t *quad_q = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
-                if (!keys || !lin_c || !quad_q) { free(keys); free(lin_c); free(quad_q); return false; }
-                keys[n_rounds] = k0;
-                lin_c[n_rounds] = c0;
-                quad_q[n_rounds] = q0;
-                n_rounds++;
-                int cur = next_i;
-                while (cur < b) {
-                    int ni = 0; int64_t pi = 0; int32_t qi = 0, ci = 0, ki = 0;
-                    if (!try_lift_keyed_mod_round(toks, cur, b, depth, &ni, &pi, &qi, &ci, &ki) || pi != p0) break;
-                    if (n_rounds >= cap) {
-                        cap *= 2;
-                        int32_t *nk = (int32_t *)realloc(keys, (size_t)cap * sizeof(int32_t));
-                        int32_t *nc = (int32_t *)realloc(lin_c, (size_t)cap * sizeof(int32_t));
-                        int32_t *nq = (int32_t *)realloc(quad_q, (size_t)cap * sizeof(int32_t));
-                        if (!nk || !nc || !nq) {
-                            free(nk ? nk : keys);
-                            free(nc ? nc : lin_c);
-                            free(nq ? nq : quad_q);
-                            return false;
-                        }
-                        keys = nk; lin_c = nc; quad_q = nq;
-                    }
-                    keys[n_rounds] = ki;
-                    lin_c[n_rounds] = ci;
-                    quad_q[n_rounds] = qi;
-                    n_rounds++;
-                    cur = ni;
-                }
-                if (n_rounds >= 8) {
-                    if (pb->n_keyed_loops >= pb->keyed_cap) {
-                        pb->keyed_cap = pb->keyed_cap ? pb->keyed_cap * 2 : 4;
-                        pb->keyed_loops = (ps_keyed_loop *)realloc(pb->keyed_loops, (size_t)pb->keyed_cap * sizeof(ps_keyed_loop));
-                    }
-                    int kidx = pb->n_keyed_loops++;
-                    ps_keyed_loop *K = &pb->keyed_loops[kidx];
-                    memset(K, 0, sizeof(*K));
-                    K->p = p0;
-                    K->n_rounds = n_rounds;
-                    K->keys = keys;
-                    K->lin_c = lin_c;
-                    K->quad_q = quad_q;
-                    certify_neon5_domain(K);
-                    pb_emit(pb, (ps_inst){ PS_KEYED_MOD_LOOP, 0.0, n_rounds, 0, kidx });
-                    i = cur;
-                    continue;
-                }
-                free(keys); free(lin_c); free(quad_q);
-            }
-        }
-        if (toks[i].kind == 1) pb_emit(pb, (ps_inst){ PS_PUSH, toks[i].num, 0, 0, -1 });
-        else if (toks[i].kind == 0 && toks[i].op != PS_NOP) pb_emit(pb, (ps_inst){ toks[i].op, 0.0, 0, 0, -1 });
-        depth = track_op_delta(toks, i, depth);
-        i++;
-    }
-    return true;
-}
-
 static bool compile_top_level(ps_builder *pb, const ps_tok *toks, int a, int b, int n_in) {
     int if_count = 0;
     for (int i = a; i < b; i++) {
@@ -3694,7 +2215,7 @@ static bool compile_top_level(ps_builder *pb, const ps_tok *toks, int a, int b, 
     }
     if (if_count < 2) {
         if ((b - a) >= 64) {
-            return compile_straight_keyed(pb, toks, a, b, n_in);
+            return compile_range(pb, toks, a, b);
         }
         return compile_range(pb, toks, a, b);
     }
@@ -4112,8 +2633,7 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     if (!compile_top_level(&pb, toks, a, b, n_in)) {
         free(toks); free(pb.code);
         for (int i = 0; i < pb.n_loops; i++) { free(pb.loops[i].nodes); free(pb.loops[i].consts); }
-        for (int i = 0; i < pb.n_keyed_loops; i++) free_keyed_loop(&pb.keyed_loops[i]);
-        free(pb.loops); free(pb.seqs); free(pb.keyed_loops);
+        free(pb.loops); free(pb.seqs);
         return NULL;
     }
     free(toks);
@@ -4130,14 +2650,6 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     for (int i = 0; i < pb.n_seqs; i++) {
         jit_compile_seq_arm64_simd2(&pb.seqs[i], pb.loops);
     }
-#if PGB_APPLE
-    for (int i = 0; i < pb.n_keyed_loops; i++) {
-        jit_compile_keyed_neon5(&pb.keyed_loops[i]);
-        jit_compile_keyed_neon5_dual(&pb.keyed_loops[i]);
-        jit_compile_keyed_neon5_mixed(&pb.keyed_loops[i]);
-        jit_compile_keyed_mont16(&pb.keyed_loops[i]);
-    }
-#endif
 #elif PGB_AVX2 && defined(__linux__)
     for (int i = 0; i < pb.n_loops; i++) {
         jit_compile_loop_x86_avx2(&pb.loops[i]);
@@ -4155,8 +2667,7 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
             free(pb.seqs[i].consts);
             if (pb.seqs[i].jit_mem) munmap(pb.seqs[i].jit_mem, pb.seqs[i].jit_size);
         }
-        for (int i = 0; i < pb.n_keyed_loops; i++) free_keyed_loop(&pb.keyed_loops[i]);
-        free(pb.loops); free(pb.seqs); free(pb.keyed_loops);
+        free(pb.loops); free(pb.seqs);
         return NULL;
     }
     fn->n_in = n_in; fn->n_out = n_out;
@@ -4165,7 +2676,6 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     fn->code = pb.code; fn->code_len = pb.len;
     fn->loops = pb.loops; fn->n_loops = pb.n_loops;
     fn->seqs = pb.seqs; fn->n_seqs = pb.n_seqs;
-    fn->keyed_loops = pb.keyed_loops; fn->n_keyed_loops = pb.n_keyed_loops;
 
     /* Detect fast SIMD batch pattern: pure PUSH prefix followed by a single big PS_REPEAT_LOOP! */
     fn->main_loop_pc = -1;
@@ -4175,21 +2685,6 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
             fn->main_loop_pc = pc;
         }
         break;
-    }
-    /* Detect fast keyed modular loop pattern: non-branching prefix -> PS_KEYED_MOD_LOOP -> tail */
-    fn->main_keyed_pc = -1;
-    if (fn->n_keyed_loops > 0) {
-        for (int pc = 0; pc < fn->code_len; pc++) {
-            ps_op op = fn->code[pc].op;
-            if (op == PS_KEYED_MOD_LOOP) {
-                fn->main_keyed_pc = pc;
-                break;
-            }
-            if (op == PS_IF || op == PS_IFELSE || op == PS_NOP ||
-                op == PS_REPEAT_LOOP || op == PS_REPEAT_SEQ) {
-                break;
-            }
-        }
     }
     /* Certify single-slot pure epilogue for count-indexed L1 palette memoization */
     fn->epilogue_pc = -1;
@@ -4227,10 +2722,6 @@ void pgb_ps_free(pgb_ps_func *fn) {
         if (fn->seqs[i].jit_mem) munmap(fn->seqs[i].jit_mem, fn->seqs[i].jit_size);
     }
     free(fn->seqs);
-    for (int i = 0; i < fn->n_keyed_loops; i++) {
-        free_keyed_loop(&fn->keyed_loops[i]);
-    }
-    free(fn->keyed_loops);
     free(fn);
 }
 
@@ -4239,7 +2730,7 @@ enum { PS_STACK = 128 };
 /* Operands each operator takes */
 static inline int ps_needs(ps_op op) {
     switch (op) {
-    case PS_NOP: case PS_PUSH: case PS_REPEAT_LOOP: case PS_REPEAT_SEQ: case PS_KEYED_MOD_LOOP: return 0;
+    case PS_NOP: case PS_PUSH: case PS_REPEAT_LOOP: case PS_REPEAT_SEQ: return 0;
     case PS_NEG: case PS_ABS: case PS_CEIL: case PS_FLOOR: case PS_ROUND: case PS_TRUNC: case PS_SQRT: case PS_SIN: case PS_COS:
     case PS_LN: case PS_LOG: case PS_CVI: case PS_CVR: case PS_NOT: case PS_DUP: case PS_POP: case PS_INDEX: case PS_COPY:
     case PS_IF: case PS_IFELSE: return 1;
@@ -4319,9 +2810,6 @@ static int run_code(const pgb_ps_func *fn, int pc, int stop, double *stk, int sp
         case PS_REPEAT_SEQ:
             if (sp < fn->seqs[ins->loop_idx].stack_depth) break;
             exec_seq_loop_scalar(fn, &fn->seqs[ins->loop_idx], stk + (sp - fn->seqs[ins->loop_idx].stack_depth), ins->j1);
-            break;
-        case PS_KEYED_MOD_LOOP:
-            if (sp >= 2) exec_keyed_loop_scalar(&fn->keyed_loops[ins->loop_idx], stk + (sp - 2));
             break;
         }
     }
@@ -5014,1054 +3502,6 @@ static void exec_avx2_cycle_fast(const ps_rerolled_loop *L, double s4[16][4], in
 
 static int eval_prefix_to_pc(const pgb_ps_func *fn, int stop_pc, double *stk, int sp) {
     return run_code(fn, 0, stop_pc, stk, sp);
-}
-
-#if PGB_ARM64 || PGB_AVX2
-static inline int32_t km_canon_p(int32_t v, int32_t p) {
-    int32_t r = v % p;
-    return r < 0 ? r + p : r;
-}
-static inline void km_apply_round(const ps_keyed_loop *K, int r, int32_t *xf, int32_t *yf) {
-    int64_t p = K->p;
-    __int128 acc = (__int128)(*xf) + (__int128)K->quad_q[r] * (*yf) * (*yf)
-                 + (__int128)K->lin_c[r] * (*yf) + (__int128)K->keys[r];
-    int32_t nxt = (int32_t)(acc % p);
-    if (nxt < 0) nxt += (int32_t)p;
-    *xf = *yf;
-    *yf = nxt;
-}
-#if (PGB_APPLE && PGB_ARM64) || PGB_AVX2
-static inline void km_apply_odd_tail(const ps_keyed_loop *K, int32_t *xf, int32_t *yf) {
-    km_apply_round(K, K->n_rounds - 1, xf, yf);
-}
-#endif
-#endif
-
-static void flush_keyed_strip(const pgb_ps_func *fn, const ps_keyed_loop *K, int kpc,
-                              uint8_t *out_rgba, int w,
-                              const uint16_t *px_x, const uint16_t *px_y,
-                              int32_t *xs, int32_t *ys, int count) {
-    int32_t p = (int32_t)K->p;
-    int32_t half_p = p / 2;
-    int nr = K->n_rounds;
-    (void)half_p;
-    (void)nr;
-
-#if PGB_ARM64
-#if PGB_APPLE
-    if (!K->has_linear && (K->neon5_ok || K->shift_ok) && K->jit_dual_fn && nr >= 4 && count >= 118) {
-        /* Astra Pass 2 §5 Dual-issue 118-sample path: 96 NEON + 2x11 L1D scalar = 118 px/batch! */
-        const int16_t *ck_src = K->shift_ok ? K->shift_c : K->c_keys;
-        int16_t b_use = K->shift_ok ? K->shift_b : K->b_mod;
-        int n_batches = (count + 117) / 118;
-        int16_t xy_buf[24 * 192] __attribute__((aligned(64)));
-        uint64_t sc_a[24 * 22] __attribute__((aligned(64)));
-        uint64_t sc_b[24 * 22] __attribute__((aligned(64)));
-        int16_t tile_buf[256 * 32] __attribute__((aligned(64)));
-        int16_t consts_vec[24] __attribute__((aligned(16)));
-        for (int i = 0; i < 8; i++) {
-            consts_vec[i]      = b_use;
-            consts_vec[8 + i]  = (int16_t)(-(int32_t)K->m);
-            consts_vec[16 + i] = (int16_t)p;
-        }
-        const uint64_t *tbl = K->sc_table;
-        for (int b = 0; b < n_batches; b++) {
-            int base = b * 118;
-            int16_t *bx = &xy_buf[b * 192];
-            int16_t *by = bx + 96;
-            for (int l = 0; l < 96; l++) {
-                int idx = base + l;
-                if (idx < count) {
-                    int32_t xv = xs[idx], yv = ys[idx];
-                    bx[l] = (int16_t)((xv > half_p) ? (xv - p) : xv);
-                    by[l] = (int16_t)((yv > half_p) ? (yv - p) : yv);
-                } else {
-                    bx[l] = 0; by[l] = 0;
-                }
-            }
-            uint64_t *sa = &sc_a[b * 22];
-            uint64_t *sb = &sc_b[b * 22];
-            for (int l = 0; l < 11; l++) {
-                int idx_a = base + 96 + l;
-                if (idx_a < count) {
-                    sa[l]      = tbl[km_canon_p(xs[idx_a], p)];
-                    sa[11 + l] = tbl[km_canon_p(ys[idx_a], p)];
-                } else {
-                    sa[l] = tbl[0]; sa[11 + l] = tbl[0];
-                }
-                int idx_b = base + 107 + l;
-                if (idx_b < count) {
-                    sb[l]      = tbl[km_canon_p(xs[idx_b], p)];
-                    sb[11 + l] = tbl[km_canon_p(ys[idx_b], p)];
-                } else {
-                    sb[l] = tbl[0]; sb[11 + l] = tbl[0];
-                }
-            }
-        }
-
-        int total_pairs = nr / 2;
-        int half_pairs = total_pairs / 2;
-        for (int po = 0; po < half_pairs; po += 128) {
-            int tp = half_pairs - po;
-            if (tp > 128) tp = 128;
-            int tr = tp * 2;
-            const int16_t *ck = ck_src + po * 2;
-            for (int r = 0; r < tr; r++) {
-                int16x8_t v = vdupq_n_s16(ck[r]);
-                int16_t *dst = &tile_buf[r * 32];
-                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
-                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
-            }
-            const uint64_t *const *ap = K->sc_A_ptrs + po * 4;
-            for (int b = 0; b < n_batches; b++) {
-                K->jit_dual_fn(&xy_buf[b * 192], tile_buf, (uint32_t)tp, consts_vec, &sc_a[b * 22], ap);
-            }
-        }
-        for (int po = half_pairs; po < 2 * half_pairs; po += 128) {
-            int tp = 2 * half_pairs - po;
-            if (tp > 128) tp = 128;
-            int tr = tp * 2;
-            const int16_t *ck = ck_src + po * 2;
-            for (int r = 0; r < tr; r++) {
-                int16x8_t v = vdupq_n_s16(ck[r]);
-                int16_t *dst = &tile_buf[r * 32];
-                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
-                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
-            }
-            const uint64_t *const *ap = K->sc_A_ptrs + (po - half_pairs) * 4;
-            for (int b = 0; b < n_batches; b++) {
-                K->jit_dual_fn(&xy_buf[b * 192], tile_buf, (uint32_t)tp, consts_vec, &sc_b[b * 22], ap);
-            }
-        }
-        if (2 * half_pairs < total_pairs && K->jit_neon5_fn) {
-            const int16_t *ck = ck_src + (2 * half_pairs) * 2;
-            for (int r = 0; r < 2; r++) {
-                int16x8_t v = vdupq_n_s16(ck[r]);
-                int16_t *dst = &tile_buf[r * 32];
-                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
-                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
-            }
-            for (int b = 0; b < n_batches; b++) {
-                K->jit_neon5_fn(&xy_buf[b * 192], tile_buf, 1u, consts_vec);
-            }
-        }
-
-        bool odd_tail = (nr & 1) != 0;
-        int sc_done = 4 * half_pairs;
-        for (int b = 0; b < n_batches; b++) {
-            int base = b * 118;
-            const int16_t *bx = &xy_buf[b * 192];
-            const int16_t *by = bx + 96;
-            int lim_n = count - base;
-            if (lim_n > 96) lim_n = 96;
-            for (int l = 0; l < lim_n; l++) {
-                int32_t xf = km_canon_p((int32_t)bx[l], p);
-                int32_t yf = km_canon_p((int32_t)by[l], p);
-                if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
-                double stk[128], rgb[4] = { 0 };
-                stk[0] = (double)xf; stk[1] = (double)yf;
-                eval_from_pc(fn, kpc + 1, stk, 2, rgb);
-                uint8_t *dst = out_rgba + ((size_t)px_y[base + l] * (size_t)w + (size_t)px_x[base + l]) * 4u;
-                write_rgb_px(dst, fn->n_out, rgb);
-            }
-            for (int gsc = 0; gsc < 2; gsc++) {
-                const uint64_t *sc = (gsc == 0) ? &sc_a[b * 22] : &sc_b[b * 22];
-                int off = 96 + gsc * 11;
-                for (int l = 0; l < 11 && base + off + l < count; l++) {
-                    uint64_t sxv = sc[l], syv = sc[11 + l];
-                    for (int r = sc_done; r < nr; r++) {
-                        uint32_t idx = (uint32_t)sxv + (uint32_t)(syv >> 32);
-                        uint64_t nxt = K->sc_A_ptrs[r][idx];
-                        sxv = syv; syv = nxt;
-                    }
-                    double stk[128], rgb[4] = { 0 };
-                    stk[0] = (double)(uint32_t)sxv;
-                    stk[1] = (double)(uint32_t)syv;
-                    eval_from_pc(fn, kpc + 1, stk, 2, rgb);
-                    int idx_p = base + off + l;
-                    uint8_t *dst = out_rgba + ((size_t)px_y[idx_p] * (size_t)w + (size_t)px_x[idx_p]) * 4u;
-                    write_rgb_px(dst, fn->n_out, rgb);
-                }
-            }
-        }
-        return;
-    }
-    if (!K->has_linear && (K->neon5_ok || K->shift_ok) && K->jit_neon5_fn) {
-        const int16_t *ck_src = K->shift_ok ? K->shift_c : K->c_keys;
-        int16_t b_use = K->shift_ok ? K->shift_b : K->b_mod;
-        int n_batches = (count + 95) / 96;
-        int16_t xy_buf[32 * 192] __attribute__((aligned(64)));
-        int16_t tile_buf[256 * 32] __attribute__((aligned(64)));
-        int16_t consts_vec[24] __attribute__((aligned(16)));
-        for (int i = 0; i < 8; i++) {
-            consts_vec[i]      = b_use;
-            consts_vec[8 + i]  = (int16_t)(-(int32_t)K->m);
-            consts_vec[16 + i] = (int16_t)p;
-        }
-        for (int b = 0; b < n_batches; b++) {
-            int base = b * 96;
-            int16_t *bx = &xy_buf[b * 192];
-            int16_t *by = bx + 96;
-            for (int l = 0; l < 96; l++) {
-                int idx = base + l;
-                if (idx < count) {
-                    int32_t xv = xs[idx], yv = ys[idx];
-                    bx[l] = (int16_t)((xv > half_p) ? (xv - p) : xv);
-                    by[l] = (int16_t)((yv > half_p) ? (yv - p) : yv);
-                } else {
-                    bx[l] = 0; by[l] = 0;
-                }
-            }
-        }
-        int total_pairs = nr / 2;
-        for (int po = 0; po < total_pairs; po += 128) {
-            int tp = total_pairs - po;
-            if (tp > 128) tp = 128;
-            int tr = tp * 2;
-            const int16_t *ck = ck_src + po * 2;
-            for (int r = 0; r < tr; r++) {
-                int16x8_t v = vdupq_n_s16(ck[r]);
-                int16_t *dst = &tile_buf[r * 32];
-                vst1q_s16(dst, v); vst1q_s16(dst + 8, v);
-                vst1q_s16(dst + 16, v); vst1q_s16(dst + 24, v);
-            }
-            for (int b = 0; b < n_batches; b++) {
-                K->jit_neon5_fn(&xy_buf[b * 192], tile_buf, (uint32_t)tp, consts_vec);
-            }
-        }
-        bool odd_tail = (nr & 1) != 0;
-        for (int b = 0; b < n_batches; b++) {
-            int base = b * 96;
-            int lim = count - base;
-            if (lim > 96) lim = 96;
-            const int16_t *bx = &xy_buf[b * 192];
-            const int16_t *by = bx + 96;
-            for (int l = 0; l < lim; l++) {
-                int32_t xf = km_canon_p((int32_t)bx[l], p);
-                int32_t yf = km_canon_p((int32_t)by[l], p);
-                if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
-                double stk[128], rgb[4] = { 0 };
-                stk[0] = (double)xf; stk[1] = (double)yf;
-                eval_from_pc(fn, kpc + 1, stk, 2, rgb);
-                uint8_t *dst = out_rgba + ((size_t)px_y[base + l] * (size_t)w + (size_t)px_x[base + l]) * 4u;
-                write_rgb_px(dst, fn->n_out, rgb);
-            }
-        }
-        return;
-    }
-#endif /* PGB_APPLE pure-quad JITs */
-    if (K->mont_ok && K->mont_lazy2) {
-        /* Universal ARM64 NEON Rounds-Outer L1-resident Shoup 3-mul linear + Lazy-2 Mont16 quad!
-         * Works on BOTH Apple Silicon (macOS) AND Linux aarch64 for ALL odd primes in [3, 16383]!
-         * 4-vector interleaved ILP hides 3-cycle multiply latency with zero register spills (~4.0 muls/vec avg!). */
-        int n_vecs = (count + 7) / 8;
-        int16_t x_buf[3072] __attribute__((aligned(64)));
-        int16_t y_buf[3072] __attribute__((aligned(64)));
-        int32_t R_mod = K->mont_R;
-        int32_t R_inv = K->mont_R_inv;
-        for (int i = 0; i < count; i++) {
-            int32_t xv = (int32_t)(((int64_t)xs[i] * R_mod) % p);
-            int32_t yv = (int32_t)(((int64_t)ys[i] * R_mod) % p);
-            x_buf[i] = (int16_t)((xv > half_p) ? (xv - p) : xv);
-            y_buf[i] = (int16_t)((yv > half_p) ? (yv - p) : yv);
-        }
-        for (int i = count; i < n_vecs * 8; i++) { x_buf[i] = 0; y_buf[i] = 0; }
-        int16x8_t vpinv = vdupq_n_s16(K->mont_p_inv);
-        int16x8_t vm    = vdupq_n_s16(K->mont_m);
-        int16x8_t vp    = vdupq_n_s16((int16_t)p);
-        int total_pairs = nr / 2;
-        int pairs_done  = total_pairs & ~1;
-        int r_done      = pairs_done * 2;
-        const int16_t *kh  = K->mont_k_hat;
-        const int16_t *lc  = K->lin_c_centered;
-        const int16_t *cmc = K->mont_c_mc;
-        const int32_t *qq  = K->quad_q;
-
-        for (int pair = 0; pair < pairs_done; pair++) {
-            bool red = (pair & 1) != 0;
-            for (int half = 0; half < 2; half++) {
-                int r = pair * 2 + half;
-                int16_t *dst = (half == 0) ? x_buf : y_buf;
-                const int16_t *src = (half == 0) ? y_buf : x_buf;
-                int16x8_t vk = vdupq_n_s16(kh[r]);
-                if (qq[r]) {
-                    if (!red) {
-                        int b = 0;
-                        for (; b + 3 < n_vecs; b += 4) {
-                            int16x8_t y0 = vld1q_s16(src + (b + 0) * 8);
-                            int16x8_t y1 = vld1q_s16(src + (b + 1) * 8);
-                            int16x8_t y2 = vld1q_s16(src + (b + 2) * 8);
-                            int16x8_t y3 = vld1q_s16(src + (b + 3) * 8);
-                            int16x8_t lo0 = vmulq_s16(y0, y0), lo1 = vmulq_s16(y1, y1);
-                            int16x8_t lo2 = vmulq_s16(y2, y2), lo3 = vmulq_s16(y3, y3);
-                            int16x8_t hi0 = vqrdmulhq_s16(y0, y0), hi1 = vqrdmulhq_s16(y1, y1);
-                            int16x8_t hi2 = vqrdmulhq_s16(y2, y2), hi3 = vqrdmulhq_s16(y3, y3);
-                            int16x8_t u0 = vmulq_s16(lo0, vpinv), u1 = vmulq_s16(lo1, vpinv);
-                            int16x8_t u2 = vmulq_s16(lo2, vpinv), u3 = vmulq_s16(lo3, vpinv);
-                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + (b + 0) * 8), vk);
-                            int16x8_t x1 = vaddq_s16(vld1q_s16(dst + (b + 1) * 8), vk);
-                            int16x8_t x2 = vaddq_s16(vld1q_s16(dst + (b + 2) * 8), vk);
-                            int16x8_t x3 = vaddq_s16(vld1q_s16(dst + (b + 3) * 8), vk);
-                            int16x8_t uh0 = vqrdmulhq_s16(u0, vp), uh1 = vqrdmulhq_s16(u1, vp);
-                            int16x8_t uh2 = vqrdmulhq_s16(u2, vp), uh3 = vqrdmulhq_s16(u3, vp);
-                            x0 = vsubq_s16(vaddq_s16(x0, hi0), uh0);
-                            x1 = vsubq_s16(vaddq_s16(x1, hi1), uh1);
-                            x2 = vsubq_s16(vaddq_s16(x2, hi2), uh2);
-                            x3 = vsubq_s16(vaddq_s16(x3, hi3), uh3);
-                            vst1q_s16(dst + (b + 0) * 8, x0);
-                            vst1q_s16(dst + (b + 1) * 8, x1);
-                            vst1q_s16(dst + (b + 2) * 8, x2);
-                            vst1q_s16(dst + (b + 3) * 8, x3);
-                        }
-                        for (; b < n_vecs; b++) {
-                            int16x8_t y0 = vld1q_s16(src + b * 8);
-                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + b * 8), vk);
-                            int16x8_t u0 = vmulq_s16(vmulq_s16(y0, y0), vpinv);
-                            x0 = vsubq_s16(vaddq_s16(x0, vqrdmulhq_s16(y0, y0)), vqrdmulhq_s16(u0, vp));
-                            vst1q_s16(dst + b * 8, x0);
-                        }
-                    } else {
-                        int b = 0;
-                        for (; b + 3 < n_vecs; b += 4) {
-                            int16x8_t y0 = vld1q_s16(src + (b + 0) * 8);
-                            int16x8_t y1 = vld1q_s16(src + (b + 1) * 8);
-                            int16x8_t y2 = vld1q_s16(src + (b + 2) * 8);
-                            int16x8_t y3 = vld1q_s16(src + (b + 3) * 8);
-                            int16x8_t lo0 = vmulq_s16(y0, y0), lo1 = vmulq_s16(y1, y1);
-                            int16x8_t lo2 = vmulq_s16(y2, y2), lo3 = vmulq_s16(y3, y3);
-                            int16x8_t hi0 = vqrdmulhq_s16(y0, y0), hi1 = vqrdmulhq_s16(y1, y1);
-                            int16x8_t hi2 = vqrdmulhq_s16(y2, y2), hi3 = vqrdmulhq_s16(y3, y3);
-                            int16x8_t u0 = vmulq_s16(lo0, vpinv), u1 = vmulq_s16(lo1, vpinv);
-                            int16x8_t u2 = vmulq_s16(lo2, vpinv), u3 = vmulq_s16(lo3, vpinv);
-                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + (b + 0) * 8), vk);
-                            int16x8_t x1 = vaddq_s16(vld1q_s16(dst + (b + 1) * 8), vk);
-                            int16x8_t x2 = vaddq_s16(vld1q_s16(dst + (b + 2) * 8), vk);
-                            int16x8_t x3 = vaddq_s16(vld1q_s16(dst + (b + 3) * 8), vk);
-                            int16x8_t uh0 = vqrdmulhq_s16(u0, vp), uh1 = vqrdmulhq_s16(u1, vp);
-                            int16x8_t uh2 = vqrdmulhq_s16(u2, vp), uh3 = vqrdmulhq_s16(u3, vp);
-                            x0 = vsubq_s16(vaddq_s16(x0, hi0), uh0);
-                            x1 = vsubq_s16(vaddq_s16(x1, hi1), uh1);
-                            x2 = vsubq_s16(vaddq_s16(x2, hi2), uh2);
-                            x3 = vsubq_s16(vaddq_s16(x3, hi3), uh3);
-                            int16x8_t q0 = vqrdmulhq_s16(x0, vm), q1 = vqrdmulhq_s16(x1, vm);
-                            int16x8_t q2 = vqrdmulhq_s16(x2, vm), q3 = vqrdmulhq_s16(x3, vm);
-                            x0 = vmlsq_s16(x0, q0, vp); x1 = vmlsq_s16(x1, q1, vp);
-                            x2 = vmlsq_s16(x2, q2, vp); x3 = vmlsq_s16(x3, q3, vp);
-                            vst1q_s16(dst + (b + 0) * 8, x0);
-                            vst1q_s16(dst + (b + 1) * 8, x1);
-                            vst1q_s16(dst + (b + 2) * 8, x2);
-                            vst1q_s16(dst + (b + 3) * 8, x3);
-                        }
-                        for (; b < n_vecs; b++) {
-                            int16x8_t y0 = vld1q_s16(src + b * 8);
-                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + b * 8), vk);
-                            int16x8_t u0 = vmulq_s16(vmulq_s16(y0, y0), vpinv);
-                            x0 = vsubq_s16(vaddq_s16(x0, vqrdmulhq_s16(y0, y0)), vqrdmulhq_s16(u0, vp));
-                            x0 = vmlsq_s16(x0, vqrdmulhq_s16(x0, vm), vp);
-                            vst1q_s16(dst + b * 8, x0);
-                        }
-                    }
-                } else {
-                    int16x8_t vc  = vdupq_n_s16(lc[r]);
-                    int16x8_t vmc = vdupq_n_s16(cmc[r]);
-                    if (!red) {
-                        int b = 0;
-                        for (; b + 3 < n_vecs; b += 4) {
-                            int16x8_t y0 = vld1q_s16(src + (b + 0) * 8);
-                            int16x8_t y1 = vld1q_s16(src + (b + 1) * 8);
-                            int16x8_t y2 = vld1q_s16(src + (b + 2) * 8);
-                            int16x8_t y3 = vld1q_s16(src + (b + 3) * 8);
-                            int16x8_t q0 = vqrdmulhq_s16(y0, vmc), q1 = vqrdmulhq_s16(y1, vmc);
-                            int16x8_t q2 = vqrdmulhq_s16(y2, vmc), q3 = vqrdmulhq_s16(y3, vmc);
-                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + (b + 0) * 8), vk);
-                            int16x8_t x1 = vaddq_s16(vld1q_s16(dst + (b + 1) * 8), vk);
-                            int16x8_t x2 = vaddq_s16(vld1q_s16(dst + (b + 2) * 8), vk);
-                            int16x8_t x3 = vaddq_s16(vld1q_s16(dst + (b + 3) * 8), vk);
-                            x0 = vmlaq_s16(x0, y0, vc); x1 = vmlaq_s16(x1, y1, vc);
-                            x2 = vmlaq_s16(x2, y2, vc); x3 = vmlaq_s16(x3, y3, vc);
-                            x0 = vmlsq_s16(x0, q0, vp); x1 = vmlsq_s16(x1, q1, vp);
-                            x2 = vmlsq_s16(x2, q2, vp); x3 = vmlsq_s16(x3, q3, vp);
-                            vst1q_s16(dst + (b + 0) * 8, x0);
-                            vst1q_s16(dst + (b + 1) * 8, x1);
-                            vst1q_s16(dst + (b + 2) * 8, x2);
-                            vst1q_s16(dst + (b + 3) * 8, x3);
-                        }
-                        for (; b < n_vecs; b++) {
-                            int16x8_t y0 = vld1q_s16(src + b * 8);
-                            int16x8_t q0 = vqrdmulhq_s16(y0, vmc);
-                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + b * 8), vk);
-                            x0 = vmlsq_s16(vmlaq_s16(x0, y0, vc), q0, vp);
-                            vst1q_s16(dst + b * 8, x0);
-                        }
-                    } else {
-                        int b = 0;
-                        for (; b + 3 < n_vecs; b += 4) {
-                            int16x8_t y0 = vld1q_s16(src + (b + 0) * 8);
-                            int16x8_t y1 = vld1q_s16(src + (b + 1) * 8);
-                            int16x8_t y2 = vld1q_s16(src + (b + 2) * 8);
-                            int16x8_t y3 = vld1q_s16(src + (b + 3) * 8);
-                            int16x8_t q0 = vqrdmulhq_s16(y0, vmc), q1 = vqrdmulhq_s16(y1, vmc);
-                            int16x8_t q2 = vqrdmulhq_s16(y2, vmc), q3 = vqrdmulhq_s16(y3, vmc);
-                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + (b + 0) * 8), vk);
-                            int16x8_t x1 = vaddq_s16(vld1q_s16(dst + (b + 1) * 8), vk);
-                            int16x8_t x2 = vaddq_s16(vld1q_s16(dst + (b + 2) * 8), vk);
-                            int16x8_t x3 = vaddq_s16(vld1q_s16(dst + (b + 3) * 8), vk);
-                            x0 = vmlaq_s16(x0, y0, vc); x1 = vmlaq_s16(x1, y1, vc);
-                            x2 = vmlaq_s16(x2, y2, vc); x3 = vmlaq_s16(x3, y3, vc);
-                            x0 = vmlsq_s16(x0, q0, vp); x1 = vmlsq_s16(x1, q1, vp);
-                            x2 = vmlsq_s16(x2, q2, vp); x3 = vmlsq_s16(x3, q3, vp);
-                            int16x8_t r0 = vqrdmulhq_s16(x0, vm), r1 = vqrdmulhq_s16(x1, vm);
-                            int16x8_t r2 = vqrdmulhq_s16(x2, vm), r3 = vqrdmulhq_s16(x3, vm);
-                            x0 = vmlsq_s16(x0, r0, vp); x1 = vmlsq_s16(x1, r1, vp);
-                            x2 = vmlsq_s16(x2, r2, vp); x3 = vmlsq_s16(x3, r3, vp);
-                            vst1q_s16(dst + (b + 0) * 8, x0);
-                            vst1q_s16(dst + (b + 1) * 8, x1);
-                            vst1q_s16(dst + (b + 2) * 8, x2);
-                            vst1q_s16(dst + (b + 3) * 8, x3);
-                        }
-                        for (; b < n_vecs; b++) {
-                            int16x8_t y0 = vld1q_s16(src + b * 8);
-                            int16x8_t q0 = vqrdmulhq_s16(y0, vmc);
-                            int16x8_t x0 = vaddq_s16(vld1q_s16(dst + b * 8), vk);
-                            x0 = vmlsq_s16(vmlaq_s16(x0, y0, vc), q0, vp);
-                            x0 = vmlsq_s16(x0, vqrdmulhq_s16(x0, vm), vp);
-                            vst1q_s16(dst + b * 8, x0);
-                        }
-                    }
-                }
-            }
-        }
-        for (int i = 0; i < count; i++) {
-            int32_t xf = (int32_t)(((int64_t)km_canon_p((int32_t)x_buf[i], p) * R_inv) % p);
-            int32_t yf = (int32_t)(((int64_t)km_canon_p((int32_t)y_buf[i], p) * R_inv) % p);
-            for (int r = r_done; r < nr; r++) km_apply_round(K, r, &xf, &yf);
-            double stk[128], rgb[4] = { 0 };
-            stk[0] = (double)xf; stk[1] = (double)yf;
-            eval_from_pc(fn, kpc + 1, stk, 2, rgb);
-            uint8_t *dst = out_rgba + ((size_t)px_y[i] * (size_t)w + (size_t)px_x[i]) * 4u;
-            write_rgb_px(dst, fn->n_out, rgb);
-        }
-        return;
-    }
-#if PGB_APPLE
-    if (K->shift_ok && K->has_linear && K->jit_mixed_fn) {
-        /* Tier 1A Mixed Quad+Linear 64-sample branchless SSRA+MLS ARM64 NEON JIT */
-        int n_batches = (count + 63) / 64;
-        int16_t xy_buf[45 * 128] __attribute__((aligned(64)));
-        int16_t tile_buf[256 * 24] __attribute__((aligned(64)));
-        int16_t consts_vec[24] __attribute__((aligned(16)));
-        for (int i = 0; i < 8; i++) {
-            consts_vec[i]      = K->shift_b;
-            consts_vec[8 + i]  = 0;
-            consts_vec[16 + i] = (int16_t)p;
-        }
-        for (int b = 0; b < n_batches; b++) {
-            int base = b * 64;
-            int16_t *bx = &xy_buf[b * 128];
-            int16_t *by = bx + 64;
-            for (int l = 0; l < 64; l++) {
-                int idx = base + l;
-                if (idx < count) {
-                    int32_t xv = xs[idx], yv = ys[idx];
-                    bx[l] = (int16_t)((xv > half_p) ? (xv - p) : xv);
-                    by[l] = (int16_t)((yv > half_p) ? (yv - p) : yv);
-                } else {
-                    bx[l] = 0; by[l] = 0;
-                }
-            }
-        }
-        int total_pairs = nr / 2;
-        for (int po = 0; po < total_pairs; po += 128) {
-            int tp = total_pairs - po;
-            if (tp > 128) tp = 128;
-            int tr = tp * 2;
-            int roff = po * 2;
-            for (int r = 0; r < tr; r++) {
-                int ri = roff + r;
-                int16_t sc_val = K->shift_c[ri];
-                int16_t m_and  = (K->quad_q[ri] != 0) ? (int16_t)-1 : (int16_t)0;
-                int16_t m_or   = (K->quad_q[ri] != 0) ? (int16_t)0  : K->lin_c_centered[ri];
-                int16_t *dst = &tile_buf[r * 24];
-                vst1q_s16(dst,      vdupq_n_s16(sc_val));
-                vst1q_s16(dst + 8,  vdupq_n_s16(m_and));
-                vst1q_s16(dst + 16, vdupq_n_s16(m_or));
-            }
-            for (int b = 0; b < n_batches; b++) {
-                K->jit_mixed_fn(&xy_buf[b * 128], tile_buf, (uint32_t)tp, consts_vec);
-            }
-        }
-        bool odd_tail = (nr & 1) != 0;
-        for (int b = 0; b < n_batches; b++) {
-            int base = b * 64;
-            int lim = count - base;
-            if (lim > 64) lim = 64;
-            const int16_t *bx = &xy_buf[b * 128];
-            const int16_t *by = bx + 64;
-            for (int l = 0; l < lim; l++) {
-                int32_t xf = km_canon_p((int32_t)bx[l], p);
-                int32_t yf = km_canon_p((int32_t)by[l], p);
-                if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
-                double stk[128], rgb[4] = { 0 };
-                stk[0] = (double)xf; stk[1] = (double)yf;
-                eval_from_pc(fn, kpc + 1, stk, 2, rgb);
-                uint8_t *dst = out_rgba + ((size_t)px_y[base + l] * (size_t)w + (size_t)px_x[base + l]) * 4u;
-                write_rgb_px(dst, fn->n_out, rgb);
-            }
-        }
-        return;
-    }
-    if (K->mont_ok && K->jit_mont_fn) {
-        /* Tier 1B Universal 64-sample ARM64 NEON Montgomery16 JIT (ANY odd p < 16384!) */
-        int n_batches = (count + 63) / 64;
-        int16_t xy_buf[45 * 128] __attribute__((aligned(64)));
-        int16_t tile_buf[256 * 24] __attribute__((aligned(64)));
-        int16_t consts_vec[24] __attribute__((aligned(16)));
-        for (int i = 0; i < 8; i++) {
-            consts_vec[i]      = K->mont_p_inv;
-            consts_vec[8 + i]  = K->mont_m;
-            consts_vec[16 + i] = (int16_t)p;
-        }
-        int32_t R_mod = K->mont_R;
-        int32_t R_inv = K->mont_R_inv;
-        for (int b = 0; b < n_batches; b++) {
-            int base = b * 64;
-            int16_t *bx = &xy_buf[b * 128];
-            int16_t *by = bx + 64;
-            for (int l = 0; l < 64; l++) {
-                int idx = base + l;
-                if (idx < count) {
-                    int32_t xv = (int32_t)(((int64_t)xs[idx] * R_mod) % p);
-                    int32_t yv = (int32_t)(((int64_t)ys[idx] * R_mod) % p);
-                    bx[l] = (int16_t)((xv > half_p) ? (xv - p) : xv);
-                    by[l] = (int16_t)((yv > half_p) ? (yv - p) : yv);
-                } else {
-                    bx[l] = 0; by[l] = 0;
-                }
-            }
-        }
-        int total_pairs = nr / 2;
-        int pairs_done = K->mont_lazy2 ? (total_pairs & ~1) : total_pairs;
-        for (int po = 0; po < pairs_done; po += 128) {
-            int tp = pairs_done - po;
-            if (tp > 128) tp = 128;
-            int tr = tp * 2;
-            int roff = po * 2;
-            const int16_t *ksrc = (!K->mont_lazy2 && K->mont_use_shift) ? K->mont_c_k : K->mont_k_hat;
-            for (int r = 0; r < tr; r++) {
-                int ri = roff + r;
-                int16_t kh = ksrc[ri];
-                int16_t m_and = (K->quad_q[ri] != 0) ? (int16_t)-1 : (int16_t)0;
-                int16_t m_or  = (K->quad_q[ri] != 0) ? (int16_t)0  : K->mont_c_hat[ri];
-                int16_t *dst = &tile_buf[r * 24];
-                vst1q_s16(dst,      vdupq_n_s16(kh));
-                vst1q_s16(dst + 8,  vdupq_n_s16(m_and));
-                vst1q_s16(dst + 16, vdupq_n_s16(m_or));
-            }
-            uint32_t cnt_arg = K->mont_lazy2 ? (uint32_t)(tp / 2) : (uint32_t)tp;
-            for (int b = 0; b < n_batches; b++) {
-                K->jit_mont_fn(&xy_buf[b * 128], tile_buf, cnt_arg, consts_vec);
-            }
-        }
-        int r_done = pairs_done * 2;
-        for (int b = 0; b < n_batches; b++) {
-            int base = b * 64;
-            int lim = count - base;
-            if (lim > 64) lim = 64;
-            const int16_t *bx = &xy_buf[b * 128];
-            const int16_t *by = bx + 64;
-            for (int l = 0; l < lim; l++) {
-                int32_t xf = (int32_t)(((int64_t)km_canon_p((int32_t)bx[l], p) * R_inv) % p);
-                int32_t yf = (int32_t)(((int64_t)km_canon_p((int32_t)by[l], p) * R_inv) % p);
-                for (int r = r_done; r < nr; r++) km_apply_round(K, r, &xf, &yf);
-                double stk[128], rgb[4] = { 0 };
-                stk[0] = (double)xf; stk[1] = (double)yf;
-                eval_from_pc(fn, kpc + 1, stk, 2, rgb);
-                uint8_t *dst = out_rgba + ((size_t)px_y[base + l] * (size_t)w + (size_t)px_x[base + l]) * 4u;
-                write_rgb_px(dst, fn->n_out, rgb);
-            }
-        }
-        return;
-    }
-#endif /* PGB_APPLE fallback JITs */
-#elif PGB_AVX2
-    if (K->shift_ok && (!K->has_linear || !K->mont_lazy2)) {
-        /* Tier 1A: 6-chain AVX2 VPSRAW (96 px/batch, supports pure quadratic AND mixed quad+linear!) */
-        int n_vecs = (count + 15) / 16;
-        int16_t x_buf[3072] __attribute__((aligned(32)));
-        int16_t y_buf[3072] __attribute__((aligned(32)));
-        for (int i = 0; i < count; i++) {
-            x_buf[i] = (int16_t)((xs[i] > half_p) ? (xs[i] - p) : xs[i]);
-            y_buf[i] = (int16_t)((ys[i] > half_p) ? (ys[i] - p) : ys[i]);
-        }
-        for (int i = count; i < n_vecs * 16; i++) { x_buf[i] = 0; y_buf[i] = 0; }
-        __m256i vb = _mm256_set1_epi16(K->shift_b);
-        __m256i vp = _mm256_set1_epi16((int16_t)p);
-        int total_pairs = nr / 2;
-        const int16_t *sk = K->shift_kappa;
-        const int32_t *qq = K->quad_q;
-        const int16_t *lc = K->lin_c_centered;
-        int sh = K->shift_s;
-        for (int b = 0; b < n_vecs; b += 6) {
-            int nv = n_vecs - b;
-            if (nv > 6) nv = 6;
-            __m256i X0 = _mm256_load_si256((const __m256i *)(x_buf + b * 16));
-            __m256i Y0 = _mm256_load_si256((const __m256i *)(y_buf + b * 16));
-            __m256i X1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 1) * 16)) : _mm256_setzero_si256();
-            __m256i Y1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 1) * 16)) : _mm256_setzero_si256();
-            __m256i X2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 2) * 16)) : _mm256_setzero_si256();
-            __m256i Y2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 2) * 16)) : _mm256_setzero_si256();
-            __m256i X3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-            __m256i Y3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-            __m256i X4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 4) * 16)) : _mm256_setzero_si256();
-            __m256i Y4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 4) * 16)) : _mm256_setzero_si256();
-            __m256i X5 = (nv > 5) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 5) * 16)) : _mm256_setzero_si256();
-            __m256i Y5 = (nv > 5) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 5) * 16)) : _mm256_setzero_si256();
-            if (!K->has_linear && sh == 12) {
-                #define AVX2_SH12(D, Y, VK) do { \
-                    __m256i q_  = _mm256_mulhrs_epi16((Y), (Y)); \
-                    __m256i l_  = _mm256_mullo_epi16((Y), (Y)); \
-                    __m256i r_  = _mm256_sub_epi16(_mm256_add_epi16((D), l_), _mm256_mullo_epi16(q_, vb)); \
-                    __m256i h_  = _mm256_srai_epi16(r_, 12); \
-                    __m256i k_  = _mm256_add_epi16(r_, (VK)); \
-                    (D) = _mm256_sub_epi16(k_, _mm256_mullo_epi16(h_, vp)); \
-                } while (0)
-                for (int r = 0; r < total_pairs * 2; r += 2) {
-                    __m256i vk0 = _mm256_set1_epi16(sk[r]);
-                    AVX2_SH12(X0, Y0, vk0); AVX2_SH12(X1, Y1, vk0); AVX2_SH12(X2, Y2, vk0);
-                    AVX2_SH12(X3, Y3, vk0); AVX2_SH12(X4, Y4, vk0); AVX2_SH12(X5, Y5, vk0);
-                    __m256i vk1 = _mm256_set1_epi16(sk[r + 1]);
-                    AVX2_SH12(Y0, X0, vk1); AVX2_SH12(Y1, X1, vk1); AVX2_SH12(Y2, X2, vk1);
-                    AVX2_SH12(Y3, X3, vk1); AVX2_SH12(Y4, X4, vk1); AVX2_SH12(Y5, X5, vk1);
-                }
-                #undef AVX2_SH12
-            } else if (K->has_linear && sh == 12) {
-                #define AVX2_SH12M(D, Y, VK, VA, VO) do { \
-                    __m256i m_  = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
-                    __m256i q_  = _mm256_mulhrs_epi16((Y), m_); \
-                    __m256i l_  = _mm256_mullo_epi16((Y), m_); \
-                    __m256i r_  = _mm256_sub_epi16(_mm256_add_epi16((D), l_), _mm256_mullo_epi16(q_, vb)); \
-                    __m256i h_  = _mm256_srai_epi16(r_, 12); \
-                    __m256i k_  = _mm256_add_epi16(r_, (VK)); \
-                    (D) = _mm256_sub_epi16(k_, _mm256_mullo_epi16(h_, vp)); \
-                } while (0)
-                for (int r = 0; r < total_pairs * 2; r += 2) {
-                    __m256i vk0 = _mm256_set1_epi16(sk[r]);
-                    __m256i va0 = _mm256_set1_epi16(qq[r] ? (int16_t)-1 : (int16_t)0);
-                    __m256i vo0 = _mm256_set1_epi16(qq[r] ? (int16_t)0  : lc[r]);
-                    AVX2_SH12M(X0, Y0, vk0, va0, vo0); AVX2_SH12M(X1, Y1, vk0, va0, vo0); AVX2_SH12M(X2, Y2, vk0, va0, vo0);
-                    AVX2_SH12M(X3, Y3, vk0, va0, vo0); AVX2_SH12M(X4, Y4, vk0, va0, vo0); AVX2_SH12M(X5, Y5, vk0, va0, vo0);
-                    __m256i vk1 = _mm256_set1_epi16(sk[r + 1]);
-                    __m256i va1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)-1 : (int16_t)0);
-                    __m256i vo1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)0  : lc[r + 1]);
-                    AVX2_SH12M(Y0, X0, vk1, va1, vo1); AVX2_SH12M(Y1, X1, vk1, va1, vo1); AVX2_SH12M(Y2, X2, vk1, va1, vo1);
-                    AVX2_SH12M(Y3, X3, vk1, va1, vo1); AVX2_SH12M(Y4, X4, vk1, va1, vo1); AVX2_SH12M(Y5, X5, vk1, va1, vo1);
-                }
-                #undef AVX2_SH12M
-            } else if (K->has_linear) {
-                __m128i vsh = _mm_cvtsi32_si128(sh);
-                #define AVX2_SHM(D, Y, VK, VA, VO) do { \
-                    __m256i m_  = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
-                    __m256i q_  = _mm256_mulhrs_epi16((Y), m_); \
-                    __m256i l_  = _mm256_mullo_epi16((Y), m_); \
-                    __m256i r_  = _mm256_sub_epi16(_mm256_add_epi16((D), l_), _mm256_mullo_epi16(q_, vb)); \
-                    __m256i h_  = _mm256_sra_epi16(r_, vsh); \
-                    __m256i k_  = _mm256_add_epi16(r_, (VK)); \
-                    (D) = _mm256_sub_epi16(k_, _mm256_mullo_epi16(h_, vp)); \
-                } while (0)
-                for (int r = 0; r < total_pairs * 2; r += 2) {
-                    __m256i vk0 = _mm256_set1_epi16(sk[r]);
-                    __m256i va0 = _mm256_set1_epi16(qq[r] ? (int16_t)-1 : (int16_t)0);
-                    __m256i vo0 = _mm256_set1_epi16(qq[r] ? (int16_t)0  : lc[r]);
-                    AVX2_SHM(X0, Y0, vk0, va0, vo0); AVX2_SHM(X1, Y1, vk0, va0, vo0); AVX2_SHM(X2, Y2, vk0, va0, vo0);
-                    AVX2_SHM(X3, Y3, vk0, va0, vo0); AVX2_SHM(X4, Y4, vk0, va0, vo0); AVX2_SHM(X5, Y5, vk0, va0, vo0);
-                    __m256i vk1 = _mm256_set1_epi16(sk[r + 1]);
-                    __m256i va1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)-1 : (int16_t)0);
-                    __m256i vo1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)0  : lc[r + 1]);
-                    AVX2_SHM(Y0, X0, vk1, va1, vo1); AVX2_SHM(Y1, X1, vk1, va1, vo1); AVX2_SHM(Y2, X2, vk1, va1, vo1);
-                    AVX2_SHM(Y3, X3, vk1, va1, vo1); AVX2_SHM(Y4, X4, vk1, va1, vo1); AVX2_SHM(Y5, X5, vk1, va1, vo1);
-                }
-                #undef AVX2_SHM
-            } else {
-                __m128i vsh = _mm_cvtsi32_si128(sh);
-                #define AVX2_SHV(D, Y, VK) do { \
-                    __m256i q_  = _mm256_mulhrs_epi16((Y), (Y)); \
-                    __m256i l_  = _mm256_mullo_epi16((Y), (Y)); \
-                    __m256i r_  = _mm256_sub_epi16(_mm256_add_epi16((D), l_), _mm256_mullo_epi16(q_, vb)); \
-                    __m256i h_  = _mm256_sra_epi16(r_, vsh); \
-                    __m256i k_  = _mm256_add_epi16(r_, (VK)); \
-                    (D) = _mm256_sub_epi16(k_, _mm256_mullo_epi16(h_, vp)); \
-                } while (0)
-                for (int r = 0; r < total_pairs * 2; r += 2) {
-                    __m256i vk0 = _mm256_set1_epi16(sk[r]);
-                    AVX2_SHV(X0, Y0, vk0); AVX2_SHV(X1, Y1, vk0); AVX2_SHV(X2, Y2, vk0);
-                    AVX2_SHV(X3, Y3, vk0); AVX2_SHV(X4, Y4, vk0); AVX2_SHV(X5, Y5, vk0);
-                    __m256i vk1 = _mm256_set1_epi16(sk[r + 1]);
-                    AVX2_SHV(Y0, X0, vk1); AVX2_SHV(Y1, X1, vk1); AVX2_SHV(Y2, X2, vk1);
-                    AVX2_SHV(Y3, X3, vk1); AVX2_SHV(Y4, X4, vk1); AVX2_SHV(Y5, X5, vk1);
-                }
-                #undef AVX2_SHV
-            }
-            _mm256_store_si256((__m256i *)(x_buf + b * 16), X0);
-            _mm256_store_si256((__m256i *)(y_buf + b * 16), Y0);
-            if (nv > 1) { _mm256_store_si256((__m256i *)(x_buf + (b + 1) * 16), X1); _mm256_store_si256((__m256i *)(y_buf + (b + 1) * 16), Y1); }
-            if (nv > 2) { _mm256_store_si256((__m256i *)(x_buf + (b + 2) * 16), X2); _mm256_store_si256((__m256i *)(y_buf + (b + 2) * 16), Y2); }
-            if (nv > 3) { _mm256_store_si256((__m256i *)(x_buf + (b + 3) * 16), X3); _mm256_store_si256((__m256i *)(y_buf + (b + 3) * 16), Y3); }
-            if (nv > 4) { _mm256_store_si256((__m256i *)(x_buf + (b + 4) * 16), X4); _mm256_store_si256((__m256i *)(y_buf + (b + 4) * 16), Y4); }
-            if (nv > 5) { _mm256_store_si256((__m256i *)(x_buf + (b + 5) * 16), X5); _mm256_store_si256((__m256i *)(y_buf + (b + 5) * 16), Y5); }
-        }
-        bool odd_tail = (nr & 1) != 0;
-        for (int i = 0; i < count; i++) {
-            int32_t xf = km_canon_p((int32_t)x_buf[i], p);
-            int32_t yf = km_canon_p((int32_t)y_buf[i], p);
-            if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
-            double stk[128], rgb[4] = { 0 };
-            stk[0] = (double)xf; stk[1] = (double)yf;
-            eval_from_pc(fn, kpc + 1, stk, 2, rgb);
-            uint8_t *dst = out_rgba + ((size_t)px_y[i] * (size_t)w + (size_t)px_x[i]) * 4u;
-            write_rgb_px(dst, fn->n_out, rgb);
-        }
-        return;
-    }
-    if (K->mont_ok) {
-        /* Tier 1B: Universal AVX2 16-bit Montgomery (R=65536) for ANY odd p < 16384!
-         * When mont_lazy2 && has_linear: Rounds-Outer L1-resident Shoup 3-mul linear + Lazy-2 Mont16 quad
-         * (avg 4.0 muls/round, ZERO YMM spills, ZERO and/or, ZERO branch mispredicts!).
-         * When mont_lazy2 && !has_linear: 5-chain register-resident Lazy-2 Mont16 (avg 4.5 muls, 0 spills!). */
-        int n_vecs = (count + 15) / 16;
-        int16_t x_buf[3072] __attribute__((aligned(32)));
-        int16_t y_buf[3072] __attribute__((aligned(32)));
-        int32_t R_mod = K->mont_R;
-        int32_t R_inv = K->mont_R_inv;
-        for (int i = 0; i < count; i++) {
-            int32_t xv = (int32_t)(((int64_t)xs[i] * R_mod) % p);
-            int32_t yv = (int32_t)(((int64_t)ys[i] * R_mod) % p);
-            x_buf[i] = (int16_t)((xv > half_p) ? (xv - p) : xv);
-            y_buf[i] = (int16_t)((yv > half_p) ? (yv - p) : yv);
-        }
-        for (int i = count; i < n_vecs * 16; i++) { x_buf[i] = 0; y_buf[i] = 0; }
-        __m256i vpinv = _mm256_set1_epi16(K->mont_p_inv);
-        __m256i vm    = _mm256_set1_epi16(K->mont_m);
-        __m256i vp    = _mm256_set1_epi16((int16_t)p);
-        int total_pairs = nr / 2;
-        int r_done = total_pairs * 2;
-        const int16_t *kh  = K->mont_k_hat;
-        const int16_t *ch  = K->mont_c_hat;
-        const int16_t *lc  = K->lin_c_centered;
-        const int16_t *cmc = K->mont_c_mc;
-        const int32_t *qq  = K->quad_q;
-        if (K->mont_lazy2 && K->has_linear && K->mont_use_shift) {
-            int pairs_done = total_pairs & ~1;
-            r_done = pairs_done * 2;
-            bool sh12 = (K->mont_shift_s == 12);
-            __m128i vsh = _mm_cvtsi32_si128(K->mont_shift_s);
-            for (int pair = 0; pair < pairs_done; pair++) {
-                bool red = (pair & 1) != 0;
-                for (int half = 0; half < 2; half++) {
-                    int r = pair * 2 + half;
-                    int16_t *dst = (half == 0) ? x_buf : y_buf;
-                    const int16_t *src = (half == 0) ? y_buf : x_buf;
-                    __m256i vk = _mm256_set1_epi16(kh[r]);
-                    if (qq[r]) {
-                        if (!red) {
-                            #define AVX2_Q_N(idx) do { \
-                                __m256i y_  = _mm256_load_si256((const __m256i *)(src + (idx) * 16)); \
-                                __m256i x_  = _mm256_load_si256((const __m256i *)(dst + (idx) * 16)); \
-                                __m256i lo_ = _mm256_mullo_epi16(y_, y_); \
-                                __m256i hi_ = _mm256_mulhi_epi16(y_, y_); \
-                                __m256i u_  = _mm256_mullo_epi16(lo_, vpinv); \
-                                __m256i uh_ = _mm256_mulhi_epi16(u_, vp); \
-                                x_ = _mm256_add_epi16(_mm256_add_epi16(x_, vk), _mm256_sub_epi16(hi_, uh_)); \
-                                _mm256_store_si256((__m256i *)(dst + (idx) * 16), x_); \
-                            } while (0)
-                            int b = 0;
-                            for (; b + 3 < n_vecs; b += 4) {
-                                AVX2_Q_N(b); AVX2_Q_N(b + 1); AVX2_Q_N(b + 2); AVX2_Q_N(b + 3);
-                            }
-                            for (; b < n_vecs; b++) { AVX2_Q_N(b); }
-                            #undef AVX2_Q_N
-                        } else if (sh12) {
-                            #define AVX2_Q_R12(idx) do { \
-                                __m256i y_  = _mm256_load_si256((const __m256i *)(src + (idx) * 16)); \
-                                __m256i x_  = _mm256_load_si256((const __m256i *)(dst + (idx) * 16)); \
-                                __m256i lo_ = _mm256_mullo_epi16(y_, y_); \
-                                __m256i hi_ = _mm256_mulhi_epi16(y_, y_); \
-                                __m256i u_  = _mm256_mullo_epi16(lo_, vpinv); \
-                                __m256i uh_ = _mm256_mulhi_epi16(u_, vp); \
-                                __m256i r_  = _mm256_add_epi16(_mm256_add_epi16(x_, vk), _mm256_sub_epi16(hi_, uh_)); \
-                                __m256i h_  = _mm256_srai_epi16(r_, 12); \
-                                x_ = _mm256_sub_epi16(r_, _mm256_mullo_epi16(h_, vp)); \
-                                _mm256_store_si256((__m256i *)(dst + (idx) * 16), x_); \
-                            } while (0)
-                            int b = 0;
-                            for (; b + 3 < n_vecs; b += 4) {
-                                AVX2_Q_R12(b); AVX2_Q_R12(b + 1); AVX2_Q_R12(b + 2); AVX2_Q_R12(b + 3);
-                            }
-                            for (; b < n_vecs; b++) { AVX2_Q_R12(b); }
-                            #undef AVX2_Q_R12
-                        } else {
-                            #define AVX2_Q_RV(idx) do { \
-                                __m256i y_  = _mm256_load_si256((const __m256i *)(src + (idx) * 16)); \
-                                __m256i x_  = _mm256_load_si256((const __m256i *)(dst + (idx) * 16)); \
-                                __m256i lo_ = _mm256_mullo_epi16(y_, y_); \
-                                __m256i hi_ = _mm256_mulhi_epi16(y_, y_); \
-                                __m256i u_  = _mm256_mullo_epi16(lo_, vpinv); \
-                                __m256i uh_ = _mm256_mulhi_epi16(u_, vp); \
-                                __m256i r_  = _mm256_add_epi16(_mm256_add_epi16(x_, vk), _mm256_sub_epi16(hi_, uh_)); \
-                                __m256i h_  = _mm256_sra_epi16(r_, vsh); \
-                                x_ = _mm256_sub_epi16(r_, _mm256_mullo_epi16(h_, vp)); \
-                                _mm256_store_si256((__m256i *)(dst + (idx) * 16), x_); \
-                            } while (0)
-                            int b = 0;
-                            for (; b + 3 < n_vecs; b += 4) {
-                                AVX2_Q_RV(b); AVX2_Q_RV(b + 1); AVX2_Q_RV(b + 2); AVX2_Q_RV(b + 3);
-                            }
-                            for (; b < n_vecs; b++) { AVX2_Q_RV(b); }
-                            #undef AVX2_Q_RV
-                        }
-                    } else {
-                        __m256i vc  = _mm256_set1_epi16(lc[r]);
-                        __m256i vmc = _mm256_set1_epi16(cmc[r]);
-                        if (!red) {
-                            #define AVX2_L_N(idx) do { \
-                                __m256i y_ = _mm256_load_si256((const __m256i *)(src + (idx) * 16)); \
-                                __m256i x_ = _mm256_load_si256((const __m256i *)(dst + (idx) * 16)); \
-                                __m256i q_ = _mm256_mulhrs_epi16(y_, vmc); \
-                                __m256i t_ = _mm256_sub_epi16(_mm256_mullo_epi16(y_, vc), _mm256_mullo_epi16(q_, vp)); \
-                                x_ = _mm256_add_epi16(_mm256_add_epi16(x_, vk), t_); \
-                                _mm256_store_si256((__m256i *)(dst + (idx) * 16), x_); \
-                            } while (0)
-                            int b = 0;
-                            for (; b + 3 < n_vecs; b += 4) {
-                                AVX2_L_N(b); AVX2_L_N(b + 1); AVX2_L_N(b + 2); AVX2_L_N(b + 3);
-                            }
-                            for (; b < n_vecs; b++) { AVX2_L_N(b); }
-                            #undef AVX2_L_N
-                        } else if (sh12) {
-                            #define AVX2_L_R12(idx) do { \
-                                __m256i y_ = _mm256_load_si256((const __m256i *)(src + (idx) * 16)); \
-                                __m256i x_ = _mm256_load_si256((const __m256i *)(dst + (idx) * 16)); \
-                                __m256i q_ = _mm256_mulhrs_epi16(y_, vmc); \
-                                __m256i t_ = _mm256_sub_epi16(_mm256_mullo_epi16(y_, vc), _mm256_mullo_epi16(q_, vp)); \
-                                __m256i r_ = _mm256_add_epi16(_mm256_add_epi16(x_, vk), t_); \
-                                __m256i h_ = _mm256_srai_epi16(r_, 12); \
-                                x_ = _mm256_sub_epi16(r_, _mm256_mullo_epi16(h_, vp)); \
-                                _mm256_store_si256((__m256i *)(dst + (idx) * 16), x_); \
-                            } while (0)
-                            int b = 0;
-                            for (; b + 3 < n_vecs; b += 4) {
-                                AVX2_L_R12(b); AVX2_L_R12(b + 1); AVX2_L_R12(b + 2); AVX2_L_R12(b + 3);
-                            }
-                            for (; b < n_vecs; b++) { AVX2_L_R12(b); }
-                            #undef AVX2_L_R12
-                        } else {
-                            #define AVX2_L_RV(idx) do { \
-                                __m256i y_ = _mm256_load_si256((const __m256i *)(src + (idx) * 16)); \
-                                __m256i x_ = _mm256_load_si256((const __m256i *)(dst + (idx) * 16)); \
-                                __m256i q_ = _mm256_mulhrs_epi16(y_, vmc); \
-                                __m256i t_ = _mm256_sub_epi16(_mm256_mullo_epi16(y_, vc), _mm256_mullo_epi16(q_, vp)); \
-                                __m256i r_ = _mm256_add_epi16(_mm256_add_epi16(x_, vk), t_); \
-                                __m256i h_ = _mm256_sra_epi16(r_, vsh); \
-                                x_ = _mm256_sub_epi16(r_, _mm256_mullo_epi16(h_, vp)); \
-                                _mm256_store_si256((__m256i *)(dst + (idx) * 16), x_); \
-                            } while (0)
-                            int b = 0;
-                            for (; b + 3 < n_vecs; b += 4) {
-                                AVX2_L_RV(b); AVX2_L_RV(b + 1); AVX2_L_RV(b + 2); AVX2_L_RV(b + 3);
-                            }
-                            for (; b < n_vecs; b++) { AVX2_L_RV(b); }
-                            #undef AVX2_L_RV
-                        }
-                    }
-                }
-            }
-        } else if (K->mont_lazy2 && !K->has_linear && K->mont_use_shift && K->mont_shift_s == 12) {
-            int pairs_done = total_pairs & ~1;
-            r_done = pairs_done * 2;
-            for (int b = 0; b < n_vecs; b += 5) {
-                int nv = n_vecs - b;
-                if (nv > 5) nv = 5;
-                __m256i X0 = _mm256_load_si256((const __m256i *)(x_buf + b * 16));
-                __m256i Y0 = _mm256_load_si256((const __m256i *)(y_buf + b * 16));
-                __m256i X1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 1) * 16)) : _mm256_setzero_si256();
-                __m256i Y1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 1) * 16)) : _mm256_setzero_si256();
-                __m256i X2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 2) * 16)) : _mm256_setzero_si256();
-                __m256i Y2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 2) * 16)) : _mm256_setzero_si256();
-                __m256i X3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-                __m256i Y3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-                __m256i X4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 4) * 16)) : _mm256_setzero_si256();
-                __m256i Y4 = (nv > 4) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 4) * 16)) : _mm256_setzero_si256();
-                #define AVX2_MQ_N(D, Y, VK) do { \
-                    __m256i lo_ = _mm256_mullo_epi16((Y), (Y)); \
-                    __m256i hi_ = _mm256_mulhi_epi16((Y), (Y)); \
-                    __m256i u_  = _mm256_mullo_epi16(lo_, vpinv); \
-                    __m256i uh_ = _mm256_mulhi_epi16(u_, vp); \
-                    (D) = _mm256_add_epi16(_mm256_add_epi16((D), (VK)), _mm256_sub_epi16(hi_, uh_)); \
-                } while (0)
-                #define AVX2_MQ_R12(D, Y, VK) do { \
-                    __m256i lo_ = _mm256_mullo_epi16((Y), (Y)); \
-                    __m256i hi_ = _mm256_mulhi_epi16((Y), (Y)); \
-                    __m256i u_  = _mm256_mullo_epi16(lo_, vpinv); \
-                    __m256i uh_ = _mm256_mulhi_epi16(u_, vp); \
-                    __m256i r_  = _mm256_add_epi16(_mm256_add_epi16((D), (VK)), _mm256_sub_epi16(hi_, uh_)); \
-                    __m256i h_  = _mm256_srai_epi16(r_, 12); \
-                    (D) = _mm256_sub_epi16(r_, _mm256_mullo_epi16(h_, vp)); \
-                } while (0)
-                for (int r = 0; r < r_done; r += 4) {
-                    __m256i vk0 = _mm256_set1_epi16(kh[r]);
-                    AVX2_MQ_N(X0, Y0, vk0); AVX2_MQ_N(X1, Y1, vk0); AVX2_MQ_N(X2, Y2, vk0);
-                    AVX2_MQ_N(X3, Y3, vk0); AVX2_MQ_N(X4, Y4, vk0);
-                    __m256i vk1 = _mm256_set1_epi16(kh[r + 1]);
-                    AVX2_MQ_N(Y0, X0, vk1); AVX2_MQ_N(Y1, X1, vk1); AVX2_MQ_N(Y2, X2, vk1);
-                    AVX2_MQ_N(Y3, X3, vk1); AVX2_MQ_N(Y4, X4, vk1);
-                    __m256i vk2 = _mm256_set1_epi16(kh[r + 2]);
-                    AVX2_MQ_R12(X0, Y0, vk2); AVX2_MQ_R12(X1, Y1, vk2); AVX2_MQ_R12(X2, Y2, vk2);
-                    AVX2_MQ_R12(X3, Y3, vk2); AVX2_MQ_R12(X4, Y4, vk2);
-                    __m256i vk3 = _mm256_set1_epi16(kh[r + 3]);
-                    AVX2_MQ_R12(Y0, X0, vk3); AVX2_MQ_R12(Y1, X1, vk3); AVX2_MQ_R12(Y2, X2, vk3);
-                    AVX2_MQ_R12(Y3, X3, vk3); AVX2_MQ_R12(Y4, X4, vk3);
-                }
-                #undef AVX2_MQ_N
-                #undef AVX2_MQ_R12
-                _mm256_store_si256((__m256i *)(x_buf + b * 16), X0);
-                _mm256_store_si256((__m256i *)(y_buf + b * 16), Y0);
-                if (nv > 1) { _mm256_store_si256((__m256i *)(x_buf + (b + 1) * 16), X1); _mm256_store_si256((__m256i *)(y_buf + (b + 1) * 16), Y1); }
-                if (nv > 2) { _mm256_store_si256((__m256i *)(x_buf + (b + 2) * 16), X2); _mm256_store_si256((__m256i *)(y_buf + (b + 2) * 16), Y2); }
-                if (nv > 3) { _mm256_store_si256((__m256i *)(x_buf + (b + 3) * 16), X3); _mm256_store_si256((__m256i *)(y_buf + (b + 3) * 16), Y3); }
-                if (nv > 4) { _mm256_store_si256((__m256i *)(x_buf + (b + 4) * 16), X4); _mm256_store_si256((__m256i *)(y_buf + (b + 4) * 16), Y4); }
-            }
-        } else {
-            for (int b = 0; b < n_vecs; b += 4) {
-                int nv = n_vecs - b;
-                if (nv > 4) nv = 4;
-                __m256i X0 = _mm256_load_si256((const __m256i *)(x_buf + b * 16));
-                __m256i Y0 = _mm256_load_si256((const __m256i *)(y_buf + b * 16));
-                __m256i X1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 1) * 16)) : _mm256_setzero_si256();
-                __m256i Y1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 1) * 16)) : _mm256_setzero_si256();
-                __m256i X2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 2) * 16)) : _mm256_setzero_si256();
-                __m256i Y2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 2) * 16)) : _mm256_setzero_si256();
-                __m256i X3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-                __m256i Y3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-                #define AVX2_MONT(D, Y, VK, VA, VO) do { \
-                    __m256i dk_ = _mm256_add_epi16((D), (VK)); \
-                    __m256i m_  = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
-                    __m256i lo_ = _mm256_mullo_epi16(m_, (Y)); \
-                    __m256i hi_ = _mm256_mulhi_epi16(m_, (Y)); \
-                    __m256i u_  = _mm256_mullo_epi16(lo_, vpinv); \
-                    __m256i uh_ = _mm256_mulhi_epi16(u_, vp); \
-                    __m256i r_  = _mm256_add_epi16(dk_, _mm256_sub_epi16(hi_, uh_)); \
-                    __m256i q2_ = _mm256_mulhrs_epi16(r_, vm); \
-                    (D) = _mm256_sub_epi16(r_, _mm256_mullo_epi16(q2_, vp)); \
-                } while (0)
-                for (int r = 0; r < total_pairs * 2; r += 2) {
-                    __m256i vk0 = _mm256_set1_epi16(kh[r]);
-                    __m256i va0 = _mm256_set1_epi16(qq[r] ? (int16_t)-1 : (int16_t)0);
-                    __m256i vo0 = _mm256_set1_epi16(qq[r] ? (int16_t)0  : ch[r]);
-                    AVX2_MONT(X0, Y0, vk0, va0, vo0); AVX2_MONT(X1, Y1, vk0, va0, vo0);
-                    AVX2_MONT(X2, Y2, vk0, va0, vo0); AVX2_MONT(X3, Y3, vk0, va0, vo0);
-                    __m256i vk1 = _mm256_set1_epi16(kh[r + 1]);
-                    __m256i va1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)-1 : (int16_t)0);
-                    __m256i vo1 = _mm256_set1_epi16(qq[r + 1] ? (int16_t)0  : ch[r + 1]);
-                    AVX2_MONT(Y0, X0, vk1, va1, vo1); AVX2_MONT(Y1, X1, vk1, va1, vo1);
-                    AVX2_MONT(Y2, X2, vk1, va1, vo1); AVX2_MONT(Y3, X3, vk1, va1, vo1);
-                }
-                #undef AVX2_MONT
-                _mm256_store_si256((__m256i *)(x_buf + b * 16), X0);
-                _mm256_store_si256((__m256i *)(y_buf + b * 16), Y0);
-                if (nv > 1) { _mm256_store_si256((__m256i *)(x_buf + (b + 1) * 16), X1); _mm256_store_si256((__m256i *)(y_buf + (b + 1) * 16), Y1); }
-                if (nv > 2) { _mm256_store_si256((__m256i *)(x_buf + (b + 2) * 16), X2); _mm256_store_si256((__m256i *)(y_buf + (b + 2) * 16), Y2); }
-                if (nv > 3) { _mm256_store_si256((__m256i *)(x_buf + (b + 3) * 16), X3); _mm256_store_si256((__m256i *)(y_buf + (b + 3) * 16), Y3); }
-            }
-        }
-        for (int i = 0; i < count; i++) {
-            int32_t xf = (int32_t)(((int64_t)km_canon_p((int32_t)x_buf[i], p) * R_inv) % p);
-            int32_t yf = (int32_t)(((int64_t)km_canon_p((int32_t)y_buf[i], p) * R_inv) % p);
-            for (int r = r_done; r < nr; r++) km_apply_round(K, r, &xf, &yf);
-            double stk[128], rgb[4] = { 0 };
-            stk[0] = (double)xf; stk[1] = (double)yf;
-            eval_from_pc(fn, kpc + 1, stk, 2, rgb);
-            uint8_t *dst = out_rgba + ((size_t)px_y[i] * (size_t)w + (size_t)px_x[i]) * 4u;
-            write_rgb_px(dst, fn->n_out, rgb);
-        }
-        return;
-    }
-    if (K->neon5_ok) {
-        int n_vecs = (count + 15) / 16;
-        int16_t x_buf[3072] __attribute__((aligned(32)));
-        int16_t y_buf[3072] __attribute__((aligned(32)));
-        for (int i = 0; i < count; i++) {
-            x_buf[i] = (int16_t)((xs[i] > half_p) ? (xs[i] - p) : xs[i]);
-            y_buf[i] = (int16_t)((ys[i] > half_p) ? (ys[i] - p) : ys[i]);
-        }
-        for (int i = count; i < n_vecs * 16; i++) { x_buf[i] = 0; y_buf[i] = 0; }
-        __m256i vb = _mm256_set1_epi16(K->b_mod);
-        __m256i vnegm = _mm256_set1_epi16((int16_t)(-(int32_t)K->m));
-        __m256i vp = _mm256_set1_epi16((int16_t)p);
-        int total_pairs = nr / 2;
-        const int16_t *ck = K->c_keys;
-        const int32_t *qq = K->quad_q;
-        const int16_t *lc = K->lin_c_centered;
-        for (int b = 0; b < n_vecs; b += 4) {
-            int nv = n_vecs - b;
-            if (nv > 4) nv = 4;
-            __m256i X0 = _mm256_load_si256((const __m256i *)(x_buf + b * 16));
-            __m256i Y0 = _mm256_load_si256((const __m256i *)(y_buf + b * 16));
-            __m256i X1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 1) * 16)) : _mm256_setzero_si256();
-            __m256i Y1 = (nv > 1) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 1) * 16)) : _mm256_setzero_si256();
-            __m256i X2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 2) * 16)) : _mm256_setzero_si256();
-            __m256i Y2 = (nv > 2) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 2) * 16)) : _mm256_setzero_si256();
-            __m256i X3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(x_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-            __m256i Y3 = (nv > 3) ? _mm256_load_si256((const __m256i *)(y_buf + (b + 3) * 16)) : _mm256_setzero_si256();
-            #define AVX2_STEP_M(D, Y, VC, VA, VO) do { \
-                __m256i m_ = _mm256_or_si256(_mm256_and_si256((Y), (VA)), (VO)); \
-                __m256i q_ = _mm256_mulhrs_epi16((Y), m_); \
-                __m256i r_ = _mm256_sub_epi16(_mm256_add_epi16((D), _mm256_mullo_epi16((Y), m_)), _mm256_mullo_epi16(q_, vb)); \
-                __m256i t_ = _mm256_add_epi16((VC), _mm256_mulhrs_epi16(r_, vnegm)); \
-                (D) = _mm256_add_epi16(r_, _mm256_mullo_epi16(t_, vp)); \
-            } while (0)
-            for (int r = 0; r < total_pairs * 2; r += 2) {
-                __m256i vc0 = _mm256_set1_epi16(ck[r]);
-                __m256i va0 = _mm256_set1_epi16((!K->has_linear || qq[r]) ? (int16_t)-1 : (int16_t)0);
-                __m256i vo0 = _mm256_set1_epi16((!K->has_linear || qq[r]) ? (int16_t)0  : lc[r]);
-                AVX2_STEP_M(X0, Y0, vc0, va0, vo0); AVX2_STEP_M(X1, Y1, vc0, va0, vo0);
-                AVX2_STEP_M(X2, Y2, vc0, va0, vo0); AVX2_STEP_M(X3, Y3, vc0, va0, vo0);
-                __m256i vc1 = _mm256_set1_epi16(ck[r + 1]);
-                __m256i va1 = _mm256_set1_epi16((!K->has_linear || qq[r + 1]) ? (int16_t)-1 : (int16_t)0);
-                __m256i vo1 = _mm256_set1_epi16((!K->has_linear || qq[r + 1]) ? (int16_t)0  : lc[r + 1]);
-                AVX2_STEP_M(Y0, X0, vc1, va1, vo1); AVX2_STEP_M(Y1, X1, vc1, va1, vo1);
-                AVX2_STEP_M(Y2, X2, vc1, va1, vo1); AVX2_STEP_M(Y3, X3, vc1, va1, vo1);
-            }
-            #undef AVX2_STEP_M
-            _mm256_store_si256((__m256i *)(x_buf + b * 16), X0);
-            _mm256_store_si256((__m256i *)(y_buf + b * 16), Y0);
-            if (nv > 1) { _mm256_store_si256((__m256i *)(x_buf + (b + 1) * 16), X1); _mm256_store_si256((__m256i *)(y_buf + (b + 1) * 16), Y1); }
-            if (nv > 2) { _mm256_store_si256((__m256i *)(x_buf + (b + 2) * 16), X2); _mm256_store_si256((__m256i *)(y_buf + (b + 2) * 16), Y2); }
-            if (nv > 3) { _mm256_store_si256((__m256i *)(x_buf + (b + 3) * 16), X3); _mm256_store_si256((__m256i *)(y_buf + (b + 3) * 16), Y3); }
-        }
-        bool odd_tail = (nr & 1) != 0;
-        for (int i = 0; i < count; i++) {
-            int32_t xf = km_canon_p((int32_t)x_buf[i], p);
-            int32_t yf = km_canon_p((int32_t)y_buf[i], p);
-            if (odd_tail) km_apply_odd_tail(K, &xf, &yf);
-            double stk[128], rgb[4] = { 0 };
-            stk[0] = (double)xf; stk[1] = (double)yf;
-            eval_from_pc(fn, kpc + 1, stk, 2, rgb);
-            uint8_t *dst = out_rgba + ((size_t)px_y[i] * (size_t)w + (size_t)px_x[i]) * 4u;
-            write_rgb_px(dst, fn->n_out, rgb);
-        }
-        return;
-    }
-#endif
-
-    /* Tier 2 / Tier 3 portable exact fallback (handles even p, p >= 32768, and non-AVX2 CPUs) */
-    (void)half_p;
-    for (int i = 0; i < count; i++) {
-        double stk[128], rgb[4] = { 0 };
-        stk[0] = (double)xs[i]; stk[1] = (double)ys[i];
-        exec_keyed_loop_scalar(K, stk);
-        eval_from_pc(fn, kpc + 1, stk, 2, rgb);
-        uint8_t *dst = out_rgba + ((size_t)px_y[i] * (size_t)w + (size_t)px_x[i]) * 4u;
-        write_rgb_px(dst, fn->n_out, rgb);
-    }
 }
 
 static void ps_grid_row_task(int tile_idx, int wid, void *v);
@@ -7119,54 +4559,6 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
     pgb_mat m = g->dev_to_dom;
     double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
 
-    /* Fast path for straight-line keyed modular recurrences (e.g. Feistel shaders) */
-    if (fn->main_keyed_pc >= 0 && fn->n_in == 2 && g->w <= 65535 && g->h <= 65535) {
-        int kpc = fn->main_keyed_pc;
-        const ps_keyed_loop *K = &fn->keyed_loops[fn->code[kpc].loop_idx];
-        double pd = (double)K->p;
-        uint16_t px_x[2832], px_y[2832];
-        int32_t xs[2832], ys[2832];
-        int count = 0;
-        for (int y = y0; y < y1; y++) {
-            uint8_t *row = g->out_rgba + (size_t)y * (size_t)g->w * 4u;
-            double py = (double)y + 0.5;
-            double bx = m.c * py + m.e + m.a * 0.5;
-            double by = m.d * py + m.f + m.b * 0.5;
-            for (int x = 0; x < g->w; x++) {
-                double u = bx + m.a * (double)x;
-                double v2 = by + m.b * (double)x;
-                if (!(u >= d0 && u <= d1 && v2 >= d2 && v2 <= d3)) {
-                    memset(row + x * 4, 0, 4);
-                    continue;
-                }
-                double stk[128];
-                stk[0] = pgb_clampd(u, fn->domain[0], fn->domain[1]);
-                stk[1] = pgb_clampd(v2, fn->domain[2], fn->domain[3]);
-                int sp = eval_prefix_to_pc(fn, kpc, stk, 2);
-                if (sp == 2 && stk[0] >= 0.0 && stk[0] < pd && stk[1] >= 0.0 && stk[1] < pd &&
-                    trunc(stk[0]) == stk[0] && trunc(stk[1]) == stk[1]) {
-                    px_x[count] = (uint16_t)x;
-                    px_y[count] = (uint16_t)y;
-                    xs[count] = (int32_t)stk[0];
-                    ys[count] = (int32_t)stk[1];
-                    count++;
-                    if (count == 2832) {
-                        flush_keyed_strip(fn, K, kpc, g->out_rgba, g->w, px_x, px_y, xs, ys, count);
-                        count = 0;
-                    }
-                } else {
-                    double rgb[4] = { 0 };
-                    eval_from_pc(fn, kpc, stk, sp, rgb);
-                    write_rgb_px(row + x * 4, fn->n_out, rgb);
-                }
-            }
-        }
-        if (count > 0) {
-            flush_keyed_strip(fn, K, kpc, g->out_rgba, g->w, px_x, px_y, xs, ys, count);
-        }
-        return;
-    }
-
     int lpc = fn->main_loop_pc;
     const ps_rerolled_loop *L = (lpc >= 0) ? &fn->loops[fn->code[lpc].loop_idx] : NULL;
     int64_t lit = (lpc >= 0) ? fn->code[lpc].j1 : 0;
@@ -7305,22 +4697,36 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
  * of its low bits are ever looked at; that says whether it fits in lanes of 16 or 32 bits or needs a double. Then each
  * operation runs over a strip of pixels at a time. The results are those of run_code, bit for bit.
  * ============================================================================ */
-enum { COLS_STRIP = 1024, COLS_MAX_NODES = 1 << 23, COLS_MAX_SLOTS = 192, COLS_ALL = 64 };
+/* A strip has as many pixels as the cache takes with the lanes that the program uses */
+enum { COLS_STRIP = 4096, COLS_STRIP_32 = 2048, COLS_STRIP_64 = 512, COLS_STEP = 64, COLS_MAX_NODES = 1 << 23, COLS_MAX_SLOTS = 192, COLS_ALL = 64, COLS_WHOLE_32 = 33, COLS_MAX_TURNS = 64 };
+/* COLS_WHOLE_32: all of it, but it is read without sign, so that 32 bits do for more */
 typedef enum col_rep { REP_I16, REP_I32, REP_F64 } col_rep;
 /* Besides the operators themselves. COL_WIDEN: the same value in another kind of lane */
-enum { COL_CONST = 64, COL_INPUT, COL_SELECT, COL_WIDEN };
+enum { COL_CONST = 64, COL_INPUT, COL_SELECT, COL_WIDEN,
+       COL_RES_K, COL_RES, COL_RED, COL_CANON, /* residues, see col_residues */
+       COL_FUSED, COL_PICK };                  /* several in one, see col_fuse */
+/* COL_FUSED: a term, plus `add`, joined with column c, and reduced modulo p */
+typedef enum col_term { TERM_A, TERM_AK, TERM_AB, TERM_SUM, TERM_XOR, TERM_SHIFT, TERM_RES_AK, TERM_RES_AB, TERM_RES_AA } col_term; /* SHIFT: a >> k */
+typedef enum col_join { JOIN_NONE, JOIN_ADD, JOIN_XOR, JOIN_SUB, JOIN_FROM } col_join; /* JOIN_FROM: c minus the rest */
 
 typedef struct col_node {
     uint8_t op, bits; /* bits: low ones that count */
     uint8_t rep;
     bool is_int;
     int32_t a, b, c;  /* c: for COL_SELECT, whether a (not 0) or b */
+    int32_t e;        /* COL_PICK: a if c and e compare as `term` says, else b */
+    uint8_t term, join, red;
+    uint8_t sa, sb;   /* COL_RES: what a and b are shifted by to work out the quotient */
+    int32_t k, p, add;
     double lo, hi;    /* a constant is lo */
 } col_node;
 
 typedef struct col_ins {
     uint8_t op, rep, from, imm; /* from: lanes of the operand of COL_WIDEN; imm: b is k */
-    uint8_t d, a, b, c;
+    uint8_t d, a, b, c, e;
+    bool whole; /* quotients in doubles: of whole numbers that they hold */
+    uint8_t term, join, red, sa, sb; /* COL_FUSED, as in the value */
+    int32_t f, fq, add, p, pq;       /* factor; its quotient by p, in 1/32768; that of 1 */
     double k, hi;
 } col_ins;
 
@@ -7328,10 +4734,21 @@ struct ps_cols {
     col_ins *ins;
     size_t n;
     int slots, in_slot[2], out_slot[4], n_out;
+    int strip, pitch; /* pitch: from a slot to the next, in doubles; they do not all fall on the same place of a page */
     double out_k[4]; /* where out_slot is -1 */
 };
 
-typedef struct col_build { col_node *v; size_t n, cap; bool bad; } col_build;
+enum { COL_KNOWN = 8192 };
+typedef struct col_build {
+    col_node *v;
+    size_t n, cap;
+    bool bad;
+    int32_t *known; /* constants made already, by their bits: 1 + where */
+} col_build;
+static void col_build_free(col_build *b) {
+    free(b->v);
+    free(b->known);
+}
 
 static int32_t col_add(col_build *b, uint8_t op, int32_t x, int32_t y, int32_t z) {
     if (b->n == b->cap) {
@@ -7341,13 +4758,17 @@ static int32_t col_add(col_build *b, uint8_t op, int32_t x, int32_t y, int32_t z
         b->v = v;
         b->cap = cap;
     }
-    b->v[b->n] = (col_node){ op, 0, REP_F64, false, x, y, z, -INFINITY, INFINITY };
+    b->v[b->n] = (col_node){ .op = op, .rep = REP_F64, .a = x, .b = y, .c = z, .e = -1, .lo = -INFINITY, .hi = INFINITY };
     return (int32_t)b->n++;
 }
 
 static int32_t col_const(col_build *b, double k) {
+    if (!b->known) b->known = (int32_t *)calloc(COL_KNOWN, sizeof(int32_t));
+    int32_t *at = b->known ? &b->known[mix64(dbl_bits(k)) % COL_KNOWN] : NULL;
+    if (at && *at && dbl_bits(b->v[*at - 1].lo) == dbl_bits(k)) return *at - 1;
     int32_t i = col_add(b, COL_CONST, -1, -1, -1);
     if (b->bad) return 0;
+    if (at) *at = i + 1;
     b->v[i].lo = b->v[i].hi = k;
     b->v[i].is_int = fabs(k) <= 9007199254740992.0 && trunc(k) == k && !(k == 0.0 && signbit(k));
     return i;
@@ -7382,6 +4803,11 @@ static int32_t col_op(col_build *b, ps_op op, int32_t x, int32_t y) {
         double stk[PS_STACK] = { p.lo, q.lo };
         run_code(&f, 0, 1, stk, y >= 0 ? 2 : 1);
         return col_const(b, stk[0]);
+    }
+    if (op == PS_BITSHIFT && p.is_int && p.lo >= 0.0 && q.op == COL_CONST && q.is_int && fabs(q.lo) <= 52.0) {
+        const bool left = q.lo >= 0.0;
+        if (!left || p.hi * ldexp(1.0, (int)q.lo) <= 9007199254740992.0)
+            return col_op(b, left ? PS_MUL : PS_IDIV, x, col_const(b, ldexp(1.0, (int)fabs(q.lo))));
     }
     int32_t i = col_add(b, (uint8_t)op, x, y, -1);
     if (b->bad) return 0;
@@ -7431,6 +4857,31 @@ static int32_t col_select(col_build *b, int32_t c, int32_t x, int32_t y) {
     const col_node *p = &b->v[x], *q = &b->v[y];
     if (p->is_int && q->is_int) col_int(&b->v[i], fmin(p->lo, q->lo), fmax(p->hi, q->hi));
     return i;
+}
+
+/* One turn of a loop. When its condition fails it changes nothing, and so will the next ones: it is the same as leaving */
+static bool col_turn(col_build *b, const ps_rerolled_loop *L, int32_t *stk) {
+    static const uint8_t as[] = {
+        [SSA_ADD] = PS_ADD, [SSA_SUB] = PS_SUB, [SSA_MUL] = PS_MUL, [SSA_DIV] = PS_DIV, [SSA_NEG] = PS_NEG, [SSA_ABS] = PS_ABS,
+        [SSA_SQRT] = PS_SQRT, [SSA_SIN] = PS_SIN, [SSA_COS] = PS_COS, [SSA_ATAN] = PS_ATAN, [SSA_EXP] = PS_EXP, [SSA_LN] = PS_LN,
+        [SSA_LOG] = PS_LOG, [SSA_FLOOR] = PS_FLOOR, [SSA_CEIL] = PS_CEIL, [SSA_ROUND] = PS_ROUND, [SSA_TRUNC] = PS_TRUNC,
+        [SSA_EQ] = PS_EQ, [SSA_NE] = PS_NE, [SSA_LT] = PS_LT, [SSA_LE] = PS_LE, [SSA_GT] = PS_GT, [SSA_GE] = PS_GE, [SSA_NOT] = PS_NOT
+    };
+    int32_t at[128];
+    if (L->n_nodes > 128) return false;
+    for (int i = 0; i < L->n_nodes; i++) {
+        const ssa_node *q = &L->nodes[i];
+        if (q->op == SSA_INPUT) at[i] = stk[q->a];
+        else if (q->op == SSA_CONST) at[i] = col_const(b, q->val);
+        else at[i] = col_op(b, (ps_op)as[q->op], at[q->a], ps_needs((ps_op)as[q->op]) == 2 ? at[q->b] : -1);
+    }
+    const int32_t cond = at[L->cond_node];
+    int32_t to[16];
+    if (b->bad) return false;
+    const bool known = b->v[cond].op == COL_CONST, yes = known && b->v[cond].lo != 0.0;
+    for (int k = 0; k < L->stack_depth; k++) to[k] = known ? (yes ? at[L->out_nodes[k]] : stk[k]) : col_select(b, cond, at[L->out_nodes[k]], stk[k]);
+    memcpy(stk, to, (size_t)L->stack_depth * sizeof(*stk));
+    return !b->bad;
 }
 
 /* Follows code[pc..stop) on a stack of values; -1 if it cannot be told what it does */
@@ -7499,22 +4950,15 @@ static int col_run(col_build *b, const pgb_ps_func *fn, int pc, int stop, int32_
             pc = end - 1;
             break;
         }
-        case PS_REPEAT_LOOP: case PS_REPEAT_SEQ: return -1;
-        case PS_KEYED_MOD_LOOP: {
-            const ps_keyed_loop *K = &fn->keyed_loops[ins->loop_idx];
-            if (sp < 2) return -1;
-            const int32_t p = col_const(b, (double)K->p);
-            for (int r = 0; r < K->n_rounds && !b->bad; r++) {
-                const int32_t x = stk[sp - 2], y = stk[sp - 1];
-                const col_node *vx = &b->v[x], *vy = &b->v[y];
-                if (!vx->is_int || !vy->is_int || vx->lo < 0.0 || vy->lo < 0.0 || vx->hi >= (double)K->p || vy->hi >= (double)K->p) return -1;
-                int32_t t = x;
-                if (K->quad_q[r]) t = col_op(b, PS_ADD, t, col_op(b, PS_MUL, col_op(b, PS_MUL, y, y), col_const(b, K->quad_q[r])));
-                if (K->lin_c[r]) t = col_op(b, PS_ADD, t, col_op(b, PS_MUL, y, col_const(b, K->lin_c[r])));
-                t = col_op(b, PS_ADD, t, col_const(b, (double)K->keys[r]));
-                stk[sp - 2] = y;
-                stk[sp - 1] = col_op(b, PS_MOD, t, p);
-            }
+        case PS_REPEAT_LOOP: case PS_REPEAT_SEQ: { /* a few turns are written out */
+            const bool seq = ins->op == PS_REPEAT_SEQ;
+            const ps_seq_loop *S = seq ? &fn->seqs[ins->loop_idx] : NULL;
+            const int k = seq ? S->k : 1, d = seq ? S->stack_depth : fn->loops[ins->loop_idx].stack_depth;
+            if (sp < d) break;
+            if ((int64_t)ins->j1 * k > COLS_MAX_TURNS) return -1;
+            for (int it = 0; it < ins->j1; it++)
+                for (int j = 0; j < k; j++)
+                    if (!col_turn(b, &fn->loops[seq ? S->loop_ids[j] : ins->loop_idx], stk + sp - d)) return -1;
             break;
         }
         default:
@@ -7534,6 +4978,12 @@ static inline bool col_is_ring(uint8_t op) {
     return op == PS_ADD || op == PS_SUB || op == PS_MUL || op == PS_NEG || op == PS_AND || op == PS_OR || op == PS_XOR || op == COL_SELECT;
 }
 
+/* Quotient or remainder of what is not negative, by a constant */
+static inline bool col_divides(const col_node *v, const col_node *q) {
+    return (q->op == PS_MOD || q->op == PS_IDIV) && q->is_int && v[q->a].is_int && v[q->a].lo >= 0.0 && v[q->b].op == COL_CONST &&
+           v[q->b].lo > 0.0 && v[q->b].lo <= 4294967295.0;
+}
+
 static inline void col_want(col_node *v, int32_t i, int bits) {
     if (i >= 0 && v[i].bits < bits) v[i].bits = (uint8_t)bits;
 }
@@ -7541,8 +4991,424 @@ static inline void col_want(col_node *v, int32_t i, int bits) {
 static col_rep col_fit(const col_node *n) {
     if (!n->is_int) return REP_F64;
     if (n->bits <= 16 || (n->lo >= 0.0 && n->hi <= 65535.0) || (n->lo >= -32768.0 && n->hi <= 32767.0)) return REP_I16;
+    if (n->bits == COLS_WHOLE_32 && n->lo >= 0.0 && n->hi <= 4294967295.0) return REP_I32;
     if (n->bits <= 32 || (n->lo >= -2147483648.0 && n->hi <= 2147483647.0)) return REP_I32;
     return REP_F64;
+}
+
+/* ---- Residues. `mod p` of sums and products asks for no exact value on the way, only one that is the same modulo p.
+ * For p below 2^14 there is always one in 16 bits, with its sign: a quotient is worked out, rounded, from the high half
+ * of a product, and what is left is right in the low half as long as it is known to fit there. So each value carries
+ * the bound it is proved to keep, and is only reduced when what follows would not fit. The exact one, from 0 to p - 1,
+ * is made for whoever needs it (COL_CANON). */
+typedef struct col_res {
+    const col_node *v;   /* the values as they were */
+    const int32_t *uses;
+    const uint8_t *squared; /* multiplied by another that is not a constant */
+    int32_t *map, *memo, *memo_p;
+    col_build *out;
+    int32_t p;
+    bool fail;
+} col_res;
+typedef struct col_sum { int32_t a, b, k; bool neg; } col_sum; /* a, or a * k if k is not 0, or a * b */
+enum { RES_P_MAX = 16383, RES_MAX = 32767, RES_TERMS = 16, RES_DEPTH = 64 };
+
+static inline int32_t res_center(double v, int32_t p) {
+    int64_t t = (int64_t)v % p;
+    if (t < 0) t += p;
+    return (int32_t)(t * 2 > p ? t - p : t);
+}
+static inline double res_bound(const col_res *R, int32_t i) { return fmax(fabs(R->out->v[i].lo), fabs(R->out->v[i].hi)); }
+static int32_t res_node(col_res *R, uint8_t op, int32_t a, int32_t b, int32_t k, double bound) {
+    if (R->fail || bound > RES_MAX) { R->fail = true; return 0; }
+    const int32_t i = col_add(R->out, op, a, b, -1);
+    if (R->out->bad) { R->fail = true; return 0; }
+    col_node *n = &R->out->v[i];
+    n->k = k;
+    n->p = R->p;
+    n->is_int = true;
+    n->lo = -bound;
+    n->hi = bound;
+    return i;
+}
+/* a k - round(a kq / 2^15) p, with kq = round(k 2^15 / p), is off a multiple of p by no more than this */
+static double res_k_bound(double a, int32_t k, int32_t p) {
+    const double exact = (double)k * 32768.0 / p;
+    return floor(p * (0.5 + a * fabs(floor(exact + 0.5) - exact) / 32768.0)) + 1.0;
+}
+static int32_t res_reduce(col_res *R, int32_t a) {
+    if (R->fail) return 0;
+    const double had = res_bound(R, a), b = res_k_bound(had, 1, R->p);
+    if (b >= had) { R->fail = true; return 0; }
+    return res_node(R, COL_RED, a, -1, 0, b);
+}
+/* How far a value can be shifted, and whether the quotient of the product then fits. The quotient comes from
+ * h = round((a 2^sa)(b 2^sb) / 2^15) and round(h pq / 2^15), with pq = round(2^(30 - sa - sb) / p) */
+static inline int res_shift(double bound) {
+    int s = 0;
+    while (s < 14 && bound * (double)(2 << s) <= RES_MAX) s++;
+    return s;
+}
+static inline bool res_mul_fits(int s, int32_t p) { return s <= 30 && floor((double)(1 << (30 - s)) / p + 0.5) <= RES_MAX; }
+static double res_mul_bound(double a, double b, int s, int32_t p) {
+    return floor(0.5 * p + a * b * (double)(1 << s) / 1073741824.0 * 0.5 * p + 16384.0 / (double)(1 << s) + p / 131072.0) + 1.0;
+}
+static int32_t res_mul(col_res *R, int32_t a, int32_t b) {
+    for (int tries = 0; tries < 4 && !R->fail; tries++) {
+        const double x = res_bound(R, a), y = res_bound(R, b);
+        const int sa = res_shift(x), sb = res_shift(y), s = sa + sb;
+        if (res_mul_fits(s, R->p) && res_mul_bound(x, y, s, R->p) <= RES_MAX) {
+            const int32_t i = res_node(R, COL_RES, a, b, 0, res_mul_bound(x, y, s, R->p));
+            if (R->fail) return 0;
+            R->out->v[i].sa = (uint8_t)sa;
+            R->out->v[i].sb = (uint8_t)sb;
+            return i;
+        }
+        if (a == b) a = b = res_reduce(R, a);
+        else if (x > y) a = res_reduce(R, a);
+        else b = res_reduce(R, b);
+    }
+    R->fail = true;
+    return 0;
+}
+static int32_t res_join(col_res *R, ps_op op, int32_t a, int32_t b) {
+    while (!R->fail && res_bound(R, a) + res_bound(R, b) > RES_MAX) {
+        if (res_bound(R, a) > res_bound(R, b)) a = res_reduce(R, a);
+        else b = res_reduce(R, b);
+    }
+    if (R->fail) return 0;
+    const int32_t i = col_op(R->out, op, a, b);
+    if (R->out->bad) R->fail = true;
+    return i;
+}
+
+static int32_t res_value(col_res *R, int32_t i, int depth);
+static void res_collect(col_res *R, int32_t i, bool neg, col_sum *t, int *n, int64_t *k, bool top, int depth) {
+    const col_node *q = &R->v[i];
+    if (R->fail) return;
+    if (depth > RES_DEPTH || *n >= RES_TERMS) { R->fail = true; return; }
+    if (q->op == COL_CONST) { *k += neg ? -res_center(q->lo, R->p) : res_center(q->lo, R->p); return; }
+    if (top || R->uses[i] == 1) {
+        if (q->op == PS_ADD || q->op == PS_SUB) {
+            res_collect(R, q->a, neg, t, n, k, false, depth + 1);
+            res_collect(R, q->b, neg != (q->op == PS_SUB), t, n, k, false, depth + 1);
+            return;
+        }
+        if (q->op == PS_NEG) { res_collect(R, q->a, !neg, t, n, k, false, depth + 1); return; }
+        if (q->op == PS_MUL && R->v[q->b].op == COL_CONST) {
+            const int32_t f = res_center(R->v[q->b].lo, R->p);
+            if (f == 0) return;
+            if (f == 1 || f == -1) { res_collect(R, q->a, neg != (f < 0), t, n, k, false, depth + 1); return; }
+            t[(*n)++] = (col_sum){ res_value(R, q->a, depth + 1), -1, neg ? -f : f, false };
+            return;
+        }
+        if (q->op == PS_MUL) {
+            const int32_t a = res_value(R, q->a, depth + 1), b = q->a == q->b ? a : res_value(R, q->b, depth + 1);
+            t[(*n)++] = (col_sum){ a, b, 0, neg };
+            return;
+        }
+    }
+    t[(*n)++] = (col_sum){ res_value(R, i, depth + 1), -1, 0, neg };
+}
+
+/* A value the same as `i` modulo p, within RES_MAX */
+static int32_t res_value(col_res *R, int32_t i, int depth) {
+    if (R->fail) return 0;
+    if (R->memo_p[i] == R->p) return R->memo[i];
+    const col_node *q = &R->v[i];
+    const bool own = q->op == PS_MOD && R->v[q->b].op == COL_CONST && R->v[q->b].lo == R->p;
+    int32_t at;
+    if (own || q->op == PS_ADD || q->op == PS_SUB || q->op == PS_NEG || q->op == PS_MUL) {
+        col_sum t[RES_TERMS];
+        int n = 0, left = 0;
+        int64_t sum = 0;
+        res_collect(R, own ? q->a : i, false, t, &n, &sum, !own, depth);
+        if (R->fail) return 0;
+        const int32_t k = res_center((double)(sum % R->p), R->p);
+        at = -1;
+        for (int j = 0; j < n; j++) { /* first what is there already; then each product on top, the last with the constant */
+            if (t[j].k || t[j].b >= 0) { left++; continue; }
+            if (at < 0 && t[j].neg) { t[j].k = -1; t[j].neg = false; left++; continue; }
+            at = at < 0 ? t[j].a : res_join(R, t[j].neg ? PS_SUB : PS_ADD, at, t[j].a);
+        }
+        for (int j = 0; j < n && !R->fail; j++) {
+            if (!t[j].k && t[j].b < 0) continue;
+            const double b = res_bound(R, t[j].a);
+            const bool small = t[j].k && fabs((double)t[j].k) * b <= 2.0 * R->p; /* it can be multiplied as it is */
+            int32_t m = t[j].b >= 0 ? res_mul(R, t[j].a, t[j].b) :
+                        small ? res_node(R, PS_MUL, t[j].a, col_const(R->out, t[j].k), 0, fabs((double)t[j].k) * b) :
+                        res_node(R, COL_RES_K, t[j].a, -1, t[j].k, res_k_bound(b, t[j].k, R->p));
+            if (--left == 0 && k) m = t[j].neg ? res_join(R, PS_SUB, m, col_const(R->out, k)) : res_join(R, PS_ADD, m, col_const(R->out, k));
+            if (R->fail) return 0;
+            if (at < 0) at = t[j].neg ? res_node(R, PS_NEG, m, -1, 0, res_bound(R, m)) : m;
+            else at = t[j].neg ? res_join(R, PS_SUB, at, m) : res_join(R, PS_ADD, m, at);
+        }
+        if (R->fail) return 0;
+        if (at < 0) at = col_const(R->out, k);
+        else if (!R->fail && k && n > 0) {
+            bool any = false;
+            for (int j = 0; j < n; j++) any = any || t[j].k || t[j].b >= 0;
+            if (!any) at = res_join(R, PS_ADD, at, col_const(R->out, k));
+        }
+        /* It goes on as it is while what comes next can take it: a sum almost always, a product up to where its quotient fits */
+        double most = RES_MAX - 2.0 * R->p;
+        if (R->squared[i]) {
+            int s = 0;
+            while (!res_mul_fits(2 * s, R->p)) s++;
+            most = fmin(most, (double)(RES_MAX >> s));
+        }
+        if (!R->fail && res_bound(R, at) > most && res_k_bound(res_bound(R, at), 1, R->p) < res_bound(R, at)) at = res_reduce(R, at);
+    } else if (q->is_int && q->lo >= -(double)RES_MAX && q->hi <= RES_MAX) {
+        at = R->map[i];
+    } else if (q->is_int && q->lo >= 0.0 && q->hi <= 65535.0) {
+        if (R->map[i] < 0) { R->fail = true; return 0; }
+        at = col_op(R->out, PS_SUB, R->map[i], col_const(R->out, 32768.0));
+        if (!R->out->bad) at = res_node(R, COL_RED, at, -1, 0, res_k_bound(32768.0, 1, R->p));
+        at = res_join(R, PS_ADD, at, col_const(R->out, res_center(32768.0, R->p)));
+    } else {
+        R->fail = true;
+    }
+    if (R->fail || R->out->bad || at < 0) { R->fail = true; return 0; }
+    R->memo[i] = at;
+    R->memo_p[i] = R->p;
+    return at;
+}
+
+static inline bool res_is_mod(const col_node *v, const col_node *q) {
+    return q->op == PS_MOD && q->is_int && v[q->b].op == COL_CONST && v[q->b].lo >= 3.0 && v[q->b].lo <= RES_P_MAX;
+}
+
+/* Which values are needed, and how: as they are, or only the same modulo the p of whoever uses them */
+enum { NEED_EXACT = 1, NEED_RES = 2 };
+static void res_needs(const col_node *v, size_t n, const int32_t *stk, int sp, uint8_t *need, int32_t *by) {
+    memset(need, 0, n);
+    for (int i = 0; i < sp; i++) need[stk[i]] |= NEED_EXACT;
+    for (size_t i = n; i-- > 0;) {
+        const col_node *q = &v[i];
+        if (!need[i] || q->op == COL_INPUT || q->op == COL_CONST) continue;
+        const bool sum = q->op == PS_ADD || q->op == PS_SUB || q->op == PS_NEG || q->op == PS_MUL;
+        const int32_t in[3] = { q->a, q->b, q->c };
+        if (res_is_mod(v, q) || (need[i] == NEED_RES && sum)) {
+            const int32_t p = sum ? by[i] : (int32_t)v[q->b].lo;
+            for (int k = 0; k < (sum ? 2 : 1); k++) {
+                if (in[k] < 0) continue;
+                /* For two different ones, or if it is neither a sum nor a residue of the same, as it is */
+                const col_node *o = &v[in[k]];
+                const bool goes = o->op == PS_ADD || o->op == PS_SUB || o->op == PS_NEG || o->op == PS_MUL || (o->op == PS_MOD && v[o->b].op == COL_CONST && v[o->b].lo == p);
+                if (!goes || ((need[in[k]] & NEED_RES) && by[in[k]] != p)) need[in[k]] |= NEED_EXACT;
+                need[in[k]] |= NEED_RES;
+                by[in[k]] = p;
+            }
+        } else {
+            for (int k = 0; k < 3; k++) if (in[k] >= 0) need[in[k]] |= NEED_EXACT;
+        }
+        if (need[i] == (NEED_EXACT | NEED_RES) && sum)
+            for (int k = 0; k < 2; k++) if (in[k] >= 0) need[in[k]] |= NEED_EXACT | NEED_RES;
+    }
+}
+
+/* The values again, with each `mod` that allows it by residues, and only what is needed. If some `mod` does not allow it,
+ * all of them once more: what it is worked out from has to be there */
+static void col_residues(col_build *b, int32_t *stk, int sp) {
+    const size_t n = b->n;
+    size_t found = 0;
+    for (size_t i = 0; i < n; i++) found += res_is_mod(b->v, &b->v[i]);
+    if (!found) return;
+    int32_t *room = (int32_t *)calloc(n * 4u, sizeof(int32_t));
+    uint8_t *flags = (uint8_t *)calloc(n, 2);
+    col_build out = { NULL, 0, 0, false, NULL };
+    if (!room || !flags) goto done;
+    int32_t *uses = room, *map = room + n, *memo = map + n, *memo_p = memo + n;
+    uint8_t *squared = flags, *need = flags + n;
+    for (size_t i = 0; i < n; i++) {
+        const col_node *q = &b->v[i];
+        if (q->op == COL_INPUT) continue;
+        if (q->a >= 0) uses[q->a]++;
+        if (q->b >= 0 && !(q->op == PS_MUL && q->b == q->a)) uses[q->b]++;
+        if (q->c >= 0) uses[q->c]++;
+        if (q->op == PS_MUL && b->v[q->b].op != COL_CONST) squared[q->a] = squared[q->b] = 1;
+    }
+    for (int i = 0; i < sp; i++) uses[stk[i]]++;
+    bool all = false;
+    res_needs(b->v, n, stk, sp, need, memo_p);
+again:
+    memset(memo_p, 0, n * sizeof(*memo_p));
+    memset(map, 0xff, n * sizeof(*map));
+    col_res R = { b->v, uses, squared, map, memo, memo_p, &out, 0, false };
+    for (size_t i = 0; i < n && !out.bad; i++) {
+        const col_node *q = &b->v[i];
+        if (!all && !need[i]) continue;
+        if (res_is_mod(b->v, q)) {
+            R.p = (int32_t)b->v[q->b].lo;
+            R.fail = false;
+            int32_t at = res_value(&R, (int32_t)i, 0);
+            const bool exact = all || (need[i] & NEED_EXACT);
+            if (exact && !R.fail && res_bound(&R, at) >= R.p) at = res_reduce(&R, at);
+            if (!R.fail && !out.bad) {
+                if (!exact) continue;
+                map[i] = res_node(&R, COL_CANON, at, -1, 0, 0.0);
+                if (out.bad) break;
+                out.v[map[i]].lo = 0.0;
+                out.v[map[i]].hi = R.p - 1.0;
+                continue;
+            }
+            if (out.bad) break;
+            if (!all) {
+                all = true;
+                col_build_free(&out);
+                out = (col_build){ NULL, 0, 0, false, NULL };
+                goto again;
+            }
+        }
+        if (!all && !(need[i] & NEED_EXACT)) continue;
+        if (q->op == COL_CONST) { map[i] = col_const(&out, q->lo); continue; }
+        if (q->b > (int32_t)i) map[q->b] = col_const(&out, b->v[q->b].lo); /* the mask of a `mod` by a power of two comes after it */
+        const int32_t j = col_add(&out, q->op, q->op == COL_INPUT || q->a < 0 ? q->a : map[q->a], q->b < 0 ? -1 : map[q->b], q->c < 0 ? -1 : map[q->c]);
+        if (out.bad) break;
+        out.v[j].is_int = q->is_int;
+        out.v[j].lo = q->lo;
+        out.v[j].hi = q->hi;
+        map[i] = j;
+    }
+    if (!out.bad) {
+        for (int i = 0; i < sp; i++) stk[i] = map[stk[i]];
+        const col_build t = *b;
+        *b = out;
+        out = t;
+    }
+done:
+    col_build_free(&out);
+    free(flags);
+    free(room);
+}
+
+/* Joins a product with what is added to it, the other operand and the reduction, when nobody else looks at them: one
+ * pass over the columns instead of three or four */
+static void col_fuse(col_node *v, size_t n, const int32_t *stand, int32_t *uses, const int32_t *res, int n_res) {
+    memset(uses, 0, n * sizeof(*uses));
+    for (size_t i = 0; i < n; i++) {
+        const col_node *q = &v[i];
+        if (q->bits == 0 || stand[i] != (int32_t)i || q->op == COL_INPUT || q->op == COL_CONST) continue;
+        if (q->a >= 0) uses[q->a]++;
+        if (q->b >= 0) uses[q->b]++;
+        if (q->c >= 0) uses[q->c]++;
+    }
+    for (int i = 0; i < n_res; i++) if (res[i] >= 0) uses[res[i]] += 2;
+    for (size_t i = 0; i < n; i++) {
+        col_node *q = &v[i];
+        if (q->bits == 0 || stand[i] != (int32_t)i || q->op == COL_INPUT || q->op == COL_CONST) continue;
+        /* A choice looks at the comparison itself, if it is made in the same lanes */
+        if (q->op == COL_SELECT && v[q->c].op >= PS_EQ && v[q->c].op <= PS_LE && v[q->c].bits) {
+            const col_node *t = &v[q->c];
+            const col_node *x = &v[t->a], *y = &v[t->b];
+            const bool k = y->op == COL_CONST;
+            const bool ints = q->rep == REP_I32 && x->is_int && y->is_int && x->lo >= -2147483648.0 && x->hi <= 2147483647.0 &&
+                              y->lo >= -2147483648.0 && y->hi <= 2147483647.0;
+            const bool shorts = q->rep == REP_I16 && x->is_int && y->is_int && x->lo >= -32768.0 && x->hi <= 32767.0 &&
+                                y->lo >= -32768.0 && y->hi <= 32767.0;
+            if ((ints || shorts || q->rep == REP_F64) && x->op != COL_CONST) {
+                q->op = COL_PICK;
+                q->term = t->op;
+                if (--uses[q->c] == 0) v[q->c].bits = 0;
+                else { uses[t->a]++; if (!k) uses[t->b]++; }
+                q->c = t->a;
+                q->e = t->b;
+                continue;
+            }
+        }
+        /* A mask as wide as the lanes: what it masks, worked out in them, is its result */
+        if (q->op == PS_AND && q->rep != REP_F64 && q->is_int && v[q->b].op == COL_CONST && v[q->b].lo >= 0.0 && uses[q->a] == 1 &&
+            v[q->a].rep == q->rep && (v[q->a].op == COL_FUSED ? !v[q->a].red : v[q->a].is_int && col_is_ring(v[q->a].op) && v[q->a].op != COL_SELECT)) {
+            const uint64_t all = q->rep == REP_I16 ? 65535u : 4294967295u;
+            if (((uint64_t)v[q->b].lo & all) == all) {
+                const col_node was = *q;
+                *q = v[q->a];
+                q->is_int = was.is_int;
+                q->bits = was.bits;
+                q->lo = was.lo;
+                q->hi = was.hi;
+                v[was.a].bits = 0;
+                continue;
+            }
+        }
+        if (q->op == PS_IDIV && q->rep == REP_I16 && col_divides(v, q) && v[q->a].hi <= 65535.0) {
+            const uint32_t k = (uint32_t)PGB_MIN(v[q->b].lo, 65536.0);
+            if ((k & (k - 1u)) == 0 && k < 65536u) {
+                q->op = COL_FUSED;
+                q->term = TERM_SHIFT;
+                q->join = JOIN_NONE;
+                q->k = __builtin_ctz(k);
+                q->b = -1;
+                continue;
+            }
+        }
+        const bool residue = q->op == COL_RES_K || q->op == COL_RES || q->op == COL_RED;
+        if (!residue && (q->rep == REP_F64 || !q->is_int || !v[q->a].is_int || (q->b >= 0 && !v[q->b].is_int))) continue;
+        const bool by_k = q->b >= 0 && v[q->b].op == COL_CONST;
+        if (q->op == PS_MUL || q->op == COL_RES_K || q->op == COL_RES) {
+            q->term = q->op == COL_RES_K ? TERM_RES_AK : q->op == COL_RES ? (q->a == q->b ? TERM_RES_AA : TERM_RES_AB) : by_k ? TERM_AK : TERM_AB;
+            if (q->op == PS_MUL && by_k) {
+                q->k = (int32_t)(uint32_t)(int64_t)v[q->b].lo;
+                q->b = -1;
+            }
+            q->op = COL_FUSED;
+            q->join = JOIN_NONE;
+            q->add = 0;
+            q->red = 0;
+            continue;
+        }
+#define FUSABLE(j) (v[j].op == COL_FUSED && uses[j] == 1 && !v[j].red && v[j].rep == q->rep)
+        int32_t with = -1, other = -1;
+        uint8_t join = JOIN_NONE;
+        int32_t add = 0;
+        if (q->op == COL_RED) {
+            if (FUSABLE(q->a) && v[q->a].rep == REP_I16) with = q->a;
+            else { q->op = COL_FUSED; q->term = TERM_A; q->join = JOIN_NONE; q->add = 0; q->red = 1; continue; }
+        } else if (by_k && (q->op == PS_ADD || q->op == PS_SUB)) {
+            const int32_t k = (int32_t)(uint32_t)(int64_t)(q->op == PS_ADD ? v[q->b].lo : -v[q->b].lo);
+            if (!FUSABLE(q->a) || v[q->a].join == JOIN_XOR || v[q->a].join == JOIN_FROM) {
+                q->op = COL_FUSED;
+                q->term = TERM_A;
+                q->join = JOIN_NONE;
+                q->add = k;
+                q->b = -1;
+                continue;
+            }
+            with = q->a;
+            add = k;
+        } else if (!by_k && (q->op == PS_ADD || q->op == PS_SUB || q->op == PS_XOR)) {
+            if (FUSABLE(q->a) && v[q->a].join == JOIN_NONE) {
+                with = q->a; other = q->b;
+                join = q->op == PS_ADD ? JOIN_ADD : q->op == PS_XOR ? JOIN_XOR : JOIN_SUB;
+            } else if (FUSABLE(q->b) && v[q->b].join == JOIN_NONE) {
+                with = q->b; other = q->a;
+                join = q->op == PS_ADD ? JOIN_ADD : q->op == PS_XOR ? JOIN_XOR : JOIN_FROM;
+            }
+            if (with < 0) {
+                if (q->op == PS_SUB) continue;
+                q->term = q->op == PS_ADD ? TERM_SUM : TERM_XOR;
+                q->op = COL_FUSED;
+                q->join = JOIN_NONE;
+                continue;
+            }
+        } else continue;
+#undef FUSABLE
+        col_node *m = &v[with];
+        const bool red = q->op == COL_RED;
+        q->op = COL_FUSED;
+        q->term = m->term;
+        q->a = m->a;
+        q->b = m->b;
+        q->k = m->k;
+        q->sa = m->sa;
+        q->sb = m->sb;
+        q->add = (int32_t)((uint32_t)m->add + (uint32_t)add);
+        q->join = other >= 0 ? join : m->join;
+        q->c = other >= 0 ? other : m->c;
+        q->red = red;
+        if (!red) q->p = m->p;
+        m->bits = 0; /* gone */
+    }
 }
 
 typedef struct col_emit {
@@ -7577,7 +5443,7 @@ static void ps_cols_free(struct ps_cols *c) {
 
 static struct ps_cols *ps_cols_build(const pgb_ps_func *fn) {
     if (fn->n_in != 2 || fn->n_out < 1 || fn->n_out > 4) return NULL;
-    col_build b = { NULL, 0, 0, false };
+    col_build b = { NULL, 0, 0, false, NULL };
     struct ps_cols *out = NULL;
     int32_t stk[PS_STACK], *slot = NULL, *last = NULL;
     col_emit e;
@@ -7591,6 +5457,7 @@ static struct ps_cols *ps_cols_build(const pgb_ps_func *fn) {
     const int sp = col_run(&b, fn, 0, fn->code_len, stk, 2, 0);
     if (sp < 0 || sp >= PS_STACK) goto done;
     const int base = sp > fn->n_out ? sp - fn->n_out : 0;
+    col_residues(&b, stk, sp);
 
     /* What is looked at of each value, from the last to the first */
     const size_t n = b.n;
@@ -7601,13 +5468,15 @@ static struct ps_cols *ps_cols_build(const pgb_ps_func *fn) {
         if (q->bits == 0 || q->op == COL_CONST || q->op == COL_INPUT) continue;
         int want = COLS_ALL;
         if (q->is_int && col_is_ring(q->op) && v[q->a].is_int && (q->b < 0 || v[q->b].is_int)) {
-            want = q->bits;
+            want = q->bits == COLS_WHOLE_32 ? 32 : q->bits;
             if (q->op == PS_AND && v[q->b].op == COL_CONST && v[q->b].lo >= 0.0 && v[q->b].lo < 4294967296.0) {
                 const uint32_t m = (uint32_t)v[q->b].lo;
                 const int len = m ? 32 - __builtin_clz(m) : 1;
                 if (len < want) want = len;
             }
         }
+        if (q->op >= COL_RES_K && q->op <= COL_CANON) want = 16;
+        if (col_divides(v, q)) want = v[q->a].hi <= 4294967295.0 ? COLS_WHOLE_32 : COLS_ALL;
         col_want(v, q->a, want);
         col_want(v, q->b, want);
         col_want(v, q->c, COLS_ALL);
@@ -7631,19 +5500,23 @@ static struct ps_cols *ps_cols_build(const pgb_ps_func *fn) {
             if (((uint64_t)v[q->b].lo & need) == need && col_fit(&v[q->a]) <= REP_I32) { slot[i] = q->a; continue; }
         }
         q->rep = (uint8_t)col_fit(q);
-        if (q->op == COL_INPUT || q->op == COL_CONST) continue;
-        last[q->a] = (int32_t)i;
-        if (q->b >= 0) last[q->b] = (int32_t)i;
-        if (q->c >= 0) last[q->c] = (int32_t)i;
     }
     out = (struct ps_cols *)calloc(1, sizeof(*out));
     if (!out) goto done;
     out->n_out = fn->n_out;
     int32_t res[4];
-    for (int i = 0; i < fn->n_out; i++) {
-        res[i] = base + i < sp ? slot[stk[base + i]] : -1;
-        if (res[i] >= 0) last[res[i]] = INT32_MAX;
+    for (int i = 0; i < fn->n_out; i++) res[i] = base + i < sp ? slot[stk[base + i]] : -1;
+    col_fuse(v, n, slot, last, res, fn->n_out);
+    for (size_t i = 0; i < n; i++) last[i] = -1;
+    for (size_t i = 0; i < n; i++) {
+        const col_node *q = &v[i];
+        if (q->bits == 0 || slot[i] != (int32_t)i || q->op == COL_INPUT || q->op == COL_CONST) continue;
+        last[q->a] = (int32_t)i;
+        if (q->b >= 0) last[q->b] = (int32_t)i;
+        if (q->c >= 0) last[q->c] = (int32_t)i;
+        if (q->e >= 0) last[q->e] = (int32_t)i;
     }
+    for (int i = 0; i < fn->n_out; i++) if (res[i] >= 0) last[res[i]] = INT32_MAX;
     out->in_slot[0] = out->in_slot[1] = -1;
     for (size_t i = 0; i < n && !e.bad; i++) {
         const col_node *q = &v[i];
@@ -7655,7 +5528,8 @@ static struct ps_cols *ps_cols_build(const pgb_ps_func *fn) {
             continue;
         }
         /* In which lanes it is worked out: those of the result if the operands may be cut, else the widest there is */
-        const bool ring = q->is_int && col_is_ring(q->op) && v[q->a].is_int && (q->b < 0 || v[q->b].is_int);
+        const bool ring = q->op == COL_FUSED || q->op == COL_CANON || q->op == COL_PICK ||
+                          (q->is_int && col_is_ring(q->op) && v[q->a].is_int && (q->b < 0 || v[q->b].is_int));
         int rep = q->rep;
         if (!ring || rep == REP_F64) {
             rep = REP_I32;
@@ -7665,20 +5539,30 @@ static struct ps_cols *ps_cols_build(const pgb_ps_func *fn) {
                 const col_node *o = &v[in[k]];
                 if (!o->is_int || o->lo < -2147483648.0 || o->hi > 2147483647.0) rep = REP_F64;
             }
-            if (q->rep == REP_F64) rep = REP_F64;
-            const bool in32 = (q->op >= PS_EQ && q->op <= PS_LE) || q->op == PS_ABS || q->op == PS_NOT || col_is_ring(q->op) ||
-                              (q->op == PS_MOD && v[q->a].lo >= 0.0 && v[q->b].op == COL_CONST && v[q->b].lo > 0.0) ||
-                              (q->op == PS_IDIV && v[q->a].lo >= 0.0 && v[q->b].op == COL_CONST && v[q->b].lo > 0.0);
-            if (!in32) rep = REP_F64;
+            const bool divides = col_divides(v, q);
+            if (divides && v[q->a].hi <= 4294967295.0) rep = v[q->a].hi <= 65535.0 && v[q->b].lo <= 65535.0 ? REP_I16 : REP_I32;
+            const bool in32 = divides || (q->op >= PS_EQ && q->op <= PS_LE) || q->op == PS_ABS || q->op == PS_NOT || col_is_ring(q->op);
+            if (!in32 || (q->rep == REP_F64 && !divides)) rep = REP_F64;
         }
-        const int32_t in[3] = { q->a, q->b, q->c };
-        int s[3] = { 0, 0, 0 }, tmp[3] = { -1, -1, -1 };
-        col_ins ins = { q->op, (uint8_t)rep, 0, 0, 0, 0, 0, 0, 0.0, 0.0 };
-        for (int k = 0; k < 3; k++) {
+        enum { INS = 4 };
+        const int32_t in[INS] = { q->a, q->b, q->c, q->e };
+        int s[INS] = { 0 }, tmp[INS] = { -1, -1, -1, -1 };
+        col_ins ins = { .op = q->op, .rep = (uint8_t)rep, .term = q->term, .join = q->join, .red = q->red, .f = q->k, .add = q->add, .p = q->p };
+        if (q->op == COL_FUSED && q->p > 0) {
+            ins.fq = (int32_t)floor((double)q->k * 32768.0 / q->p + 0.5);
+            ins.pq = (int32_t)floor(32768.0 / q->p + 0.5);
+            if (q->term == TERM_RES_AB || q->term == TERM_RES_AA) {
+                ins.sa = q->sa;
+                ins.sb = q->sb;
+                ins.fq = (int32_t)floor((double)(1 << (30 - ins.sa - ins.sb)) / q->p + 0.5);
+            }
+        }
+        for (int k = 0; k < INS; k++) {
             if (in[k] < 0) continue;
             const col_node *o = &v[in[k]];
-            const int need = k == 2 ? REP_I16 : rep; /* a condition is 0 or 1, or anything: then a double */
-            if (o->op == COL_CONST && k == 1 && q->op != COL_SELECT) {
+            const bool cond = k == 2 && q->op == COL_SELECT;
+            const int need = cond ? REP_I16 : rep; /* a condition is 0 or 1, or anything: then a double */
+            if (o->op == COL_CONST && (k == 3 || (k == 1 && q->op != COL_SELECT && q->op != COL_FUSED && q->op != COL_PICK))) {
                 ins.imm = 1;
                 ins.k = o->lo;
                 continue;
@@ -7686,26 +5570,27 @@ static struct ps_cols *ps_cols_build(const pgb_ps_func *fn) {
             if (o->op != COL_CONST && (int)o->rep == need) { s[k] = slot[in[k]]; continue; }
             s[k] = tmp[k] = col_slot(&e);
             if (o->op == COL_CONST) {
-                col_put(&e, (col_ins){ COL_CONST, (uint8_t)need, 0, 1, (uint8_t)s[k], 0, 0, 0, k == 2 ? (double)(o->lo != 0.0) : o->lo, 0.0 });
+                col_put(&e, (col_ins){ .op = COL_CONST, .rep = (uint8_t)need, .imm = 1, .d = (uint8_t)s[k], .k = cond ? (double)(o->lo != 0.0) : o->lo });
             } else {
                 /* Lanes made wider keep the sign if the value may have one */
-                col_put(&e, (col_ins){ COL_WIDEN, (uint8_t)need, o->rep, (uint8_t)(k == 2 ? 2 : o->lo < 0.0), (uint8_t)s[k],
-                                       (uint8_t)slot[in[k]], 0, 0, 0.0, 0.0 });
+                col_put(&e, (col_ins){ .op = COL_WIDEN, .rep = (uint8_t)need, .from = o->rep, .imm = (uint8_t)(cond ? 2 : o->lo < 0.0),
+                                       .d = (uint8_t)s[k], .a = (uint8_t)slot[in[k]] });
             }
         }
-        ins.a = (uint8_t)s[0]; ins.b = (uint8_t)s[1]; ins.c = (uint8_t)s[2];
+        ins.a = (uint8_t)s[0]; ins.b = (uint8_t)s[1]; ins.c = (uint8_t)s[2]; ins.e = (uint8_t)s[3];
         ins.hi = v[q->a].hi;
+        ins.whole = col_divides(v, q) && ins.hi + ins.k <= 9007199254740992.0;
         ins.d = col_slot(&e); /* never where an operand is */
         col_put(&e, ins);
-        for (int k = 0; k < 3; k++) if (tmp[k] >= 0 && e.n_free < COLS_MAX_SLOTS) e.free_slot[e.n_free++] = (uint8_t)tmp[k];
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < INS; k++) if (tmp[k] >= 0 && e.n_free < COLS_MAX_SLOTS) e.free_slot[e.n_free++] = (uint8_t)tmp[k];
+        for (int k = 0; k < INS; k++) {
             if (in[k] < 0 || v[in[k]].op == COL_CONST || last[in[k]] != (int32_t)i || slot[in[k]] < 0) continue;
-            if ((k > 0 && in[k] == in[0]) || (k > 1 && in[k] == in[1])) continue;
+            if ((k > 0 && in[k] == in[0]) || (k > 1 && in[k] == in[1]) || (k > 2 && in[k] == in[2])) continue;
             if (e.n_free < COLS_MAX_SLOTS) e.free_slot[e.n_free++] = (uint8_t)slot[in[k]];
         }
         if (rep != q->rep) {
             const uint8_t from = ins.d, to = col_slot(&e);
-            col_put(&e, (col_ins){ COL_WIDEN, q->rep, (uint8_t)rep, q->lo < 0.0, to, from, 0, 0, 0.0, 0.0 });
+            col_put(&e, (col_ins){ .op = COL_WIDEN, .rep = q->rep, .from = (uint8_t)rep, .imm = q->lo < 0.0, .d = to, .a = from });
             if (e.n_free < COLS_MAX_SLOTS) e.free_slot[e.n_free++] = from;
             ins.d = to;
         }
@@ -7718,27 +5603,242 @@ static struct ps_cols *ps_cols_build(const pgb_ps_func *fn) {
         if (q->op == COL_CONST) { out->out_k[i] = q->lo; continue; }
         if (q->rep == REP_F64) { out->out_slot[i] = slot[res[i]]; continue; }
         const uint8_t to = col_slot(&e);
-        col_put(&e, (col_ins){ COL_WIDEN, REP_F64, q->rep, q->lo < 0.0, to, (uint8_t)slot[res[i]], 0, 0, 0.0, 0.0 });
+        col_put(&e, (col_ins){ .op = COL_WIDEN, .rep = REP_F64, .from = q->rep, .imm = q->lo < 0.0, .d = to, .a = (uint8_t)slot[res[i]] });
         out->out_slot[i] = to;
     }
     out->ins = e.ins;
     out->n = e.n;
     out->slots = e.slots;
+    size_t lanes_of[3] = { 0, 0, 0 };
+    for (size_t i = 0; i < e.n; i++) lanes_of[e.ins[i].rep]++;
+    out->strip = lanes_of[REP_F64] * 8 > e.n ? COLS_STRIP_64 : lanes_of[REP_I32] * 8 > e.n ? COLS_STRIP_32 : COLS_STRIP;
+    out->pitch = out->strip + 40;
     e.ins = NULL;
     if (e.bad) { ps_cols_free(out); out = NULL; }
 done:
     free(e.ins);
     free(last);
-    free(b.v);
+    col_build_free(&b);
     return out;
 }
 
-#define COL_LOOP(expr) for (int i = 0; i < COLS_STRIP; i++) d[i] = (expr)
+/* Lanes of 16 bits. LN_HIGH: round(a b / 2^15) */
+#if defined(__AVX2__)
+typedef __m256i lanes;
+enum { LANES = 16 };
+#define LN_GET(p) _mm256_load_si256((const __m256i *)(p))
+#define LN_PUT(p, v) _mm256_store_si256((__m256i *)(p), v)
+#define LN_ALL(k) _mm256_set1_epi16((short)(k))
+#define LN_ADD(a, b) _mm256_add_epi16(a, b)
+#define LN_SUB(a, b) _mm256_sub_epi16(a, b)
+#define LN_XOR(a, b) _mm256_xor_si256(a, b)
+#define LN_AND(a, b) _mm256_and_si256(a, b)
+#define LN_LOW(a, b) _mm256_mullo_epi16(a, b)
+#define LN_HIGH(a, b) _mm256_mulhrs_epi16(a, b)
+#define LN_LESS(t, a, b) _mm256_sub_epi16(t, _mm256_mullo_epi16(a, b)) /* t - a b */
+#define LN_SIGN(a) _mm256_srai_epi16(a, 15)
+#define LN_SHIFT(a, s) _mm256_sll_epi16(a, _mm_cvtsi32_si128(s))
+#define LN_DOWN(a, s) _mm256_srl_epi16(a, _mm_cvtsi32_si128(s)) /* without sign */
+#define LN_UHIGH(a, b) _mm256_mulhi_epu16(a, b)
+#define LN_UMIN(a, b) _mm256_min_epu16(a, b)
+#define LN_SAME(a, b) _mm256_cmpeq_epi16(a, b)
+#define LW_ALL(k) _mm256_set1_epi32((int)(k))
+#define LW_SUB(a, b) _mm256_sub_epi32(a, b)
+#define LW_LOW(a, b) _mm256_mullo_epi32(a, b)
+#define LW_UMIN(a, b) _mm256_min_epu32(a, b)
+#define LW_SAME(a, b) _mm256_cmpeq_epi32(a, b)
+static PGB_ALWAYS_INLINE lanes LW_UHIGH(lanes a, lanes b) {
+    const lanes even = _mm256_srli_epi64(_mm256_mul_epu32(a, b), 32), odd = _mm256_mul_epu32(_mm256_srli_epi64(a, 32), b);
+    return _mm256_blend_epi32(even, odd, 0xAA); /* b is the same in all */
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+typedef int16x8_t lanes;
+enum { LANES = 8 };
+#define LN_GET(p) vld1q_s16((const int16_t *)(p))
+#define LN_PUT(p, v) vst1q_s16((int16_t *)(p), v)
+#define LN_ALL(k) vdupq_n_s16((int16_t)(k))
+#define LN_ADD(a, b) vaddq_s16(a, b)
+#define LN_SUB(a, b) vsubq_s16(a, b)
+#define LN_XOR(a, b) veorq_s16(a, b)
+#define LN_AND(a, b) vandq_s16(a, b)
+#define LN_LOW(a, b) vmulq_s16(a, b)
+#define LN_HIGH(a, b) vqrdmulhq_s16(a, b)
+#define LN_LESS(t, a, b) vmlsq_s16(t, a, b)
+#define LN_SIGN(a) vshrq_n_s16(a, 15)
+#define LN_SHIFT(a, s) vshlq_s16(a, vdupq_n_s16((int16_t)(s)))
+#define LN_DOWN(a, s) vreinterpretq_s16_u16(vshlq_u16(vreinterpretq_u16_s16(a), vdupq_n_s16((int16_t)-(s)))) /* without sign */
+#define LN_U(a) vreinterpretq_u16_s16(a)
+#define LN_S(a) vreinterpretq_s16_u16(a)
+#define LN_UHIGH(a, b) LN_S(vuzp2q_u16(vreinterpretq_u16_u32(vmull_u16(vget_low_u16(LN_U(a)), vget_low_u16(LN_U(b)))), \
+                                       vreinterpretq_u16_u32(vmull_high_u16(LN_U(a), LN_U(b)))))
+#define LN_UMIN(a, b) LN_S(vminq_u16(LN_U(a), LN_U(b)))
+#define LN_SAME(a, b) LN_S(vceqq_s16(a, b))
+#define LW_U(a) vreinterpretq_u32_s16(a)
+#define LW_S(a) vreinterpretq_s16_u32(a)
+#define LW_ALL(k) LW_S(vdupq_n_u32((uint32_t)(k)))
+#define LW_SUB(a, b) LW_S(vsubq_u32(LW_U(a), LW_U(b)))
+#define LW_LOW(a, b) LW_S(vmulq_u32(LW_U(a), LW_U(b)))
+#define LW_UMIN(a, b) LW_S(vminq_u32(LW_U(a), LW_U(b)))
+#define LW_SAME(a, b) LW_S(vceqq_u32(LW_U(a), LW_U(b)))
+#define LW_UHIGH(a, b) LW_S(vuzp2q_u32(vreinterpretq_u32_u64(vmull_u32(vget_low_u32(LW_U(a)), vget_low_u32(LW_U(b)))), \
+                                       vreinterpretq_u32_u64(vmull_high_u32(LW_U(a), LW_U(b)))))
+#else
+typedef int16_t lanes;
+enum { LANES = 1 };
+#define LN_GET(p) (*(const int16_t *)(p))
+#define LN_PUT(p, v) (*(int16_t *)(p) = (v))
+#define LN_ALL(k) ((int16_t)(k))
+#define LN_ADD(a, b) ((int16_t)((uint16_t)(a) + (uint16_t)(b)))
+#define LN_SUB(a, b) ((int16_t)((uint16_t)(a) - (uint16_t)(b)))
+#define LN_XOR(a, b) ((int16_t)((a) ^ (b)))
+#define LN_AND(a, b) ((int16_t)((a) & (b)))
+#define LN_LOW(a, b) ((int16_t)((uint32_t)(uint16_t)(a) * (uint16_t)(b)))
+#define LN_HIGH(a, b) ((int16_t)(((int32_t)(a) * (b) + 16384) >> 15))
+#define LN_LESS(t, a, b) LN_SUB(t, LN_LOW(a, b))
+#define LN_SIGN(a) ((int16_t)((a) >> 15))
+#define LN_SHIFT(a, s) ((int16_t)((uint32_t)(uint16_t)(a) << (s)))
+#define LN_DOWN(a, s) ((int16_t)((uint16_t)(a) >> (s)))
+#define LN_UHIGH(a, b) ((int16_t)(((uint32_t)(uint16_t)(a) * (uint16_t)(b)) >> 16))
+#define LN_UMIN(a, b) ((uint16_t)(a) < (uint16_t)(b) ? (a) : (b))
+#define LN_SAME(a, b) ((int16_t)((a) == (b) ? -1 : 0))
+#endif
+
+/* By a constant k, of numbers without sign: with floor(2^n / k), the high half of the product is the quotient or one less.
+ * The remainder is then less than 2 k, and taking k away once more, without sign, is only smaller if it was due */
+static void col_divide_16(const col_ins *q, const int len, uint16_t *restrict d, const uint16_t *a) {
+    const uint32_t div = (uint32_t)q->k;
+    if (div == 1) {
+        if (q->op == PS_MOD) memset(d, 0, (size_t)len * sizeof(*d)); else memcpy(d, a, (size_t)len * sizeof(*d));
+        return;
+    }
+    const lanes k = LN_ALL(div), inv = LN_ALL(65536u / div);
+    const bool mod = q->op == PS_MOD;
+    for (int i = 0; i < len; i += LANES) {
+        const lanes x = LN_GET(a + i), t = LN_UHIGH(x, inv), rest = LN_LESS(x, t, k), less = LN_SUB(rest, k), low = LN_UMIN(rest, less);
+        LN_PUT(d + i, mod ? low : LN_SUB(t, LN_SAME(low, less)));
+    }
+}
+static void col_divide_32(const col_ins *q, const int len, uint32_t *restrict d, const uint32_t *a) {
+    const uint32_t div = (uint32_t)q->k;
+    if (div == 1) {
+        if (q->op == PS_MOD) memset(d, 0, (size_t)len * sizeof(*d)); else memcpy(d, a, (size_t)len * sizeof(*d));
+        return;
+    }
+    const uint32_t over = (uint32_t)(4294967296ull / div);
+    const bool mod = q->op == PS_MOD;
+    if (!mod && (div & (div - 1u)) == 0) {
+        const int by = __builtin_ctz(div);
+        for (int i = 0; i < len; i++) d[i] = a[i] >> by;
+        return;
+    }
+#ifdef LW_ALL
+    const lanes k = LW_ALL(div), inv = LW_ALL(over);
+    for (int i = 0; i < len; i += LANES / 2) {
+        const lanes x = LN_GET(a + i), t = LW_UHIGH(x, inv), rest = LW_SUB(x, LW_LOW(t, k)), less = LW_SUB(rest, k), low = LW_UMIN(rest, less);
+        LN_PUT(d + i, mod ? low : LW_SUB(t, LW_SAME(low, less)));
+    }
+#else
+    for (int i = 0; i < len; i++) {
+        const uint32_t t = (uint32_t)(((uint64_t)a[i] * over) >> 32), rest = a[i] - t * div;
+        d[i] = mod ? (rest >= div ? rest - div : rest) : t + (rest >= div);
+    }
+#endif
+}
+
+static PGB_ALWAYS_INLINE void col_fused_i16(const col_ins *q, const int len, uint16_t *restrict d, const uint16_t *a, const uint16_t *b, const uint16_t *c,
+                                            const col_term term, const col_join join, const bool red) {
+    const lanes f = LN_ALL(q->f), fq = LN_ALL(q->fq), add = LN_ALL(q->add), p = LN_ALL(q->p), pq = LN_ALL(q->pq);
+    const int sa = q->sa, sb = q->sb;
+    for (int i0 = 0; i0 < len; i0 += 4 * LANES) for (int i = i0; i < i0 + 4 * LANES; i += LANES) { /* four at a time */
+        const lanes x = LN_GET(a + i);
+        lanes t = x;
+        if (term == TERM_AK) t = LN_LOW(x, f);
+        else if (term == TERM_AB) t = LN_LOW(x, LN_GET(b + i));
+        else if (term == TERM_SUM) t = LN_ADD(x, LN_GET(b + i));
+        else if (term == TERM_XOR) t = LN_XOR(x, LN_GET(b + i));
+        else if (term == TERM_SHIFT) t = LN_DOWN(x, q->f);
+        else if (term == TERM_RES_AK) t = LN_LESS(LN_LOW(x, f), LN_HIGH(x, fq), p);
+        else if (term == TERM_RES_AB) {
+            const lanes y = LN_GET(b + i);
+            t = LN_LESS(LN_LOW(x, y), LN_HIGH(LN_HIGH(LN_SHIFT(x, sa), LN_SHIFT(y, sb)), fq), p);
+        } else if (term == TERM_RES_AA) {
+            const lanes y = LN_SHIFT(x, sa);
+            t = LN_LESS(LN_LOW(x, x), LN_HIGH(LN_HIGH(y, y), fq), p);
+        }
+        t = LN_ADD(t, add);
+        if (join == JOIN_ADD) t = LN_ADD(t, LN_GET(c + i));
+        else if (join == JOIN_XOR) t = LN_XOR(t, LN_GET(c + i));
+        else if (join == JOIN_SUB) t = LN_SUB(t, LN_GET(c + i));
+        else if (join == JOIN_FROM) t = LN_SUB(LN_GET(c + i), t);
+        if (red) t = LN_LESS(t, LN_HIGH(t, pq), p);
+        LN_PUT(d + i, t);
+    }
+}
+static PGB_ALWAYS_INLINE void col_fused_i32(const col_ins *q, const int len, uint32_t *restrict d, const uint32_t *a, const uint32_t *b, const uint32_t *c,
+                                            const col_term term, const col_join join) {
+    const uint32_t f = (uint32_t)q->f, add = (uint32_t)q->add;
+    for (int i = 0; i < len; i++) {
+        const uint32_t t = (term == TERM_AK ? a[i] * f : term == TERM_AB ? a[i] * b[i] : term == TERM_SUM ? a[i] + b[i] : term == TERM_XOR ? a[i] ^ b[i] : a[i]) + add;
+        d[i] = join == JOIN_NONE ? t : join == JOIN_ADD ? t + c[i] : join == JOIN_XOR ? t ^ c[i] : join == JOIN_SUB ? t - c[i] : c[i] - t;
+    }
+}
+static void col_fused(const col_ins *q, const int len, void *d, const void *a, const void *b, const void *c) {
+#define ONE(t, j) \
+    case (t) * 16 + (j) * 2: col_fused_i16(q, len, (uint16_t *)d, (const uint16_t *)a, (const uint16_t *)b, (const uint16_t *)c, t, j, false); break; \
+    case (t) * 16 + (j) * 2 + 1: col_fused_i16(q, len, (uint16_t *)d, (const uint16_t *)a, (const uint16_t *)b, (const uint16_t *)c, t, j, true); break;
+#define JOINS(t) ONE(t, JOIN_NONE) ONE(t, JOIN_ADD) ONE(t, JOIN_XOR) ONE(t, JOIN_SUB) ONE(t, JOIN_FROM)
+#define WIDE(t, j) \
+    case (t) * 16 + (j): col_fused_i32(q, len, (uint32_t *)d, (const uint32_t *)a, (const uint32_t *)b, (const uint32_t *)c, t, j); break;
+#define WIDES(t) WIDE(t, JOIN_NONE) WIDE(t, JOIN_ADD) WIDE(t, JOIN_XOR) WIDE(t, JOIN_SUB) WIDE(t, JOIN_FROM)
+    if (q->rep == REP_I16) {
+        switch (q->term * 16 + q->join * 2 + q->red) {
+        JOINS(TERM_A) JOINS(TERM_AK) JOINS(TERM_AB) JOINS(TERM_SUM) JOINS(TERM_XOR) JOINS(TERM_SHIFT) JOINS(TERM_RES_AK) JOINS(TERM_RES_AB) JOINS(TERM_RES_AA)
+        default: break;
+        }
+    } else {
+        switch (q->term * 16 + q->join) {
+        WIDES(TERM_A) WIDES(TERM_AK) WIDES(TERM_AB) WIDES(TERM_SUM) WIDES(TERM_XOR)
+        default: break;
+        }
+    }
+#undef WIDES
+#undef WIDE
+#undef JOINS
+#undef ONE
+}
+#define PICK(name, type) \
+static void name(const col_ins *q, const int len, type *restrict d, const type *a, const type *b, const type *c, const type *e) { \
+    const type k = q->imm ? (type)q->k : 0; \
+    switch (q->term) { \
+    PICK_BY(PS_EQ, ==) PICK_BY(PS_NE, !=) PICK_BY(PS_GT, >) PICK_BY(PS_GE, >=) PICK_BY(PS_LT, <) PICK_BY(PS_LE, <=) \
+    default: break; \
+    } \
+}
+#define PICK_BY(name, sign) \
+    case name: \
+        if (q->imm) for (int i = 0; i < len; i++) d[i] = c[i] sign k ? a[i] : b[i]; \
+        else for (int i = 0; i < len; i++) d[i] = c[i] sign e[i] ? a[i] : b[i]; \
+        break;
+PICK(col_pick_i16, int16_t)
+PICK(col_pick_i32, int32_t)
+PICK(col_pick_f64, double)
+#undef PICK_BY
+#undef PICK
+/* From within (-p, p) to [0, p) */
+static void col_canon(const col_ins *q, const int len, uint16_t *restrict d, const uint16_t *a) {
+    const lanes p = LN_ALL(q->p);
+    for (int i = 0; i < len; i += LANES) {
+        const lanes t = LN_GET(a + i);
+        LN_PUT(d + i, LN_ADD(t, LN_AND(LN_SIGN(t), p)));
+    }
+}
+
+#define COL_LOOP(expr) for (int i = 0; i < len; i++) d[i] = (expr)
 /* The two forms of an operator: with a column and with a constant */
 #define COL_CASE(name, expr_v, expr_k) \
     case name: if (q->imm) { COL_LOOP(expr_k); } else { COL_LOOP(expr_v); } break
 
-static void col_exec_i16(const col_ins *q, uint16_t *restrict d, const uint16_t *a, const uint16_t *b, const uint16_t *c) {
+static void col_exec_i16(const col_ins *q, const int len, uint16_t *restrict d, const uint16_t *a, const uint16_t *b, const uint16_t *c) {
     const uint16_t k = q->imm ? (uint16_t)(int64_t)q->k : 0;
     switch (q->op) {
     COL_CASE(PS_ADD, (uint16_t)(a[i] + b[i]), (uint16_t)(a[i] + k));
@@ -7748,13 +5848,14 @@ static void col_exec_i16(const col_ins *q, uint16_t *restrict d, const uint16_t 
     COL_CASE(PS_OR, (uint16_t)(a[i] | b[i]), (uint16_t)(a[i] | k));
     COL_CASE(PS_XOR, (uint16_t)(a[i] ^ b[i]), (uint16_t)(a[i] ^ k));
     case PS_NEG: COL_LOOP((uint16_t)(0u - a[i])); break;
+    case PS_IDIV: case PS_MOD: col_divide_16(q, len, d, a); break;
     case COL_SELECT: COL_LOOP(c[i] ? a[i] : b[i]); break;
     case COL_CONST: COL_LOOP(k); break;
     default: break;
     }
 }
 
-static void col_exec_i32(const col_ins *q, int32_t *restrict d, const int32_t *a, const int32_t *b, const uint16_t *c) {
+static void col_exec_i32(const col_ins *q, const int len, int32_t *restrict d, const int32_t *a, const int32_t *b, const uint16_t *c) {
     const int32_t k = q->imm ? (int32_t)(uint32_t)(int64_t)q->k : 0;
     switch (q->op) {
     COL_CASE(PS_ADD, (int32_t)((uint32_t)a[i] + (uint32_t)b[i]), (int32_t)((uint32_t)a[i] + (uint32_t)k));
@@ -7772,33 +5873,14 @@ static void col_exec_i32(const col_ins *q, int32_t *restrict d, const int32_t *a
     case PS_NOT: COL_LOOP(a[i] == 0); break;
     case PS_NEG: COL_LOOP((int32_t)(0u - (uint32_t)a[i])); break;
     case PS_ABS: COL_LOOP(a[i] < 0 ? (int32_t)(0u - (uint32_t)a[i]) : a[i]); break;
-    case PS_IDIV: case PS_MOD: /* of what is not negative, by a constant */
-        if (q->hi < 16777216.0 && q->k < 16777216.0) {
-            const float inv = 1.0f / (float)k; /* the quotient is right, or one off */
-            const bool mod = q->op == PS_MOD;
-            for (int i = 0; i < COLS_STRIP; i++) {
-                int32_t t = (int32_t)((float)a[i] * inv), r = a[i] - t * k;
-                const int32_t under = r >> 31, over = ~((r - k) >> 31);
-                d[i] = mod ? r + (under & k) - (over & k) : t + under - over;
-            }
-        } else {
-            const double inv = 1.0 / (double)k;
-            const bool mod = q->op == PS_MOD;
-            for (int i = 0; i < COLS_STRIP; i++) {
-                int32_t t = (int32_t)((double)a[i] * inv);
-                int64_t r = (int64_t)a[i] - (int64_t)t * k;
-                if (r < 0) { r += k; t--; } else if (r >= k) { r -= k; t++; }
-                d[i] = mod ? (int32_t)r : t;
-            }
-        }
-        break;
+    case PS_IDIV: case PS_MOD: col_divide_32(q, len, (uint32_t *)d, (const uint32_t *)a); break;
     case COL_SELECT: COL_LOOP(c[i] ? a[i] : b[i]); break;
     case COL_CONST: COL_LOOP(k); break;
     default: break;
     }
 }
 
-static void col_exec_f64(const col_ins *q, double *restrict d, const double *a, const double *b, const uint16_t *c) {
+static void col_exec_f64(const col_ins *q, const int len, double *restrict d, const double *a, const double *b, const uint16_t *c) {
     const double k = q->k;
     switch (q->op) {
     COL_CASE(PS_ADD, a[i] + b[i], a[i] + k);
@@ -7820,16 +5902,37 @@ static void col_exec_f64(const col_ins *q, double *restrict d, const double *a, 
     case PS_CVI: case PS_TRUNC: COL_LOOP(trunc(a[i])); break;
     case PS_ROUND: COL_LOOP(floor(a[i] + 0.5)); break;
     case PS_CVR: COL_LOOP(a[i]); break;
+    case PS_SIN: case PS_COS: { /* as fast_sin_deg and fast_cos_deg, all at once if none is huge */
+        bool huge = false;
+        for (int i = 0; i < len; i++) huge |= !(fabs(a[i]) < 1e12);
+        if (q->op == PS_SIN) {
+            if (huge) COL_LOOP(fast_sin_deg(a[i])); else COL_LOOP(sin_deg_small(a[i], 0));
+        } else {
+            if (huge) COL_LOOP(fast_cos_deg(a[i])); else COL_LOOP(sin_deg_small(a[i], 1));
+        }
+        break;
+    }
+    case PS_IDIV: case PS_MOD:
+        if (!q->whole) goto one_by_one;
+        {
+            const double inv = 1.0 / k;
+            const bool mod = q->op == PS_MOD;
+            for (int i = 0; i < len; i++) { /* the quotient is right, or one off */
+                const double t = floor(a[i] * inv), rest = a[i] - t * k, more = rest >= k ? 1.0 : 0.0, less = rest < 0.0 ? 1.0 : 0.0;
+                d[i] = mod ? rest - more * k + less * k : t + more - less;
+            }
+        }
+        break;
     case COL_SELECT: COL_LOOP(c[i] ? a[i] : b[i]); break;
     case COL_CONST: COL_LOOP(k); break;
-    default: { /* the rest, one by one, as run_code does */
+    default: one_by_one: { /* the rest, one by one, as run_code does */
         ps_inst one = { (ps_op)q->op, 0.0, 0, 0, -1 };
         pgb_ps_func f;
         memset(&f, 0, sizeof(f));
         f.code = &one;
         const int n = ps_needs(one.op);
         double stk[PS_STACK];
-        for (int i = 0; i < COLS_STRIP; i++) {
+        for (int i = 0; i < len; i++) {
             stk[0] = a[i];
             stk[1] = q->imm ? k : n == 2 ? b[i] : 0.0;
             run_code(&f, 0, 1, stk, n);
@@ -7839,7 +5942,7 @@ static void col_exec_f64(const col_ins *q, double *restrict d, const double *a, 
     }
 }
 
-static void col_widen(const col_ins *q, void *dst, const void *src) {
+static void col_widen(const col_ins *q, const int len, void *dst, const void *src) {
     if (q->imm == 2) { /* whether it is not 0 */
         uint16_t *restrict d = (uint16_t *)dst;
         if (q->from == REP_I32) { const int32_t *a = (const int32_t *)src; COL_LOOP(a[i] != 0); }
@@ -7867,15 +5970,22 @@ static void col_widen(const col_ins *q, void *dst, const void *src) {
     }
 }
 
-/* `mem`: slots of COLS_STRIP doubles; the inputs are in theirs */
-static void ps_cols_run(const struct ps_cols *c, double *mem) {
-#define SLOT(k) (void *)(mem + (size_t)(k) * COLS_STRIP)
+/* `mem`: the slots, with the inputs in theirs; len: how many pixels, a multiple of COLS_STEP */
+static void ps_cols_run(const struct ps_cols *c, double *mem, int len) {
+#define SLOT(k) (void *)(mem + (size_t)(k) * c->pitch)
     for (size_t i = 0; i < c->n; i++) {
         const col_ins *q = &c->ins[i];
-        if (q->op == COL_WIDEN) col_widen(q, SLOT(q->d), SLOT(q->a));
-        else if (q->rep == REP_I16) col_exec_i16(q, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c));
-        else if (q->rep == REP_I32) col_exec_i32(q, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c));
-        else col_exec_f64(q, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c));
+        if (q->op == COL_FUSED) col_fused(q, len, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c));
+        else if (q->op == COL_PICK) {
+            if (q->rep == REP_I16) col_pick_i16(q, len, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c), SLOT(q->e));
+            else if (q->rep == REP_I32) col_pick_i32(q, len, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c), SLOT(q->e));
+            else col_pick_f64(q, len, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c), SLOT(q->e));
+        }
+        else if (q->op == COL_CANON) col_canon(q, len, SLOT(q->d), SLOT(q->a));
+        else if (q->op == COL_WIDEN) col_widen(q, len, SLOT(q->d), SLOT(q->a));
+        else if (q->rep == REP_I16) col_exec_i16(q, len, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c));
+        else if (q->rep == REP_I32) col_exec_i32(q, len, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c));
+        else col_exec_f64(q, len, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c));
     }
 }
 
@@ -7883,12 +5993,13 @@ static void ps_cols_run(const struct ps_cols *c, double *mem) {
 static void ps_cols_flush(const ps_grid_ctx *g, double *mem, const uint32_t *at, int n) {
     const pgb_ps_func *fn = g->fn;
     const struct ps_cols *c = g->cols;
+    const int len = (n + COLS_STEP - 1) / COLS_STEP * COLS_STEP;
     for (int k = 0; k < 2; k++) {
         if (c->in_slot[k] < 0) continue;
         double *in = SLOT(c->in_slot[k]);
-        for (int i = n; i < COLS_STRIP; i++) in[i] = in[0];
+        for (int i = n; i < len; i++) in[i] = in[0];
     }
-    ps_cols_run(c, mem);
+    ps_cols_run(c, mem, len);
     for (int i = 0; i < n; i++) {
         double rgb[4] = { 0 };
         for (int k = 0; k < c->n_out; k++) {
@@ -7904,7 +6015,7 @@ static void ps_cols_task(int idx, int wid, void *v) {
     const ps_grid_ctx *g = (const ps_grid_ctx *)v;
     const pgb_ps_func *fn = g->fn;
     const struct ps_cols *c = g->cols;
-    double *room = (double *)malloc(((size_t)c->slots * COLS_STRIP + 8u) * sizeof(double));
+    double *room = (double *)malloc(((size_t)c->slots * (size_t)c->pitch + 8u) * sizeof(double));
     if (!room) return;
     double *mem = (double *)(((uintptr_t)room + 63u) & ~(uintptr_t)63u);
     double *in[2] = { c->in_slot[0] < 0 ? NULL : (double *)SLOT(c->in_slot[0]), c->in_slot[1] < 0 ? NULL : (double *)SLOT(c->in_slot[1]) };
@@ -7924,7 +6035,7 @@ static void ps_cols_task(int idx, int wid, void *v) {
             if (in[0]) in[0][n] = pgb_clampd(u, fn->domain[0], fn->domain[1]);
             if (in[1]) in[1][n] = pgb_clampd(w, fn->domain[2], fn->domain[3]);
             at[n++] = px;
-            if (n == COLS_STRIP) { ps_cols_flush(g, mem, at, n); n = 0; }
+            if (n == c->strip) { ps_cols_flush(g, mem, at, n); n = 0; }
         }
     }
     if (n > 0) ps_cols_flush(g, mem, at, n);
@@ -7947,26 +6058,22 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
     /* The kernels for the loops found, unless a good part of the program is out of them */
-    const bool kept = fn->main_keyed_pc >= 0 ? fn->code_len - fn->main_keyed_pc < 128 : fn->main_loop_pc >= 0;
+    const bool kept = fn->main_loop_pc >= 0;
     struct ps_cols *cols = kept || (uint64_t)w * (uint64_t)h >= UINT32_MAX ? NULL : ps_cols_build(fn);
     if (cols) {
         ctx.cols = cols;
         ctx.pal = NULL;
-        ctx.rows_per_task = 4;
-        pgb_parallel_for((h + 3) / 4, nthreads, ps_cols_task, &ctx);
+        const int rows = PGB_MAX(cols->strip / PGB_MAX(w, 1), 1); /* whole strips, if they can be */
+        ctx.rows_per_task = rows;
+        pgb_parallel_for((h + rows - 1) / rows, nthreads, ps_cols_task, &ctx);
         ps_cols_free(cols);
         return;
     }
     ctx.cols = NULL;
     ctx.pal = (fn->epilogue_slot >= 0) ? (_Atomic uint32_t *)calloc(PS_PALETTE_MAX, sizeof(_Atomic uint32_t)) : NULL;
-    int rows_per_task = (fn->main_keyed_pc >= 0) ? 2 : ((fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0) ? 8 : 4);
+    int rows_per_task = (fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0) ? 8 : 4;
     ctx.rows_per_task = rows_per_task;
     int ntasks = (h + rows_per_task - 1) / rows_per_task;
-    if (fn->main_keyed_pc >= 0 && (nthreads <= 0 || nthreads >= pgb_num_cpus())) {
-        /* Heterogeneous 8P+2E fine-grained dispatch (Astra Pass 2 §5): 2 rows = 2000 px = 17 x 118 (99.7% fill!) */
-        pgb_parallel_for_all_cpus(ntasks, ps_grid_row_task, &ctx);
-    } else {
-        pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
-    }
+    pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
     free(ctx.pal);
 }

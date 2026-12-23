@@ -166,6 +166,62 @@ for t in range(12):
     check("function of %d characters" % len(" ".join(program)), shade(" ".join(program)), 255 - (a + b) % 256, 0)
 check("function that runs out of operands", shade("{ pop pop pop add }").shape == (64, 64), True, 0)
 
+# More of them: residues of several moduli, quotients, shifts, masks of signed differences, products of 32 bits, branches
+def steps(rnd, n):
+    out, a, b = ["{ cvi 37 mul exch cvi 509 mul exch"], y.astype(np.int64) * 37, x.astype(np.int64) * 509
+    a, b = b, a
+    for _ in range(n):
+        p, r = rnd.choice((3, 7, 251, 1021, 3617, 4093, 8191, 16381, 16411, 60013, 65521, 99991, 256, 4096, 65536)), rnd.randrange(12)
+        k, c = rnd.randrange(p + 5), rnd.randrange(p + 5)
+        if r == 0:
+            out.append("dup %d mul %d add 3 -1 roll add %d mod" % (k, c, p))
+            a, b = b, (b * k + c + a) % p
+        elif r == 1:
+            out.append("dup dup mul %d mul 1 index %d mul add %d add 3 -1 roll add %d mod" % (k, c, k, p))
+            a, b = b, (b * b * k + b * c + k + a) % p
+        elif r == 2:
+            out.append("2 copy mul %d mul %d add exch dup mul add %d mod" % (k, c, p))
+            b = (a * b * k + c + b * b) % p
+        elif r == 3:
+            out.append("%d mod exch %d mod 1 index sub %d add %d mod" % (p, p, p, p))
+            a, b = b % p, (a % p - b % p + p) % p
+        elif r == 4:
+            out.append("dup -%d bitshift 3 -1 roll %d idiv xor" % (k % 9 + 1, c + 1))
+            a, b = b, (b >> (k % 9 + 1)) ^ (a // (c + 1))
+        elif r == 5:
+            m = rnd.choice((65535, 4095, 16777215))
+            out.append("2 copy sub %d and %d idiv 3 1 roll exch sub %d and %d mod" % (m, k % 77 + 1, m, c + 1))
+            a, b = ((a - b) & m) // (k % 77 + 1), ((b - a) & m) % (c + 1)
+        elif r == 6:
+            out.append("exch %d mod dup 100 gt { 1 index 7 mul } { dup 3 bitshift } ifelse add %d mod" % (p, p))
+            a = a % p
+            a, b = b, (np.where(a > 100, b * 7, a * 8) + a) % p
+        elif r == 7:
+            out.append("65535 and exch 65535 and exch 2 copy mul %d mod 3 1 roll pop" % p)
+            a, b = (a & 65535) * (b & 65535) % p, a & 65535
+        elif r == 8:
+            out.append("%d mod dup dup mul exch 3 -1 roll 65535 and mul add dup %d mod exch %d idiv 1023 and" % (p, p, p))
+            t = (b % p) ** 2 + (b % p) * (a & 65535)
+            a, b = t % p, (t // p) & 1023
+        elif r == 9:
+            out.append("dup %d ge { %d sub } if exch dup %d lt { %d add } { 2 idiv } ifelse" % (k, k, c, c))
+            a, b = np.where(b >= k, b - k, b), np.where(a < c, a + c, a // 2)
+        elif r == 10:
+            out.append("dup %d mul %d add 3 -1 roll xor 65535 and" % (k, c))
+            a, b = b, ((b * k + c) ^ a) & 65535
+        else:
+            out.append("dup %d mul %d sub abs 3 -1 roll add %d mod" % (k, c, p))
+            a, b = b, (abs(b * k - c) + a) % p
+    out.append("add 251 mod 255 div }")
+    return " ".join(out), 255 - (a + b) % 251
+
+
+worst = 0
+for t in range(150):
+    program, want = steps(random.Random(t), (1, 2, 3, 6, 40, 200)[t % 6])
+    worst = max(worst, np.abs(shade(program) - want).max())
+check("150 functions of whole numbers", worst, 0, 0)
+
 # Patterns seen from very far, down to their mean, and from very near
 def tiled(cell, size, step=100):
     pat = b"<</Type/Pattern/PatternType 1/PaintType 1/TilingType 2/BBox[0 0 %d %d]/XStep %d/YStep %d" % ((step,) * 4)
