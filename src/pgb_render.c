@@ -2022,38 +2022,144 @@ static int64_t mask_reduction(int64_t w, int64_t h) {
     return k;
 }
 
-/* Averages k by k boxes of a mask into 8 bit samples */
-static bool mask_shrink(uint8_t **data, size_t *len, size_t row, int64_t w, int64_t h, int bits, size_t step, int64_t k) {
-    int64_t nw = w / k, nh = h / k;
-    if (nw < 1 || nh < 1) return false;
-    uint8_t *out = (uint8_t *)malloc((size_t)(nw * nh));
-    uint32_t *sum = (uint32_t *)malloc((size_t)nw * sizeof(uint32_t));
-    if (!out || !sum) {
-        free(out);
-        free(sum);
-        return false;
+static int64_t samples_enough(int64_t n, double seen);
+/* The size that a soft mask is brought down to before it is used */
+static void mask_size_for(int64_t *w, int64_t *h, double seen_w, double seen_h, bool as_it_is) {
+    const int64_t nw = samples_enough(*w, seen_w), nh = samples_enough(*h, seen_h);
+    if (!as_it_is && *w * *h >= 4000000 && nw * nh * 4 <= *w * *h) { *w = nw; *h = nh; }
+    const int64_t cut = mask_reduction(*w, *h);
+    *w /= cut;
+    *h /= cut;
+}
+
+/* How many samples are enough for something that is seen `seen` pixels long: past these, each one is the average of
+ * those that fall in it */
+enum { PER_PIXEL = 4 };
+static int64_t samples_enough(int64_t n, double seen) {
+    return seen * PER_PIXEL < (double)n ? PGB_MAX((int64_t)ceil(seen * PER_PIXEL), 1) : n;
+}
+
+static inline uint32_t bits_set(const uint8_t *p, size_t from, size_t to) {
+    uint32_t n = 0;
+    size_t a = from >> 3, b = to >> 3;
+    const uint32_t first = 0xffu >> (from & 7u), last = ~(0xffu >> (to & 7u)) & 0xffu;
+    if (a == b) return (uint32_t)__builtin_popcount(p[a] & first & last);
+    n = (uint32_t)__builtin_popcount(p[a++] & first);
+    for (; a + 8u <= b; a += 8u) {
+        uint64_t v;
+        memcpy(&v, p + a, 8);
+        n += (uint32_t)__builtin_popcountll(v);
     }
-    const uint32_t top = (1u << bits) - 1u;
-    for (int64_t y = 0; y < nh; y++) {
-        memset(sum, 0, (size_t)nw * sizeof(uint32_t));
-        for (int64_t j = y * k; j < (y + 1) * k; j++) {
-            size_t at = (size_t)j * row * 8u;
-            for (int64_t x = 0; x < nw; x++) {
-                for (int64_t i = 0; i < k; i++, at += (size_t)bits * step) {
-                    if ((at >> 3) < *len) sum[x] += ((uint32_t)(*data)[at >> 3] >> (8u - (uint32_t)bits - (at & 7u))) & top;
-                }
+    for (; a < b; a++) n += (uint32_t)__builtin_popcount(p[a]);
+    return last ? n + (uint32_t)__builtin_popcount(p[b] & last) : n;
+}
+
+typedef struct mask_shrink_ctx {
+    const uint8_t *data;
+    uint8_t *out;
+    size_t len, row, step;
+    int64_t w, h, nw, nh;
+    int bits;
+    atomic_bool failed;
+} mask_shrink_ctx;
+
+static void mask_shrink_task(int y, int wid, void *v) {
+    (void)wid;
+    mask_shrink_ctx *c = (mask_shrink_ctx *)v;
+    uint64_t *sum = (uint64_t *)calloc((size_t)c->nw, sizeof(uint64_t));
+    if (!sum) { atomic_store(&c->failed, true); return; }
+    const uint32_t top = (1u << c->bits) - 1u;
+    const int64_t y0 = y * c->h / c->nh, y1 = (y + 1) * c->h / c->nh;
+    for (int64_t j = y0; j < y1; j++) {
+        const size_t at = (size_t)j * c->row;
+        if (at >= c->len) break;
+        const uint8_t *p = c->data + at;
+        const size_t has = (c->len - at) * 8u / ((size_t)c->bits * c->step);
+        for (int64_t x = 0; x < c->nw; x++) {
+            const size_t a = (size_t)(x * c->w / c->nw), b = PGB_MIN((size_t)((x + 1) * c->w / c->nw), has);
+            if (a >= b) continue;
+            if (c->bits == 1 && c->step == 1) { sum[x] += bits_set(p, a, b); continue; }
+            uint64_t t = 0;
+            if (c->bits == 8) for (size_t i = a; i < b; i++) t += p[i * c->step];
+            else if (c->bits == 16) for (size_t i = a; i < b; i++) t += (uint32_t)p[i * c->step * 2u] << 8 | p[i * c->step * 2u + 1u];
+            else for (size_t i = a, bit = a * c->step * (size_t)c->bits; i < b; i++, bit += c->step * (size_t)c->bits) {
+                t += ((uint32_t)p[bit >> 3] >> (8u - (uint32_t)c->bits - (bit & 7u))) & top;
             }
+            sum[x] += t;
         }
-        for (int64_t x = 0; x < nw; x++) {
-            out[y * nw + x] = (uint8_t)(((uint64_t)sum[x] * 255u + (uint64_t)(k * k) * top / 2u) / ((uint64_t)(k * k) * top));
-        }
+    }
+    for (int64_t x = 0; x < c->nw; x++) {
+        const uint64_t n = (uint64_t)((x + 1) * c->w / c->nw - x * c->w / c->nw) * (uint64_t)(y1 - y0) * top;
+        c->out[(size_t)y * (size_t)c->nw + (size_t)x] = (uint8_t)((sum[x] * 255u + n / 2u) / n);
     }
     free(sum);
+}
+
+/* Averages a mask into nw by nh samples of 8 bits */
+static bool mask_shrink(uint8_t **data, size_t *len, size_t row, int64_t w, int64_t h, int bits, size_t step, int64_t nw, int64_t nh, int nthreads) {
+    if (nw < 1 || nh < 1 || nw > w || nh > h) return false;
+    mask_shrink_ctx c = { *data, (uint8_t *)malloc((size_t)(nw * nh)), *len, row, step, w, h, nw, nh, bits, false };
+    if (!c.out) return false;
+    pgb_parallel_for((int)nh, nthreads, mask_shrink_task, &c);
+    if (atomic_load(&c.failed)) { free(c.out); return false; }
     free(*data);
-    *data = out;
+    *data = c.out;
     *len = (size_t)(nw * nh);
     return true;
 }
+
+typedef struct image_shrink_ctx {
+    const pgb_cs *cs;
+    const uint8_t *data;
+    size_t len, row;
+    int64_t w, h, nw, nh;
+    int ncomp, bpc;
+    const double *dec;
+    const int64_t *ck_min, *ck_max;
+    bool two;          /* one bit for each pixel: just two colours */
+    uint8_t tone[2][4];
+    uint8_t *out;
+    atomic_bool failed;
+} image_shrink_ctx;
+
+static void image_shrink_task(int y, int wid, void *v) {
+    (void)wid;
+    image_shrink_ctx *c = (image_shrink_ctx *)v;
+    const int64_t y0 = y * c->h / c->nh, y1 = (y + 1) * c->h / c->nh;
+    uint64_t *sum = (uint64_t *)calloc((size_t)c->nw * 4u, sizeof(uint64_t));
+    uint8_t *px = c->two ? NULL : (uint8_t *)malloc((size_t)c->w * 4u);
+    if (!sum || (!px && !c->two)) atomic_store(&c->failed, true);
+    for (int64_t j = y0; j < y1 && sum && (px || c->two); j++) {
+        const size_t at = (size_t)j * c->row;
+        if (at >= c->len) break;
+        const uint8_t *p = c->data + at;
+        if (c->two) {
+            const size_t has = (c->len - at) * 8u;
+            for (int64_t x = 0; x < c->nw; x++) {
+                const size_t a = (size_t)(x * c->w / c->nw), b = PGB_MIN((size_t)((x + 1) * c->w / c->nw), has);
+                if (a >= b) continue;
+                const uint32_t on = bits_set(p, a, b), off = (uint32_t)(b - a) - on;
+                for (int k = 0; k < 4; k++) sum[x * 4 + k] += on * c->tone[1][k] + off * c->tone[0][k];
+            }
+            continue;
+        }
+        memset(px, 0, (size_t)c->w * 4u);
+        image_samples_to_rgba(c->cs, p, PGB_MIN(c->len - at, c->row), (int)c->w, 1, c->ncomp, c->bpc, c->dec, c->ck_min, c->ck_max, px);
+        const uint8_t *s = px;
+        for (int64_t x = 0; x < c->nw; x++) {
+            uint32_t t[4] = { 0, 0, 0, 0 };
+            for (int64_t i = x * c->w / c->nw, b = (x + 1) * c->w / c->nw; i < b; i++, s += 4) for (int k = 0; k < 4; k++) t[k] += s[k];
+            for (int k = 0; k < 4; k++) sum[x * 4 + k] += t[k];
+        }
+    }
+    for (int64_t x = 0; x < c->nw && sum; x++) {
+        const uint64_t n = (uint64_t)((x + 1) * c->w / c->nw - x * c->w / c->nw) * (uint64_t)(y1 - y0);
+        for (int k = 0; k < 4; k++) c->out[((size_t)y * (size_t)c->nw + (size_t)x) * 4u + (size_t)k] = (uint8_t)((sum[x * 4 + k] + n / 2u) / n);
+    }
+    free(px);
+    free(sum);
+}
+
 
 static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int64_t iw = 0, ih = 0, bpc = 8;
@@ -2271,12 +2377,19 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     }
 
     /* General small image, ImageMask, Color-Key Mask, & Image /SMask path */
-    if (total_px > 100000000ULL) { free(dec); free(info.alpha); pgb_cs_free(rc->doc, cs); return -1; }
+    const double seen_w = hypot(ctm.a, ctm.b), seen_h = hypot(ctm.c, ctm.d);
+    int64_t few_w = samples_enough(iw, seen_w), few_h = samples_enough(ih, seen_h);
+    const size_t packed_row = ((size_t)iw * (size_t)ncomp * (size_t)bpc + 7u) / 8u;
+    pgb_obj *own_mask = pgb_dict_val(rc->doc, img_obj, "Mask"), *own_smask = pgb_dict_val(rc->doc, img_obj, "SMask");
+    const bool shrinks = (total_px >= 4000000ULL || !axis_aligned) && (uint64_t)few_w * (uint64_t)few_h * 4u <= total_px && !info.alpha &&
+                         (is_image_mask || ((!own_mask || own_mask->type != PGB_OBJ_STREAM || own_smask) &&
+                                            (!own_smask || own_smask->type != PGB_OBJ_STREAM || !pgb_dict_get(own_smask, "Matte"))));
+    if (shrinks ? (uint64_t)packed_row * (uint64_t)ih > 1200000000ULL : total_px > 100000000ULL) { free(dec); free(info.alpha); pgb_cs_free(rc->doc, cs); return -1; }
     if (!dec && pgb_decode_stream(rc->doc, img_obj, rc->nthreads, &dec, &dlen) != 0) {
         pgb_cs_free(rc->doc, cs);
         return -1;
     }
-    pgb_surface src = pgb_surface_create((int)iw, (int)ih, 0);
+    pgb_surface src = shrinks ? pgb_surface_create((int)few_w, (int)few_h, 0) : pgb_surface_create((int)iw, (int)ih, 0);
     if (!src.rgba) { free(dec); free(info.alpha); pgb_cs_free(rc->doc, cs); return -1; }
 
     /* Resolve /SMask (ISO §11.6.5.1 overrides /Mask) and /Mask (ISO §8.9.6.3-4) */
@@ -2300,7 +2413,25 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         }
     }
 
-    if (is_image_mask) {
+    if (shrinks) {
+        image_shrink_ctx c = { cs, dec, dlen, packed_row, iw, ih, few_w, few_h, ncomp, (int)bpc, dec_bounds,
+                               has_ck_mask ? ck_min : NULL, ck_max, is_image_mask || ncomp * bpc == 1, {{0}}, src.rgba, false };
+        if (is_image_mask) {
+            for (int k = 0; k < 2; k++) {
+                if (!(dec_bounds[0] + k * (dec_bounds[1] - dec_bounds[0]) < 0.5)) continue;
+                c.tone[k][0] = pgb_f2u8(g->fr);
+                c.tone[k][1] = pgb_f2u8(g->fg);
+                c.tone[k][2] = pgb_f2u8(g->fb);
+                c.tone[k][3] = 255;
+            }
+        } else if (c.two) {
+            static const uint8_t both = 0x40;
+            image_samples_to_rgba(cs, &both, 1, 2, 1, 1, 1, dec_bounds, c.ck_min, ck_max, c.tone[0]);
+        }
+        pgb_parallel_for((int)few_h, rc->nthreads, image_shrink_task, &c);
+        iw = few_w;
+        ih = few_h;
+    } else if (is_image_mask) {
         size_t row_bytes = ((size_t)iw + 7u) / 8u;
         uint8_t fr = pgb_f2u8(g->fr), fg = pgb_f2u8(g->fg), fb = pgb_f2u8(g->fb);
         double d0 = dec_bounds[0], d1 = dec_bounds[1];
@@ -2369,9 +2500,12 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         int64_t fw = 0, fh = 0;
         pgb_obj_as_int(pgb_dict_val(rc->doc, fine, "Width"), &fw);
         pgb_obj_as_int(pgb_dict_val(rc->doc, fine, "Height"), &fh);
-        int64_t cut = mask_reduction(fw, fh);
-        fw /= cut;
-        fh /= cut;
+        if (fine == img_sm) mask_size_for(&fw, &fh, seen_w, seen_h, pgb_dict_get(img_sm, "Matte") != NULL);
+        else {
+            const int64_t cut = mask_reduction(fw, fh);
+            fw /= cut;
+            fh /= cut;
+        }
         if (fw < iw) fw = iw;
         if (fh < ih) fh = ih;
         if ((fw > iw || fh > ih) && fw <= 100000 && fh <= 100000 && fw * fh <= 16777216) {
@@ -2413,19 +2547,55 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
 
             uint8_t *sdata = NULL; size_t slen = 0;
             pgb_image_info si = { false, 0, 0, 0, NULL };
-            if (pgb_decode_image(rc->doc, img_sm, rc->nthreads, &si, &sdata, &slen) == 0) {
+            const pgb_obj *sm_ref = pgb_dict_get(img_obj, "SMask");
+            const int sm_num = sm_ref && sm_ref->type == PGB_OBJ_REF ? sm_ref->u.ref.num : 0;
+            int64_t to_w = smw, to_h = smh;
+            mask_size_for(&to_w, &to_h, seen_w, seen_h, has_matte);
+            const bool less = to_w != smw || to_h != smh;
+            bool kept = false;
+            if (less && sm_num > 0) {
+                /* The same one is often drawn again, and at the same size */
+                pthread_mutex_lock(&rc->doc->cache_mu);
+                for (int i = 0; i < rc->doc->small_masks_len && !kept; i++) {
+                    if (rc->doc->small_masks[i].num != sm_num || rc->doc->small_masks[i].w != to_w || rc->doc->small_masks[i].h != to_h) continue;
+                    slen = (size_t)(to_w * to_h);
+                    sdata = (uint8_t *)malloc(slen);
+                    if (sdata) memcpy(sdata, rc->doc->small_masks[i].data, slen);
+                    kept = sdata != NULL;
+                }
+                pthread_mutex_unlock(&rc->doc->cache_mu);
+                if (kept) { smw = to_w; smh = to_h; smbpc = 8; }
+            }
+            if (kept || pgb_decode_image(rc->doc, img_sm, rc->nthreads, &si, &sdata, &slen) == 0) {
                 free(si.alpha);
                 size_t sstep = 1;
                 if (si.w > 0) { smw = si.w; smh = si.h; smbpc = 8; sstep = (size_t)si.ncomp; }
                 size_t srb = ((size_t)smw * (size_t)smbpc * sstep + 7u) / 8u;
-                int64_t cut = mask_reduction(smw, smh);
-                if (cut > 1 && smbpc <= 8 && mask_shrink(&sdata, &slen, srb, smw, smh, (int)smbpc, sstep, cut)) {
-                    smw /= cut;
-                    smh /= cut;
-                    smbpc = 8;
-                    sstep = 1;
-                    srb = (size_t)smw;
+                if (!kept) {
+                    int64_t sw = smw, sh = smh; /* what is in the data may not be what the dictionary says */
+                    mask_size_for(&sw, &sh, seen_w, seen_h, has_matte);
+                    if ((sw != smw || sh != smh) && mask_shrink(&sdata, &slen, srb, smw, smh, (int)smbpc, sstep, sw, sh, rc->nthreads)) {
+                        smw = sw;
+                        smh = sh;
+                        smbpc = 8;
+                        sstep = 1;
+                        if (sm_num > 0 && sw == to_w && sh == to_h && slen <= 4194304u) {
+                            uint8_t *copy = (uint8_t *)malloc(slen);
+                            if (copy) memcpy(copy, sdata, slen);
+                            pthread_mutex_lock(&rc->doc->cache_mu);
+                            const int most = (int)(sizeof(rc->doc->small_masks) / sizeof(rc->doc->small_masks[0]));
+                            const int at = copy && rc->doc->small_masks_len < most ? rc->doc->small_masks_len++ : -1;
+                            if (at >= 0) {
+                                rc->doc->small_masks[at].num = sm_num;
+                                rc->doc->small_masks[at].w = (int)sw;
+                                rc->doc->small_masks[at].h = (int)sh;
+                                rc->doc->small_masks[at].data = copy;
+                            } else free(copy);
+                            pthread_mutex_unlock(&rc->doc->cache_mu);
+                        }
+                    }
                 }
+                srb = ((size_t)smw * (size_t)smbpc * sstep + 7u) / 8u;
                 uint32_t smask_bits = (1u << smbpc) - 1u;
                 double sinv = 1.0 / (double)smask_bits;
                 for (int64_t y = 0; y < ih; y++) {
@@ -5624,7 +5794,14 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                         if (!xoc || !pgb_oc_dict_is_hidden(rc->doc, xoc)) {
                             pgb_obj *st = pgb_dict_val(rc->doc, xo, "Subtype");
                             if (st && st->type == PGB_OBJ_NAME) {
-                                if (strcmp(st->u.name, "Form") == 0) {
+                                bool again = false; /* a form within itself never ends: it is not drawn */
+                                for (int i = 0; i < rc->doc->n_forms_open; i++) again |= xnum > 0 && rc->doc->forms_open[i] == xnum;
+                                const int open_was = rc->doc->n_forms_open;
+                                if (xnum > 0 && open_was < (int)(sizeof(rc->doc->forms_open) / sizeof(rc->doc->forms_open[0]))) {
+                                    rc->doc->forms_open[rc->doc->n_forms_open++] = xnum;
+                                }
+                                if (again) {
+                                } else if (strcmp(st->u.name, "Form") == 0) {
                                     /* Fast check: if Form has /Group, skip inline analysis & go straight to render_form_xobject_ex! */
                                     bool has_group_key = (pgb_dict_get(xo, "Group") != NULL);
                                     bool did_inline = false;
@@ -5700,6 +5877,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                     rc->surf_is_uniform = false;
                                     render_image_xobject(rc, xo);
                                 }
+                                rc->doc->n_forms_open = open_was;
                             }
                         }
                     }
@@ -9584,6 +9762,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     gs_stack_init(&rc);
     doc->nested_cells = 0;
     doc->window_groups = 0;
+    doc->n_forms_open = 0;
     doc->inline_work = 0;
     doc->page_res = res;
     doc->page_obj_num = pr.page_obj_num;

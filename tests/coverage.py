@@ -222,6 +222,56 @@ for t in range(150):
     worst = max(worst, np.abs(shade(program) - want).max())
 check("150 functions of whole numbers", worst, 0, 0)
 
+# Images that get smaller: each pixel is the mean of all that falls in it, whatever the depth, also through masks
+def shrunk(w, h, bits, kind, seed):
+    rnd = np.random.default_rng(seed)
+    gy, gx = np.mgrid[0:h, 0:w]
+    v = (rnd.random((h, w)) < 0.5 + 0.4 * np.sin(gx * 9.0 / w) * np.cos(gy * 7.0 / h)).astype(np.int64) * ((1 << bits) - 1)
+    if bits == 8:
+        data = v.astype(np.uint8).tobytes()
+    elif bits == 16:
+        data = v.astype(">u2").tobytes()
+    else:
+        data = np.packbits(((v[..., None] >> np.arange(bits - 1, -1, -1)) & 1).reshape(h, w * bits).astype(np.uint8), axis=1).tobytes()
+    size = b"/Type/XObject/Subtype/Image/Width %d/Height %d" % (w, h)
+    head = size + b"/ColorSpace/DeviceGray/BitsPerComponent %d" % bits
+    c = np.zeros((h + 1, w + 1))
+    c[1:, 1:] = (v / ((1 << bits) - 1)).cumsum(0).cumsum(1)
+    ye, xe = np.linspace(0, h, 101), np.linspace(0, w, 101)
+    rows = np.array([np.interp(ye, np.arange(h + 1), c[:, i]) for i in range(w + 1)]).T
+    t = np.array([np.interp(xe, np.arange(w + 1), row) for row in rows])
+    mean = (t[1:, 1:] - t[:-1, 1:] - t[1:, :-1] + t[:-1, :-1]) * 10000.0 / (h * w)
+    extra = []
+    if kind == "stencil":
+        head, data = size + b"/ImageMask true/BitsPerComponent 1", data
+    elif kind == "smask":
+        extra = [(head, data)]
+        head, data, mean = b"/Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/SMask 6 0 R", b"\0", 1 - mean
+    objs = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Resources<</XObject<</I 5 0 R>>>>>>"]
+    for d, b in [(b"", b"100 0 0 100 0 0 cm /I Do"), (head, data)] + extra:
+        z = zlib.compress(b, 1)
+        objs.append(b"<<" + d + b"/Filter/FlateDecode/Length %d>>stream\n" % len(z) + z + b"\nendstream")
+    out, at = b"%PDF-1.7\n", []
+    for i, o in enumerate(objs):
+        at.append(len(out))
+        out += b"%d 0 obj\n" % (i + 1) + o + b"\nendobj\n"
+    x = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(at) + 1) + b"".join(b"%010d 00000 n \n" % k for k in at)
+    out += b"trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % (len(at) + 1, x)
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(tmp + "/a.pdf", "wb") as f:
+            f.write(out)
+        subprocess.run([EXE, tmp + "/a.pdf", "100", tmp + "/o", "1"], check=True, capture_output=True)
+        with open(tmp + "/o_p1.ppm", "rb") as f:
+            got = np.frombuffer(f.read()[-30000:], np.uint8).reshape(100, 100, 3)[..., 0].astype(float)
+    return np.abs(got - 255 * mean)[1:-1, 1:-1].max()
+
+
+for w, h, tol in ((130, 170, 1.0), (530, 1210, 1.0), (2503, 2101, 9.0)):
+    for bits, kind in ((1, "plain"), (4, "plain"), (8, "plain"), (16, "plain"), (1, "stencil"), (1, "smask"), (8, "smask")):
+        check("%dx%d image, %d bits, %s" % (w, h, bits, kind), shrunk(w, h, bits, kind, w + bits), 0, tol)
+
 # Patterns seen from very far, down to their mean, and from very near
 def tiled(cell, size, step=100):
     pat = b"<</Type/Pattern/PatternType 1/PaintType 1/TilingType 2/BBox[0 0 %d %d]/XStep %d/YStep %d" % ((step,) * 4)

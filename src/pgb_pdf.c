@@ -3832,6 +3832,8 @@ static void reset_document_tables(pgb_doc *doc) {
         free(doc->tex_cache[i].drawn);
     }
     doc->tex_cache_len = 0;
+    for (int i = 0; i < doc->small_masks_len; i++) free(doc->small_masks[i].data);
+    doc->small_masks_len = 0;
     for (int i = 0; i < doc->smask_cache_len; i++) free(doc->smask_cache[i].mask);
     doc->smask_cache_len = 0;
     pgb_obj_free(doc->last_res_inline); doc->last_res_inline = NULL;
@@ -4274,6 +4276,7 @@ void pgb_close(pgb_doc *doc) {
     for (int i = 0; i < doc->smask_cache_len; i++) {
         free(doc->smask_cache[i].mask);
     }
+    for (int i = 0; i < doc->small_masks_len; i++) free(doc->small_masks[i].data);
     pgb_obj_free(doc->last_res_inline);
     kept_clear(doc);
     for (int i = 0; i < doc->fast_slabs_len; i++) free(doc->fast_slabs[i]);

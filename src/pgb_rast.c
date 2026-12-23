@@ -444,6 +444,41 @@ static void over_row(uint8_t *dst, const uint8_t *src, int n) {
     }
 }
 
+/* What a pixel of the page takes along one axis of an image: samples from..to, the ones at both ends in part */
+typedef struct box_span { int32_t from, to; float first, last, inv; } box_span;
+
+static box_span box_span_at(double mid, double half, int n) {
+    box_span s = { 0, -1, 0.0f, 0.0f, 0.0f };
+    if (!(mid > 0.0 && mid < (double)n)) return s; /* its centre is out of the image */
+    const double a = fmax(mid - half, 0.0), b = fmin(mid + half, (double)n);
+    s.from = (int32_t)a;
+    s.to = PGB_MAX((int32_t)ceil(b) - 1, s.from);
+    s.first = s.from == s.to ? (float)(b - a) : (float)((double)s.from + 1.0 - a);
+    s.last = (float)(b - (double)s.to);
+    s.inv = (float)(1.0 / (b - a));
+    return s;
+}
+
+/* The mean of an upright image over a pixel, exactly */
+static inline void sample_box(const uint8_t *rgba, int w, const box_span *u, const box_span *v, uint32_t out[4]) {
+    float all[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int32_t y = v->from; y <= v->to; y++) {
+        const uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)u->from) * 4u;
+        float row[4];
+        for (int k = 0; k < 4; k++) row[k] = (float)p[k] * u->first;
+        if (u->to > u->from) {
+            uint32_t mid[4] = { 0, 0, 0, 0 };
+            const uint8_t *const end = p + (size_t)(u->to - u->from) * 4u;
+            for (p += 4; p < end; p += 4) for (int k = 0; k < 4; k++) mid[k] += p[k];
+            for (int k = 0; k < 4; k++) row[k] += (float)mid[k] + (float)p[k] * u->last;
+        }
+        const float f = y == v->from ? v->first : y == v->to ? v->last : 1.0f;
+        for (int k = 0; k < 4; k++) all[k] += row[k] * f;
+    }
+    const float inv = u->inv * v->inv;
+    for (int k = 0; k < 4; k++) out[k] = (uint32_t)(all[k] * inv + 0.5f);
+}
+
 static void comp_surf_task(int tile_idx, int wid, void *v) {
     (void)wid;
     comp_surf_ctx *c = (comp_surf_ctx *)v;
@@ -464,6 +499,9 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
 
     bool image = c->src->is_image;
     double shrink = sqrt(fabs(m.a * m.d - m.b * m.c));
+    /* An upright image that gets smaller: no need to guess from a few points */
+    const bool upright = fabs(m.b) < 1e-6 * fabs(m.a) && fabs(m.c) < 1e-6 * fabs(m.d), turned = !upright && fabs(m.a) < 1e-6 * fabs(m.b) && fabs(m.d) < 1e-6 * fabs(m.c);
+    const bool boxes = image && (upright ? fmax(fabs(m.a), fabs(m.d)) > 1.05 : turned && fmax(fabs(m.b), fabs(m.c)) > 1.05);
     int nss = shrink <= 1.05 ? 1 : shrink >= 3.0 ? 4 : (int)ceil(shrink);
 
     /* Fast path: 1:1 identity mapping (used heavily in malla SMask/Hue composite!) */
@@ -556,10 +594,18 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
             continue;
         }
 
+        const box_span row_span = boxes ? (turned ? box_span_at(m.c * py + m.e, fabs(m.c) * 0.5, sw) : box_span_at(m.d * py + m.f, fabs(m.d) * 0.5, sh))
+                                        : (box_span){ 0, 0, 0.0f, 0.0f, 0.0f };
+        if (row_span.to < row_span.from) continue;
         for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
-            if (image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
+            if (!boxes && image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
             uint32_t px[4];
-            if (nss == 1) {
+            if (boxes) {
+                const double px_mid = (double)x + 0.5;
+                const box_span at = turned ? box_span_at(m.b * px_mid + m.f, fabs(m.b) * 0.5, sh) : box_span_at(m.a * px_mid + m.e, fabs(m.a) * 0.5, sw);
+                if (at.to < at.from) continue;
+                sample_box(srgba, sw, turned ? &row_span : &at, turned ? &at : &row_span, px);
+            } else if (nss == 1) {
                 if (!sample_bilinear(srgba, sw, sh, image, fx_cur, fy_cur, px)) continue;
                 for (int k = 0; k < 4; k++) px[k] = (px[k] + 32768u) >> 16;
             } else {

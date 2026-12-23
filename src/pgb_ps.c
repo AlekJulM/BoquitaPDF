@@ -5117,7 +5117,7 @@ static int32_t res_value(col_res *R, int32_t i, int depth) {
     if (R->memo_p[i] == R->p) return R->memo[i];
     const col_node *q = &R->v[i];
     const bool own = q->op == PS_MOD && R->v[q->b].op == COL_CONST && R->v[q->b].lo == R->p;
-    int32_t at;
+    int32_t at = -1;
     if (own || q->op == PS_ADD || q->op == PS_SUB || q->op == PS_NEG || q->op == PS_MUL) {
         col_sum t[RES_TERMS];
         int n = 0, left = 0;

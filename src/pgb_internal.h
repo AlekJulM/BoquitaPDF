@@ -357,6 +357,8 @@ struct pgb_doc {
     int pat_general[64];
     unsigned pat_general_len;
     int nested_cells;
+    int forms_open[40];           /* forms being drawn, one inside another */
+    int n_forms_open;
     int window_groups;            /* groups drawn only in the part that is seen, on this page */
     uint64_t inline_work;         /* what forms drawn in place have cost, on this page */
     const pgb_obj *page_res;      /* resources of the page being drawn */
@@ -419,6 +421,10 @@ struct pgb_doc {
     struct { double *v; int n; } *dashes; /* dash patterns too long for the graphics state */
     size_t dashes_len, dashes_cap;
     int tex_nesting; /* group textures being drawn right now, one inside another */
+
+    /* Masks of images, reduced to about the size they are seen at */
+    struct { int num, w, h; uint8_t *data; } small_masks[8];
+    int small_masks_len;
 
     /* SMask cache (avoids re-rendering identical radial/form soft masks across levels!) */
     pgb_smask_cache_entry smask_cache[PGB_SMASK_CACHE_MAX];

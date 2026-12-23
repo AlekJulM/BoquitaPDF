@@ -100,6 +100,7 @@ jobs:
           mkdir -p /tmp/pdf-arena/out
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py pergamino --out /tmp/pdf-arena/out --semilla $SEED
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo    --out /tmp/pdf-arena/out --niveles 8 --semilla $SEED
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py pergamino
           rm -f /tmp/pdf-arena/medir/interactividad.jsonl
           /tmp/venv/bin/python3 /tmp/pdf-arena/medir/interactividad.py medir --lectores boquitapdf --limite 60
           /tmp/venv/bin/python3 - <<'PY'
