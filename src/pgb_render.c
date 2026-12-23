@@ -1004,7 +1004,7 @@ static void flush_dot_batch(render_ctx *rc) {
 }
 
 /* A curve that strays from a line less than 1/25 of a pixel is that line */
-static inline double straight_tol_of(const gs_state *g) { return 0.04 / (g->ctm_scale + 1e-9); }
+static inline double straight_tol_of(const gs_state *g) { return 0.004 / (g->ctm_scale + 1e-9); }
 
 static inline void flush_stroke_batch(render_ctx *rc) {
     if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
@@ -3754,7 +3754,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         if (!gp) return -1;
         gp->gray = grp_gray;
 
-        pgb_surface sub_surf = { gw, gh, NULL, NULL, false };
+        pgb_surface sub_surf = { gw, gh, NULL, NULL, false, NULL };
         pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)gx0, -(double)gy0 };
         pgb_mat sub_ctm = pgb_mat_mul(full_ctm, shift);
 
@@ -3892,7 +3892,10 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     pgb_surface tex;
     bool owned_tex = false;
     if (cached_rgba) {
-        tex = (pgb_surface){ cw, ch, cached_rgba, NULL, false };
+        /* Of use only where it goes pixel for pixel, again and again */
+        const bool same_size = cw == dst->w && ch == dst->h && depth == 0 && bm == PGB_BM_NORMAL;
+        if (!ce->drawn && same_size) ce->drawn = pgb_surface_drawn_map(cached_rgba, cw, ch);
+        tex = (pgb_surface){ cw, ch, cached_rgba, NULL, false, ce->drawn };
     } else {
         tex = pgb_surface_create(cw, ch, 0x00000000u); /* transparent isolated group backdrop */
         owned_tex = true;
@@ -4765,7 +4768,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
     if (g->stroke_is_pat) {
         paint_path_with_pattern(rc, path, g->ctm, false, true);
     } else {
-        pgb_surface obj = { 0, 0, NULL, NULL, false }, *dst = rc->surf;
+        pgb_surface obj = { 0, 0, NULL, NULL, false, NULL }, *dst = rc->surf;
         if (rc->grp) {
             obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
             obj.clip = rc->surf->clip;
@@ -4804,7 +4807,7 @@ static void path_append(pgb_path *dst, const pgb_path *src) {
 static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *adv_y) {
     gs_state *g = &rc->stk[rc->sp];
     bool pat = g->fill_is_pat && paints, apart = paints && (rc->grp || pat);
-    pgb_surface obj = { 0, 0, NULL, NULL, false };
+    pgb_surface obj = { 0, 0, NULL, NULL, false, NULL };
     if (apart) {
         obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
         if (!obj.rgba) return false;
@@ -9047,7 +9050,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
 
     /* Render directly into caller's out_rgba (zero extra 45 MB allocation & memcpy at 4000px zoom!)
      * Defer bg_rgba clear on large surfaces (>= 500k px) so a full-page opaque fill skips redundant 45 MB memset! */
-    pgb_surface surf = { w, h, out_rgba, NULL, false };
+    pgb_surface surf = { w, h, out_rgba, NULL, false, NULL };
     bool defer_bg = ((size_t)w * (size_t)h >= 500000u);
     if (!defer_bg) {
         uint8_t br = (uint8_t)(bg_rgba >> 24);

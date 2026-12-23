@@ -318,6 +318,7 @@ typedef struct pgb_tex_cache_entry {
     double decode[10];
     uint32_t use_count;
     uint8_t *rgba; /* premultiplied RGBA8 (NULL until Theorem 9 reuse threshold reached) */
+    uint8_t *drawn; /* see pgb_surface; made when it is first used again */
 } pgb_tex_cache_entry;
 
 /* Cached rendered SMask (8-bit W*H, keyed by exact CTM, /BC, and /TR!) */
@@ -585,7 +586,11 @@ typedef struct pgb_surface {
     uint8_t *rgba; /* premultiplied RGBA8 (4 bytes/px) */
     uint8_t *clip; /* optional 1 byte/px clip mask (0..255), NULL = unclipped */
     bool is_image;   /* sampled past its border repeats the last sample and ends sharp, so image strips meet without seams */
+    const uint8_t *drawn; /* or NULL. For each row, whether each block of PGB_DRAWN_PX pixels has any drawn */
 } pgb_surface;
+
+enum { PGB_DRAWN_PX = 16 };
+uint8_t *pgb_surface_drawn_map(const uint8_t *rgba, int w, int h);
 
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba);
 void pgb_surface_free(pgb_surface *s);
@@ -641,7 +646,7 @@ void pgb_path_free(pgb_path *p);
 void pgb_path_grow_pts(pgb_path *p, size_t need);
 void pgb_path_grow_subs(pgb_path *p);
 /* Exact collinearity test for straight-line cubics (e.g. Pluma.lado):
- * requires control points inside [0,1] chord span AND perp deviation <= min(0.04 dev px, 0.01 * chord),
+ * requires control points inside [0,1] chord span AND perp deviation <= min(0.004 dev px, 0.01 * chord),
  * so NO circular arc of ANY radius is ever flattened while 100% of straight cubics become O(1) lines! */
 static inline bool pgb_cubic_is_straight(double x0, double y0, double x1, double y1,
                                         double x2, double y2, double x3, double y3,

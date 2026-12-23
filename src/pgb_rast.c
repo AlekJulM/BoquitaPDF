@@ -28,7 +28,7 @@ pgb_blend_mode pgb_parse_blend_mode(const char *name) {
 }
 
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba) {
-    pgb_surface s = { 0, 0, NULL, NULL, false };
+    pgb_surface s = { 0, 0, NULL, NULL, false, NULL };
     if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > 67108864ULL) return s;
     s.w = w;
     s.h = h;
@@ -283,6 +283,20 @@ void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb
     dst[3] = pgb_f2u8(ab + as - ab_as);
 }
 
+/* pgb_composite_pixel_premul in Normal mode, two channels at a time */
+static inline void over_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
+    const uint32_t even = 0x00ff00ffu, half = 0x00800080u, inv = 255u - sa;
+    const uint8_t src[4] = { sr, sg, sb, sa };
+    uint32_t d, q;
+    memcpy(&d, dst, 4);
+    memcpy(&q, src, 4);
+    uint32_t a = (d & even) * inv + half, b = ((d >> 8) & even) * inv + half;
+    a = ((a + ((a >> 8) & even)) >> 8) & even;
+    b = ((b + ((b >> 8) & even)) >> 8) & even;
+    d = ((a + (q & even)) & even) | (((b + ((q >> 8) & even)) & even) << 8);
+    memcpy(dst, &d, 4);
+}
+
 static inline void blend_unpremul_cov(uint8_t *dst, float r, float g, float b, float alpha,
                                       pgb_blend_mode bm) {
     if (alpha <= 1e-6f) return;
@@ -292,7 +306,8 @@ static inline void blend_unpremul_cov(uint8_t *dst, float r, float g, float b, f
     uint8_t sr = (uint8_t)(r * alpha * 255.0f + 0.5f);
     uint8_t sg = (uint8_t)(g * alpha * 255.0f + 0.5f);
     uint8_t sb = (uint8_t)(b * alpha * 255.0f + 0.5f);
-    pgb_composite_pixel_premul(dst, sr, sg, sb, sa, bm);
+    if (bm == PGB_BM_NORMAL) over_premul(dst, sr, sg, sb, sa);
+    else pgb_composite_pixel_premul(dst, sr, sg, sb, sa, bm);
 }
 
 /* blend_unpremul_cov in Normal mode over `n` pixels with one and the same coverage */
@@ -369,6 +384,66 @@ static inline bool sample_bilinear(const uint8_t *src, int sw, int sh, bool clam
     return true;
 }
 
+uint8_t *pgb_surface_drawn_map(const uint8_t *rgba, int w, int h) {
+    const size_t nb = ((size_t)w + PGB_DRAWN_PX - 1u) / PGB_DRAWN_PX;
+    uint8_t *map = (uint8_t *)malloc(nb * (size_t)h);
+    for (int y = 0; map && y < h; y++) {
+        const uint8_t *row = rgba + (size_t)y * (size_t)w * 4u;
+        for (size_t b = 0; b < nb; b++) {
+            const size_t to = PGB_MIN((b + 1u) * PGB_DRAWN_PX, (size_t)w);
+            uint8_t any = 0;
+            for (size_t x = b * PGB_DRAWN_PX; x < to; x++) any |= row[x * 4u + 3u];
+            map[(size_t)y * nb + b] = any != 0;
+        }
+    }
+    return map;
+}
+
+/* The first pixel from x on, before n, that is not empty, or n */
+static inline int next_drawn(const uint8_t *row, int x, int n) {
+    for (; x + 16 <= n; x += 16) {
+        uint64_t v[8];
+        memcpy(v, row + (size_t)x * 4u, sizeof(v));
+        if (v[0] | v[1] | v[2] | v[3] | v[4] | v[5] | v[6] | v[7]) break;
+    }
+    while (x < n && row[(size_t)x * 4u + 3u] == 0) x++;
+    return x;
+}
+
+/* over_premul for each of n pixels */
+static void over_row(uint8_t *dst, const uint8_t *src, int n) {
+    int i = 0;
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128(), half = _mm_set1_epi16(128), all = _mm_set1_epi16(255);
+    for (; i + 4 <= n; i += 4) {
+        const __m128i s = _mm_loadu_si128((const __m128i *)(src + (size_t)i * 4u)), d = _mm_loadu_si128((const __m128i *)(dst + (size_t)i * 4u));
+        const __m128i s0 = _mm_unpacklo_epi8(s, zero), s1 = _mm_unpackhi_epi8(s, zero);
+        const __m128i i0 = _mm_sub_epi16(all, _mm_shufflehi_epi16(_mm_shufflelo_epi16(s0, 0xff), 0xff));
+        const __m128i i1 = _mm_sub_epi16(all, _mm_shufflehi_epi16(_mm_shufflelo_epi16(s1, 0xff), 0xff));
+        __m128i lo = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(d, zero), i0), half);
+        __m128i hi = _mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(d, zero), i1), half);
+        lo = _mm_srli_epi16(_mm_add_epi16(lo, _mm_srli_epi16(lo, 8)), 8);
+        hi = _mm_srli_epi16(_mm_add_epi16(hi, _mm_srli_epi16(hi, 8)), 8);
+        _mm_storeu_si128((__m128i *)(dst + (size_t)i * 4u), _mm_add_epi8(_mm_packus_epi16(lo, hi), s));
+    }
+#elif PGB_ARM64
+    for (; i + 8 <= n; i += 8) {
+        const uint8x8x4_t s = vld4_u8(src + (size_t)i * 4u);
+        uint8x8x4_t d = vld4_u8(dst + (size_t)i * 4u);
+        const uint8x8_t inv = vmvn_u8(s.val[3]);
+        for (int k = 0; k < 4; k++) {
+            const uint16x8_t t = vaddq_u16(vmull_u8(d.val[k], inv), vdupq_n_u16(128));
+            d.val[k] = vadd_u8(vshrn_n_u16(vsraq_n_u16(t, t, 8), 8), s.val[k]);
+        }
+        vst4_u8(dst + (size_t)i * 4u, d);
+    }
+#endif
+    for (; i < n; i++) {
+        const uint8_t *q = src + (size_t)i * 4u;
+        if (q[3]) over_premul(dst + (size_t)i * 4u, q[0], q[1], q[2], q[3]);
+    }
+}
+
 static void comp_surf_task(int tile_idx, int wid, void *v) {
     (void)wid;
     comp_surf_ctx *c = (comp_surf_ctx *)v;
@@ -403,46 +478,18 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
 
         if (is_ident) {
             const uint8_t *srow = srgba + (size_t)y * (size_t)sw * 4u;
+            const uint8_t *map = c->src->drawn ? c->src->drawn + (size_t)y * (((size_t)sw + PGB_DRAWN_PX - 1u) / PGB_DRAWN_PX) : NULL;
             if (PGB_LIKELY(bm == PGB_BM_NORMAL && alpha >= 0.999f && !crow && !mrow)) {
-                int x = c->x0;
-                for (; x + 2 <= c->x1; ) {
-                    uint64_t p2;
-                    memcpy(&p2, srow + x * 4, 8);
-                    if (p2 == 0ULL) { x += 2; continue; }
-                    for (int k = 0; k < 2; k++, x++) {
-                        uint8_t sa = srow[x * 4 + 3];
-                        if (sa == 0) continue;
-                        uint8_t *dp = drow + x * 4;
-                        if (sa == 255) {
-                            dp[0] = srow[x * 4 + 0];
-                            dp[1] = srow[x * 4 + 1];
-                            dp[2] = srow[x * 4 + 2];
-                            dp[3] = 255;
-                        } else {
-                            uint32_t inv = 255u - sa;
-                            uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(srow[x * 4 + 0] + ((t0 + (t0 >> 8)) >> 8));
-                            uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(srow[x * 4 + 1] + ((t1 + (t1 >> 8)) >> 8));
-                            uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(srow[x * 4 + 2] + ((t2 + (t2 >> 8)) >> 8));
-                            uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
-                        }
-                    }
-                }
-                for (; x < c->x1; x++) {
-                    uint8_t sa = srow[x * 4 + 3];
-                    if (sa == 0) continue;
-                    uint8_t *dp = drow + x * 4;
-                    if (sa == 255) {
-                        dp[0] = srow[x * 4 + 0];
-                        dp[1] = srow[x * 4 + 1];
-                        dp[2] = srow[x * 4 + 2];
-                        dp[3] = 255;
-                    } else {
-                        uint32_t inv = 255u - sa;
-                        uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(srow[x * 4 + 0] + ((t0 + (t0 >> 8)) >> 8));
-                        uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(srow[x * 4 + 1] + ((t1 + (t1 >> 8)) >> 8));
-                        uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(srow[x * 4 + 2] + ((t2 + (t2 >> 8)) >> 8));
-                        uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
-                    }
+                for (int x = c->x0; x < c->x1;) {
+                    /* A stretch of blocks with something drawn */
+                    if (map) while (x < c->x1 && !map[x / PGB_DRAWN_PX]) x = (x / PGB_DRAWN_PX + 1) * PGB_DRAWN_PX;
+                    else x = next_drawn(srow, x, c->x1);
+                    if (x >= c->x1) break;
+                    int to = map ? (x / PGB_DRAWN_PX + 1) * PGB_DRAWN_PX : x + PGB_DRAWN_PX;
+                    while (map && to < c->x1 && map[to / PGB_DRAWN_PX]) to += PGB_DRAWN_PX;
+                    to = PGB_MIN(to, c->x1);
+                    over_row(drow + x * 4, srow + x * 4, to - x);
+                    x = to;
                 }
                 continue;
             }
@@ -482,6 +529,33 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
             ss_y[k] = (int64_t)llround((m.b * ox + m.d * oy) * 65536.0);
         }
 
+        /* One sample per pixel, and right on it: nothing to interpolate */
+        if (nss == 1 && fdx == 65536 && fdy == 0 && ((fx_cur | fy_cur) & 0xff00) == 0) {
+            const int64_t sx0 = fx_cur >> 16, sy = fy_cur >> 16;
+            if (sy < 0 || sy >= sh) continue;
+            const int64_t shift = sx0 - c->x0; /* from column to column */
+            const int xa = shift < 0 && c->x0 < -shift ? (int)PGB_MIN(-shift, (int64_t)c->x1) : c->x0;
+            const int xb = (int)PGB_MIN((int64_t)c->x1, (int64_t)sw - shift);
+            const uint8_t *srow = srgba + (size_t)sy * (size_t)sw * 4u + shift * 4;
+            for (int x = xa; x < xb; x++) {
+                if (srow[x * 4 + 3] == 0) {
+                    x = next_drawn(srow, x, xb);
+                    if (x >= xb) break;
+                }
+                const uint8_t *q = srow + x * 4;
+                uint32_t scale = alpha_u8;
+                if (crow) scale = (scale * crow[x] + 127u) / 255u;
+                if (mrow) scale = (scale * mrow[x] + 127u) / 255u;
+                if (scale == 0) continue;
+                uint8_t px[4] = { q[0], q[1], q[2], q[3] };
+                if (!no_masks) for (int k = 0; k < 4; k++) px[k] = (uint8_t)((px[k] * scale + 127u) / 255u);
+                if (px[3] == 0) continue;
+                if (bm == PGB_BM_NORMAL) over_premul(drow + x * 4, px[0], px[1], px[2], px[3]);
+                else pgb_composite_pixel_premul(drow + x * 4, px[0], px[1], px[2], px[3], bm);
+            }
+            continue;
+        }
+
         for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
             if (image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
             uint32_t px[4];
@@ -514,7 +588,8 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
                 sa = (sa * scale + 127u) / 255u;
                 if (sa == 0) continue;
             }
-            pgb_composite_pixel_premul(drow + x * 4, (uint8_t)sr, (uint8_t)sg, (uint8_t)sb, (uint8_t)sa, bm);
+            if (bm == PGB_BM_NORMAL) over_premul(drow + x * 4, (uint8_t)sr, (uint8_t)sg, (uint8_t)sb, (uint8_t)sa);
+            else pgb_composite_pixel_premul(drow + x * 4, (uint8_t)sr, (uint8_t)sg, (uint8_t)sb, (uint8_t)sa, bm);
         }
     }
 }
@@ -784,33 +859,38 @@ typedef struct band_scan_ctx {
     const uint32_t *band_off;
 } band_scan_ctx;
 
-/* The bands an edge reaches */
-static inline bool edge_bands(const band_scan_ctx *c, const rast_edge *e, int *b0, int *b1) {
+/* The bands an edge reaches; they are 1 << sh rows high */
+static inline bool edge_bands(const band_scan_ctx *c, int sh, const rast_edge *e, int *b0, int *b1) {
     const int r0 = e->y0 > 0.0f ? (int)e->y0 : 0, r1 = e->y1 < (float)c->H ? (int)ceilf(e->y1) : c->H;
-    *b0 = (PGB_MAX(r0, c->y_min) - c->y_min) / c->band_h;
-    *b1 = (PGB_MIN(r1, c->y_max) - 1 - c->y_min) / c->band_h;
+    *b0 = (PGB_MAX(r0, c->y_min) - c->y_min) >> sh;
+    *b1 = (PGB_MIN(r1, c->y_max) - 1 - c->y_min) >> sh;
     return r0 < c->y_max && r1 > c->y_min;
 }
 
 /* Deals the edges out to the bands, so that each one does not have to go through them all */
 static void deal_edges(band_scan_ctx *c, int n_bands) {
-    if (c->ne < 1024 || n_bands < 4) return;
+    if (c->ne < 1024 || n_bands < 4 || (c->band_h & (c->band_h - 1)) != 0) return;
+    int sh = 0;
+    while ((1 << sh) < c->band_h) sh++;
     uint32_t *off = (uint32_t *)calloc(2u * (size_t)n_bands + 2u, sizeof(uint32_t));
-    if (!off) return;
-    int b0, b1;
+    uint16_t (*at)[2] = n_bands < 65535 ? (uint16_t (*)[2])malloc(c->ne * sizeof(*at)) : NULL; /* bands of each, [first, end) */
+    if (!off || !at) { free(off); free(at); return; }
     size_t total = 0;
     for (size_t i = 0; i < c->ne; i++) {
-        if (!edge_bands(c, &c->edges[i], &b0, &b1)) continue;
+        int b0, b1;
+        if (!edge_bands(c, sh, &c->edges[i], &b0, &b1)) { at[i][0] = at[i][1] = 0; continue; }
+        at[i][0] = (uint16_t)b0;
+        at[i][1] = (uint16_t)(b1 + 1);
         total += (size_t)(b1 - b0 + 1);
         for (int b = b0; b <= b1; b++) off[2 * b + (i >= c->n_doubt) + 2]++;
     }
     rast_edge *to = total * 2u < c->ne * (size_t)n_bands && total < (1u << 24) ? (rast_edge *)malloc((total + 1u) * sizeof(rast_edge)) : NULL;
-    if (!to) { free(off); return; }
+    if (!to) { free(off); free(at); return; }
     for (int b = 0; b < 2 * n_bands; b++) off[b + 1] += off[b]; /* off[k + 1] is now where list k starts, and ends up where it ends */
     for (size_t i = 0; i < c->ne; i++) {
-        if (!edge_bands(c, &c->edges[i], &b0, &b1)) continue;
-        for (int b = b0; b <= b1; b++) to[off[2 * b + (i >= c->n_doubt) + 1]++] = c->edges[i];
+        for (int b = at[i][0]; b < at[i][1]; b++) to[off[2 * b + (i >= c->n_doubt) + 1]++] = c->edges[i];
     }
+    free(at);
     c->band_edges = to;
     c->band_off = off;
 }
@@ -1209,19 +1289,27 @@ static inline double cover_even_odd(double v) {
     return v <= 1.0 ? v : 2.0 - v;
 }
 
-static inline bool none_in_16(const float *a, const float *b) {
+/* The first column from lx on where an edge adds something, or n */
+static inline int next_edge(const float *a, const float *b, int lx, int n) {
 #if defined(__SSE2__)
-    __m128 o = _mm_or_ps(_mm_loadu_ps(a), _mm_loadu_ps(b));
-    for (int i = 4; i < 16; i += 4) o = _mm_or_ps(o, _mm_or_ps(_mm_loadu_ps(a + i), _mm_loadu_ps(b + i)));
-    const __m128i z = _mm_cmpeq_epi32(_mm_castps_si128(o), _mm_setzero_si128());
-    return _mm_movemask_epi8(z) == 0xffff;
-#else
-    uint32_t u[16], v[16], any = 0;
-    memcpy(u, a, sizeof(u));
-    memcpy(v, b, sizeof(v));
-    for (int i = 0; i < 16; i++) any |= u[i] | v[i];
-    return any == 0;
+    for (; lx + 8 <= n; lx += 8) {
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i lo = _mm_cmpeq_epi32(_mm_castps_si128(_mm_or_ps(_mm_loadu_ps(a + lx), _mm_loadu_ps(b + lx))), zero);
+        const __m128i hi = _mm_cmpeq_epi32(_mm_castps_si128(_mm_or_ps(_mm_loadu_ps(a + lx + 4), _mm_loadu_ps(b + lx + 4))), zero);
+        const unsigned none = (unsigned)_mm_movemask_epi8(_mm_packs_epi32(lo, hi));
+        if (none != 0xffffu) return lx + (__builtin_ctz(~none) >> 1);
+    }
+#elif PGB_ARM64
+    for (; lx + 8 <= n; lx += 8) {
+        const uint32x4_t lo = vorrq_u32(vreinterpretq_u32_f32(vld1q_f32(a + lx)), vreinterpretq_u32_f32(vld1q_f32(b + lx)));
+        const uint32x4_t hi = vorrq_u32(vreinterpretq_u32_f32(vld1q_f32(a + lx + 4)), vreinterpretq_u32_f32(vld1q_f32(b + lx + 4)));
+        const uint16x8_t some = vcombine_u16(vmovn_u32(vtstq_u32(lo, lo)), vmovn_u32(vtstq_u32(hi, hi)));
+        const uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(some)), 0);
+        if (m) return lx + (__builtin_ctzll(m) >> 3);
+    }
 #endif
+    while (lx < n && a[lx] == 0.0f && b[lx] == 0.0f) lx++;
+    return lx;
 }
 
 static void band_scan_task(int band_idx, int wid, void *v) {
@@ -1365,19 +1453,30 @@ static void band_scan_task(int band_idx, int wid, void *v) {
                 uint8_t spx[4] = { pgb_f2u8(c->r), pgb_f2u8(c->g), pgb_f2u8(c->b), 255 };
                 memcpy(&solid_u32, spx, 4);
             }
-            int look = 0; /* with an edge just ahead, not to be looked for again until here */
+            const bool plain = c->bm == PGB_BM_NORMAL && !crow && !srow;
             for (int lx = 0; lx < bw; lx++) {
-                /* No edge in the next 16 pixels: all of them as the last one */
-                while (lx >= look && lx + 16 <= bw) {
-                    if (!none_in_16(crow_b + lx, arow_b + lx)) { look = lx + 4; break; }
-                    double ac = c->even_odd ? cover_even_odd(wacc) : fabs(wacc);
-                    if (ac > 1e-5) {
-                        if (!fast_solid || ac < 0.9999) break;
-                        for (int k = 0; k < 16; k++) memcpy(drow + (x0_b + lx + k) * 4, &solid_u32, 4);
+                /* Up to the next edge, all as the last one */
+                if (crow_b[lx] == 0.0f && arow_b[lx] == 0.0f) {
+                    const int to = next_edge(crow_b, arow_b, lx, bw);
+                    const double ac = c->even_odd ? cover_even_odd(wacc) : PGB_MIN(fabs(wacc), 1.0);
+                    uint8_t *q = drow + (x0_b + lx) * 4;
+                    if (ac <= 1e-5) {
+                        lx = to;
+                    } else if (fast_solid && ac >= 0.9999) {
+                        for (; lx < to; lx++, q += 4) memcpy(q, &solid_u32, 4);
+                    } else if (plain) {
+                        blend_span_unpremul(q, to - lx, c->r, c->g, c->b, (float)ac * c->alpha);
+                        lx = to;
+                    } else {
+                        for (; lx < to; lx++, q += 4) {
+                            float eff = (float)ac * c->alpha;
+                            if (crow) eff *= crow[x0_b + lx] * (1.0f / 255.0f);
+                            if (srow) eff *= srow[x0_b + lx] * (1.0f / 255.0f);
+                            blend_unpremul_cov(q, c->r, c->g, c->b, eff, c->bm);
+                        }
                     }
-                    lx += 16;
+                    if (lx >= bw) break;
                 }
-                if (lx >= bw) break;
                 wacc += (double)crow_b[lx];
                 double v = wacc + (double)arow_b[lx];
                 double ac;
@@ -1844,7 +1943,7 @@ typedef struct outline_work {
     float *x0, *x1, *y0, *y1, *ox0, *ox1, *oy0, *oy1;
     uint32_t *on, *up, *sub_of, *who;
     uint16_t *order;
-    bool *turn, *bad, *convex, *own;
+    bool *turn, *bad, *convex, *own, *whole;
     float *cx0; /* 4 per outline */
     size_t max_runs;
 } outline_work;
@@ -1853,7 +1952,7 @@ static bool outline_work_init(outline_work *w, size_t pts, size_t subs) {
     size_t nr = PGB_MIN(pts + subs, (size_t)MAX_RUNS), np = PGB_MIN(pts, (size_t)MAX_OUTLINE_PTS) + subs;
     w->max_runs = nr;
     w->mem = malloc(np * sizeof(pgb_pt) + nr * (sizeof(mono_run) + 8u * sizeof(float) + sizeof(uint32_t) + sizeof(uint16_t) + sizeof(bool)) +
-                    subs * (sizeof(pgb_pt *) + 3u * sizeof(uint32_t) + 4u * sizeof(float) + 3u * sizeof(bool)) + 64u);
+                    subs * (sizeof(pgb_pt *) + 3u * sizeof(uint32_t) + 4u * sizeof(float) + 4u * sizeof(bool)) + 64u);
     if (!w->mem) return false;
     w->run = (mono_run *)w->mem;
     w->op = (const pgb_pt **)(w->run + nr);
@@ -1871,6 +1970,7 @@ static bool outline_work_init(outline_work *w, size_t pts, size_t subs) {
     w->bad = w->turn + nr;
     w->convex = w->bad + subs;
     w->own = w->convex + subs;
+    w->whole = w->own + subs;
     return true;
 }
 
@@ -1891,6 +1991,29 @@ static bool is_convex(const pgb_pt *q, uint32_t n) {
         if (v) up = v;
     }
     return turn != 0 && flips <= 2;
+}
+
+/* 1 or -1, the side it turns to, if all of an outline is seen from the mean of its points and goes around it once, always
+ * the same way: then it cannot meet itself. 0 if not, or not known. q[n] is q[0] */
+static int star_turn(const pgb_pt *q, uint32_t n) {
+    double cx = 0.0, cy = 0.0;
+    for (uint32_t i = 0; i < n; i++) { cx += q[i].x; cy += q[i].y; }
+    cx /= n;
+    cy /= n;
+    /* The first few settle most of those that are not. Counted as wide as the coordinates, for SIMD */
+    int64_t left = 0, right = 0, flips = 0;
+    for (uint32_t i = 0; i < n;) {
+        const uint32_t to = PGB_MIN(n, i + 64u);
+        for (; i < to; i++) {
+            const double ax = q[i].x - cx, ay = q[i].y - cy, bx = q[i + 1u].x - cx, by = q[i + 1u].y - cy;
+            const double t = ax * by - bx * ay;
+            left += t > 0.0;
+            right += t < 0.0;
+            flips += (ay < 0.0) != (by < 0.0);
+        }
+        if ((left && right) || left + right != (int64_t)to || flips > 2) return 0;
+    }
+    return flips != 2 ? 0 : left ? 1 : -1;
 }
 
 /* Whether two convex outlines have at most their border in common: a side of one has all the other beyond it */
@@ -1956,6 +2079,7 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
     float *ox0 = work->ox0, *ox1 = work->ox1, *oy0 = work->oy0, *oy1 = work->oy1;
     uint32_t *up = work->up, *who = work->who, *sub_of = work->sub_of;
     bool *bad = work->bad, *convex = work->convex, *own = work->own; /* own: meets itself */
+    bool *whole = work->whole; /* it is known not to */
     size_t pts_len = 0;
     memset(signs, MIXED, n_subs);
     for (size_t i = 0; i < n_subs; i++) pts_len += p->subs[subs[i]].count;
@@ -1974,6 +2098,9 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
         if (cnt < 3) continue; /* no area */
         q[cnt] = q[0];
         buf += cnt + 1u;
+        const int star = star_turn(q, cnt);
+        if (star && n_subs == 1) { signs[0] = (int8_t)star; return; }
+        whole[ns] = star != 0;
         op[ns] = q; on[ns] = cnt; up[ns] = (uint32_t)ns; bad[ns] = false; own[ns] = false; convex[ns] = is_convex(q, cnt); sub_of[ns++] = (uint32_t)s;
         int sx = 0, sy = 0;
         uint32_t a = 0;
@@ -2056,7 +2183,7 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
                 const uint32_t ci = who[i], cj = who[j];
                 uint32_t *pair = NULL;
                 if (ci == cj) {
-                    if (own[ci]) continue;
+                    if (own[ci] || whole[ci]) continue;
                 } else {
                     const uint32_t lo = PGB_MIN(ci, cj), hi = PGB_MAX(ci, cj);
                     pair = known[(lo * 31u + hi) % KNOWN];
@@ -2620,6 +2747,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     size_t ne = 0;
     int y_min = H, y_max = 0;
     int x_min = W, x_max = 0;
+    float ylo = 1e30f, yhi = -1e30f, xlo = 1e30f, xhi = -1e30f;
     uint32_t *sub_ne = path->simple ? NULL : (uint32_t *)malloc(path->subs_len * sizeof(uint32_t)); /* edges up to each one */
 
     for (size_t si = 0; si < path->subs_len; si++) {
@@ -2652,16 +2780,11 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                     if (py < ny) { x0 = px; y0 = py; x1 = nx; y1 = ny; dir = 1; }
                     else         { x0 = nx; y0 = ny; x1 = px; y1 = py; dir = -1; }
                     if (y1 > 0.0f && y0 < fH) {
-                        int r0 = (y0 > 0.0f) ? (int)floorf(y0) : 0;
-                        int r1 = (y1 < fH) ? (int)ceilf(y1) : H;
-                        if (r0 < y_min) y_min = r0;
-                        if (r1 > y_max) y_max = r1;
-                        float exmin = x0 < x1 ? x0 : x1;
-                        float exmax = x0 > x1 ? x0 : x1;
-                        int c0 = (exmin <= 0.0f) ? 0 : ((exmin >= fW) ? W : (int)exmin);
-                        int c1 = (exmax <= 0.0f) ? 0 : ((exmax >= fW) ? W : ((int)exmax + 1));
-                        if (c0 < x_min) x_min = c0;
-                        if (c1 > x_max) x_max = c1;
+                        ylo = y0 < ylo ? y0 : ylo;
+                        yhi = y1 > yhi ? y1 : yhi;
+                        const float exmin = x0 < x1 ? x0 : x1, exmax = x0 > x1 ? x0 : x1;
+                        xlo = exmin < xlo ? exmin : xlo;
+                        xhi = exmax > xhi ? exmax : xhi;
                         edges[ne++] = (rast_edge){ x0, y0, x1, y1, dir };
                     }
                 }
@@ -2692,6 +2815,13 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         }
     }
 
+    if (ylo <= yhi) {
+        const float fW = (float)W;
+        y_min = PGB_MIN(y_min, ylo > 0.0f ? (int)ylo : 0);
+        y_max = PGB_MAX(y_max, yhi < (float)H ? (int)ceilf(yhi) : H);
+        x_min = PGB_MIN(x_min, xlo <= 0.0f ? 0 : xlo >= fW ? W : (int)xlo);
+        x_max = PGB_MAX(x_max, xhi <= 0.0f ? 0 : xhi >= fW ? W : (int)xhi + 1);
+    }
     if (sub_ne) sub_ne[path->subs_len - 1] = (uint32_t)ne;
     if (ne >= 4096) {
         ne = cancel_opposite_edges(edges, ne, sub_ne, path->subs_len);

@@ -3827,7 +3827,10 @@ static void reset_document_tables(pgb_doc *doc) {
     free(doc->fast_count_uniq); doc->fast_count_uniq = NULL; doc->fast_count_cap = 0;
     free(doc->fast_attrs); doc->fast_attrs = NULL; doc->fast_attrs_len = doc->fast_attrs_cap = 0;
     doc->fast_index_built = false;
-    for (int i = 0; i < doc->tex_cache_len; i++) free(doc->tex_cache[i].rgba);
+    for (int i = 0; i < doc->tex_cache_len; i++) {
+        free(doc->tex_cache[i].rgba);
+        free(doc->tex_cache[i].drawn);
+    }
     doc->tex_cache_len = 0;
     for (int i = 0; i < doc->smask_cache_len; i++) free(doc->smask_cache[i].mask);
     doc->smask_cache_len = 0;
@@ -4266,6 +4269,7 @@ void pgb_close(pgb_doc *doc) {
     }
     for (int i = 0; i < doc->tex_cache_len; i++) {
         free(doc->tex_cache[i].rgba);
+        free(doc->tex_cache[i].drawn);
     }
     for (int i = 0; i < doc->smask_cache_len; i++) {
         free(doc->smask_cache[i].mask);

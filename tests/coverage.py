@@ -270,6 +270,33 @@ check("two equal contours, even-odd", draw(one + one + b"f*")[30, 20], 0, 0)
 check("sides written as curves", draw(b"10.3 10 m 10.3 10 41 12 41 12 c 41 12 30 44 30 44 c h f"),
       draw(b"10.3 10 m 41 12 l 30 44 l h f"), 1)
 
+# Seen whole from its middle, or not quite: one turn around, two, and one with a loop at a tip
+def around(n, turns, loop=False):
+    pts = []
+    for i in range(n):
+        ang, rad = 2 * np.pi * turns * i / n, 28.0 if i % 2 else 11.0
+        pts.append((32.3 + rad * np.cos(ang), 31.8 + rad * np.sin(ang)))
+        if loop and i == 5:
+            pts += [(pts[-1][0] + 4, pts[-1][1] + 5), (pts[-1][0] - 4, pts[-1][1] + 5)]
+    return pts
+
+
+def covered(pts, k=32):
+    """Winding other than 0, by k x k points per pixel."""
+    x, y = np.meshgrid((np.arange(64 * k) + 0.5) / k, 64 - (np.arange(64 * k) + 0.5) / k)
+    wind = np.zeros(x.shape, int)
+    for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+        if ay != by:
+            hit = ((ay <= y) != (by <= y)) & (ax + (y - ay) * (bx - ax) / (by - ay) > x)
+            wind += np.where(hit, 1 if by > ay else -1, 0)
+    return 255.0 * (wind != 0).reshape(64, k, 64, k).mean((1, 3))
+
+
+for name, pts in (("once", around(40, 1)), ("twice", around(41, 2)), ("once, with a loop", around(40, 1, True))):
+    for way in (pts, pts[::-1]):
+        path = b" l ".join(b"%.6f %.6f" % q for q in way).replace(b" l ", b" m ", 1) + b" l h f"
+        check("outline around a point, %s" % name, draw(path), covered(way), 4)
+
 # A dash phase with more digits than the period can see, and a dash that starts far outside
 check("huge dash phase", draw(b"6 w [3 2] 1000000000000003 d 4 20 m 60 20 l S"), draw(b"6 w [3 2] 3 d 4 20 m 60 20 l S"), 1)
 check("dashes from far away", draw(b"6 w [3 2] 0 d -4999996 20 m 60 20 l S"), draw(b"6 w [3 2] 0 d 4 20 m 60 20 l S")[:, :] +
