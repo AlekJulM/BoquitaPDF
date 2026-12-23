@@ -674,8 +674,9 @@ static inline uint32_t rast_f32_bits(float v) {
 /* Exact directed opposite-edge cancellation (Astra Pass 1 §6 C2):
  * Two edges with bit-identical (x0,y0,x1,y1) and opposite winding dir (+1/-1)
  * cancel to exact mathematical zero in the winding integral (eliminates 100% of
- * exact reverse bridges in large bridged paths without any geometric approximation!). */
-static size_t cancel_opposite_edges(rast_edge *edges, size_t ne) {
+ * exact reverse bridges in large bridged paths without any geometric approximation!).
+ * ends[0..n_ends), if given: where the edges of each outline end, before and after. */
+static size_t cancel_opposite_edges(rast_edge *edges, size_t ne, uint32_t *ends, size_t n_ends) {
     if (ne < 4096 || ne > 4000000) return ne;
     size_t hsz = 8192;
     while (hsz < ne * 2) hsz <<= 1;
@@ -728,15 +729,20 @@ static size_t cancel_opposite_edges(rast_edge *edges, size_t ne) {
     free(ht);
 
     if (cancelled == 0) return ne;
-    size_t out = 0;
+    size_t out = 0, at = 0;
     for (size_t i = 0; i < ne; i++) {
+        while (ends && at < n_ends && ends[at] <= i) ends[at++] = (uint32_t)out;
         if (edges[i].dir != 0) {
             if (out != i) edges[out] = edges[i];
             out++;
         }
     }
+    while (ends && at < n_ends) ends[at++] = (uint32_t)out;
     return out;
 }
+
+/* Where outlines of a path may overlap; elsewhere the winding is 0 or that of the inside */
+typedef struct overlap_box { float x0, x1, y0, y1; } overlap_box;
 
 typedef struct band_scan_ctx {
     const rast_edge *edges;
@@ -756,7 +762,407 @@ typedef struct band_scan_ctx {
     float r, g, b, alpha;
     pgb_blend_mode bm;
     const uint8_t *smask;
+    size_t n_doubt; /* these many edges, the first ones, are of outlines that may overlap */
+    int32_t sign;   /* direction of the edges that go in */
+    const overlap_box *box; /* where they may */
+    size_t n_box;
 } band_scan_ctx;
+
+/* What an edge going from xl to xr over a height dy adds to its row: area_b, inside the pixels it touches; cov_b, to
+ * every pixel after them */
+static PGB_ALWAYS_INLINE void row_add_edge(float *crow_b, float *arow_b, int x0_b, int x1_b,
+                                           float xl, float xr, float dy, float sdir) {
+    const int bw = x1_b - x0_b;
+    const float fx0_b = (float)x0_b;
+    if (xr <= fx0_b) {
+        crow_b[0] += dy * sdir;
+        return;
+    }
+    if (xl >= (float)x1_b) return;
+
+    int ix0 = (xl > -1e8f && xl < 1e8f) ? (int)floorf(xl) : (xl < 0.0f ? x0_b - 1 : x1_b);
+    int ix1 = (xr > -1e8f && xr < 1e8f) ? (int)floorf(xr) : (xr < 0.0f ? x0_b - 1 : x1_b);
+    if (ix0 == ix1) {
+        int lx = ix0 - x0_b;
+        if ((unsigned)lx < (unsigned)bw) {
+            float mid = 0.5f * (xl + xr) - (float)ix0;
+            arow_b[lx] += dy * sdir * (1.0f - mid);
+            crow_b[lx + 1] += dy * sdir;
+        } else if (lx < 0) {
+            crow_b[0] += dy * sdir;
+        }
+    } else {
+        float inv_dx = 1.0f / (xr - xl);
+        float cur_x = xl;
+        int start_i = ix0;
+        if (start_i < x0_b) {
+            crow_b[0] += (dy * ((fx0_b - xl) * inv_dx)) * sdir;
+            cur_x = fx0_b;
+            start_i = x0_b;
+        }
+        int end_i = ix1 < x1_b ? ix1 : x1_b - 1;
+        for (int ix = start_i; ix <= end_i; ix++) {
+            float nx = (float)(ix + 1);
+            if (nx > xr) nx = xr;
+            float seg_dy = dy * (nx - cur_x) * inv_dx;
+            float mid = 0.5f * (cur_x + nx) - (float)ix;
+            int lx = ix - x0_b;
+            arow_b[lx] += seg_dy * sdir * (1.0f - mid);
+            crow_b[lx + 1] += seg_dy * sdir;
+            cur_x = nx;
+        }
+    }
+}
+
+/* Adding up signed areas gives the coverage only where the winding stays between 0 and one same sign. Where shapes
+ * of a path overlap or cross inside a pixel it does not: two copies of half a pixel would add up to a whole one.
+ * Such a row is cut at every vertex and crossing. Within a strip the edges keep their order, so walking them tells
+ * which ones really separate inside from outside, and only those are added */
+#define PGB_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define PGB_MAX(a, b) ((a) > (b) ? (a) : (b))
+
+typedef struct strip_edge { float xa, xb, x0, y0, x1, y1, slope; int32_t dir; uint32_t last; } strip_edge;
+
+/* An edge within one row: the span of x it covers there, and the strips of its group it goes through */
+typedef struct row_edge { float xl, xr; const rast_edge *e; uint32_t k0, k1; } row_edge;
+
+typedef struct row_scratch {
+    strip_edge *se;   /* 2 * cap: the edges of a strip, from left to right, and room to put others among them */
+    row_edge *re;     /* cap: those of the row */
+    float *ys;        /* 2 * cap + 2: where each strip starts */
+    uint32_t *first;  /* 2 * cap + 3: per strip, where the edges that start there are in `order` */
+    uint32_t *order;  /* cap */
+    int32_t *turn;    /* 2 * cap + 3 */
+    size_t cap;
+} row_scratch;
+
+/* What the resolved edges are added to. `sign`: that of the signed areas already there */
+typedef struct row_out { float *crow, *arow; int x0, x1; float sign; bool even_odd; } row_out;
+
+static int cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+static int cmp_strip_edge(const void *a, const void *b) {
+    const strip_edge *p = (const strip_edge *)a, *q = (const strip_edge *)b;
+    float x = p->xa + p->xb, y = q->xa + q->xb;
+    if (x != y) return x < y ? -1 : 1;
+    return p->dir - q->dir;
+}
+static void sort_strip(strip_edge *a, size_t n, bool nearly) {
+    if (n > 24 && !nearly) { qsort(a, n, sizeof(*a), cmp_strip_edge); return; }
+    for (size_t i = 1; i < n; i++) {
+        if (cmp_strip_edge(&a[i - 1], &a[i]) <= 0) continue;
+        strip_edge v = a[i];
+        size_t j = i;
+        do { a[j] = a[j - 1]; j--; } while (j > 0 && cmp_strip_edge(&a[j - 1], &v) > 0);
+        a[j] = v;
+    }
+}
+
+static inline float strip_x_at(const strip_edge *e, float y) {
+    return y <= e->y0 ? e->x0 : y >= e->y1 ? e->x1 : e->x0 + (y - e->y0) * e->slope;
+}
+
+static inline float edge_x_at(const rast_edge *e, float y) {
+    if (y <= e->y0) return e->x0;
+    if (y >= e->y1) return e->x1;
+    return e->x0 + (y - e->y0) * ((e->x1 - e->x0) / (e->y1 - e->y0));
+}
+
+static int cmp_row_edge(const void *a, const void *b) {
+    float x = ((const row_edge *)a)->xl, y = ((const row_edge *)b)->xl;
+    return (x > y) - (x < y);
+}
+static void sort_floats(float *a, size_t n) {
+    if (n > 24) { qsort(a, n, sizeof(*a), cmp_float); return; }
+    for (size_t i = 1; i < n; i++) {
+        float v = a[i];
+        size_t j = i;
+        while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j--; }
+        a[j] = v;
+    }
+}
+
+/* One side of an outline: consecutive edges, one after the other from the top of the row to the bottom */
+static bool is_chain(const row_edge *re, size_t n, float ytop, float ybot) {
+    const int32_t dir = re[0].e->dir;
+    float lo = re[0].e->y0, hi = re[0].e->y1, sum = 0.0f;
+    if (n > 16) return false;
+    for (size_t i = 0; i < n; i++) {
+        const rast_edge *e = re[i].e;
+        if (e->dir != dir) return false;
+        sum += PGB_MIN(e->y1, ybot) - PGB_MAX(e->y0, ytop);
+        lo = PGB_MIN(lo, e->y0);
+        hi = PGB_MAX(hi, e->y1);
+    }
+    if (lo > ytop || hi < ybot) return false;
+    if (n == 1) return true;
+    if (fabsf(sum - 1.0f) > 1e-4f) return false;
+    /* As high as the row between them all, and each one starts where another ends: none overlaps another */
+    for (size_t i = 0; i < n; i++) {
+        if (re[i].e->y0 <= ytop) continue;
+        bool found = false;
+        for (size_t k = 0; k < n && !found; k++) found = re[k].e->y1 == re[i].e->y0 && re[k].e->x1 == re[i].e->x0;
+        if (!found) return false;
+    }
+    return true;
+}
+
+/* Cuts the row at the vertices of these edges; returns how many strips. *net: how much the winding changes from one
+ * side of them to the other, *same: whether that is the same all down the row */
+static size_t row_strips(row_edge *re, size_t n, float ytop, float ybot, row_scratch *rs, int32_t *net, bool *same) {
+    float *ys = rs->ys;
+    size_t nv = 0;
+    ys[nv++] = ytop;
+    for (size_t i = 0; i < n; i++) {
+        const rast_edge *e = re[i].e;
+        if (e->y0 > ytop && e->y0 < ybot) ys[nv++] = e->y0;
+        if (e->y1 > ytop && e->y1 < ybot) ys[nv++] = e->y1;
+    }
+    sort_floats(ys, nv);
+    size_t nu = 1;
+    for (size_t i = 1; i < nv; i++) if (ys[i] - ys[nu - 1] > 1e-5f) ys[nu++] = ys[i];
+    /* Too many vertices for the edges there are: strips of the same height instead */
+    if (nu * n > 1048576u) {
+        size_t k = 1048576u / n;
+        if (k < 16u) k = 16u;
+        if (k > 64u) k = 64u;
+        if (k < nu) {
+            nu = k;
+            for (size_t i = 0; i < nu; i++) ys[i] = ytop + (float)i / (float)nu;
+        }
+    }
+
+    /* An edge goes through the strips whose middle it crosses */
+    memset(rs->turn, 0, (nu + 1u) * sizeof(int32_t));
+    memset(rs->first, 0, (nu + 2u) * sizeof(uint32_t));
+    for (size_t i = 0; i < n; i++) {
+        for (int end = 0; end < 2; end++) {
+            const float y = end ? re[i].e->y1 : re[i].e->y0;
+            size_t lo = 0, hi = nu; /* the first strip whose middle is not above y */
+            if (y <= ytop) hi = 0;
+            else if (y >= ybot) lo = nu;
+            while (lo < hi) {
+                size_t m = (lo + hi) / 2u;
+                if (0.5f * (ys[m] + (m + 1u < nu ? ys[m + 1u] : ybot)) >= y) hi = m;
+                else lo = m + 1u;
+            }
+            if (end) re[i].k1 = (uint32_t)lo;
+            else     re[i].k0 = (uint32_t)lo;
+        }
+        if (re[i].k0 >= re[i].k1) re[i].k0 = re[i].k1 = (uint32_t)nu; /* none */
+        rs->first[re[i].k0 + 1u]++;
+        rs->turn[re[i].k0] += re[i].e->dir;
+        rs->turn[re[i].k1] -= re[i].e->dir;
+    }
+    *net = rs->turn[0];
+    *same = true;
+    for (size_t k = 1; k < nu; k++) if (rs->turn[k] != 0) *same = false;
+    return nu;
+}
+
+/* Adds the true outline of these edges, with winding w0 before them */
+static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_t w0, row_scratch *rs, const row_out *o) {
+    enum { MAX_SPLITS = 64 };
+    int splits = 0;
+    const float *ys = rs->ys;
+    strip_edge *se = rs->se;
+    for (size_t k = 0; k < nu; k++) rs->first[k + 1u] += rs->first[k];
+    for (size_t i = 0; i < n; i++) if (re[i].k0 < nu) rs->order[rs->first[re[i].k0]++] = (uint32_t)i;
+    size_t m = 0, next = 0;
+    float ya = ys[0]; /* the edges kept from one strip to the next have their xb there */
+    for (size_t k = 0; k < nu; k++) {
+        const float yend = (k + 1 < nu) ? ys[k + 1] : ybot;
+        float yb = yend;
+        size_t keep = 0;
+        for (size_t i = 0; i < m; i++) {
+            if (se[i].last <= k) continue;
+            se[keep] = se[i];
+            se[keep].xa = se[i].xb;
+            se[keep++].xb = strip_x_at(&se[i], yb);
+        }
+        m = keep;
+        if (next < rs->first[k]) {
+            strip_edge *in = se + rs->cap;
+            size_t ni = 0;
+            for (; next < rs->first[k]; next++, ni++) {
+                const row_edge *q = &re[rs->order[next]];
+                const rast_edge *e = q->e;
+                strip_edge v = { 0.0f, 0.0f, e->x0, e->y0, e->x1, e->y1, (e->x1 - e->x0) / (e->y1 - e->y0), e->dir, q->k1 };
+                v.xa = strip_x_at(&v, ya);
+                v.xb = strip_x_at(&v, yb);
+                in[ni] = v;
+            }
+            sort_strip(in, ni, k > 0);
+            sort_strip(se, m, true);
+            for (size_t i = m, u = ni, at = m + ni; u > 0;) {
+                if (i > 0 && cmp_strip_edge(&se[i - 1], &in[u - 1]) > 0) se[--at] = se[--i];
+                else                                                      se[--at] = in[--u];
+            }
+            m += ni;
+        } else {
+            sort_strip(se, m, true);
+        }
+        for (;;) {
+            /* Two that change places: up to where the first of them do */
+            float cut = yb;
+            for (size_t i = 1; i < m; i++) {
+                float da = se[i].xa - se[i - 1].xa, db = se[i].xb - se[i - 1].xb;
+                if ((da < -1e-3f && db > 1e-3f) || (da > 1e-3f && db < -1e-3f)) {
+                    float yc = ya + (yb - ya) * (da / (da - db));
+                    if (yc < cut) cut = yc;
+                }
+            }
+            if (cut < yb && splits < MAX_SPLITS && cut - ya > 1e-3f && yb - cut > 1e-3f) {
+                splits++;
+                yb = cut;
+                for (size_t i = 0; i < m; i++) se[i].xb = strip_x_at(&se[i], yb);
+                sort_strip(se, m, true);
+                continue;
+            }
+
+            int32_t w = w0;
+            for (size_t i = 0; i < m; i++) {
+                bool in0 = o->even_odd ? (w & 1) : (w != 0);
+                w += se[i].dir;
+                bool in1 = o->even_odd ? (w & 1) : (w != 0);
+                if (in0 == in1) continue;
+                float xl = PGB_MIN(se[i].xa, se[i].xb), xr = PGB_MAX(se[i].xa, se[i].xb);
+                row_add_edge(o->crow, o->arow, o->x0, o->x1, xl, xr, yb - ya, in1 ? o->sign : -o->sign);
+            }
+            ya = yb;
+            if (yb >= yend) break;
+            yb = yend;
+            for (size_t i = 0; i < m; i++) { se[i].xa = se[i].xb; se[i].xb = strip_x_at(&se[i], yb); }
+            sort_strip(se, m, true);
+        }
+    }
+}
+
+/* A whole row, by groups of edges with a gap of x between them */
+static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, const row_out *o,
+                        const overlap_box *box, size_t n_box) {
+    const float ybot = ytop + 1.0f;
+    float last = -1e30f; /* where the last box of this row ends */
+    for (size_t k = 0; k < n_box; k++) if (box[k].y1 >= ytop && box[k].y0 <= ybot) last = PGB_MAX(last, box[k].x1);
+    int32_t w = 0;
+    for (size_t a = 0; a < n;) {
+        size_t b = a;
+        int32_t net = 0;
+        for (int tries = 0;; tries++) {
+            float right = re[b].xr;
+            for (b++; b < n && (tries >= 3 || re[b].xl <= right); b++) if (re[b].xr > right) right = re[b].xr;
+            size_t k = 0;
+            while (k < n_box && (box[k].x1 < re[a].xl || box[k].x0 > right || box[k].y1 < ytop || box[k].y0 > ybot)) k++;
+            if (k == n_box) {
+                bool same = re[a].xl > last || is_chain(re + a, b - a, ytop, ybot);
+                net = same ? re[a].e->dir : 0; /* of no use any more after `last` */
+                if (!same) row_strips(re + a, b - a, ytop, ybot, rs, &net, &same);
+                if (b < n && !same) continue; /* with the next group too */
+                for (size_t i = a; i < b; i++) {
+                    float dy = PGB_MIN(re[i].e->y1, ybot) - PGB_MAX(re[i].e->y0, ytop);
+                    if (dy > 0.0f) row_add_edge(o->crow, o->arow, o->x0, o->x1, re[i].xl, re[i].xr, dy, (float)re[i].e->dir);
+                }
+                break;
+            }
+            if (is_chain(re + a, b - a, ytop, ybot)) {
+                net = re[a].e->dir;
+                bool in0 = o->even_odd ? (w & 1) : (w != 0), in1 = o->even_odd ? ((w + net) & 1) : (w + net != 0);
+                for (size_t i = a; i < b && in0 != in1; i++) {
+                    float dy = PGB_MIN(re[i].e->y1, ybot) - PGB_MAX(re[i].e->y0, ytop);
+                    row_add_edge(o->crow, o->arow, o->x0, o->x1, re[i].xl, re[i].xr, dy, in1 ? o->sign : -o->sign);
+                }
+                break;
+            }
+            bool same;
+            size_t nu = row_strips(re + a, b - a, ytop, ybot, rs, &net, &same);
+            if (b < n && !same) continue; /* with the next group too */
+            row_walk(re + a, b - a, nu, ybot, w, rs, o);
+            break;
+        }
+        w += net;
+        a = b;
+    }
+}
+
+/* The rows of a band marked in doubt: where one of the boxes given reaches, by their true outline */
+static void band_resolve_overlaps(const rast_edge *edges, size_t ne, int by0, int by1, int H, float sign, bool even_odd,
+                                  float *cov, float *area, size_t stride, int x0_b, int x1_b, const uint8_t *doubt,
+                                  const overlap_box *box, size_t n_box) {
+    enum { SMALL = 64 };
+    const int bh = by1 - by0;
+    const float fH = (float)H;
+    uint32_t off[34] = {0}, idx_stk[512], first_stk[2 * SMALL + 3], order_stk[SMALL];
+    uint32_t *idx = idx_stk;
+    strip_edge se_stk[2 * SMALL];
+    row_edge re_stk[SMALL];
+    float ys_stk[2 * SMALL + 2];
+    int32_t turn_stk[2 * SMALL + 3];
+    row_scratch rs = { se_stk, re_stk, ys_stk, first_stk, order_stk, turn_stk, SMALL };
+    void *mem = NULL;
+#define EDGE_ROWS(e, r0, r1) \
+    if ((e)->y1 <= (float)by0 || (e)->y0 >= (float)by1 || ((e)->x0 >= (float)x1_b && (e)->x1 >= (float)x1_b)) continue; \
+    int r0 = ((e)->y0 > 0.0f) ? (int)floorf((e)->y0) : 0, r1 = ((e)->y1 < fH) ? (int)ceilf((e)->y1) : H; \
+    if (r0 < by0) r0 = by0; \
+    if (r1 > by1) r1 = by1
+    for (size_t i = 0; i < ne; i++) {
+        EDGE_ROWS(&edges[i], r0, r1);
+        for (int y = r0; y < r1; y++) off[y - by0 + 2] += doubt[y - by0];
+    }
+    size_t most = 0;
+    for (int r = 0; r < bh; r++) {
+        if (off[r + 2] > most) most = off[r + 2];
+        off[r + 2] += off[r + 1];
+    }
+    if (off[bh + 1] > 512u) idx = (uint32_t *)malloc((size_t)off[bh + 1] * sizeof(uint32_t));
+    if (most > SMALL) {
+        size_t each = 2u * sizeof(strip_edge) + sizeof(row_edge) + 2u * sizeof(float) + 3u * sizeof(uint32_t) + 2u * sizeof(int32_t);
+        mem = malloc(most * each + 64u);
+        rs.se = (strip_edge *)mem;
+        if (mem) {
+            rs.re = (row_edge *)rs.se;
+            rs.se = (strip_edge *)(rs.re + most);
+            rs.ys = (float *)(rs.se + 2u * most);
+            rs.first = (uint32_t *)(rs.ys + 2u * most + 2u);
+            rs.turn = (int32_t *)(rs.first + 2u * most + 3u);
+            rs.order = (uint32_t *)(rs.turn + 2u * most + 3u);
+            rs.cap = most;
+        }
+    }
+    if (idx && rs.se) {
+        for (size_t i = 0; i < ne; i++) {
+            EDGE_ROWS(&edges[i], r0, r1);
+            for (int y = r0; y < r1; y++) if (doubt[y - by0]) idx[off[y - by0 + 1]++] = (uint32_t)i;
+        }
+        for (int r = 0; r < bh; r++) {
+            if (!doubt[r]) continue;
+            const uint32_t *ri = idx + off[r];
+            size_t n = off[r + 1] - off[r];
+            const float ytop = (float)(by0 + r);
+            for (size_t i = 0; i < n; i++) {
+                const rast_edge *e = &edges[ri[i]];
+                float xa = edge_x_at(e, ytop), xb = edge_x_at(e, ytop + 1.0f);
+                row_edge v = { PGB_MIN(xa, xb), PGB_MAX(xa, xb), e, 0, 0 };
+                size_t j = i;
+                if (n <= 32) while (j > 0 && rs.re[j - 1].xl > v.xl) { rs.re[j] = rs.re[j - 1]; j--; }
+                rs.re[j] = v;
+            }
+            if (n > 32) qsort(rs.re, n, sizeof(row_edge), cmp_row_edge);
+            const row_out o = { cov + (size_t)r * stride, area + (size_t)r * stride, x0_b, x1_b, sign, even_odd };
+            row_resolve(rs.re, n, ytop, &rs, &o, box, n_box);
+        }
+    }
+#undef EDGE_ROWS
+    if (idx != idx_stk) free(idx);
+    free(mem);
+}
+
+static inline double cover_even_odd(double v) {
+    v = fabs(v);
+    if (PGB_UNLIKELY(v >= 2.0)) v = fmod(v, 2.0); /* slow, and hardly ever needed */
+    return v <= 1.0 ? v : 2.0 - v;
+}
 
 static void band_scan_task(int band_idx, int wid, void *v) {
     (void)wid;
@@ -791,84 +1197,71 @@ static void band_scan_task(int band_idx, int wid, void *v) {
 
     const rast_edge *edges = c->edges;
     size_t ne = c->ne;
-    float fx0_b = (float)x0_b;
-    float fx1_b = (float)x1_b;
     float fH = (float)c->H;
+    /* Rows where outlines may overlap, and the boxes that reach this band */
+    uint8_t doubt[32] = {0};
+    overlap_box near_stk[32], *near = near_stk;
+    size_t n_near = 0;
+    if (c->n_doubt > 0 && bh <= 32) { /* band_h is more only when short of memory */
+        if (c->n_box > 32) near = (overlap_box *)malloc(c->n_box * sizeof(overlap_box));
+        for (size_t i = 0; i < c->n_box && near; i++) {
+            const overlap_box *q = &c->box[i];
+            if (q->y1 < (float)by0 || q->y0 > (float)by1) continue;
+            near[n_near++] = *q;
+            int r0 = q->y0 > (float)by0 ? (int)q->y0 - by0 : 0, r1 = q->y1 < (float)(by1 - 1) ? (int)q->y1 - by0 : bh - 1;
+            for (int y = r0; y <= r1; y++) doubt[y] = 1;
+        }
+    }
+    if (n_near > 0) {
+        band_resolve_overlaps(edges, c->n_doubt, by0, by1, c->H, c->sign < 0 ? -1.0f : 1.0f, c->even_odd,
+                              cov, area, stride, x0_b, x1_b, doubt, near, n_near);
+    }
+    if (near != near_stk) free(near);
 
-    for (size_t ei = 0; ei < ne; ei++) {
-        const rast_edge *e = &edges[ei];
-        float ey0 = e->y0, ey1 = e->y1;
-        int e_iy0 = (ey0 > 0.0f) ? (int)floorf(ey0) : 0;
-        int e_iy1 = (ey1 < fH) ? (int)ceilf(ey1) : c->H;
-        if (e_iy1 <= by0 || e_iy0 >= by1) continue;
-        int r0 = e_iy0 > by0 ? e_iy0 : by0;
-        int r1 = e_iy1 < by1 ? e_iy1 : by1;
-        float ex0 = e->x0;
-        float dxdy = (e->x1 - ex0) / (ey1 - ey0);
-        float sdir = (float)e->dir;
+    for (int part = 0; part < 2; part++) {
+        const bool check = part == 0 && n_near > 0;
+        const size_t e0 = part ? c->n_doubt : 0, e1 = part ? ne : c->n_doubt;
+        if (e0 == e1) continue;
 
-        /* Precompute incremental x along interior full-height rows */
-        float cur_sx = ex0 + ((float)r0 - ey0) * dxdy;
-        for (int y = r0; y < r1; y++, cur_sx += dxdy) {
-            float fy0 = (float)y;
-            float fy1 = (float)(y + 1);
-            float sx0, sx1, dy;
-            if (PGB_LIKELY(ey0 <= fy0 && ey1 >= fy1)) {
-                dy = 1.0f;
-                sx0 = cur_sx;
-                sx1 = cur_sx + dxdy;
-            } else {
-                float sy0 = ey0 > fy0 ? ey0 : fy0;
-                float sy1 = ey1 < fy1 ? ey1 : fy1;
-                dy = sy1 - sy0;
-                if (dy <= 1e-7f) continue;
-                sx0 = ex0 + (sy0 - ey0) * dxdy;
-                sx1 = ex0 + (sy1 - ey0) * dxdy;
-            }
-            float xl = sx0 < sx1 ? sx0 : sx1;
-            float xr = sx0 < sx1 ? sx1 : sx0;
+        for (size_t ei = e0; ei < e1; ei++) {
+            const rast_edge *e = &edges[ei];
+            float ey0 = e->y0, ey1 = e->y1;
+            int e_iy0 = (ey0 > 0.0f) ? (int)floorf(ey0) : 0;
+            int e_iy1 = (ey1 < fH) ? (int)ceilf(ey1) : c->H;
+            if (e_iy1 <= by0 || e_iy0 >= by1) continue;
+            int r0 = e_iy0 > by0 ? e_iy0 : by0;
+            int r1 = e_iy1 < by1 ? e_iy1 : by1;
+            float ex0 = e->x0;
+            float dxdy = (e->x1 - ex0) / (ey1 - ey0);
+            float sdir = (float)e->dir;
 
-            size_t roff = (size_t)(y - by0) * stride;
-            float *crow_b = cov + roff;
-            float *arow_b = area + roff;
-
-            if (xr <= fx0_b) {
-                crow_b[0] += dy * sdir;
-                continue;
-            }
-            if (xl >= fx1_b) continue;
-
-            int ix0 = (xl > -1e8f && xl < 1e8f) ? (int)floorf(xl) : (xl < 0.0f ? x0_b - 1 : x1_b);
-            int ix1 = (xr > -1e8f && xr < 1e8f) ? (int)floorf(xr) : (xr < 0.0f ? x0_b - 1 : x1_b);
-            if (ix0 == ix1) {
-                int lx = ix0 - x0_b;
-                if ((unsigned)lx < (unsigned)bw) {
-                    float mid = 0.5f * (xl + xr) - (float)ix0;
-                    arow_b[lx] += dy * sdir * (1.0f - mid);
-                    crow_b[lx + 1] += dy * sdir;
-                } else if (lx < 0) {
-                    crow_b[0] += dy * sdir;
+            /* Precompute incremental x along interior full-height rows */
+            float cur_sx = ex0 + ((float)r0 - ey0) * dxdy;
+            for (int y = r0; y < r1; y++, cur_sx += dxdy) {
+                if (check && doubt[y - by0]) continue;
+                float fy0 = (float)y;
+                float fy1 = (float)(y + 1);
+                float sx0, sx1, dy;
+                if (PGB_LIKELY(ey0 <= fy0 && ey1 >= fy1)) {
+                    dy = 1.0f;
+                    sx0 = cur_sx;
+                    sx1 = cur_sx + dxdy;
+                } else {
+                    float sy0 = ey0 > fy0 ? ey0 : fy0;
+                    float sy1 = ey1 < fy1 ? ey1 : fy1;
+                    dy = sy1 - sy0;
+                    if (dy <= 1e-7f) continue;
+                    sx0 = ex0 + (sy0 - ey0) * dxdy;
+                    sx1 = ex0 + (sy1 - ey0) * dxdy;
                 }
-            } else {
-                float inv_dx = 1.0f / (xr - xl);
-                float cur_x = xl;
-                int start_i = ix0;
-                if (start_i < x0_b) {
-                    crow_b[0] += (dy * ((fx0_b - xl) * inv_dx)) * sdir;
-                    cur_x = fx0_b;
-                    start_i = x0_b;
-                }
-                int end_i = ix1 < x1_b ? ix1 : x1_b - 1;
-                for (int ix = start_i; ix <= end_i; ix++) {
-                    float nx = (float)(ix + 1);
-                    if (nx > xr) nx = xr;
-                    float seg_dy = dy * (nx - cur_x) * inv_dx;
-                    float mid = 0.5f * (cur_x + nx) - (float)ix;
-                    int lx = ix - x0_b;
-                    arow_b[lx] += seg_dy * sdir * (1.0f - mid);
-                    crow_b[lx + 1] += seg_dy * sdir;
-                    cur_x = nx;
-                }
+                float xl = sx0 < sx1 ? sx0 : sx1;
+                float xr = sx0 < sx1 ? sx1 : sx0;
+
+                size_t roff = (size_t)(y - by0) * stride;
+                float *crow_b = cov + roff;
+                float *arow_b = area + roff;
+
+                row_add_edge(crow_b, arow_b, x0_b, x1_b, xl, xr, dy, sdir);
             }
         }
     }
@@ -889,8 +1282,7 @@ static void band_scan_task(int band_idx, int wid, void *v) {
                 double v = wacc + (double)arow_b[lx];
                 double ac;
                 if (c->even_odd) {
-                    double fv = fmod(fabs(v), 2.0);
-                    ac = fv <= 1.0 ? fv : (2.0 - fv);
+                    ac = cover_even_odd(v);
                 } else {
                     ac = fabs(v);
                     if (ac > 1.0) ac = 1.0;
@@ -914,8 +1306,7 @@ static void band_scan_task(int band_idx, int wid, void *v) {
                 double v = wacc + (double)arow_b[lx];
                 double ac;
                 if (c->even_odd) {
-                    double fv = fmod(fabs(v), 2.0);
-                    ac = fv <= 1.0 ? fv : (2.0 - fv);
+                    ac = cover_even_odd(v);
                 } else {
                     ac = fabs(v);
                     if (ac > 1.0) ac = 1.0;
@@ -1277,6 +1668,574 @@ static void rect_fill_band_task(int bidx, int wid, void *v) {
     }
 }
 
+/* A closed polygon that touches or crosses itself: adding its signed areas would not give its coverage */
+static bool poly_meets_itself(const float *x, const float *y, size_t n) {
+    if (n < 4) return false;
+    /* Always turning the same way, and going right and back left only once: convex */
+    int turns = 0, flips = 0;
+    float last = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        size_t j = (i + 1 == n) ? 0 : i + 1, k = (j + 1 == n) ? 0 : j + 1;
+        float dx = x[j] - x[i], cr = dx * (y[k] - y[j]) - (y[j] - y[i]) * (x[k] - x[j]);
+        if (cr > 0.0f) turns |= 1; else if (cr < 0.0f) turns |= 2;
+        if (dx != 0.0f) { if (dx * last < 0.0f) flips++; last = dx; }
+    }
+    if (turns != 3 && flips <= 2) return false;
+    for (size_t i = 0; i + 2 < n; i++) {
+        size_t i2 = i + 1;
+        float ax0 = x[i] < x[i2] ? x[i] : x[i2], ax1 = x[i] < x[i2] ? x[i2] : x[i];
+        float ay0 = y[i] < y[i2] ? y[i] : y[i2], ay1 = y[i] < y[i2] ? y[i2] : y[i];
+        float dx = x[i2] - x[i], dy = y[i2] - y[i];
+        for (size_t j = i + 2; j < n; j++) {
+            size_t j2 = (j + 1 == n) ? 0 : j + 1;
+            if (j2 == i) continue;
+            if ((x[j] < ax0 && x[j2] < ax0) || (x[j] > ax1 && x[j2] > ax1) ||
+                (y[j] < ay0 && y[j2] < ay0) || (y[j] > ay1 && y[j2] > ay1)) continue;
+            float s0 = dx * (y[j] - y[i]) - dy * (x[j] - x[i]), s1 = dx * (y[j2] - y[i]) - dy * (x[j2] - x[i]);
+            if ((s0 > 0.0f && s1 > 0.0f) || (s0 < 0.0f && s1 < 0.0f)) continue;
+            float ex = x[j2] - x[j], ey = y[j2] - y[j];
+            float t0 = ex * (y[i] - y[j]) - ey * (x[i] - x[j]), t1 = ex * (y[i2] - y[j]) - ey * (x[i2] - x[j]);
+            if ((t0 > 0.0f && t1 > 0.0f) || (t0 < 0.0f && t1 < 0.0f)) continue;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool segs_meet(pgb_pt a, pgb_pt b, pgb_pt c, pgb_pt d) {
+    if ((a.x < c.x && a.x < d.x && b.x < c.x && b.x < d.x) || (a.x > c.x && a.x > d.x && b.x > c.x && b.x > d.x) ||
+        (a.y < c.y && a.y < d.y && b.y < c.y && b.y < d.y) || (a.y > c.y && a.y > d.y && b.y > c.y && b.y > d.y)) return false;
+    float dx = b.x - a.x, dy = b.y - a.y, ex = d.x - c.x, ey = d.y - c.y;
+    float s0 = dx * (c.y - a.y) - dy * (c.x - a.x), s1 = dx * (d.y - a.y) - dy * (d.x - a.x);
+    if ((s0 > 0.0f && s1 > 0.0f) || (s0 < 0.0f && s1 < 0.0f)) return false;
+    float t0 = ex * (a.y - c.y) - ey * (a.x - c.x), t1 = ex * (b.y - c.y) - ey * (b.x - c.x);
+    return !((t0 > 0.0f && t1 > 0.0f) || (t0 < 0.0f && t1 < 0.0f));
+}
+
+/* Stretch of an outline, from point a to point b, that never turns back in x nor in y: it cannot meet itself, and its
+ * ends are its box. The outline runs from `first` to `last`, the same point again */
+typedef struct mono_run { const pgb_pt *a, *b, *first, *last; } mono_run;
+
+/* From b on to c, back over the segment that came from a */
+static inline bool folds_back(pgb_pt a, pgb_pt b, pgb_pt c) {
+    float ax = b.x - a.x, ay = b.y - a.y, bx = c.x - b.x, by = c.y - b.y;
+    return ax * by - ay * bx == 0.0f && ax * bx + ay * by < 0.0f;
+}
+
+static bool runs_apart(const mono_run *m, const mono_run *q, const pgb_pt *a, const pgb_pt *b,
+                       const pgb_pt *c, const pgb_pt *d, int *budget) {
+    for (;;) {
+        if (--*budget < 0) return false;
+        if (PGB_MAX(a->x, b->x) < PGB_MIN(c->x, d->x) || PGB_MAX(c->x, d->x) < PGB_MIN(a->x, b->x) ||
+            PGB_MAX(a->y, b->y) < PGB_MIN(c->y, d->y) || PGB_MAX(c->y, d->y) < PGB_MIN(a->y, b->y)) return true;
+        const ptrdiff_t lm = b - a, lq = d - c;
+        if (lm == 1 && lq == 1) {
+            /* One after the other: they only meet at their vertex, unless the second goes back over the first */
+            const bool mq = b == c || (b == m->last && c == q->first && m->first == q->first);
+            const bool qm = d == a || (d == q->last && a == m->first && m->first == q->first);
+            if (mq && qm) return false;
+            if (mq) return !folds_back(*a, *b, *d);
+            if (qm) return !folds_back(*c, *d, *b);
+            return !segs_meet(*a, *b, *c, *d);
+        }
+        if (lm >= lq) {
+            const pgb_pt *h = a + lm / 2;
+            if (!runs_apart(m, q, a, h, c, d, budget)) return false;
+            a = h;
+        } else {
+            const pgb_pt *h = c + lq / 2;
+            if (!runs_apart(m, q, a, b, c, h, budget)) return false;
+            c = h;
+        }
+    }
+}
+
+/* Most that is looked at of outlines that touch each other */
+enum { NO_AREA = 2, MIXED = 3, MAX_RUNS = 4096, MAX_OUTLINE_PTS = 65536, MAX_OUTLINE_TESTS = 1 << 20 };
+
+typedef struct outline_work {
+    void *mem;
+    pgb_pt *buf;
+    mono_run *run;
+    const pgb_pt **op; /* each outline without repeated points */
+    float *x0, *x1, *y0, *y1, *ox0, *ox1, *oy0, *oy1;
+    uint32_t *on, *up, *sub_of, *who;
+    uint16_t *order;
+    bool *turn, *bad, *convex, *own;
+    float *cx0; /* 4 per outline */
+    size_t max_runs;
+} outline_work;
+
+static bool outline_work_init(outline_work *w, size_t pts, size_t subs) {
+    size_t nr = PGB_MIN(pts + subs, (size_t)MAX_RUNS), np = PGB_MIN(pts, (size_t)MAX_OUTLINE_PTS) + subs;
+    w->max_runs = nr;
+    w->mem = malloc(np * sizeof(pgb_pt) + nr * (sizeof(mono_run) + 8u * sizeof(float) + sizeof(uint32_t) + sizeof(uint16_t) + sizeof(bool)) +
+                    subs * (sizeof(pgb_pt *) + 3u * sizeof(uint32_t) + 4u * sizeof(float) + 3u * sizeof(bool)) + 64u);
+    if (!w->mem) return false;
+    w->run = (mono_run *)w->mem;
+    w->op = (const pgb_pt **)(w->run + nr);
+    w->buf = (pgb_pt *)(w->op + subs);
+    float *f = (float *)(w->buf + np);
+    float **dst[8] = { &w->x0, &w->x1, &w->y0, &w->y1, &w->ox0, &w->ox1, &w->oy0, &w->oy1 };
+    for (int i = 0; i < 8; i++) *dst[i] = f + (size_t)i * nr;
+    w->cx0 = f + 8u * nr;
+    w->on = (uint32_t *)(w->cx0 + 4u * subs);
+    w->up = w->on + subs;
+    w->sub_of = w->up + subs;
+    w->who = w->sub_of + subs;
+    w->order = (uint16_t *)(w->who + nr);
+    w->turn = (bool *)(w->order + nr);
+    w->bad = w->turn + nr;
+    w->convex = w->bad + subs;
+    w->own = w->convex + subs;
+    return true;
+}
+
+enum { CONVEX_PTS = 16 };
+
+/* An outline of few points that always turns to the same side, once around; q[n] is q[0] */
+static bool is_convex(const pgb_pt *q, uint32_t n) {
+    if (n > CONVEX_PTS) return false;
+    int turn = 0, flips = 0, up = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const pgb_pt a = q[i], b = q[i + 1u], c = q[i + 2u <= n ? i + 2u : 1u];
+        const float t = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+        const int d = (t > 0.0f) - (t < 0.0f), v = (b.y > a.y) - (b.y < a.y);
+        if (d == 0 && (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) < 0.0f) return false;
+        if (d * turn < 0) return false;
+        if (d) turn = d;
+        if (v && up && v != up) flips++;
+        if (v) up = v;
+    }
+    return turn != 0 && flips <= 2;
+}
+
+/* Whether two convex outlines have at most their border in common: a side of one has all the other beyond it */
+static bool convex_apart(const pgb_pt *p, uint32_t np, const pgb_pt *q, uint32_t nq) {
+    for (int swap = 0; swap < 2; swap++) {
+        const pgb_pt *a = swap ? q : p, *b = swap ? p : q;
+        const uint32_t na = swap ? nq : np, nb = swap ? np : nq;
+        double area = 0.0;
+        for (uint32_t i = 1; i + 1u < na; i++) {
+            area += ((double)a[i].x - a[0].x) * ((double)a[i + 1u].y - a[0].y) - ((double)a[i].y - a[0].y) * ((double)a[i + 1u].x - a[0].x);
+        }
+        for (uint32_t i = 0; i < na; i++) {
+            const double nx = (double)a[i + 1u].y - a[i].y, ny = (double)a[i].x - a[i + 1u].x; /* outwards, if anticlockwise */
+            const double sg = area > 0.0 ? 1.0 : -1.0;
+            /* As much as the last digits of the coordinates */
+            const double tol = 4e-7 * (fabs(nx) + fabs(ny)) * (fabs((double)a[i].x) + fabs((double)a[i].y));
+            uint32_t k = 0;
+            while (k < nb && sg * (nx * ((double)b[k].x - a[i].x) + ny * ((double)b[k].y - a[i].y)) >= -tol) k++;
+            if (k == nb) return true;
+        }
+    }
+    return false;
+}
+
+/* Boxes gathered while looking at a path; `all`: too many, or not known */
+typedef struct overlap_list { overlap_box *v; size_t n, cap; bool all; } overlap_list;
+
+static void overlap_add(overlap_list *l, overlap_box b) {
+    enum { MOST = 1024 };
+    if (!l || l->all) return;
+    if (l->n == l->cap) {
+        size_t cap = l->cap ? l->cap * 2u : 16u;
+        overlap_box *v = cap <= MOST ? (overlap_box *)realloc(l->v, cap * sizeof(overlap_box)) : NULL;
+        if (!v) { l->all = true; return; }
+        l->v = v;
+        l->cap = cap;
+    }
+    l->v[l->n++] = b;
+}
+
+static uint32_t find_root(uint32_t *up, uint32_t i) {
+    while (up[i] != i) { up[i] = up[up[i]]; i = up[i]; }
+    return i;
+}
+static void join_roots(uint32_t *up, uint32_t i, uint32_t j) {
+    uint32_t a = find_root(up, i), b = find_root(up, j);
+    if (a != b) up[PGB_MAX(a, b)] = PGB_MIN(a, b);
+}
+
+/* For each outline of subs[0..n_subs), into signs[]: 1 or -1, the winding inside, if neither it nor any it touches,
+ * holds or is held by meets itself or another, and each turns against the one around it. If not, or if there is too
+ * much to look at, MIXED times that; `over` gets where the winding may be another then: if two outlines meet, only
+ * where the boxes of both are */
+static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs, const outline_work *work, int8_t *signs,
+                          overlap_list *over) {
+    pgb_pt *buf = work->buf;
+    mono_run *run = work->run;
+    const pgb_pt **op = work->op;
+    uint32_t *on = work->on;
+    uint16_t *order = work->order;
+    bool *turn = work->turn;
+    float *x0 = work->x0, *x1 = work->x1, *y0 = work->y0, *y1 = work->y1;
+    float *ox0 = work->ox0, *ox1 = work->ox1, *oy0 = work->oy0, *oy1 = work->oy1;
+    uint32_t *up = work->up, *who = work->who, *sub_of = work->sub_of;
+    bool *bad = work->bad, *convex = work->convex, *own = work->own; /* own: meets itself */
+    size_t pts_len = 0;
+    memset(signs, MIXED, n_subs);
+    for (size_t i = 0; i < n_subs; i++) pts_len += p->subs[subs[i]].count;
+    if (pts_len > MAX_OUTLINE_PTS || (n_subs > 1 && pts_len * n_subs > MAX_OUTLINE_TESTS)) { if (over) over->all = true; return; }
+    size_t nr = 0, ns = 0;
+    for (size_t s = 0; s < n_subs; s++) {
+        const pgb_subpath *sp = &p->subs[subs[s]];
+        pgb_pt *q = buf;
+        uint32_t cnt = 0;
+        for (uint32_t i = 0; i < sp->count; i++) {
+            pgb_pt u = p->pts[sp->start + i];
+            if (!isfinite(u.x) || !isfinite(u.y)) { if (over) over->all = true; return; }
+            if (cnt == 0 || u.x != q[cnt - 1].x || u.y != q[cnt - 1].y) q[cnt++] = u;
+        }
+        while (cnt > 1 && q[cnt - 1].x == q[0].x && q[cnt - 1].y == q[0].y) cnt--;
+        if (cnt < 3) continue; /* no area */
+        q[cnt] = q[0];
+        buf += cnt + 1u;
+        op[ns] = q; on[ns] = cnt; up[ns] = (uint32_t)ns; bad[ns] = false; own[ns] = false; convex[ns] = is_convex(q, cnt); sub_of[ns++] = (uint32_t)s;
+        int sx = 0, sy = 0;
+        uint32_t a = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            pgb_pt u = q[i], v = q[i + 1];
+            int dx = (v.x > u.x) - (v.x < u.x), dy = (v.y > u.y) - (v.y < u.y);
+            if (dx * sx < 0 || dy * sy < 0) {
+                if (nr == work->max_runs) { if (over) over->all = true; return; }
+                who[nr] = (uint32_t)(ns - 1u);
+                run[nr++] = (mono_run){ q + a, q + i, q, q + cnt };
+                a = i; sx = dx; sy = dy;
+            } else {
+                if (dx) sx = dx;
+                if (dy) sy = dy;
+            }
+        }
+        if (nr == work->max_runs) { if (over) over->all = true; return; }
+        who[nr] = (uint32_t)(ns - 1u);
+        run[nr++] = (mono_run){ q + a, q + cnt, q, q + cnt };
+    }
+    for (size_t i = 0; i < nr; i++) {
+        const pgb_pt a = *run[i].a, b = *run[i].b;
+        x0[i] = PGB_MIN(a.x, b.x); x1[i] = PGB_MAX(a.x, b.x);
+        y0[i] = PGB_MIN(a.y, b.y); y1[i] = PGB_MAX(a.y, b.y);
+    }
+    float *cx0 = work->cx0, *cx1 = cx0 + ns, *cy0 = cx1 + ns, *cy1 = cy0 + ns; /* box of each outline */
+    for (size_t c = 0; c < ns; c++) { cx0[c] = cy0[c] = 1e30f; cx1[c] = cy1[c] = -1e30f; }
+    for (size_t i = 0; i < nr; i++) {
+        const uint32_t c = who[i];
+        cx0[c] = PGB_MIN(cx0[c], x0[i]); cx1[c] = PGB_MAX(cx1[c], x1[i]);
+        cy0[c] = PGB_MIN(cy0[c], y0[i]); cy1[c] = PGB_MAX(cy1[c], y1[i]);
+    }
+#define COMMON_BOX(i, j) (overlap_box){ PGB_MAX(cx0[i], cx0[j]), PGB_MIN(cx1[i], cx1[j]), PGB_MAX(cy0[i], cy0[j]), PGB_MIN(cy1[i], cy1[j]) }
+    /* One after the other: a turn in one axis alone leaves only their vertex in common, unless they fold back there */
+    for (size_t i = 0; i + 1 < nr; i++) {
+        const mono_run *m = &run[i], *q = &run[i + 1];
+        turn[i] = m->first == q->first && (x1[i + 1] == x0[i] || x0[i + 1] == x1[i] || y1[i + 1] == y0[i] || y0[i + 1] == y1[i]);
+        if (turn[i] && folds_back(m->b[-1], *m->b, q->a[1]) && !own[who[i]]) {
+            own[who[i]] = bad[who[i]] = true;
+            overlap_add(over, COMMON_BOX(who[i], who[i]));
+        }
+    }
+    /* In order along the axis that tells them apart best, so that only those at the same place are looked at */
+    enum { PLACES = 64 };
+    float lx = 1e30f, hx = -1e30f, ly = 1e30f, hy = -1e30f, wx = 0.0f, wy = 0.0f;
+    for (size_t i = 0; i < nr; i++) {
+        lx = PGB_MIN(lx, x0[i]); hx = PGB_MAX(hx, x1[i]); wx += x1[i] - x0[i];
+        ly = PGB_MIN(ly, y0[i]); hy = PGB_MAX(hy, y1[i]); wy += y1[i] - y0[i];
+    }
+    const bool by_x = wx * (hy - ly) < wy * (hx - lx);
+    const float *p0 = by_x ? x0 : y0, *p1 = by_x ? x1 : y1;
+    const float base = by_x ? lx : ly, len = by_x ? hx - lx : hy - ly, k = len > 0.0f ? (float)(PLACES - 1) / len : 0.0f;
+    uint16_t at[PLACES + 1] = {0}, end[PLACES];
+    for (size_t i = 0; i < nr; i++) at[(int)((p0[i] - base) * k) + 1]++;
+    for (int l = 0; l < PLACES; l++) { at[l + 1] = (uint16_t)(at[l + 1] + at[l]); end[l] = at[l + 1]; }
+    for (size_t i = 0; i < nr; i++) order[at[(int)((p0[i] - base) * k)]++] = (uint16_t)i;
+    for (size_t o = 0; o < nr; o++) {
+        const size_t i = order[o];
+        ox0[o] = x0[i]; ox1[o] = x1[i]; oy0[o] = y0[i]; oy1[o] = y1[i];
+    }
+    enum { KNOWN = 256 };
+    uint32_t known[KNOWN][2]; /* pairs already looked at; {0, 0} is none */
+    memset(known, 0, sizeof(known));
+    int budget = 4096 + 16 * (int)pts_len;
+    for (size_t o = 0; o < nr; o++) {
+        const size_t i = order[o], last = end[(int)((p1[i] - base) * k)];
+        const float bx0 = x0[i], bx1 = x1[i], by0 = y0[i], by1 = y1[i];
+        for (size_t u = o + 1; u < last; u += 32) {
+            const size_t n = PGB_MIN(last - u, (size_t)32);
+            int32_t hit[32], any = 0;
+            for (size_t v = 0; v < n; v++) {
+                hit[v] = (ox0[u + v] <= bx1) & (ox1[u + v] >= bx0) & (oy0[u + v] <= by1) & (oy1[u + v] >= by0);
+                any |= hit[v];
+            }
+            if (!any) continue;
+            for (size_t v = 0; v < n; v++) {
+                if (!hit[v]) continue;
+                const size_t j = order[u + v];
+                if ((j == i + 1 && turn[i]) || (i == j + 1 && turn[j])) continue;
+                const uint32_t ci = who[i], cj = who[j];
+                uint32_t *pair = NULL;
+                if (ci == cj) {
+                    if (own[ci]) continue;
+                } else {
+                    const uint32_t lo = PGB_MIN(ci, cj), hi = PGB_MAX(ci, cj);
+                    pair = known[(lo * 31u + hi) % KNOWN];
+                    if (pair[0] == lo && pair[1] == hi) continue;
+                }
+                if (runs_apart(&run[i], &run[j], run[i].a, run[i].b, run[j].a, run[j].b, &budget)) continue;
+                if (budget < 0) { if (over) over->all = true; return; }
+                if (pair) {
+                    pair[0] = PGB_MIN(ci, cj); pair[1] = PGB_MAX(ci, cj);
+                    if (convex[ci] && convex[cj] && convex_apart(op[ci], on[ci], op[cj], on[cj])) continue;
+                } else {
+                    own[ci] = true;
+                }
+                bad[ci] = bad[cj] = true;
+                overlap_add(over, COMMON_BOX(ci, cj));
+                join_roots(up, ci, cj);
+            }
+        }
+    }
+    for (size_t si = 0; si < ns; si++) {
+        const pgb_pt c = op[si][0];
+        double a2 = 0.0;
+        int w = 0;
+        for (size_t sj = 0; sj < ns; sj++) {
+            if (sj != si) {
+                if (!(c.x >= cx0[sj] && c.x <= cx1[sj] && c.y >= cy0[sj] && c.y <= cy1[sj])) continue;
+                if (convex[si] && convex[sj] && convex_apart(op[si], on[si], op[sj], on[sj])) continue;
+            }
+            const pgb_pt *q = op[sj];
+            int wj = 0;
+            for (uint32_t i = 0; i < on[sj]; i++) {
+                const pgb_pt a = q[i], b = q[i + 1u];
+                if (sj == si) {
+                    a2 += ((double)a.x - c.x) * ((double)b.y - c.y) - ((double)b.x - c.x) * ((double)a.y - c.y);
+                } else if ((a.y <= c.y) != (b.y <= c.y)) {
+                    double x = a.x + ((double)c.y - a.y) * ((double)b.x - a.x) / ((double)b.y - a.y);
+                    if (x > c.x) wj += b.y > a.y ? 1 : -1;
+                }
+            }
+            if (wj != 0) join_roots(up, (uint32_t)si, (uint32_t)sj);
+            w += wj;
+        }
+        int d = a2 > 0.0 ? 1 : -1;
+        /* One that meets another is partly out of it, and has its own sign there */
+        const bool out = w == 0 || bad[si];
+        if (w != 0 && (w * w != 1 || d != -w)) {
+            bad[si] = true;
+            overlap_add(over, COMMON_BOX(si, si));
+        }
+        signs[sub_of[si]] = (int8_t)(out ? d : w > 0 ? 1 : -1);
+    }
+    for (size_t c = 0; c < ns; c++) if (bad[c]) bad[find_root(up, (uint32_t)c)] = true;
+    for (size_t c = 0; c < ns; c++) if (bad[find_root(up, (uint32_t)c)]) signs[sub_of[c]] = (int8_t)(signs[sub_of[c]] * MIXED);
+#undef COMMON_BOX
+    /* Without area: whatever it is added with */
+    for (size_t i = 0, c = 0; i < n_subs; i++) {
+        if (c < ns && sub_of[c] == i) c++;
+        else signs[i] = NO_AREA;
+    }
+}
+
+/* 1 or -1, the winding inside, if adding signed areas gives the coverage of the whole path; 0 if not, or not known */
+int pgb_path_simple_sign(const pgb_path *p) {
+    enum { MOST = 64 };
+    uint32_t subs[MOST];
+    outline_work work;
+    if (p->has_deferred_cubics || p->subs_len == 0 || p->subs_len > MOST) return 0;
+    for (size_t i = 0; i < p->subs_len; i++) subs[i] = (uint32_t)i;
+    if (!outline_work_init(&work, p->pts_len, p->subs_len)) return 0;
+    int8_t signs[MOST];
+    outlines_sign(p, subs, p->subs_len, &work, signs, NULL);
+    free(work.mem);
+    int sign = 0;
+    for (size_t i = 0; i < p->subs_len; i++) {
+        if (signs[i] == NO_AREA) continue;
+        if (signs[i] * signs[i] != 1 || (sign != 0 && signs[i] != sign)) return 0;
+        sign = signs[i];
+    }
+    return sign;
+}
+
+typedef struct sub_box { float x0, x1, y0, y1; uint32_t sub; } sub_box;
+
+static int cmp_sub_box(const void *a, const void *b) {
+    const sub_box *p = (const sub_box *)a, *q = (const sub_box *)b;
+    if (p->x0 != q->x0) return p->x0 < q->x0 ? -1 : 1;
+    return (p->sub > q->sub) - (p->sub < q->sub);
+}
+#define SUB_MAY_OVERLAP 0x80000000u
+
+/* Tells apart the outlines that may overlap: those are marked in `mark`, one value each, with SUB_MAY_OVERLAP. For the
+ * others adding signed areas is right, all with the sign of *sign, and for those marked too, out of the boxes in
+ * `over`. False if it was not looked at */
+static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign, overlap_list *over) {
+    const size_t n = p->subs_len;
+    if (n > 1000000u || p->pts_len >= SUB_MAY_OVERLAP) return false;
+    sub_box *box = (sub_box *)malloc(n * (sizeof(sub_box) + 3u * sizeof(uint32_t) + 1u) + sizeof(uint32_t));
+    if (!box) return false;
+    uint32_t *up = (uint32_t *)(box + n), *start = up + n, *list = start + n + 1u;
+    int8_t *signs = (int8_t *)(list + n); /* by place in `list` */
+    for (size_t i = 0; i < n; i++) {
+        const pgb_subpath *sp = &p->subs[i];
+        const pgb_pt *q = p->pts + sp->start;
+        sub_box v = { 1e30f, -1e30f, 1e30f, -1e30f, (uint32_t)i };
+        for (uint32_t k = 0; k < sp->count; k++) {
+            if (!isfinite(q[k].x) || !isfinite(q[k].y)) { free(box); return false; }
+            v.x0 = PGB_MIN(v.x0, q[k].x); v.x1 = PGB_MAX(v.x1, q[k].x);
+            v.y0 = PGB_MIN(v.y0, q[k].y); v.y1 = PGB_MAX(v.y1, q[k].y);
+        }
+        box[i] = v;
+        up[i] = (uint32_t)i;
+    }
+    if (n > 1) qsort(box, n, sizeof(sub_box), cmp_sub_box);
+
+    /* Those whose boxes touch go together. `up` is by place in `box` */
+    size_t budget = 64u * n;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = i + 1; j < n && box[j].x0 <= box[i].x1; j++) {
+            if (budget-- == 0) { free(box); return false; }
+            if (box[j].y0 > box[i].y1 || box[j].y1 < box[i].y0) continue;
+            join_roots(up, (uint32_t)i, (uint32_t)j);
+        }
+    }
+    memset(start, 0, (n + 1u) * sizeof(uint32_t));
+    size_t most_pts = 0, most_subs = 0;
+    for (size_t i = 0; i < n; i++) start[find_root(up, (uint32_t)i) + 1u]++;
+    for (size_t i = 0; i < n; i++) { most_subs = PGB_MAX(most_subs, (size_t)start[i + 1u]); start[i + 1u] += start[i]; }
+    for (size_t i = 0; i < n; i++) list[start[find_root(up, (uint32_t)i)]++] = box[i].sub;
+    for (size_t i = 0, from = 0; i < n; from = start[i++]) {
+        size_t pts = 0;
+        for (size_t k = from; k < start[i]; k++) pts += p->subs[list[k]].count;
+        most_pts = PGB_MAX(most_pts, pts);
+    }
+
+    outline_work work;
+    if (!outline_work_init(&work, most_pts, most_subs)) { free(box); return false; }
+    int first = 0;
+    for (size_t i = 0, from = 0; i < n; from = start[i++]) {
+        if (start[i] == from) continue;
+        outlines_sign(p, list + from, start[i] - from, &work, signs + from, over);
+    }
+    for (int pass = 0; pass < 2 && first == 0; pass++) {
+        for (size_t k = 0; k < n && first == 0; k++) {
+            if (signs[k] != NO_AREA && (pass || signs[k] * signs[k] == 1)) first = signs[k] > 0 ? 1 : -1;
+        }
+    }
+    for (size_t k = 0; k < n; k++) {
+        if (signs[k] == NO_AREA || signs[k] == first) continue;
+        mark[list[k]] |= SUB_MAY_OVERLAP;
+        if (signs[k] * first > 0) continue;
+        const pgb_subpath *sp = &p->subs[list[k]]; /* the other way round: all of it */
+        overlap_box v = { 1e30f, -1e30f, 1e30f, -1e30f };
+        for (uint32_t i = 0; i < sp->count; i++) {
+            const pgb_pt u = p->pts[sp->start + i];
+            v.x0 = PGB_MIN(v.x0, u.x); v.x1 = PGB_MAX(v.x1, u.x);
+            v.y0 = PGB_MIN(v.y0, u.y); v.y1 = PGB_MAX(v.y1, u.y);
+        }
+        overlap_add(over, v);
+    }
+    free(work.mem);
+    free(box);
+    *sign = first;
+    return true;
+}
+
+/* Joins edges that follow one another on the same side of an outline and are all but straight, within 0.005 pixels:
+ * every vertex less is one cut less in its row. Returns how many are left */
+static size_t edges_straighten(rast_edge *edges, size_t n) {
+    enum { MOST = 24 };
+    float vx[MOST], vy[MOST]; /* vertices between the ends of the edge being made */
+    size_t out = 0, nv = 0;
+    for (size_t i = 0; i < n; i++) {
+        const rast_edge e = edges[i];
+        rast_edge *q = out ? &edges[out - 1] : NULL;
+        const bool down = q && q->dir == e.dir && q->y1 == e.y0 && q->x1 == e.x0;
+        const bool up = q && q->dir == e.dir && q->y0 == e.y1 && q->x0 == e.x1;
+        if ((down || up) && nv < MOST) {
+            rast_edge j = down ? (rast_edge){ q->x0, q->y0, e.x1, e.y1, e.dir } : (rast_edge){ e.x0, e.y0, q->x1, q->y1, e.dir };
+            vx[nv] = down ? e.x0 : e.x1;
+            vy[nv] = down ? e.y0 : e.y1;
+            const float dx = j.x1 - j.x0, dy = j.y1 - j.y0, tol = 0.005f * (PGB_MAX(fabsf(dx), dy));
+            size_t k = 0;
+            while (k <= nv && fabsf((vx[k] - j.x0) * dy - (vy[k] - j.y0) * dx) <= tol) k++;
+            if (k > nv) { *q = j; nv++; continue; }
+        }
+        nv = 0;
+        edges[out++] = e;
+    }
+    return out;
+}
+
+/* Puts first the edges of the outlines marked. ends: where those of each one end, with the mark; returns how many */
+static size_t edges_split(rast_edge *edges, size_t ne, size_t subs, const uint32_t *ends) {
+    size_t nd = 0;
+    for (size_t i = 0, from = 0; i < subs; i++) {
+        size_t to = ends[i] & ~SUB_MAY_OVERLAP;
+        if (ends[i] & SUB_MAY_OVERLAP) nd += to - from;
+        from = to;
+    }
+    if (nd == 0 || nd == ne) return nd;
+    rast_edge *rest = (rast_edge *)malloc((ne - nd) * sizeof(rast_edge));
+    if (!rest) return ne;
+    size_t a = 0, b = 0;
+    for (size_t i = 0, from = 0; i < subs; i++) {
+        size_t to = ends[i] & ~SUB_MAY_OVERLAP;
+        for (size_t k = from; k < to; k++) {
+            if (ends[i] & SUB_MAY_OVERLAP) edges[a++] = edges[k];
+            else                           rest[b++] = edges[k];
+        }
+        from = to;
+    }
+    memcpy(edges + nd, rest, b * sizeof(rast_edge));
+    free(rest);
+    return nd;
+}
+
+/* Whether the outlines from `mid` on stay clear of those before it. (ux, uy): the way they go one after the other;
+ * *hi: how far along it the earlier ones reach, and *hi_prev all but the last piece, which starts at `prev` */
+bool pgb_path_piece_apart(const pgb_path *p, size_t prev, size_t mid, float ux, float uy, float *hi_prev, float *hi) {
+    if (p->has_deferred_cubics) return false;
+    if (mid >= p->subs_len) return true;
+    float lo = 1e30f, top = -1e30f;
+    for (size_t si = mid; si < p->subs_len; si++) {
+        const pgb_subpath *sp = &p->subs[si];
+        for (uint32_t i = 0; i < sp->count; i++) {
+            float v = p->pts[sp->start + i].x * ux + p->pts[sp->start + i].y * uy;
+            if (v < lo) lo = v;
+            if (v > top) top = v;
+        }
+    }
+    const float reach = *hi, before = *hi_prev;
+    *hi_prev = reach;
+    *hi = top > reach ? top : reach;
+    if (lo > reach) return true;
+    if (lo <= before || top <= reach) return false;
+
+    /* Only the last piece reaches past `lo`: no segment there may meet, and no outline may fall whole inside */
+    enum { CAP = 48 };
+    pgb_pt sa[CAP][2], sb[CAP][2];
+    size_t na = 0, nb = 0;
+    for (int part = 0; part < 2; part++) {
+        for (size_t si = part ? mid : prev; si < (part ? p->subs_len : mid); si++) {
+            const pgb_subpath *sp = &p->subs[si];
+            uint32_t in = 0;
+            for (uint32_t i = 0; i < sp->count; i++) {
+                pgb_pt a = p->pts[sp->start + i], b = p->pts[sp->start + (i + 1 == sp->count ? 0 : i + 1)];
+                float va = a.x * ux + a.y * uy, vb = b.x * ux + b.y * uy;
+                bool ia = part ? va <= reach : va >= lo, ib = part ? vb <= reach : vb >= lo;
+                in += ia;
+                if (!ia && !ib) continue;
+                if ((part ? nb : na) == CAP) return false;
+                if (part) { sb[nb][0] = a; sb[nb++][1] = b; }
+                else      { sa[na][0] = a; sa[na++][1] = b; }
+            }
+            if (in == sp->count) return false;
+        }
+    }
+    for (size_t i = 0; i < na; i++)
+        for (size_t j = 0; j < nb; j++) if (segs_meet(sa[i][0], sa[i][1], sb[j][0], sb[j][1])) return false;
+    return true;
+}
+
 static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_intersect,
                              int W, int H, const pgb_path *path, pgb_mat ctm,
                              bool even_odd, float r, float g, float b, float alpha,
@@ -1407,8 +2366,10 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             return;
         }
 
+        const bool simple = path->simple || !poly_meets_itself(tx, ty, n);
+
         /* Sub-pixel polygon strictly inside a single integer pixel: exact Shoelace area in ~5 ns! */
-        if ((maxx - minx) <= 1.0f && (maxy - miny) <= 1.0f &&
+        if (simple && (maxx - minx) <= 1.0f && (maxy - miny) <= 1.0f &&
             floorf(minx) == floorf(maxx - 1e-6f) && floorf(miny) == floorf(maxy - 1e-6f)) {
             float area2 = 0.0f;
             for (size_t i = 0; i < n; i++) {
@@ -1450,7 +2411,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         int by0 = (miny > 0.0f) ? (int)floorf(miny) : 0;
         int by1 = (maxy < (float)H) ? (int)ceilf(maxy) : H;
         int bw = bx1 - bx0;
-        if (bw > 0 && bw <= 48 && by0 < by1) {
+        if (simple && bw > 0 && bw <= 48 && by0 < by1) {
             float cov_loc[52], area_loc[52];
             for (int y = by0; y < by1; y++) {
                 memset(cov_loc, 0, (size_t)(bw + 2) * sizeof(float));
@@ -1538,9 +2499,11 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     size_t ne = 0;
     int y_min = H, y_max = 0;
     int x_min = W, x_max = 0;
+    uint32_t *sub_ne = path->simple ? NULL : (uint32_t *)malloc(path->subs_len * sizeof(uint32_t)); /* edges up to each one */
 
     for (size_t si = 0; si < path->subs_len; si++) {
         const pgb_subpath *sp = &path->subs[si];
+        if (sub_ne && si > 0) sub_ne[si - 1] = (uint32_t)ne;
         if (sp->count < 2) continue;
         const pgb_pt *p = path->pts + sp->start;
         float ma = (float)ctm.a, mb = (float)ctm.b, mc = (float)ctm.c, md = (float)ctm.d;
@@ -1608,12 +2571,14 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         }
     }
 
+    if (sub_ne) sub_ne[path->subs_len - 1] = (uint32_t)ne;
     if (ne >= 4096) {
-        ne = cancel_opposite_edges(edges, ne);
+        ne = cancel_opposite_edges(edges, ne, sub_ne, path->subs_len);
     }
 
     if (ne == 0 || y_min >= y_max || x_min >= x_max) {
         if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H);
+        free(sub_ne);
         free(edges);
         return;
     }
@@ -1633,6 +2598,14 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
      * else SUB_Y=2) and tight band partitioning to minimize AET seeding overhead! */
     int bw = x_max - x_min;
     bool use_exact = (ne >= 32768 && bw <= 65535);
+    if (use_exact) { /* sampled scanlines, only where so many edges share each row that walking them would not pay */
+        uint64_t rows = 0;
+        for (size_t ei = 0; ei < ne; ei++) {
+            float a = edges[ei].y0 > 0.0f ? edges[ei].y0 : 0.0f, b2 = edges[ei].y1 < (float)H ? edges[ei].y1 : (float)H;
+            rows += (uint64_t)(b2 - a) + 1u;
+        }
+        use_exact = rows / (uint64_t)(y_max - y_min) >= 1024u;
+    }
     int nt = nthreads > 0 ? nthreads : 1;
     int sub_y_cnt = 2;
     int band_h;
@@ -1643,6 +2616,20 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             if (dy < 0.75f && fabsf(edges[ei].x1 - edges[ei].x0) > 2.0f * dy) short_y++;
         }
         if (short_y * 100u > ne) sub_y_cnt = 4;
+        /* Whole shapes flatter than a pixel can hide between scanlines */
+        size_t flat = 0;
+        for (size_t si = 0; si < path->subs_len; si++) {
+            const pgb_subpath *sp = &path->subs[si];
+            float lo = 1e30f, hi = -1e30f;
+            for (uint32_t i = 0; i < sp->count; i++) {
+                const pgb_pt *q = &path->pts[sp->start + i];
+                float dy = (float)ctm.b * q->x + (float)ctm.d * q->y;
+                if (dy < lo) lo = dy;
+                if (dy > hi) hi = dy;
+            }
+            if (hi - lo < 0.75f) flat++;
+        }
+        if (flat * 20u > path->subs_len) sub_y_cnt = 16;
         int target_bands = pgb_num_all_cpus() * 3;
         if (target_bands < 8) target_bands = 8;
         if (target_bands > 32) target_bands = 32;
@@ -1695,8 +2682,37 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     band_scan_ctx bctx = {
         edges, ne, g_row_off, g_row_idx, g_row_max_y1,
         W, H, x_min, x_max, y_min, y_max, band_h, sub_y_cnt, even_odd,
-        surf, out_mask, mask_intersect, r, g, b, alpha, bm, smask
+        surf, out_mask, mask_intersect, r, g, b, alpha, bm, smask, path->simple ? 0 : ne, 0, NULL, 0
     };
+    static const overlap_box everywhere = { -1e30f, 1e30f, -1e30f, 1e30f };
+    overlap_list over = { NULL, 0, 0, false };
+    if (!use_exact && !path->simple) {
+        bctx.box = &everywhere;
+        bctx.n_box = 1;
+        if (sub_ne && path_find_overlaps(path, sub_ne, &bctx.sign, &over)) {
+            double det = ctm.a * ctm.d - ctm.b * ctm.c;
+            if (det > 0.0) bctx.sign = -bctx.sign; /* the side on the left of an anticlockwise outline goes down */
+            bctx.n_doubt = edges_split(edges, ne, path->subs_len, sub_ne);
+            for (size_t i = 0; i < over.n; i++) {
+                overlap_box *q = &over.v[i], d = { 1e30f, -1e30f, 1e30f, -1e30f };
+                for (int k = 0; k < 4; k++) {
+                    double x, y;
+                    pgb_mat_apply(ctm, (k & 1) ? q->x1 : q->x0, (k & 2) ? q->y1 : q->y0, &x, &y);
+                    d.x0 = PGB_MIN(d.x0, (float)x - 0.01f); d.x1 = PGB_MAX(d.x1, (float)x + 0.01f);
+                    d.y0 = PGB_MIN(d.y0, (float)y - 0.01f); d.y1 = PGB_MAX(d.y1, (float)y + 0.01f);
+                }
+                *q = d;
+            }
+            if (!over.all) { bctx.box = over.v; bctx.n_box = over.n; }
+        }
+        size_t left = edges_straighten(edges, bctx.n_doubt);
+        if (left < bctx.n_doubt) {
+            memmove(edges + left, edges + bctx.n_doubt, (ne - bctx.n_doubt) * sizeof(rast_edge));
+            bctx.ne = ne -= bctx.n_doubt - left;
+            bctx.n_doubt = left;
+        }
+    }
+    free(sub_ne);
     pgb_parallel_fn task_fn = use_exact ? exact_scan_band_task : band_scan_task;
     if (use_exact && n_bands > 1 && nt > 1) {
         pgb_parallel_for_all_cpus(n_bands, task_fn, &bctx);
@@ -1709,6 +2725,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     free(g_row_idx);
     free(g_row_max_y1);
     free(edges);
+    free(over.v);
 }
 
 void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
@@ -1780,7 +2797,7 @@ static void draw_segment_analytic(pgb_surface *surf,
     }
 
     double half_w = 0.5 * wpx;
-    double pad = half_w + 1.5;
+    double pad = (line_cap == 2 ? half_w * M_SQRT2 : half_w) + 1.5; /* a square end reaches further at its corners */
     double fx0 = fmin(x0, x1) - pad, fx1 = fmax(x0, x1) + pad;
     double fy0 = fmin(y0, y1) - pad, fy1 = fmax(y0, y1) + pad;
     if (fx1 <= 0.0 || fx0 >= (double)W || fy1 <= 0.0 || fy0 >= (double)H) return;
@@ -2039,7 +3056,7 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
 
         /* Thick analytical rotated-box stroke clipped to [by0, by1) */
         double half_w = 0.5 * wpx;
-        double pad = half_w + 1.5;
+        double pad = (s->cap == 2 ? half_w * M_SQRT2 : half_w) + 1.5; /* a square end reaches further at its corners */
         double bx0_f = fmin(x0, x1) - pad, bx1_f = fmax(x0, x1) + pad;
         double by0_f = fmin(y0, y1) - pad, by1_f = fmax(y0, y1) + pad;
         if (bx1_f <= 0.0 || bx0_f >= (double)W || by1_f <= (double)by0 || by0_f >= (double)by1) continue;
@@ -2262,7 +3279,7 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
         double wpx = s->wpx;
         if (wpx > (double)(W + H) * 2.0) wpx = (double)(W + H) * 2.0;
         double half_w = 0.5 * wpx;
-        double pad = half_w + 1.5;
+        double pad = (s->cap == 2 ? half_w * M_SQRT2 : half_w) + 1.5; /* a square end reaches further at its corners */
         double bx0_f = fmin(x0, x1) - pad, bx1_f = fmax(x0, x1) + pad;
         double by0_f = fmin(y0, y1) - pad, by1_f = fmax(y0, y1) + pad;
         if (bx1_f <= 0.0 || bx0_f >= (double)W || by1_f <= (double)by0 || by0_f >= (double)by1) continue;
@@ -3168,7 +4185,7 @@ static void stroke_emit_arc_sweep(pgb_path *out, double cx, double cy, double ra
         if (max_step > 1e-4) steps = (int)ceil(ada / max_step);
     }
     if (steps < 2) steps = 2;
-    if (steps > 64) steps = 64;
+    if (steps > 256) steps = 256;
     for (int k = 1; k < steps; k++) {
         double ang = a0 + da * ((double)k / (double)steps);
         pgb_path_lineto(out, cx + rad * cos(ang), cy + rad * sin(ang));
@@ -3185,7 +4202,7 @@ static void stroke_emit_round_dot_path(pgb_path *out, double cx, double cy, doub
         if (max_step > 1e-4) steps = (int)ceil((2.0 * M_PI) / max_step);
     }
     if (steps < 12) steps = 12;
-    if (steps > 64) steps = 64;
+    if (steps > 256) steps = 256;
     for (int k = 0; k < steps; k++) {
         double ang = (2.0 * M_PI * (double)k) / (double)steps;
         double px = cx + rad * cos(ang);
@@ -3196,159 +4213,125 @@ static void stroke_emit_round_dot_path(pgb_path *out, double cx, double cy, doub
     pgb_path_close(out);
 }
 
-/* Emit CCW cap at endpoint P=(px,py) pointing outward along unit vector (dx,dy). */
+/* The end of a stroke at P, going outwards along (dx, dy): from its right side to its left one, both left out */
 static void stroke_emit_cap(pgb_path *out, double px, double py, double dx, double dy,
                             double half_w, int line_cap, double tol_u) {
-    if (line_cap == 0) return; /* butt */
-    double mx = -dy, my = dx;  /* left normal to outward dir */
-    if (line_cap == 2) {       /* projecting square */
-        pgb_path_moveto(out, px - half_w * mx, py - half_w * my);
-        pgb_path_lineto(out, px + half_w * dx - half_w * mx, py + half_w * dy - half_w * my);
-        pgb_path_lineto(out, px + half_w * dx + half_w * mx, py + half_w * dy + half_w * my);
-        pgb_path_lineto(out, px + half_w * mx, py + half_w * my);
-        pgb_path_close(out);
+    if (line_cap == 2) { /* projecting square */
+        pgb_path_lineto(out, px + half_w * (dx + dy), py + half_w * (dy - dx));
+        pgb_path_lineto(out, px + half_w * (dx - dy), py + half_w * (dy + dx));
     } else if (line_cap == 1) { /* round */
-        double a0 = atan2(-my, -mx);
-        pgb_path_moveto(out, px - half_w * mx, py - half_w * my);
-        stroke_emit_arc_sweep(out, px, py, half_w, a0, M_PI, tol_u);
-        pgb_path_lineto(out, px + half_w * mx, py + half_w * my);
-        pgb_path_close(out);
+        stroke_emit_arc_sweep(out, px, py, half_w, atan2(-dx, dy), M_PI, tol_u);
     }
 }
 
-/* Emit exact ISO 32000-1 §8.4.3.4 CCW join polygon at vertex P between incoming u0 and outgoing u1. */
-static void stroke_emit_join(pgb_path *out, double px, double py,
-                             double u0x, double u0y, double u1x, double u1y,
-                             double half_w, int line_join, double miter_limit, double tol_u) {
-    double n0x = -u0y, n0y = u0x;
-    double n1x = -u1y, n1y = u1x;
-    double dot = u0x * u1x + u0y * u1y;
-    if (dot > 1.0) dot = 1.0;
-    else if (dot < -1.0) dot = -1.0;
-    double cross = u0x * u1y - u0y * u1x;
+typedef struct stroke_pen { pgb_path *out; bool started; } stroke_pen;
 
-    if (fabs(cross) <= 1e-9) {
-        if (dot < 0.0 && line_join == 1) {
-            /* 180-degree reversal with round join */
-            double a0 = atan2(-n0y, -n0x);
-            pgb_path_moveto(out, px - half_w * n0x, py - half_w * n0y);
-            stroke_emit_arc_sweep(out, px, py, half_w, a0, M_PI, tol_u);
-            pgb_path_lineto(out, px + half_w * n0x, py + half_w * n0y);
-            pgb_path_close(out);
+static void pen_to(stroke_pen *pen, double x, double y) {
+    if (pen->started) pgb_path_lineto(pen->out, x, y);
+    else              pgb_path_moveto(pen->out, x, y);
+    pen->started = true;
+}
+
+/* The right side of a stroke where it turns at P from u0 to u1 (ISO 32000-1 §8.4.3.4). l0, l1: how long the segments
+ * before and after are.
+ * Going through P on the inside of the turn, the outline winds around every point as many times as the segments, each
+ * a rectangle, and the wedge of the join do together. Cutting that corner where both sides meet takes away what the two
+ * rectangles have in common there, once: it stays covered, and the outline does not cross itself */
+static void stroke_emit_turn(stroke_pen *pen, double px, double py, double u0x, double u0y, double u1x, double u1y,
+                             double l0, double l1, double half_w, int line_join, double miter_limit, double tol_u) {
+    const double r0x = u0y, r0y = -u0x, r1x = u1y, r1y = -u1x; /* to the right */
+    const double cross = u0x * u1y - u0y * u1x, dot = u0x * u1x + u0y * u1y, both = 1.0 + dot;
+    const double ax = px + half_w * r0x, ay = py + half_w * r0y, bx = px + half_w * r1x, by = py + half_w * r1y;
+
+    if (fabs(cross) <= 1e-9 && dot > 0.0) {
+        pen_to(pen, bx, by);
+        return;
+    }
+    /* Where both sides meet, for either side of the turn */
+    const double k = both > 1e-12 ? half_w / both : 0.0, mx = px + (r0x + r1x) * k, my = py + (r0y + r1y) * k;
+    if (cross < 0.0 && fabs(cross) > 1e-9) { /* inside */
+        const double back = -cross * k;
+        if (both > 1e-12 && back <= l0 && back <= l1) {
+            pen_to(pen, mx, my);
+        } else {
+            pen_to(pen, ax, ay);
+            pen_to(pen, px, py);
+            pen_to(pen, bx, by);
         }
         return;
     }
-
-    double side = (cross < 0.0) ? 1.0 : -1.0; /* outer side */
-    double o0x = side * n0x, o0y = side * n0y;
-    double o1x = side * n1x, o1y = side * n1y;
-    double ax = px + half_w * o0x, ay = py + half_w * o0y;
-    double bx = px + half_w * o1x, by = py + half_w * o1y;
-
-    /* Order (first, last) so (P, first, ..., last) is strictly CCW */
-    double fx, fy, lx, ly, a_start;
-    if (cross > 0.0) {
-        fx = ax; fy = ay; lx = bx; ly = by;
-        a_start = atan2(o0y, o0x);
-    } else {
-        fx = bx; fy = by; lx = ax; ly = ay;
-        a_start = atan2(o1y, o1x);
+    /* A turn too slight for any join to be told from another, or a miter within its limit: L^2 (1 - cos) >= 2 */
+    const bool slight = dot > 0.0 && half_w * cross * cross < tol_u;
+    if (slight || (line_join == 0 && fabs(cross) > 1e-9 && both > 1e-12 && miter_limit * miter_limit * both >= 2.0)) {
+        pen_to(pen, mx, my);
+        return;
     }
-
-    /* Exact division-free miter test: L^2 * (1 - cos_theta) >= 2.0, where cos_theta = -dot(u0, u1) */
-    double one_minus_cos = 1.0 + dot;
-    if (line_join == 0 && miter_limit * miter_limit * one_minus_cos >= 2.0 && one_minus_cos > 1e-12) {
-        double inv_d = half_w / one_minus_cos;
-        double mx = px + (o0x + o1x) * inv_d;
-        double my = py + (o0y + o1y) * inv_d;
-        pgb_path_moveto(out, px, py);
-        pgb_path_lineto(out, fx, fy);
-        pgb_path_lineto(out, mx, my);
-        pgb_path_lineto(out, lx, ly);
-        pgb_path_close(out);
-    } else if (line_join == 1) {
-        double phi = acos(dot);
-        pgb_path_moveto(out, px, py);
-        pgb_path_lineto(out, fx, fy);
-        stroke_emit_arc_sweep(out, px, py, half_w, a_start, phi, tol_u);
-        pgb_path_lineto(out, lx, ly);
-        pgb_path_close(out);
-    } else {
-        /* Bevel join (line_join == 2 or miter fallback) */
-        pgb_path_moveto(out, px, py);
-        pgb_path_lineto(out, fx, fy);
-        pgb_path_lineto(out, lx, ly);
-        pgb_path_close(out);
+    pen_to(pen, ax, ay);
+    if (line_join == 1) {
+        const double phi = acos(dot > 1.0 ? 1.0 : dot < -1.0 ? -1.0 : dot);
+        stroke_emit_arc_sweep(pen->out, px, py, half_w, atan2(r0y, r0x), phi, tol_u);
     }
+    pen_to(pen, bx, by);
 }
 
-/* Build unified CCW stroke outline polygons for a cleaned polyline into `out` (in user space). */
-static void stroke_emit_polyline_outline(pgb_path *out, const double *vx, const double *vy,
-                                         size_t nv, bool closed, double half_w,
+/* The outline of a stroked polyline, anticlockwise, into `out` (in user space): all around it if it is open; if it is
+ * closed, its right side and, the other way, its left one */
+static void stroke_emit_polyline_outline(pgb_path *out, const double *px, const double *py,
+                                         size_t np, bool closed, double half_w,
                                          int line_cap, int line_join, double miter_limit,
                                          double tol_u) {
-    if (nv == 0) return;
+    if (np == 0) return;
+    double stk[5 * 65];
+    double *mem = np <= 64 ? stk : (double *)malloc(5u * (np + 1u) * sizeof(double));
+    if (!mem) return;
+    double *vx = mem, *vy = vx + np + 1, *ux = vy + np + 1, *uy = ux + np + 1, *len = uy + np + 1;
+    size_t nv = 0;
+    for (size_t i = 0; i < np; i++) { /* without segments of no length */
+        if (nv > 0) {
+            const double dx = px[i] - vx[nv - 1], dy = py[i] - vy[nv - 1], l = hypot(dx, dy);
+            if (l <= 1e-12) continue;
+            ux[nv - 1] = dx / l; uy[nv - 1] = dy / l; len[nv - 1] = l;
+        }
+        vx[nv] = px[i]; vy[nv] = py[i];
+        nv++;
+    }
+    if (closed && nv > 1) {
+        const double dx = vx[0] - vx[nv - 1], dy = vy[0] - vy[nv - 1], l = hypot(dx, dy);
+        if (l <= 1e-12) nv--;
+        else { ux[nv - 1] = dx / l; uy[nv - 1] = dy / l; len[nv - 1] = l; }
+    }
     if (nv == 1) {
         if (line_cap == 1) stroke_emit_round_dot_path(out, vx[0], vy[0], half_w, tol_u);
-        return;
-    }
-    size_t nseg = closed ? nv : (nv - 1);
-    double u_stk_x[64], u_stk_y[64];
-    double *ux = (nseg <= 64) ? u_stk_x : (double *)malloc(nseg * sizeof(double));
-    double *uy = (nseg <= 64) ? u_stk_y : (double *)malloc(nseg * sizeof(double));
-    if (!ux || !uy) {
-        if (ux != u_stk_x) free(ux);
-        if (uy != u_stk_y) free(uy);
-        return;
-    }
-
-    for (size_t i = 0; i < nseg; i++) {
-        size_t j = (i + 1 == nv) ? 0 : (i + 1);
-        double dx = vx[j] - vx[i], dy = vy[j] - vy[i];
-        double len = hypot(dx, dy);
-        if (len > 1e-12) {
-            ux[i] = dx / len;
-            uy[i] = dy / len;
-        } else {
-            ux[i] = 0.0;
-            uy[i] = 0.0;
-        }
-        double nx = -uy[i], ny = ux[i];
-        if (len > 1e-12) {
-            pgb_path_moveto(out, vx[i] - half_w * nx, vy[i] - half_w * ny);
-            pgb_path_lineto(out, vx[j] - half_w * nx, vy[j] - half_w * ny);
-            pgb_path_lineto(out, vx[j] + half_w * nx, vy[j] + half_w * ny);
-            pgb_path_lineto(out, vx[i] + half_w * nx, vy[i] + half_w * ny);
-            pgb_path_close(out);
-        }
-    }
-
-    if (closed) {
+    } else if (closed) {
+        stroke_pen right = { out, false }, left = { out, false };
         for (size_t k = 0; k < nv; k++) {
-            size_t prev = (k == 0) ? (nv - 1) : (k - 1);
-            if ((ux[prev] != 0.0 || uy[prev] != 0.0) && (ux[k] != 0.0 || uy[k] != 0.0)) {
-                stroke_emit_join(out, vx[k], vy[k], ux[prev], uy[prev], ux[k], uy[k],
-                                 half_w, line_join, miter_limit, tol_u);
-            }
+            const size_t p = k ? k - 1 : nv - 1;
+            stroke_emit_turn(&right, vx[k], vy[k], ux[p], uy[p], ux[k], uy[k], len[p], len[k], half_w, line_join, miter_limit, tol_u);
         }
+        pgb_path_close(out);
+        for (size_t k = nv; k-- > 0;) {
+            const size_t p = k ? k - 1 : nv - 1;
+            stroke_emit_turn(&left, vx[k], vy[k], -ux[k], -uy[k], -ux[p], -uy[p], len[k], len[p], half_w, line_join, miter_limit, tol_u);
+        }
+        pgb_path_close(out);
     } else {
-        for (size_t k = 1; k + 1 < nv; k++) {
-            if ((ux[k - 1] != 0.0 || uy[k - 1] != 0.0) && (ux[k] != 0.0 || uy[k] != 0.0)) {
-                stroke_emit_join(out, vx[k], vy[k], ux[k - 1], uy[k - 1], ux[k], uy[k],
-                                 half_w, line_join, miter_limit, tol_u);
-            }
+        const size_t e = nv - 1, z = nv - 2; /* last vertex, last segment */
+        stroke_pen pen = { out, false };
+        pen_to(&pen, vx[0] + half_w * uy[0], vy[0] - half_w * ux[0]);
+        for (size_t k = 1; k < e; k++) {
+            stroke_emit_turn(&pen, vx[k], vy[k], ux[k - 1], uy[k - 1], ux[k], uy[k], len[k - 1], len[k], half_w, line_join, miter_limit, tol_u);
         }
-        if (ux[0] != 0.0 || uy[0] != 0.0) {
-            stroke_emit_cap(out, vx[0], vy[0], -ux[0], -uy[0], half_w, line_cap, tol_u);
+        pen_to(&pen, vx[e] + half_w * uy[z], vy[e] - half_w * ux[z]);
+        stroke_emit_cap(out, vx[e], vy[e], ux[z], uy[z], half_w, line_cap, tol_u);
+        pen_to(&pen, vx[e] - half_w * uy[z], vy[e] + half_w * ux[z]);
+        for (size_t k = e; k-- > 1;) {
+            stroke_emit_turn(&pen, vx[k], vy[k], -ux[k], -uy[k], -ux[k - 1], -uy[k - 1], len[k], len[k - 1], half_w, line_join, miter_limit, tol_u);
         }
-        if (ux[nseg - 1] != 0.0 || uy[nseg - 1] != 0.0) {
-            stroke_emit_cap(out, vx[nv - 1], vy[nv - 1], ux[nseg - 1], uy[nseg - 1],
-                            half_w, line_cap, tol_u);
-        }
+        pen_to(&pen, vx[0] - half_w * uy[0], vy[0] + half_w * ux[0]);
+        stroke_emit_cap(out, vx[0], vy[0], -ux[0], -uy[0], half_w, line_cap, tol_u);
+        pgb_path_close(out);
     }
-
-    if (ux != u_stk_x) free(ux);
-    if (uy != u_stk_y) free(uy);
+    if (mem != stk) free(mem);
 }
 
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
@@ -3446,7 +4429,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     pgb_path outline;
     bool outline_inited = false;
     double half_w = 0.5 * line_width;
-    double tol_u = 0.15 / scale;
+    double tol_u = 0.01 / scale; /* of an arc from its chords: under 3 levels in 255 */
 
     for (size_t si = 0; si < path->subs_len; si++) {
         const pgb_subpath *sp = &path->subs[si];

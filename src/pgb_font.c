@@ -717,6 +717,7 @@ typedef struct ttf_cache_slot {
     bool ascii_cached[128];
     float *glyph_em_area; /* allocated lazily up to min(num_glyphs, 4096) */
     uint8_t *glyph_area_ok;
+    uint8_t *glyph_sign; /* 0: not looked at yet; 1, 3: pgb_path_simple_sign + 2; 2: not simple */
     size_t glyph_area_cap;
     /* Cached PDF /Widths array if same font_dict pointer */
     const pgb_obj *last_fdict;
@@ -739,6 +740,7 @@ static void ttf_cache_slot_clear(ttf_cache_slot *s) {
     free(s->data);
     free(s->glyph_em_area);
     free(s->glyph_area_ok);
+    free(s->glyph_sign);
     memset(s, 0, sizeof(*s));
 }
 
@@ -1244,6 +1246,28 @@ static double ttf_glyph_em_area_cached(ttf_cache_slot *slot, const ttf_font *tf,
     return area;
 }
 
+/* Whether a glyph overlaps itself does not depend on its size or place: it is looked at once, large */
+static int ttf_glyph_simple_sign(ttf_cache_slot *slot, const ttf_font *tf, uint16_t gid) {
+    if (!slot || gid >= tf->num_glyphs) return 0;
+    if (!slot->glyph_sign) slot->glyph_sign = (uint8_t *)calloc((size_t)tf->num_glyphs, 1);
+    if (!slot->glyph_sign) return 0;
+    if (!slot->glyph_sign[gid]) {
+        double k = 1000.0 / (double)tf->units_per_em;
+        pgb_mat m = { k, 0.0, 0.0, k, 0.0, 0.0 };
+        pgb_path p;
+        pgb_path_init(&p);
+        p.px_tol = GLYPH_PX_TOL * 20.0;
+        int sign = 0;
+        if (ttf_build_glyph_path(tf, gid, m, &p, 0)) {
+            pgb_path_ensure_flat(&p);
+            sign = pgb_path_simple_sign(&p);
+        }
+        pgb_path_free(&p);
+        slot->glyph_sign[gid] = (uint8_t)(sign + 2);
+    }
+    return (int)slot->glyph_sign[gid] - 2;
+}
+
 typedef struct glyph_run_item {
     uint16_t gid;
     double off_x, off_y; /* origin shift in text space (non-zero for WMode==1) */
@@ -1322,12 +1346,27 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
     pgb_path dev_path;
     pgb_path_init(&dev_path);
     dev_path.px_tol = GLYPH_PX_TOL;
+    /* Glyphs that do not overlap themselves nor the one before: then the whole line does not */
+    bool apart = slot != NULL && render_mode != 3;
+    int line_sign = 0;
+    size_t prev_sub = 0;
+    float reach_prev = -1e30f, reach = -1e30f;
+    const double ul = hypot(t2d.a, t2d.b);
+    const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
     for (size_t i = 0; i < n_glyphs; i++) {
         if (render_mode != 3) {
+            const size_t first_sub = dev_path.subs_len;
             pgb_mat g2t = { scale * th, 0.0, 0.0, scale,
                             pen_x + items[i].off_x, pen_y + items[i].off_y + trise };
             pgb_mat g2d = pgb_mat_mul(g2t, t2d);
             ttf_build_glyph_path(tf, items[i].gid, g2d, &dev_path, 0);
+            if (apart && dev_path.subs_len > first_sub) {
+                int sign = ttf_glyph_simple_sign(slot, tf, items[i].gid);
+                if (line_sign == 0) line_sign = sign;
+                apart = sign != 0 && sign == line_sign &&
+                        pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                prev_sub = first_sub;
+            }
         }
         if (items[i].has_adv) {
             pen_x += items[i].adv_x;
@@ -1340,6 +1379,7 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
     if (out_adv_y) *out_adv_y = pen_y;
 
     if (dev_path.subs_len > 0) {
+        dev_path.simple = apart;
         emit_dev_glyph_path(&dev_path, surf, r, g, b, alpha, bm, smask,
                             render_mode, clip_out, dev_h * 0.04, nthreads);
     }

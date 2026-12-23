@@ -597,6 +597,7 @@ typedef struct pgb_path {
     bool defer_flatten;
     double px_tol; /* set when the points are already pixels: curves are not split finer than this */
     bool has_deferred_cubics;
+    bool simple; /* known to go in and out only once anywhere: no outline meets itself or another */
 } pgb_path;
 
 void pgb_path_init(pgb_path *p);
@@ -605,10 +606,12 @@ void pgb_path_grow_pts(pgb_path *p, size_t need);
 void pgb_path_grow_subs(pgb_path *p);
 void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3);
 void pgb_path_ensure_flat(pgb_path *p);
+int pgb_path_simple_sign(const pgb_path *p);
+bool pgb_path_piece_apart(const pgb_path *p, size_t prev, size_t mid, float ux, float uy, float *hi_prev, float *hi);
 
 static inline void pgb_path_reset(pgb_path *p) {
     p->pts_len = 0; p->subs_len = 0; p->has_cur = false;
-    p->raw_len = 0; p->raw_overflow = false; p->has_deferred_cubics = false;
+    p->raw_len = 0; p->raw_overflow = false; p->has_deferred_cubics = false; p->simple = false;
 }
 
 static inline void pgb_path_moveto(pgb_path *p, double x, double y) {

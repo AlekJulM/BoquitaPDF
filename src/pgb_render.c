@@ -957,7 +957,7 @@ static inline void push_stroke_seg(render_ctx *rc, double x0, double y0, double 
         rc->stroke_batch = (pgb_stroke_seg *)realloc(rc->stroke_batch, nc * sizeof(pgb_stroke_seg));
         rc->stroke_cap = nc;
     }
-    float pad = (float)(0.5 * wpx + 1.5);
+    float pad = (float)((cap == 2 ? M_SQRT1_2 : 0.5) * wpx + 1.5);
     float fy0 = (float)y0, fy1 = (float)y1;
     rc->stroke_batch[rc->stroke_len++] = (pgb_stroke_seg){
         (float)x0, fy0, (float)x1, fy1, (float)wpx,
@@ -3293,11 +3293,21 @@ static pgb_obj *resolve_cached_font(render_ctx *rc, bool *out_is_t3) {
     return rc->cached_font_obj;
 }
 
-/* Text under a third of a pixel is not drawn. (a, b): text space x axis on the device. In a Type 3 font it is
- * /FontMatrix that sets the scale, so its size alone says nothing */
-static bool text_is_tiny(render_ctx *rc, double a, double b) {
-    double px2 = rc->font_size * rc->font_size * (a * a + b * b);
-    if (px2 >= 0.1225) return false;
+/* Squared scale of text space on the device along its larger axis. /Tz and /Tm may split one size in any way, and
+ * may stretch it: one axis alone says nothing */
+static inline double text_scale2(pgb_mat tm, pgb_mat ctm, double tz) {
+    double xa = tm.a * ctm.a + tm.b * ctm.c, xb = tm.a * ctm.b + tm.b * ctm.d;
+    double ya = tm.c * ctm.a + tm.d * ctm.c, yb = tm.c * ctm.b + tm.d * ctm.d;
+    double h = tz * 0.01, x2 = h * h * (xa * xa + xb * xb), y2 = ya * ya + yb * yb;
+    return x2 > y2 ? x2 : y2;
+}
+
+/* Text under a third of a pixel both ways is not drawn. In a Type 3 font it is /FontMatrix that sets the scale, so
+ * its size alone says nothing */
+static bool text_is_tiny(render_ctx *rc) {
+    const gs_state *g = &rc->stk[rc->sp];
+    double px2 = rc->font_size * rc->font_size * text_scale2(rc->tm, g->ctm, g->tz);
+    if (!(px2 < 0.1225)) return false;
     bool t3 = false;
     if (px2 > 0.0) resolve_cached_font(rc, &t3);
     return !t3;
@@ -4978,7 +4988,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             if (rc->oc_hidden_depth == 0) {
                 pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
                 int trm = g->text_render_mode;
-                if (trm >= 4 || !text_is_tiny(rc, t2d.a, t2d.b)) {
+                if (trm < 4 && text_is_tiny(rc)) trm = 3; /* not drawn, but what follows starts where it ends */
+                {
                     bool paints = (trm != 3 && trm != 7);
                     if (paints) {
                         materialize_lt_if_active(rc, true);
@@ -5184,7 +5195,7 @@ static PGB_ALWAYS_INLINE float poly_area_f(const float *x, const float *y, int n
 }
 
 /* Split a sub-pixel polygon (bbox <= 1x1 px) into exact pixel coverages (1, 2, or 4 pixels).
- * Zero-floorf integer binning + exact 4-mul box split for rectangles / tiny sub-pixel polygons! */
+ * Zero-floorf integer binning + exact 4-mul box split for rectangles! */
 static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *ty, int n,
                                        float minx, float miny, float maxx, float maxy,
                                        int W, int H,
@@ -5212,9 +5223,8 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
     float bw = maxx - minx, bh = maxy - miny;
     float box_a = bw * bh;
 
-    /* Fast exact 4-multiply box split for axis-aligned rects & tiny sub-pixel polygons (< 0.45 px) */
-    if ((n == 4 && fabsf(area - box_a) <= 1e-3f * box_a + 1e-5f) ||
-        (box_a > 1e-9f && bw <= 0.45f && bh <= 0.45f)) {
+    /* Fast exact 4-multiply box split, only for what fills its box: any other shape is clipped to each pixel */
+    if (n == 4 && fabsf(area - box_a) <= 1e-3f * box_a + 1e-7f) {
         float scale = (box_a > 1e-9f) ? (area / box_a) : 1.0f;
         float wx[2], hy[2];
         if (ix0 == ix1) { wx[0] = bw; wx[1] = 0.0f; }
@@ -5611,22 +5621,6 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
         if (c == '(') {
             p++;
             int parens = 1;
-            gs_state *g_cur = &rc->stk[rc->sp];
-            bool skip_tiny = false;
-            if (rc->in_text && g_cur->text_render_mode < 4) {
-                double a = rc->tm.a * g_cur->ctm.a + rc->tm.b * g_cur->ctm.c;
-                double b = rc->tm.a * g_cur->ctm.b + rc->tm.b * g_cur->ctm.d;
-                if (text_is_tiny(rc, a, b)) skip_tiny = true;
-            }
-            if (skip_tiny) {
-                while (p < end && parens > 0) {
-                    uint8_t ch = *p++;
-                    if (ch == '\\' && p < end) p++;
-                    else if (ch == '(') parens++;
-                    else if (ch == ')') parens--;
-                }
-                continue;
-            }
             begin_string(rc);
             while (p < end && parens > 0) {
                 uint8_t ch = *p++;
@@ -5670,16 +5664,6 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 continue;
             }
             p++;
-            gs_state *g_cur = &rc->stk[rc->sp];
-            if (rc->in_text && g_cur->text_render_mode < 4) {
-                double a = rc->tm.a * g_cur->ctm.a + rc->tm.b * g_cur->ctm.c;
-                double b = rc->tm.a * g_cur->ctm.b + rc->tm.b * g_cur->ctm.d;
-                if (text_is_tiny(rc, a, b)) {
-                    const uint8_t *gt = (const uint8_t *)memchr(p, '>', (size_t)(end - p));
-                    p = gt ? (gt + 1) : end;
-                    continue;
-                }
-            }
             begin_string(rc);
             int hi = -1;
             while (p < end && *p != '>') {
@@ -5888,16 +5872,17 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     rc->n_nums = 0;
                     continue;
                 }
-                {
-                    const gs_state *g = &rc->stk[rc->sp];
-                    if (g->text_render_mode < 4) {
-                        double a = rc->tm.a * g->ctm.a + rc->tm.b * g->ctm.c;
-                        double b = rc->tm.a * g->ctm.b + rc->tm.b * g->ctm.d;
-                        if (text_is_tiny(rc, a, b)) {
-                            rc->has_str = false;
-                            rc->n_nums = 0;
-                            continue;
-                        }
+                /* Tiny text at the end of its line: where it ends does not matter */
+                if (rc->stk[rc->sp].text_render_mode < 4) {
+                    const uint8_t *q = p;
+                    while (q < end && *q <= ' ') q++;
+                    if (end - q > 2 && q[2] <= ' ' && ((q[0] == 'E' && q[1] == 'T') || (q[0] == 'T' && q[1] == '*')) &&
+                        text_is_tiny(rc)) {
+                        rc->has_str = false;
+                        rc->str_len = 0;
+                        rc->n_tj = 0;
+                        rc->n_nums = 0;
+                        continue;
                     }
                 }
                 break;
@@ -6026,7 +6011,8 @@ typedef struct ir_wave_ctx {
     float clip_x0, clip_y0, clip_x1, clip_y1;
     char neutral_gs[8][32];
     int n_neutral_gs;
-    bool has_type3; /* some font has its scale in /FontMatrix: the text size alone says nothing */
+    bool keep_tiny; /* some font has its scale in /FontMatrix, or text also clips: its size alone says nothing */
+    double tz;
 } ir_wave_ctx;
 
 static inline bool ir_push_op(ir_slice *sl, ir_op op) {
@@ -6455,16 +6441,15 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     }
                     if (op2 == (('T' << 8) | 'f') && n_nums >= 1) {
                         cur_fs = nums[n_nums - 1];
-                        tiny_text = !ctx->has_type3 && cur_fs * cur_fs * tm_scale2 < 0.1225;
+                        tiny_text = !ctx->keep_tiny && cur_fs * cur_fs * tm_scale2 < 0.1225;
                         bt_saw_tf = true;
                         n_nums = 0;
                         continue;
                     }
                     if (op2 == (('T' << 8) | 'm') && n_nums >= 6) {
-                        double ta = nums[n_nums - 6] * ctx->ctm.a + nums[n_nums - 5] * ctx->ctm.c;
-                        double tb = nums[n_nums - 6] * ctx->ctm.b + nums[n_nums - 5] * ctx->ctm.d;
-                        tm_scale2 = ta * ta + tb * tb;
-                        tiny_text = !ctx->has_type3 && cur_fs * cur_fs * tm_scale2 < 0.1225;
+                        pgb_mat tm = { nums[n_nums - 6], nums[n_nums - 5], nums[n_nums - 4], nums[n_nums - 3], 0, 0 };
+                        tm_scale2 = text_scale2(tm, ctx->ctm, ctx->tz);
+                        tiny_text = !ctx->keep_tiny && cur_fs * cur_fs * tm_scale2 < 0.1225;
                         n_nums = 0;
                         continue;
                     }
@@ -7431,9 +7416,10 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     memset(&wctx, 0, sizeof(wctx));
     wctx.slices = rc->ir_pool;
     wctx.ctm = g0->ctm;
-    wctx.has_type3 = resources_have_type3(rc);
+    wctx.keep_tiny = resources_have_type3(rc) || g0->text_render_mode >= 4;
+    wctx.tz = g0->tz;
     wctx.ctm_scale = g0->ctm_scale;
-    wctx.ctm_scale2 = g0->ctm_scale * g0->ctm_scale;
+    wctx.ctm_scale2 = text_scale2(pgb_mat_ident(), g0->ctm, g0->tz);
     wctx.flat_tol_u = 0.04 / (g0->ctm_scale + 1e-9);
     wctx.ma = (float)g0->ctm.a; wctx.mb = (float)g0->ctm.b;
     wctx.mc = (float)g0->ctm.c; wctx.md = (float)g0->ctm.d;

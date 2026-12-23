@@ -52,6 +52,9 @@ jobs:
           assert len(rows) >= 56 and len(bad) == 0, f"{len(bad)} conformidad failures (total={len(rows)})"
           PY
 
+      - name: Verify exact coverage (text, polygons, thin rectangles, strokes)
+        run: /tmp/venv/bin/python3 tests/coverage.py /tmp/boquita-bin/boquitapdf
+
       - name: Verify Estabilidad (29 hostile + 150 fuzz under ASan + UBSan)
         run: |
           mkdir -p /tmp/pdf-arena/lectores/bin-asan
