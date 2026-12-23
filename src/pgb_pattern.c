@@ -27,6 +27,10 @@ typedef struct pat_poly {
     int n;
     bool closed;
     bool eo;
+    /* Sides by height: those that reach the slice b of [y0, y0 + n_bins / per_y) are at[off[b] .. off[b + 1]) */
+    int n_bins;
+    int *off, *at;
+    double y0, per_y;
 } pat_poly;
 
 /* Compact 48-byte command (fits cleanly in one 64B cache line for deep DAGs like babel!) */
@@ -76,6 +80,7 @@ static void pat_dag_free(pat_dag *dag) {
         for (int j = 0; j < pn->n_polys; j++) {
             free(pn->polys[j].x);
             free(pn->polys[j].y);
+            free(pn->polys[j].off);
         }
         free(pn->polys);
         free(pn->cmds);
@@ -92,6 +97,42 @@ static int pat_dag_find(const pat_dag *dag, int obj_num) {
     return -1;
 }
 
+/* So that a point is only tried against the sides at its height. Without memory for it, against all */
+static void pat_poly_index(pat_poly *pl) {
+    double lo = 1e300, hi = -1e300;
+    for (int i = 0; i < pl->n; i++) {
+        lo = fmin(lo, pl->y[i]);
+        hi = fmax(hi, pl->y[i]);
+    }
+    if (pl->n < 12 || !(hi > lo) || !isfinite(hi - lo)) return;
+    const int nb = pl->n;
+    const double per_y = nb / (hi - lo);
+    int *off = NULL;
+    size_t total = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0, j = pl->n - 1; i < pl->n; j = i++) {
+            int b0 = (int)((fmin(pl->y[i], pl->y[j]) - lo) * per_y) - 1, b1 = (int)((fmax(pl->y[i], pl->y[j]) - lo) * per_y) + 1;
+            if (b0 < 0) b0 = 0;
+            if (b1 >= nb) b1 = nb - 1;
+            if (pass == 0) total += (size_t)(b1 - b0 + 1);
+            else for (int b = b0; b <= b1; b++) off[nb + 1 + off[b + 1]++] = i;
+        }
+        if (pass == 1) break;
+        /* off[b + 1] goes from where slice b starts to where it ends */
+        if (total > 64u * (size_t)nb || !(off = (int *)calloc((size_t)nb + 1u + total, sizeof(int)))) return;
+        for (int i = 0, j = pl->n - 1; i < pl->n; j = i++) {
+            int b0 = (int)((fmin(pl->y[i], pl->y[j]) - lo) * per_y) - 1, b1 = (int)((fmax(pl->y[i], pl->y[j]) - lo) * per_y) + 1;
+            for (int b = b0 < 0 ? 0 : b0; b <= b1 && b + 2 <= nb; b++) off[b + 2]++;
+        }
+        for (int b = 2; b <= nb; b++) off[b] += off[b - 1];
+    }
+    pl->n_bins = nb;
+    pl->off = off;
+    pl->at = off + nb + 1;
+    pl->y0 = lo;
+    pl->per_y = per_y;
+}
+
 static int pat_add_poly(pat_node *pn, double *px, double *py, int n, bool closed, bool eo) {
     if (pn->n_polys >= pn->polys_cap) {
         int ncap = pn->polys_cap ? pn->polys_cap * 2 : 8;
@@ -101,7 +142,8 @@ static int pat_add_poly(pat_node *pn, double *px, double *py, int n, bool closed
         pn->polys_cap = ncap;
     }
     int idx = pn->n_polys++;
-    pn->polys[idx] = (pat_poly){ px, py, n, closed, eo };
+    pn->polys[idx] = (pat_poly){ px, py, n, closed, eo, 0, NULL, NULL, 0.0, 0.0 };
+    pat_poly_index(&pn->polys[idx]);
     return idx;
 }
 
@@ -538,8 +580,16 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
                 ok = true;
             }
             if (ok && has_cur) {
-                for (int k = 1; k <= 8; k++) {
-                    double t = (double)k / 8.0, mt = 1.0 - t;
+                /* A cell may be seen from as near as one likes: within 1/50000 of its size */
+                double qx[4], qy[4];
+                const double ctrl[8] = { x0, y0, x1, y1, x2, y2, x3, y3 };
+                for (int k = 0; k < 4; k++) pgb_mat_apply(g->ctm, ctrl[2 * k], ctrl[2 * k + 1], &qx[k], &qy[k]);
+                double bend = fmax(hypot(qx[0] - 2.0 * qx[1] + qx[2], qy[0] - 2.0 * qy[1] + qy[2]),
+                                   hypot(qx[1] - 2.0 * qx[2] + qx[3], qy[1] - 2.0 * qy[2] + qy[3]));
+                double want = sqrt(0.75 * bend / (2e-5 * fmin(xstep, ystep) + 1e-300));
+                const int n_part = !(want > 8.0) || cur_sub.n > 2048 ? 8 : want < 128.0 ? (int)ceil(want) : 128;
+                for (int k = 1; k <= n_part; k++) {
+                    double t = (double)k / n_part, mt = 1.0 - t;
                     double bx = mt*mt*mt*x0 + 3.0*mt*mt*t*x1 + 3.0*mt*t*t*x2 + t*t*t*x3;
                     double by = mt*mt*mt*y0 + 3.0*mt*mt*t*y1 + 3.0*mt*t*t*y2 + t*t*t*y3;
                     double dx, dy; pgb_mat_apply(g->ctm, bx, by, &dx, &dy);
@@ -618,8 +668,15 @@ static inline bool pat_pt_in_poly(const pat_node *pn, const pat_cmd *c, double u
     const pat_poly *pl = &pn->polys[c->poly_idx];
     int n = pl->n;
     const double *px = pl->x, *py = pl->y;
-    int wn = 0;
-    for (int i = 0, j = n - 1; i < n; j = i++) {
+    int wn = 0, k0 = 0, k1 = n;
+    if (pl->n_bins > 0) {
+        int b = (int)((v - pl->y0) * pl->per_y);
+        b = b < 0 ? 0 : b >= pl->n_bins ? pl->n_bins - 1 : b;
+        k0 = pl->off[b];
+        k1 = pl->off[b + 1];
+    }
+    for (int k = k0; k < k1; k++) {
+        const int i = pl->n_bins > 0 ? pl->at[k] : k, j = i > 0 ? i - 1 : n - 1;
         double y0 = py[j], y1 = py[i];
         if (y0 <= v) {
             if (y1 > v) {
@@ -829,19 +886,18 @@ static void compute_avg_rgba(pat_dag *dag, int idx) {
         }
     }
 
-    const int G = 50;
+    /* A Fibonacci lattice here too: each row and each column has one point, so a border as thin as it may be weighs what
+     * it should (in a regular grid of 50 x 50 one of 3% weighs 2% or 4%, and it adds up level after level) */
+    enum { MEAN_N = 6765, MEAN_STEP = 4181 };
     double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
-    double dx = pn->xstep / G, dy = pn->ystep / G;
-    for (int j = 0; j < G; j++) {
-        double v = y0 + (j + 0.5) * dy;
-        for (int i = 0; i < G; i++) {
-            double u = x0 + (i + 0.5) * dx;
-            float rgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            eval_cell_avg_pt(dag, pn, u, v, rgba);
-            sr += rgba[0]; sg += rgba[1]; sb += rgba[2]; sa += rgba[3];
-        }
+    for (int k = 0, t = 0; k < MEAN_N; k++) {
+        float rgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        eval_cell_avg_pt(dag, pn, x0 + (k + 0.5) * pn->xstep / MEAN_N, y0 + (t + 0.5) * pn->ystep / MEAN_N, rgba);
+        sr += rgba[0]; sg += rgba[1]; sb += rgba[2]; sa += rgba[3];
+        t += MEAN_STEP;
+        if (t >= MEAN_N) t -= MEAN_N;
     }
-    double inv = 1.0 / (double)(G * G);
+    double inv = 1.0 / (double)MEAN_N;
     pn->avg_rgba[0] = (float)pgb_clampd(sr * inv, 0.0, 1.0);
     pn->avg_rgba[1] = (float)pgb_clampd(sg * inv, 0.0, 1.0);
     pn->avg_rgba[2] = (float)pgb_clampd(sb * inv, 0.0, 1.0);

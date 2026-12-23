@@ -162,6 +162,23 @@ for t in range(12):
     check("function of %d characters" % len(" ".join(program)), shade(" ".join(program)), 255 - (a + b) % 256, 0)
 check("function that runs out of operands", shade("{ pop pop pop add }").shape == (64, 64), True, 0)
 
+# Patterns seen from very far, down to their mean, and from very near
+def tiled(cell, size, step=100):
+    pat = b"<</Type/Pattern/PatternType 1/PaintType 1/TilingType 2/BBox[0 0 %d %d]/XStep %d/YStep %d" % ((step,) * 4)
+    pat += b"/Matrix[%.6f 0 0 %.6f 0 0]/Resources<<>>/Length %d>>stream\n" % (size, size, len(cell)) + cell + b"\nendstream"
+    return draw(b"/Pattern cs /P scn 0 0 64 64 re f", res=b"/Pattern<</P 5 0 R>>", extra=[pat])
+
+
+disc = b"0 g 80 50 m 80 66.57 66.57 80 50 80 c 33.43 80 20 66.57 20 50 c 20 33.43 33.43 20 50 20 c 66.57 20 80 33.43 80 50 c h f"
+frame = b" 0 G 3 w 1.5 1.5 97 97 re S"
+check("mean of a cell with a disc and a frame", tiled(b"1 g 0 0 100 100 re f " + disc + frame, 0.001),
+      255 * (np.pi * 0.09 + 1 - 0.94 ** 2), 1)
+near = b"q 1 0 0 1 -72 -37 cm " + disc + b" Q"  # centre (-22, 13), radius 30: its edge crosses the page
+grid = (np.arange(64 * 16) + 0.5) / 16
+gx, gy = np.meshgrid(grid, 64 - grid)
+inside = (np.hypot(gx / 6 + 22, gy / 6 - 13) < 30).reshape(64, 16, 64, 16).mean((1, 3))
+check("the edge of a disc, 6 times larger", tiled(b"1 g 0 0 100 100 re f " + near, 6), 255 * inside, 16)  # four curves are 0.05 px off a circle here
+
 # One thread or several
 many = b"\n".join(b"BT /A 9 Tf 1 0 0 1 %.2f %.2f Tm (ab) Tj ET %.2f %.2f 3 2 re f" % (i * 37.3 % 560, i * 11.7 % 580, i * 3.1 % 590, i * 7.7 % 590)
                   for i in range(20000))
