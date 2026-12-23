@@ -63,6 +63,11 @@ typedef struct pat_node {
     bool has_poly;      /* true if any cmd is a non-rect polygon */
     bool full_bbox;     /* true iff xstep == bbox_w && ystep == bbox_h */
     bool valid;
+    /* The cell already averaged at the spacing of the samples of a pixel, for pixels of about `soft_px`: soft_w x soft_h
+     * premultiplied RGBA. A few samples of the raw cell leave noise; of this, none */
+    float *soft;
+    int soft_w, soft_h;
+    double soft_px;
 } pat_node;
 
 typedef struct pat_dag {
@@ -84,6 +89,7 @@ static void pat_dag_free(pat_dag *dag) {
         }
         free(pn->polys);
         free(pn->cmds);
+        free(pn->soft);
     }
     free(dag->pats);
     dag->pats = NULL;
@@ -905,6 +911,22 @@ static void compute_avg_rgba(pat_dag *dag, int idx) {
     pn->is_opaque = (pn->avg_rgba[3] >= 0.9999f);
 }
 
+/* Between texels, and round the cell: the one beside it is the same */
+static inline void pat_soft_at(const pat_node *pn, double u, double v, float out[4]) {
+    const int w = pn->soft_w, h = pn->soft_h;
+    const float x = (float)((u - pn->bbox[0]) * pn->inv_xstep) * (float)w + 0.5f, y = (float)((v - pn->bbox[1]) * pn->inv_ystep) * (float)h + 0.5f;
+    const int ix = (int)x, iy = (int)y;
+    const float fx = x - (float)ix, fy = y - (float)iy;
+    const int xa = (ix + w - 1) % w, xb = ix % w, ya = (iy + h - 1) % h, yb = iy % h;
+    const float *p = pn->soft + 4 * ((size_t)ya * (size_t)w + (size_t)xa), *q = pn->soft + 4 * ((size_t)ya * (size_t)w + (size_t)xb);
+    const float *r = pn->soft + 4 * ((size_t)yb * (size_t)w + (size_t)xa), *s = pn->soft + 4 * ((size_t)yb * (size_t)w + (size_t)xb);
+    const float kp = (1.0f - fx) * (1.0f - fy), kq = fx * (1.0f - fy), kr = (1.0f - fx) * fy, ks = fx * fy;
+    for (int k = 0; k < 4; k++) out[k] = kp * p[k] + kq * q[k] + kr * r[k] + ks * s[k];
+}
+static inline bool pat_soft_for(const pat_node *pn, double px) {
+    return pn->soft && px > 0.99 * pn->soft_px && px < 1.01 * pn->soft_px;
+}
+
 static inline double mod_cell_fast_d(double x, double origin, double step, double inv_step) {
     double d = x - origin;
     double q = floor(d * inv_step);
@@ -917,7 +939,7 @@ static inline double mod_cell_fast_d(double x, double origin, double step, doubl
 /* Inlined zero-recursion fast sampler for fully opaque, rect-only, full-BBox DAGs (e.g. babel!) */
 static inline void sample_pattern_pt_fast(const pat_dag *dag, int pat_idx,
                                           double x, double y, double px_size,
-                                          int depth, float out_rgb[3]) {
+                                          int depth, float out_rgb[4]) {
     const pat_node *pats = dag->pats;
     for (; pat_idx >= 0 && depth < 128; depth++) {
         const pat_node *pn = &pats[pat_idx];
@@ -927,6 +949,7 @@ static inline void sample_pattern_pt_fast(const pat_dag *dag, int pat_idx,
         }
         double u = mod_cell_fast_d(x, pn->bbox[0], pn->xstep, pn->inv_xstep);
         double v = mod_cell_fast_d(y, pn->bbox[1], pn->ystep, pn->inv_ystep);
+        if (pat_soft_for(pn, px_size)) { pat_soft_at(pn, u, v, out_rgb); return; }
         int hit = -1;
         for (int i = pn->n_cmds - 1; i >= 0; i--) {
             const pat_cmd *c = &pn->cmds[i];
@@ -979,6 +1002,14 @@ static void sample_pattern_pt_depth(const pat_dag *dag, int pat_idx,
         }
         double u = mod_cell_fast_d(x, pn->bbox[0], pn->xstep, pn->inv_xstep);
         double v = mod_cell_fast_d(y, pn->bbox[1], pn->ystep, pn->inv_ystep);
+        if (pat_soft_for(pn, px_size)) {
+            float s[4];
+            pat_soft_at(pn, u, v, s);
+            const float rem = 1.0f - acc_a;
+            out_rgba[0] = acc_r + rem * s[0]; out_rgba[1] = acc_g + rem * s[1];
+            out_rgba[2] = acc_b + rem * s[2]; out_rgba[3] = acc_a + rem * s[3];
+            return;
+        }
 
         int idx = pn->n_cmds - 1;
         bool tail_descend = false;
@@ -1035,6 +1066,60 @@ static inline uint32_t pat_pack_rgba(float r, float g, float b) {
 #define PAT_LATTICE_N 144
 #define PAT_LATTICE_STEP 89
 #endif
+
+typedef struct pat_soft_ctx { const pat_dag *dag; pat_node *pn; float *out; int w, h, n, step; } pat_soft_ctx;
+static void pat_soft_row(int y, int wid, void *v) {
+    (void)wid;
+    const pat_soft_ctx *c = (const pat_soft_ctx *)v;
+    const pat_node *pn = c->pn;
+    const double tw = pn->xstep / c->w, th = pn->ystep / c->h;
+    for (int x = 0; x < c->w; x++) {
+        double sum[4] = { 0.0, 0.0, 0.0, 0.0 };
+        for (int k = 0, t = 0; k < c->n; k++) {
+            float s[4];
+            eval_cell_avg_pt(c->dag, pn, pn->bbox[0] + (x + (k + 0.5) / c->n) * tw, pn->bbox[1] + (y + (t + 0.5) / c->n) * th, s);
+            for (int i = 0; i < 4; i++) sum[i] += s[i];
+            t += c->step;
+            if (t >= c->n) t -= c->n;
+        }
+        for (int i = 0; i < 4; i++) c->out[4 * ((size_t)y * (size_t)c->w + (size_t)x) + (size_t)i] = (float)(sum[i] / c->n);
+    }
+}
+
+static inline bool pat_mat_even(pgb_mat m) {
+    const double a = m.a * m.a + m.b * m.b, b = m.c * m.c + m.d * m.d;
+    return fabs(a - b) <= 0.05 * (a + b) && fabs(m.a * m.c + m.b * m.d) <= 0.05 * (a + b);
+}
+
+/* Goes down from the cell seen with pixels of `px` to those that are of the size of a pixel, and averages them once.
+ * Only where nothing else is left inside to go down to */
+static void pat_soften(pat_dag *dag, int idx, double px, int depth, uint8_t *seen, int nthreads) {
+    enum { SIDE = 64, PER_PX = 12, WORK = 16384 };
+    pat_node *pn = &dag->pats[idx];
+    if (seen[idx] || depth > 128 || !(px > 0.0) || px > pn->cutoff_px) return;
+    seen[idx] = 1;
+    bool last = true;
+    for (int i = 0; i < pn->n_cmds; i++) {
+        const pat_cmd *c = &pn->cmds[i];
+        if ((c->kind != PAT_CMD_FILL_SUBPAT_RECT && c->kind != PAT_CMD_FILL_SUBPAT_POLY) || c->sub_pat_idx < 0) continue;
+        const pat_node *sub = &dag->pats[c->sub_pat_idx];
+        if (px * sub->inv_scale > sub->cutoff_px) continue;
+        last = false;
+        if (pat_mat_even(sub->inv_matrix)) pat_soften(dag, c->sub_pat_idx, px * sub->inv_scale, depth + 1, seen, nthreads);
+    }
+    if (!last || px * SIDE < PER_PX * fmax(pn->xstep, pn->ystep)) return;
+    int w = 4, h = 4;
+    while (w * px < PER_PX * pn->xstep) w *= 2;
+    while (h * px < PER_PX * pn->ystep) h *= 2;
+    static const int fib[][2] = { { 233, 144 }, { 89, 55 }, { 55, 34 }, { 34, 21 }, { 21, 13 }, { 13, 8 }, { 8, 5 } };
+    size_t f = 0;
+    while (f + 1 < sizeof(fib) / sizeof(fib[0]) && w * h * fib[f][0] > WORK) f++;
+    float *out = (float *)malloc((size_t)w * (size_t)h * 4u * sizeof(float));
+    if (!out) return;
+    pat_soft_ctx c = { dag, pn, out, w, h, fib[f][0], fib[f][1] };
+    pgb_parallel_for(h, nthreads, pat_soft_row, &c);
+    pn->soft = out; pn->soft_w = w; pn->soft_h = h; pn->soft_px = px;
+}
 
 typedef struct pat_quad_ctx {
     const pat_dag *dag;
@@ -1484,6 +1569,12 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
             fill_mask = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h, 1);
             if (fill_mask) pgb_raster_clip_mask(clip_path, ctm, even_odd, dst->w, dst->h, fill_mask, false);
         }
+    }
+
+    if ((size_t)dst->w * (size_t)dst->h >= 4096 && pat_mat_even(cur_d2p)) {
+        uint8_t *seen = (uint8_t *)calloc((size_t)dag.n_pats, 1);
+        if (seen) pat_soften(&dag, cur_pat, cur_px, 0, seen, nthreads);
+        free(seen);
     }
 
     bool pat_opaque = dag.pats[cur_pat].is_opaque;
