@@ -6,8 +6,13 @@
  * and Streaming Parallel-Inflate SIMD Box-Filter Giant Image Downsampler.
  * ============================================================================ */
 
+/* Tells one outline on the page from another: 128 bits of its points and of its filling rule */
+typedef struct outline_key { uint64_t a, b; } outline_key;
+
 /* Refcounted Copy-on-Write 8-bit mask buffer (eliminates eager W*H malloc+memcpy on q/Q!) */
 typedef struct pgb_mask_ref {
+    outline_key cut[4];     /* outlines already cut out of it, the last ones: cutting them again changes nothing */
+    uint32_t n_cut;
     uint32_t refs;
     size_t size;
     bool has_box;           /* box[] = pixels that are not zero, x0 y0 x1 y1; computed on demand */
@@ -28,6 +33,7 @@ static inline pgb_mask_ref *mask_ref_alloc(size_t n) {
         m->refs = 1;
         m->size = n;
         m->has_box = false;
+        m->n_cut = 0;
         atomic_fetch_add_explicit(&g_mask_bytes, n, memory_order_relaxed);
     }
     return m;
@@ -54,6 +60,8 @@ static inline bool mask_ref_ensure_unique(pgb_mask_ref **mp, size_t n) {
         pgb_mask_ref *copy = mask_ref_alloc(n);
         if (!copy) return false;
         memcpy(copy->data, (*mp)->data, n);
+        memcpy(copy->cut, (*mp)->cut, sizeof(copy->cut));
+        copy->n_cut = (*mp)->n_cut;
         (*mp)->refs--;
         *mp = copy;
     }
@@ -2484,7 +2492,7 @@ static shading_lut *shading_lut_build(render_ctx *rc, const pgb_obj *sh, double 
     pgb_cs *cs = pgb_cs_load(rc->doc, rc->resources, pgb_dict_get(sh, "ColorSpace"));
     pgb_fn *fn = pgb_fn_load(rc->doc, pgb_dict_get(sh, "Function"));
     shading_lut *lut = NULL;
-    if (cs && fn && pgb_cs_components(cs) >= 1) {
+    if (cs && fn && pgb_fn_inputs(fn) == 1 && pgb_cs_components(cs) >= 1) {
         lut = (shading_lut *)calloc(1, sizeof(*lut) + (size_t)(n + 1) * sizeof(lut->c[0]));
         if (lut) {
             lut->n = n;
@@ -2727,7 +2735,7 @@ static void shade_function_plane(render_ctx *rc, const pgb_obj *sh, const pgb_cs
                                  const double dom[4], pgb_mat dev_to_dom) {
     gs_state *g = &rc->stk[rc->sp];
     pgb_fn *fn = pgb_fn_load(rc->doc, pgb_dict_get(sh, "Function"));
-    if (fn && cs && pgb_cs_components(cs) >= 1 && pgb_fn_outputs(fn) >= pgb_cs_components(cs)) {
+    if (fn && pgb_fn_inputs(fn) == 2 && cs && pgb_cs_components(cs) >= 1 && pgb_fn_outputs(fn) >= pgb_cs_components(cs)) {
         pgb_surface tmp = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
         if (tmp.rgba) {
             fn_plane_ctx c = { fn, cs, dom, dev_to_dom, &tmp };
@@ -3360,6 +3368,28 @@ static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, do
     }
 }
 
+static pgb_obj *form_resources(pgb_doc *doc, const pgb_obj *obj, bool *owned);
+
+/* Does it draw other transparency groups? What they paint is resampled to the pixels of this one */
+static bool form_nests_groups(pgb_doc *doc, const pgb_obj *form_obj) {
+    bool ro = false, xo = false, found = false;
+    pgb_obj *res = form_resources(doc, form_obj, &ro);
+    pgb_obj *xod = res && res->type == PGB_OBJ_DICT ? pgb_resolve(doc, pgb_dict_get(res, "XObject"), &xo) : NULL;
+    if (xod && xod->type == PGB_OBJ_DICT) {
+        for (size_t i = 0; i < xod->u.dict.len && i < 64 && !found; i++) {
+            bool co = false;
+            pgb_obj *child = pgb_resolve(doc, xod->u.dict.items[i].val, &co);
+            found = child && child->type == PGB_OBJ_STREAM && pgb_dict_get(child, "Group") != NULL;
+            const pgb_obj *st = found ? pgb_dict_val(doc, child, "Subtype") : NULL;
+            found = st && st->type == PGB_OBJ_NAME && strcmp(st->u.name, "Form") == 0;
+            if (co) pgb_obj_free(child);
+        }
+    }
+    if (xo) pgb_obj_free(xod);
+    if (ro) pgb_obj_free(res);
+    return found;
+}
+
 /* A form or pattern without /Resources uses those of its page (§7.8.3) */
 static pgb_obj *form_resources(pgb_doc *doc, const pgb_obj *obj, bool *owned) {
     *owned = false;
@@ -3771,8 +3801,10 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         ch = wy1 - wy0;
     } else if (fabs(full_ctm.b) < 1e-6 && fabs(full_ctm.c) < 1e-6 &&
         fabs(proj_w - (double)dst->w) < 1.5 && fabs(proj_h - (double)dst->h) < 1.5) {
-        cw = dst->w;
-        ch = dst->h;
+        const int fine = is_group && doc->tex_nesting == 0 && (uint64_t)dst->w * (uint64_t)dst->h <= 2000000u &&
+                         form_nests_groups(doc, form_obj) ? PGB_GROUP_OVERSAMPLE : 1;
+        cw = dst->w * fine;
+        ch = dst->h * fine;
     } else {
         pick_group_texture_size(doc, form_obj_num, proj_w, proj_h, max_dim, &cw, &ch);
     }
@@ -4122,7 +4154,7 @@ static bool try_stroke_zero_len_dots(render_ctx *rc, const gs_state *g) {
     /* All subpaths are zero-length: ISO 32000-1 §8.4.3.3 draws filled circles ONLY for round cap (1 J) */
     if (g->line_cap != 1) return true;
     double wpx = g->lw * g->ctm_scale;
-    if (wpx <= 0.0) wpx = 0.05;
+    if (wpx <= 0.0) wpx = PGB_THINNEST_PX;
     int W = rc->surf->w, H = rc->surf->h;
     if (g->bm == PGB_BM_NORMAL && g->CA >= 0.999f && !g->smask && g->dash_len == 0 &&
         wpx <= 8.0 && (int64_t)W * (int64_t)H <= 4194304) {
@@ -4148,7 +4180,7 @@ static bool try_stroke_zero_len_dots(render_ctx *rc, const gs_state *g) {
         dot_4x4_clip_bounds(W, H, g->clip_is_rect, g->clip_x0, g->clip_y0, g->clip_x1, g->clip_y1,
                             &cgx0, &cgx1, &cgy0, &cgy1);
         bool iso = ctm_is_isotropic(g->ctm);
-        double r_u = (g->lw > 0.0) ? (0.5 * g->lw) : (0.025 / (g->ctm_scale + 1e-18));
+        double r_u = (g->lw > 0.0) ? (0.5 * g->lw) : (0.5 * PGB_THINNEST_PX / (g->ctm_scale + 1e-18));
         float reach4 = iso ? r4 : (float)(4.0 * r_u * (fabs(g->ctm.a) + fabs(g->ctm.c)));
         for (size_t si = 0; si < rc->path.subs_len; si++) {
             const pgb_subpath *sp = &rc->path.subs[si];
@@ -4242,6 +4274,35 @@ static bool mask_inside_rect(pgb_mask_ref *m, int w, int h, float x0, float y0, 
     return x0 <= (float)m->box[0] && y0 <= (float)m->box[1] && x1 >= (float)m->box[2] && y1 >= (float)m->box[3];
 }
 
+enum { OUTLINE_KEY_PTS = 4096 };
+static bool outline_key_of(const pgb_path *path, pgb_mat ctm, bool eo, outline_key *key) {
+    if (path->pts_len == 0 || path->pts_len > OUTLINE_KEY_PTS || path->has_deferred_cubics) return false;
+    uint64_t a = eo ? 0x9E3779B97F4A7C15ULL : 0xC2B2AE3D27D4EB4FULL, b = path->subs_len;
+    for (size_t si = 0; si < path->subs_len; si++) {
+        const pgb_subpath *sp = &path->subs[si];
+        a = (a ^ sp->count) * 0x100000001B3ULL;
+        for (uint32_t k = 0; k < sp->count; k++) {
+            double x, y;
+            pgb_mat_apply(ctm, path->pts[sp->start + k].x, path->pts[sp->start + k].y, &x, &y);
+            const float f[2] = { (float)x, (float)y };
+            uint64_t v;
+            memcpy(&v, f, sizeof(v));
+            a = (a ^ v) * 0x9FB21C651E98DF25ULL;
+            a ^= a >> 32;
+            b = (b + v) * 0xD6E8FEB86659FD93ULL;
+            b ^= b >> 29;
+        }
+    }
+    key->a = a;
+    key->b = b;
+    return true;
+}
+
+static bool mask_has_cut(const pgb_mask_ref *m, outline_key key) {
+    for (uint32_t i = 0; i < m->n_cut && i < 4; i++) if (m->cut[i].a == key.a && m->cut[i].b == key.b) return true;
+    return false;
+}
+
 static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, pgb_mat ctm,
                                         bool eo, bool check_rect) {
     size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
@@ -4252,6 +4313,11 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
     if (had && is_rect && cur->clip_is_rect && rx0 <= cur->clip_x0 && ry0 <= cur->clip_y0 &&
         rx1 >= cur->clip_x1 && ry1 >= cur->clip_y1) return; /* contains the current clip: cuts nothing */
     if (is_rect && rc->clip_ref && mask_inside_rect(rc->clip_ref, rc->surf->w, rc->surf->h, rx0, ry0, rx1, ry1)) return;
+    /* The coverage of two outlines is multiplied, which is right when their edges have nothing to do with each other.
+     * Those of an outline with itself are the same, and its second time would only thin them out */
+    outline_key key = { 0, 0 };
+    const bool keyed = outline_key_of(cpath, ctm, eo, &key);
+    if (keyed && rc->clip_ref && rc->surf->clip == rc->clip_ref->data && mask_has_cut(rc->clip_ref, key)) return;
     pgb_mask_ref *before = NULL;
     if (!rc->clip_ref) {
         rc->clip_ref = mask_ref_alloc(npx);
@@ -4270,6 +4336,7 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
             rc->clip_ref = mask_ref_retain(before);
             rc->surf->clip = rc->clip_ref->data;
         }
+        if (keyed) rc->clip_ref->cut[rc->clip_ref->n_cut++ & 3u] = key;
         gs_state *g = &rc->stk[rc->sp];
         if (!had && is_rect) {
             g->clip_is_rect = true;
@@ -4625,6 +4692,31 @@ static void paint_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_ma
 
 static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, bool eo) {
     gs_state *g = &rc->stk[rc->sp];
+    outline_key key;
+    if (rc->clip_ref && rc->surf->clip == rc->clip_ref->data && rc->clip_ref->n_cut > 0 &&
+        outline_key_of(path, path_mat, eo, &key) && mask_has_cut(rc->clip_ref, key)) {
+        /* An outline filled inside itself: its edge is already in the clip, and all that is left is ink */
+        double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+        for (size_t i = 0; i < path->pts_len; i++) {
+            double x, y;
+            pgb_mat_apply(path_mat, path->pts[i].x, path->pts[i].y, &x, &y);
+            x0 = fmin(x0, x); x1 = fmax(x1, x); y0 = fmin(y0, y); y1 = fmax(y1, y);
+        }
+        pgb_path box;
+        pgb_path_init(&box);
+        x0 = fmax(floor(x0) - 1.0, -1.0); x1 = fmin(ceil(x1) + 1.0, rc->surf->w + 1.0);
+        y0 = fmax(floor(y0) - 1.0, -1.0); y1 = fmin(ceil(y1) + 1.0, rc->surf->h + 1.0);
+        if (x1 > x0 && y1 > y0) {
+            pgb_path_rect(&box, x0, y0, x1 - x0, y1 - y0);
+            outline_key none;
+            if (!outline_key_of(&box, pgb_mat_ident(), false, &none) || !mask_has_cut(rc->clip_ref, none)) {
+                paint_fill(rc, &box, pgb_mat_ident(), false);
+                pgb_path_free(&box);
+                return;
+            }
+        }
+        pgb_path_free(&box);
+    }
     if (g->fill_is_pat) {
         paint_path_with_pattern(rc, path, path_mat, eo, false);
     } else if (rc->grp) {
@@ -4780,7 +4872,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
         if (!batched && !rc->grp && !g->stroke_is_pat && !do_fill && !rc->clip_pending && g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
             double scale = g->ctm_scale;
             double wpx = g->lw * scale;
-            if (wpx <= 0.0) wpx = 0.05;
+            if (wpx <= 0.0) wpx = PGB_THINNEST_PX;
             const bool even = stroke_is_even(g);
             bool joins_matter = !(even || stroke_is_boxes(g, &rc->path)) || stroke_is_many(&rc->path);
             if (!joins_matter && (g->line_cap != 1 || wpx <= THIN_CAP)) {
@@ -6175,7 +6267,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 if (PGB_LIKELY(g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask && g->dash_len == 0 &&
                                !rc->path.defer_flatten && rc->path.subs_len > 0 && rc->path.subs_len < 4096)) {
                     double wpx = g->lw * g->ctm_scale;
-                    if (wpx <= 0.0) wpx = 0.05;
+                    if (wpx <= 0.0) wpx = PGB_THINNEST_PX;
                     const bool even = stroke_is_even(g);
                     bool joins_matter = !(even || stroke_is_boxes(g, &rc->path)) || stroke_is_many(&rc->path);
                     if (!joins_matter && (g->line_cap != 1 || wpx <= THIN_CAP)) {
@@ -6223,8 +6315,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                                 ensure_bg_cleared(rc);
                             }
                         }
-                        pgb_raster_fill(rc->surf, &rc->path, g->ctm, false,
-                                        g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
+                        paint_fill(rc, &rc->path, g->ctm, false);
                     }
                     rc->surf_is_uniform = false;
                     pgb_path_reset(&rc->path);
@@ -6714,7 +6805,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     float dot_r4 = ctx->dot_radius * 4.0f;
     float dot_r2_16 = dot_r4 * dot_r4;
     bool dot_iso = ctm_is_isotropic(ctx->ctm);
-    double dot_r_u = (ctx->init_lw > 0.0) ? (0.5 * ctx->init_lw) : (0.025 / (ctx->ctm_scale + 1e-18));
+    double dot_r_u = (ctx->init_lw > 0.0) ? (0.5 * ctx->init_lw) : (0.5 * PGB_THINNEST_PX / (ctx->ctm_scale + 1e-18));
     float dot_ma4 = (float)(ctx->ctm.a * 4.0), dot_mb4 = (float)(ctx->ctm.b * 4.0);
     float dot_mc4 = (float)(ctx->ctm.c * 4.0), dot_md4 = (float)(ctx->ctm.d * 4.0);
     float dot_me4 = (float)(ctx->ctm.e * 4.0 - 0.5), dot_mf4 = (float)(ctx->ctm.f * 4.0 - 0.5);
@@ -7409,11 +7500,11 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 cur_lw = nums[n_nums - 1];
                 has_own_lw = true;
                 double wpx_new = cur_lw * ctx->ctm_scale;
-                if (wpx_new <= 0.0) wpx_new = 0.05;
+                if (wpx_new <= 0.0) wpx_new = PGB_THINNEST_PX;
                 dot_lw_ok = (ctx->stroke_dot_ok && wpx_new <= 8.0);
                 dot_r4 = (float)(2.0 * wpx_new);
                 dot_r2_16 = dot_r4 * dot_r4;
-                dot_r_u = (cur_lw > 0.0) ? (0.5 * cur_lw) : (0.025 / (ctx->ctm_scale + 1e-18));
+                dot_r_u = (cur_lw > 0.0) ? (0.5 * cur_lw) : (0.5 * PGB_THINNEST_PX / (ctx->ctm_scale + 1e-18));
                 ir_op op; memset(&op, 0, sizeof(op));
                 op.kind = IR_SET_LW;
                 op.u.f3.a = (float)cur_lw;
@@ -7859,7 +7950,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
 
     /* 2. Partition all wave segments into statement-aligned parallel slices + tiny bridges (ZERO big copy!) */
     double wpx0 = g0->lw * g0->ctm_scale;
-    if (wpx0 <= 0.0) wpx0 = 0.05;
+    if (wpx0 <= 0.0) wpx0 = PGB_THINNEST_PX;
     ir_wave_ctx wctx;
     memset(&wctx, 0, sizeof(wctx));
     wctx.slices = rc->ir_pool;
@@ -8226,8 +8317,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                             ensure_bg_cleared(rc);
                         }
                     }
-                    pgb_raster_fill(rc->surf, &rc->path, g->ctm, op->flags != 0,
-                                    g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
+                    paint_fill(rc, &rc->path, g->ctm, op->flags != 0);
                     rc->surf_is_uniform = false;
                     pgb_path_reset(&rc->path);
                     break;

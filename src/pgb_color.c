@@ -270,6 +270,7 @@ static pgb_fn *fn_load(pgb_doc *doc, const pgb_obj *raw, int depth) {
 
 pgb_fn *pgb_fn_load(pgb_doc *doc, const pgb_obj *raw) { return fn_load(doc, raw, 0); }
 
+int pgb_fn_inputs(const pgb_fn *f) { return f->n_in; }
 int pgb_fn_outputs(const pgb_fn *f) { return f->n_out; }
 
 /* Multilinear interpolation in the sample table (§7.10.2) */

@@ -239,6 +239,46 @@ for pred, colors, indirect in ((15, 3, False), (15, 1, True), (2, 3, True), (2, 
 got, want = big_image(15, 3, False, 0.5)
 check("large image, only half of it", got[:28], want[:28], 1.5)
 
+# A line of width 0 is the thinnest of the device, one pixel, whatever the CTM does
+for name, m in (("plain", b""), ("small CTM", b"0.01 0 0 0.01 0 0 cm "), ("CTM that stretches", b"8 0 0 0.5 0 0 cm ")):
+    a, d = {b"": (1, 1), b"0": (0.01, 0.01), b"8": (8, 0.5)}[m[:1]]
+    line = m + b"0 w %.3f %.3f m %.3f %.3f l %.3f %.3f m %.3f %.3f l S" % (
+        8 / a, 20.5 / d, 56 / a, 20.5 / d, 30.5 / a, 30 / d, 30.5 / a, 60 / d)
+    got = draw(line)
+    check("width 0, %s: lying down" % name, got[42:45, 20], [0, 255, 0], 1)
+    check("width 0, %s: upright" % name, got[20, 29:32], [0, 255, 0], 1)
+check("width 0 with dashes", draw(b"0 w [4 4] 0 d 8 20.5 m 56 20.5 l S")[43, 8:16], [255] * 4 + [0] * 4, 1)
+
+# Clips: the same one twice changes nothing, and two that only share a side leave nothing
+half = b"10.5 10 40 40 re W n "
+fill = b"0 0 64 64 re f"
+check("the same clip twice", draw(half + half + fill)[40, [9, 10, 11]], [0, 127.5, 255], 1)
+check("two clips side by side", draw(half + b"0 10 10.5 40 re W n " + fill), 0, 1)
+star = b"32 60 m 44 6 l 4 40 l 60 40 l 20 6 l h W n "
+check("a star as clip, twice", draw(star + star + fill), draw(star + fill), 1)
+check("a star as clip, again further in", draw(star + b"q " + star + b"q 5 5 50 50 re W n " + star + fill + b" Q Q"),
+      draw(star + b"5 5 50 50 re W n " + fill), 1)
+check("a star filled inside itself", draw(star + star[:-4] + b"f"), draw(star[:-4] + b"f"), 1)
+
+# Contours add up with their sign: two one way and one the other still leave one
+one, back = b"10 10 m 40 10 l 40 40 l 10 40 l h ", b"10 10 m 10 40 l 40 40 l 40 10 l h "
+check("contours + + -", draw(one + one + back + b"f")[30, 20], 255, 0)
+check("contours + -", draw(one + back + b"f")[30, 20], 0, 0)
+check("two equal contours, even-odd", draw(one + one + b"f*")[30, 20], 0, 0)
+check("sides written as curves", draw(b"10.3 10 m 10.3 10 41 12 41 12 c 41 12 30 44 30 44 c h f"),
+      draw(b"10.3 10 m 41 12 l 30 44 l h f"), 1)
+
+# A dash phase with more digits than the period can see, and a dash that starts far outside
+check("huge dash phase", draw(b"6 w [3 2] 1000000000000003 d 4 20 m 60 20 l S"), draw(b"6 w [3 2] 3 d 4 20 m 60 20 l S"), 1)
+check("dashes from far away", draw(b"6 w [3 2] 0 d -4999996 20 m 60 20 l S"), draw(b"6 w [3 2] 0 d 4 20 m 60 20 l S")[:, :] +
+      draw(b"6 w [3 2] 0 d -1 20 m 4 20 l S"), 1)
+
+# The function of an axial shading has one input: with another number the shading is not valid and paints nothing
+for n, want in ((1, 255), (2, 0)):
+    fn = b"<</FunctionType 4/Domain[%s]/Range[0 1]/Length 8>>stream\n%-8s\nendstream" % (b"0 1 " * n, b"{pop 0}" if n == 1 else b"{pop }")
+    got = draw(b"/S sh", res=b"/Shading<</S<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 64 0]/Function 5 0 R/Extend[true true]>>>>", extra=[fn])
+    check("axial shading, function of %d inputs" % n, got, want, 1)
+
 # One thread or several
 many = b"\n".join(b"BT /A 9 Tf 1 0 0 1 %.2f %.2f Tm (ab) Tj ET %.2f %.2f 3 2 re f" % (i * 37.3 % 560, i * 11.7 % 580, i * 3.1 % 590, i * 7.7 % 590)
                   for i in range(20000))

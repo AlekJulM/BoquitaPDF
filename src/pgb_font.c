@@ -81,6 +81,21 @@ static uint32_t glyph_name_to_unicode(const char *gn) {
     return cp <= 0x10FFFFu ? cp : 0;
 }
 
+/* Names that some producers make up from the number of the glyph (/g5167, /gid12, /glyph7). 0 if it is not one */
+static uint16_t glyph_name_number(const char *gn, uint16_t num_glyphs) {
+    static const char *const pre[] = { "glyph", "gid", "g" };
+    for (size_t i = 0; i < 3; i++) {
+        size_t n = strlen(pre[i]);
+        if (strncmp(gn, pre[i], n) != 0) continue;
+        uint32_t v = 0;
+        const char *p = gn + n;
+        if (!*p) return 0;
+        for (; *p >= '0' && *p <= '9' && v <= 0xFFFFu; p++) v = v * 10u + (uint32_t)(*p - '0');
+        return (*p == '\0' && v < num_glyphs) ? (uint16_t)v : 0;
+    }
+    return 0;
+}
+
 /* Glyph name -> closest ASCII character, for the built-in ASCII-only substitute outlines. */
 static uint32_t glyph_name_to_ascii(const char *gn) {
     if (!gn || !gn[0]) return 0;
@@ -963,6 +978,19 @@ static uint16_t ttf_cmap_lookup(const ttf_font *tf, uint32_t cp) {
 }
 
 /* Glyph with this name in the post table (formats 1 and 2) */
+/* Does it say which character each glyph is? If not, the codes of the text are its own */
+static bool ttf_has_unicode_cmap(const ttf_font *tf) {
+    if (tf->cmap_len < 4) return false;
+    const uint8_t *cm = tf->data + tf->cmap_off;
+    size_t nsub = rd_u16be(cm + 2);
+    if (4u + nsub * 8u > tf->cmap_len) return false;
+    for (size_t i = 0; i < nsub; i++) {
+        uint16_t pid = rd_u16be(cm + 4u + i * 8u), eid = rd_u16be(cm + 6u + i * 8u);
+        if (pid == 0 || (pid == 3 && (eid == 1 || eid == 10))) return true;
+    }
+    return false;
+}
+
 static uint16_t ttf_post_lookup(const ttf_font *tf, const char *name) {
     if (tf->post_len < 32) return 0;
     const uint8_t *p = tf->data + tf->post_off, *end = p + tf->post_len;
@@ -3978,6 +4006,7 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
                     uint32_t cp = gn ? glyph_name_to_unicode(gn) : (uint32_t)ch;
                     gid = cp ? ttf_cmap_lookup(tf_p, cp) : 0;
                     if (gid == 0 && gn && enc_raw) gid = ttf_post_lookup(tf_p, gn);
+                    if (gid == 0 && gn && cp == 0 && ttf_has_unicode_cmap(tf_p)) gid = glyph_name_number(gn, tf_p->num_glyphs);
                     if (gid == 0 && cp != (uint32_t)ch) {
                         gid = ttf_cmap_lookup(tf_p, (uint32_t)ch);
                     }

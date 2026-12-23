@@ -4528,7 +4528,26 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     if (!isfinite(scale) || scale <= 1e-18) return;
     double wpx = line_width * scale;
     if (!isfinite(wpx) || wpx <= 0.0) {
-        wpx = 0.05;
+        wpx = PGB_THINNEST_PX;
+        if (dash_len <= 0) { /* that pixel is the same in every direction, also when the CTM stretches */
+            pgb_path page;
+            pgb_path_init(&page);
+            for (size_t i = 0; i < path->subs_len; i++) {
+                const pgb_subpath *sp = &path->subs[i];
+                for (uint32_t k = 0; k < sp->count; k++) {
+                    double x, y;
+                    pgb_mat_apply(ctm, path->pts[sp->start + k].x, path->pts[sp->start + k].y, &x, &y);
+                    if (k == 0) pgb_path_moveto(&page, x, y);
+                    else pgb_path_lineto(&page, x, y);
+                }
+                if (sp->closed) pgb_path_close(&page);
+            }
+            pgb_path_ensure_flat(&page);
+            pgb_raster_stroke(surf, &page, pgb_mat_ident(), PGB_THINNEST_PX, line_cap, line_join, miter_limit,
+                              NULL, 0, 0.0, r, g, b, alpha, bm, smask, nthreads);
+            pgb_path_free(&page);
+            return;
+        }
         line_width = wpx / scale;
     }
 

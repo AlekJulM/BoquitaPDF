@@ -842,7 +842,7 @@ static bool sh_parse_common(pgb_doc *doc, const pgb_obj *sh_obj,
     col->ncomp = pgb_cs_components(col->cs);
     if (pgb_dict_get(sh_obj, "Function")) {
         col->fn = pgb_fn_load(doc, pgb_dict_get(sh_obj, "Function"));
-        if (!col->fn || pgb_fn_outputs(col->fn) < col->ncomp ||
+        if (!col->fn || pgb_fn_inputs(col->fn) != 1 || pgb_fn_outputs(col->fn) < col->ncomp ||
             !(col->ramp = (uint32_t *)malloc((SH_RAMP_N + 1) * sizeof(uint32_t)))) {
             sh_color_free(doc, col);
             return false;

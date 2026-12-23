@@ -135,6 +135,8 @@ static inline void pgb_buf_free(pgb_buf *b) {
     b->len = b->cap = 0;
 }
 
+/* Width on the page of a line of width 0: the thinnest the device can draw, one pixel (ISO 32000 §8.4.3.2) */
+#define PGB_THINNEST_PX 1.0
 #define PGB_MIN(a, b) ((a) < (b) ? (a) : (b))
 #define PGB_MAX(a, b) ((a) > (b) ? (a) : (b))
 
@@ -879,6 +881,7 @@ typedef enum pgb_cs_kind {
 
 pgb_fn *pgb_fn_load(pgb_doc *doc, const pgb_obj *raw);  /* function or array of functions */
 void pgb_fn_free(pgb_doc *doc, pgb_fn *f);
+int pgb_fn_inputs(const pgb_fn *f);
 int pgb_fn_outputs(const pgb_fn *f);
 void pgb_fn_eval(const pgb_fn *f, const double *in, int n_in, double *out /* [PGB_FN_MAX_OUT] */);
 

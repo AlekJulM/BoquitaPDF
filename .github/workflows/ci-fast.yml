@@ -247,8 +247,15 @@ jobs:
 
           for name, pdf_v5, pdf_v311 in cases:
               pref = f"/tmp/full_{name}"
-              dt, cpu, rss_mb, out_s, err_s = run_rusage(["/tmp/boquita-bin/boquitapdf", pdf_v5, "1000", pref, "1"])
-              dt_b, cpu_b, rss_b, _, _ = run_rusage(["/tmp/boquita-v311-bin/boquitapdf", pdf_v311, "1000", f"{pref}_v311", "1"])
+              cmds = [["/tmp/boquita-bin/boquitapdf", pdf_v5, "1000", pref, "1"],
+                      ["/tmp/boquita-v311-bin/boquitapdf", pdf_v311, "1000", f"{pref}_v311", "1"]]
+              # The first to run also reads the file cold: the quick case is timed five times, swapping the order
+              took = [[], []]
+              for turn in range(5 if name == "malla_3000" else 1):
+                  for k in ((1, 0) if turn % 2 else (0, 1)):
+                      took[k].append(run_rusage(cmds[k])[:3])
+              dt, cpu, rss_mb = (float(np.median(c)) for c in zip(*took[0]))
+              dt_b, cpu_b, rss_b = (float(np.median(c)) for c in zip(*took[1]))
               delta_pct = ((dt - dt_b) / dt_b) * 100.0 if dt_b > 0 else 0.0
               ppm = f"{pref}_p1.ppm"
               sz = os.path.getsize(ppm)
