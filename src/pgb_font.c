@@ -186,14 +186,14 @@ static double missing_width(pgb_doc *doc, const pgb_obj *font_dict) {
     double w = 0.0;
     bool fo = false;
     pgb_obj *fd = pgb_resolve_kept(doc, pgb_dict_get(font_dict, "FontDescriptor"), &fo);
-    if (fd && fd->type == PGB_OBJ_DICT) pgb_obj_as_num(pgb_dict_get(fd, "MissingWidth"), &w);
+    if (fd && fd->type == PGB_OBJ_DICT) pgb_obj_as_num(pgb_dict_val(doc, fd, "MissingWidth"), &w);
     if (fo) pgb_obj_free(fd);
     return w;
 }
 
 static bool lookup_pdf_width_opt(pgb_doc *doc, const pgb_obj *font_dict, uint8_t code, double *out_w) {
     int64_t fc = 0;
-    if (!pgb_obj_as_int(pgb_dict_get(font_dict, "FirstChar"), &fc)) return false;
+    if (!pgb_obj_as_int(pgb_dict_val(doc, font_dict, "FirstChar"), &fc)) return false;
     pgb_obj *w_raw = pgb_dict_get(font_dict, "Widths");
     if (!w_raw) return false;
     bool wo = false;
@@ -508,7 +508,7 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
     if (font_dict) {
         bool fo = false;
         pgb_obj *fdsc = pgb_resolve_kept(doc, pgb_dict_get(font_dict, "FontDescriptor"), &fo);
-        if (fdsc) pgb_obj_as_int(pgb_dict_get(fdsc, "Flags"), &flags);
+        if (fdsc) pgb_obj_as_int(pgb_dict_val(doc, fdsc, "Flags"), &flags);
         if (fo) pgb_obj_free(fdsc);
     }
     std14_id sid = match_std14_font(bname, flags);
@@ -524,7 +524,7 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
     bool has_warr = false;
     bool wo = false;
     pgb_obj *warr = NULL;
-    if (font_dict && pgb_obj_as_int(pgb_dict_get(font_dict, "FirstChar"), &fc)) {
+    if (font_dict && pgb_obj_as_int(pgb_dict_val(doc, font_dict, "FirstChar"), &fc)) {
         pgb_obj *w_raw = pgb_dict_get(font_dict, "Widths");
         if (w_raw) {
             warr = pgb_resolve_kept(doc, w_raw, &wo);
@@ -626,12 +626,12 @@ static bool render_type3_text(pgb_doc *doc, const pgb_obj *page_res, const pgb_o
     bool fma_o = false;
     fma = pgb_resolve_kept(doc, fma, &fma_o);
     if (fma && fma->type == PGB_OBJ_ARRAY && fma->u.arr.len >= 6) {
-        pgb_obj_as_num(fma->u.arr.items[0], &fm.a);
-        pgb_obj_as_num(fma->u.arr.items[1], &fm.b);
-        pgb_obj_as_num(fma->u.arr.items[2], &fm.c);
-        pgb_obj_as_num(fma->u.arr.items[3], &fm.d);
-        pgb_obj_as_num(fma->u.arr.items[4], &fm.e);
-        pgb_obj_as_num(fma->u.arr.items[5], &fm.f);
+        pgb_obj_as_num(pgb_val(doc, fma->u.arr.items[0]), &fm.a);
+        pgb_obj_as_num(pgb_val(doc, fma->u.arr.items[1]), &fm.b);
+        pgb_obj_as_num(pgb_val(doc, fma->u.arr.items[2]), &fm.c);
+        pgb_obj_as_num(pgb_val(doc, fma->u.arr.items[3]), &fm.d);
+        pgb_obj_as_num(pgb_val(doc, fma->u.arr.items[4]), &fm.e);
+        pgb_obj_as_num(pgb_val(doc, fma->u.arr.items[5]), &fm.f);
     }
     if (fma_o) pgb_obj_free(fma);
 
@@ -2850,7 +2850,7 @@ static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_
         eexec_off = (size_t)(q - t1);
     } else {
         int64_t l1 = 0;
-        if (!pfb) pgb_obj_as_int(pgb_dict_get(ff_stm, "Length1"), &l1);
+        if (!pfb) pgb_obj_as_int(pgb_dict_val(doc, ff_stm, "Length1"), &l1);
         if (l1 <= 0 || (uint64_t)l1 >= t1_len) { free(pfb); return false; }
         eexec_off = (size_t)l1;
     }
@@ -3385,7 +3385,7 @@ static double cid_lookup_w(pgb_doc *doc, const pgb_obj *w_arr, uint32_t cid, dou
     size_t i = 0;
     while (i + 1 < n) {
         int64_t c1 = 0;
-        if (!pgb_obj_as_int(w_arr->u.arr.items[i], &c1)) { i++; continue; }
+        if (!pgb_obj_as_int(pgb_val(doc, w_arr->u.arr.items[i]), &c1)) { i++; continue; }
         bool o1 = false;
         pgb_obj *next = pgb_resolve(doc, w_arr->u.arr.items[i + 1], &o1);
         if (next && next->type == PGB_OBJ_ARRAY) {
@@ -3405,8 +3405,8 @@ static double cid_lookup_w(pgb_doc *doc, const pgb_obj *w_arr, uint32_t cid, dou
             if (i + 2 >= n) break;
             int64_t c2 = 0;
             double w = dw;
-            if (pgb_obj_as_int(w_arr->u.arr.items[i + 1], &c2) &&
-                pgb_obj_as_num(w_arr->u.arr.items[i + 2], &w)) {
+            if (pgb_obj_as_int(pgb_val(doc, w_arr->u.arr.items[i + 1]), &c2) &&
+                pgb_obj_as_num(pgb_val(doc, w_arr->u.arr.items[i + 2]), &w)) {
                 if (c1 >= 0 && c2 >= c1 && cid >= (uint32_t)c1 && cid <= (uint32_t)c2) {
                     return w;
                 }
@@ -3428,16 +3428,16 @@ static void cid_lookup_w2(pgb_doc *doc, const pgb_obj *w2_arr, uint32_t cid,
     size_t i = 0;
     while (i + 1 < n) {
         int64_t c1 = 0;
-        if (!pgb_obj_as_int(w2_arr->u.arr.items[i], &c1)) { i++; continue; }
+        if (!pgb_obj_as_int(pgb_val(doc, w2_arr->u.arr.items[i]), &c1)) { i++; continue; }
         bool o1 = false;
         pgb_obj *next = pgb_resolve(doc, w2_arr->u.arr.items[i + 1], &o1);
         if (next && next->type == PGB_OBJ_ARRAY) {
             size_t ntri = next->u.arr.len / 3u;
             if (c1 >= 0 && cid >= (uint32_t)c1 && (size_t)(cid - (uint32_t)c1) < ntri) {
                 size_t base = (size_t)(cid - (uint32_t)c1) * 3u;
-                pgb_obj_as_num(next->u.arr.items[base + 0], out_w1y);
-                pgb_obj_as_num(next->u.arr.items[base + 1], out_vx);
-                pgb_obj_as_num(next->u.arr.items[base + 2], out_vy);
+                pgb_obj_as_num(pgb_val(doc, next->u.arr.items[base + 0]), out_w1y);
+                pgb_obj_as_num(pgb_val(doc, next->u.arr.items[base + 1]), out_vx);
+                pgb_obj_as_num(pgb_val(doc, next->u.arr.items[base + 2]), out_vy);
                 if (o1) pgb_obj_free(next);
                 return;
             }
@@ -3448,10 +3448,10 @@ static void cid_lookup_w2(pgb_doc *doc, const pgb_obj *w2_arr, uint32_t cid,
             if (i + 4 >= n) break;
             int64_t c2 = 0;
             double w1y = dw2_w1y, vx = 0.5 * w0, vy = dw2_vy;
-            if (pgb_obj_as_int(w2_arr->u.arr.items[i + 1], &c2) &&
-                pgb_obj_as_num(w2_arr->u.arr.items[i + 2], &w1y) &&
-                pgb_obj_as_num(w2_arr->u.arr.items[i + 3], &vx) &&
-                pgb_obj_as_num(w2_arr->u.arr.items[i + 4], &vy)) {
+            if (pgb_obj_as_int(pgb_val(doc, w2_arr->u.arr.items[i + 1]), &c2) &&
+                pgb_obj_as_num(pgb_val(doc, w2_arr->u.arr.items[i + 2]), &w1y) &&
+                pgb_obj_as_num(pgb_val(doc, w2_arr->u.arr.items[i + 3]), &vx) &&
+                pgb_obj_as_num(pgb_val(doc, w2_arr->u.arr.items[i + 4]), &vy)) {
                 if (c1 >= 0 && c2 >= c1 && cid >= (uint32_t)c1 && cid <= (uint32_t)c2) {
                     *out_w1y = w1y; *out_vx = vx; *out_vy = vy;
                     return;
@@ -3470,14 +3470,14 @@ static bool turns_with_line(uint32_t u) {
            u == 0xFF3D || (u >= 0xFF5B && u <= 0xFF5E);
 }
 
-static void render_substitute_run(const pgb_obj *cidf, const pgb_obj *fd, const glyph_run_item *items, size_t ng,
+static void render_substitute_run(pgb_doc *doc, const pgb_obj *cidf, const pgb_obj *fd, const glyph_run_item *items, size_t ng,
                                   double font_size, double th, double trise, pgb_mat tm, pgb_mat ctm,
                                   pgb_surface *surf, float r, float g, float b, float alpha,
                                   pgb_blend_mode bm, const uint8_t *smask,
                                   int render_mode, pgb_path *clip_out, int nthreads) {
-    pgb_obj *bf = pgb_dict_get(cidf, "BaseFont");
+    pgb_obj *bf = pgb_dict_val(doc, cidf, "BaseFont");
     int64_t flags = 0;
-    if (fd) pgb_obj_as_int(pgb_dict_get(fd, "Flags"), &flags);
+    if (fd) pgb_obj_as_int(pgb_dict_val(doc, fd, "Flags"), &flags);
     std14_id sid = match_std14_font((bf && bf->type == PGB_OBJ_NAME) ? bf->u.name : NULL, flags);
     pgb_mat t2d = pgb_mat_mul(tm, ctm);
     pgb_path dev_path;
@@ -3618,7 +3618,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
     } else if (enc && enc->type == PGB_OBJ_STREAM) {
         cm.is_identity = false;
         int64_t wm_dict = 0;
-        if (pgb_obj_as_int(pgb_dict_get(enc, "WMode"), &wm_dict) && wm_dict == 1) cm.wmode = 1;
+        if (pgb_obj_as_int(pgb_dict_val(doc, enc, "WMode"), &wm_dict) && wm_dict == 1) cm.wmode = 1;
         uint8_t *cm_data = NULL; size_t cm_len = 0;
         if (pgb_decode_stream(doc, enc, 1, &cm_data, &cm_len) == 0) {
             cmap_parse_stream(&cm, cm_data, cm_len);
@@ -3647,7 +3647,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
 
     /* 3. Read /DW, /W, /DW2, /W2, /CIDToGIDMap */
     double dw = 1000.0;
-    const bool has_dw = pgb_obj_as_num(pgb_dict_get(cidf, "DW"), &dw);
+    const bool has_dw = pgb_obj_as_num(pgb_dict_val(doc, cidf, "DW"), &dw);
 
     bool wo = false;
     pgb_obj *w_arr = pgb_resolve_kept(doc, pgb_dict_get(cidf, "W"), &wo);
@@ -3656,8 +3656,8 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
     bool dw2o = false;
     pgb_obj *dw2_arr = pgb_resolve_kept(doc, pgb_dict_get(cidf, "DW2"), &dw2o);
     if (dw2_arr && dw2_arr->type == PGB_OBJ_ARRAY && dw2_arr->u.arr.len >= 2) {
-        pgb_obj_as_num(dw2_arr->u.arr.items[0], &dw2_vy);
-        pgb_obj_as_num(dw2_arr->u.arr.items[1], &dw2_w1y);
+        pgb_obj_as_num(pgb_val(doc, dw2_arr->u.arr.items[0]), &dw2_vy);
+        pgb_obj_as_num(pgb_val(doc, dw2_arr->u.arr.items[1]), &dw2_w1y);
     }
     if (dw2o) pgb_obj_free(dw2_arr);
 
@@ -3817,7 +3817,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
         if (out_adv_x) *out_adv_x = px;
         if (out_adv_y) *out_adv_y = py;
         if (render_mode != 3) {
-            render_substitute_run(cidf, fd, items, ng, font_size, th, trise, tm, ctm, surf,
+            render_substitute_run(doc, cidf, fd, items, ng, font_size, th, trise, tm, ctm, surf,
                                   r, g, b, alpha, bm, smask, render_mode, clip_out, nthreads);
         }
         handled = true;
@@ -3860,7 +3860,7 @@ static bool render_gbk_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *fd
     bool wo = false;
     pgb_obj *widths = pgb_resolve_kept(doc, pgb_dict_get(font, "Widths"), &wo);
     int64_t first = 0;
-    pgb_obj_as_int(pgb_dict_get(font, "FirstChar"), &first);
+    pgb_obj_as_int(pgb_dict_val(doc, font, "FirstChar"), &first);
     const double th = tz * 0.01;
     size_t ng = 0, pos = 0;
     double total = 0.0;
@@ -3881,7 +3881,7 @@ static bool render_gbk_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *fd
     if (wo) pgb_obj_free(widths);
     if (out_adv_x) *out_adv_x = total;
     if (render_mode != 3) {
-        render_substitute_run(font, fd, items, ng, font_size, th, trise, tm, ctm, surf, r, g, b, alpha, bm, smask,
+        render_substitute_run(doc, font, fd, items, ng, font_size, th, trise, tm, ctm, surf, r, g, b, alpha, bm, smask,
                               render_mode, clip_out, nthreads);
     }
     free(items);
@@ -3936,7 +3936,7 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
             if (cslot && !kept) cslot->last_fdict = NULL;
             if (kept && cslot->last_fdict == font) {
                 /* reuse cached pdf_w[] */
-            } else if (pgb_obj_as_int(pgb_dict_get(font, "FirstChar"), &fc)) {
+            } else if (pgb_obj_as_int(pgb_dict_val(doc, font, "FirstChar"), &fc)) {
                 pgb_obj *w_raw = pgb_dict_get(font, "Widths");
                 if (w_raw) {
                     warr = pgb_resolve_kept(doc, w_raw, &wo);
@@ -4044,7 +4044,7 @@ static bool render_font_dict_impl(pgb_doc *doc, const pgb_obj *page_res, const p
     if (!font || font->type != PGB_OBJ_DICT || len == 0 || depth > 16) return false;
 
     const tj_cursor tj_saved = g_tj_next;
-    pgb_obj *sub = pgb_dict_get(font, "Subtype");
+    pgb_obj *sub = pgb_dict_val(doc, font, "Subtype");
     const char *stype = (sub && sub->type == PGB_OBJ_NAME) ? sub->u.name : "";
     bool handled = false;
 

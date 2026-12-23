@@ -387,6 +387,10 @@ struct pgb_doc {
     int tex_cache_len;
     uint64_t uid; /* never repeated: tells documents apart in what outlives them, where an address would come back as another */
     struct { int num; struct pgb_obj *obj; } kept[64]; /* font objects read once and used by every string */
+    struct { int num; struct pgb_obj *obj; } *vals; /* values behind references, see pgb_val */
+    size_t vals_len, vals_cap;
+    struct { double *v; int n; } *dashes; /* dash patterns too long for the graphics state */
+    size_t dashes_len, dashes_cap;
     int tex_nesting; /* group textures being drawn right now, one inside another */
 
     /* SMask cache (avoids re-rendering identical radial/form soft masks across levels!) */
@@ -435,6 +439,12 @@ pgb_obj *pgb_resolve(pgb_doc *doc, pgb_obj *o, bool *owned);
 /* Like pgb_resolve, but the object stays in the document when there is room, and then its address never changes */
 pgb_obj *pgb_resolve_kept(pgb_doc *doc, pgb_obj *o, bool *owned);
 bool pgb_obj_is_kept(pgb_doc *doc, const pgb_obj *o);
+/* A number, name, string or boolean may be written as a reference anywhere (ISO 32000-1 7.3.10). These give the value,
+ * which belongs to the document and must not be freed; a reference to anything else comes back as it is */
+pgb_obj *pgb_val(pgb_doc *doc, pgb_obj *o);
+pgb_obj *pgb_dict_val(pgb_doc *doc, const pgb_obj *dict, const char *key);
+/* Keeps a dash pattern for as long as the document is open */
+const double *pgb_keep_dash(pgb_doc *doc, const double *v, int n);
 /* Numbers of an array entry, direct or not. Returns how many were read; the rest of `out` stays as it was. */
 /* CMYK through ICC profiles. NULL stands for the profile of DeviceCMYK */
 typedef struct pgb_icc pgb_icc;
@@ -492,7 +502,7 @@ int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads,
                    uint8_t **out_data, size_t *out_len);
 bool pgb_ocg_is_hidden(const pgb_doc *doc, int ocg_num);
 bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj);
-bool pgb_stream_is_flate(const pgb_obj *stm_obj, int *predictor, int *colors, int *bpc, int *columns);
+bool pgb_stream_is_flate(pgb_doc *doc, const pgb_obj *stm_obj, int *predictor, int *colors, int *bpc, int *columns);
 size_t pgb_stream_raw_len(pgb_doc *doc, const pgb_obj *stm_obj);
 
 /* Page lookup with inherited attributes */
@@ -738,8 +748,9 @@ typedef struct pgb_stroke_seg {
 } pgb_stroke_seg;
 
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads);
-void pgb_raster_stroke_thin_path(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
-                                 float wpx, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca, int nthreads);
+/* Many strokes far thinner than a pixel; false, and nothing painted, when they have to be resolved as outlines */
+bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
+                          float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads);
 
 /* Rasterize stroked path (handles sub-pixel strokes & sub-pixel dash duty-cycle!). */
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
@@ -874,6 +885,7 @@ void pgb_cs_free(pgb_doc *doc, pgb_cs *cs);
 const pgb_icc *pgb_cs_profile(const pgb_cs *cs);
 int pgb_cs_components(const pgb_cs *cs);
 pgb_cs_kind pgb_cs_get_kind(const pgb_cs *cs);
+bool pgb_cs_is_none(const pgb_cs *cs); /* its colorants are all /None: painting with it leaves no mark */
 const pgb_cs *pgb_cs_base(const pgb_cs *cs);
 void pgb_cs_to_rgb(const pgb_cs *cs, const double *comps, float rgb[3]);
 void pgb_cs_default_decode(const pgb_cs *cs, int bpc, int comp, double *d0, double *d1);

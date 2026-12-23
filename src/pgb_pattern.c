@@ -286,13 +286,13 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
         dag->pats_cap = ncap;
     }
     int64_t kind = 1;
-    if (pgb_obj_as_int(pgb_dict_get(pobj, "PatternType"), &kind) && kind != 1) dag->unsupported = true;
+    if (pgb_obj_as_int(pgb_dict_val(dag->doc, pobj, "PatternType"), &kind) && kind != 1) dag->unsupported = true;
     int my_idx = dag->n_pats++;
     memset(&dag->pats[my_idx], 0, sizeof(pat_node));
     dag->pats[my_idx].obj_num = obj_num;
 
     int64_t ptype = 1;
-    pgb_obj_as_int(pgb_dict_get(pobj, "PaintType"), &ptype);
+    pgb_obj_as_int(pgb_dict_val(dag->doc, pobj, "PaintType"), &ptype);
     dag->pats[my_idx].paint_type = (ptype == 2) ? 2 : 1;
 
     double bbox[4] = { 0, 0, 100, 100 };
@@ -301,8 +301,8 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
     if (bbox[1] > bbox[3]) { double t = bbox[1]; bbox[1] = bbox[3]; bbox[3] = t; }
 
     double xstep = bbox[2] - bbox[0], ystep = bbox[3] - bbox[1];
-    pgb_obj_as_num(pgb_dict_get(pobj, "XStep"), &xstep);
-    pgb_obj_as_num(pgb_dict_get(pobj, "YStep"), &ystep);
+    pgb_obj_as_num(pgb_dict_val(dag->doc, pobj, "XStep"), &xstep);
+    pgb_obj_as_num(pgb_dict_val(dag->doc, pobj, "YStep"), &ystep);
     xstep = fabs(xstep); ystep = fabs(ystep);
 
     pgb_mat mat = pgb_mat_ident();

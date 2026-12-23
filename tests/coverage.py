@@ -16,18 +16,18 @@ FONT = b"/Font<</A<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>"
 failed = 0
 
 
-def draw(content, box=64, side=None, threads=None):
+def draw(content, box=64, side=None, threads=None, res=b"", extra=()):
     """Darkness of each pixel, 0 to 255."""
     objs = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
-            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 %d %d]/Contents 4 0 R/Resources<<%s>>>>" % (box, box, FONT),
-            b"<</Length %d>>stream\n" % len(content) + content + b"\nendstream"]
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 %d %d]/Contents 4 0 R/Resources<<%s>>>>" % (box, box, FONT + res),
+            b"<</Length %d>>stream\n" % len(content) + content + b"\nendstream"] + list(extra)
     out, at = b"%PDF-1.7\n", []
     for i, o in enumerate(objs):
         at.append(len(out))
         out += b"%d 0 obj\n" % (i + 1) + o + b"\nendobj\n"
     xref = len(out)
-    out += b"xref\n0 5\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % k for k in at)
-    out += b"trailer<</Size 5/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % xref
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % k for k in at)
+    out += b"trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % (len(objs) + 1, xref)
     pdf, img = os.path.join(TMP, "t.pdf"), os.path.join(TMP, "t")
     with open(pdf, "wb") as f:
         f.write(out)
@@ -99,10 +99,75 @@ for t in range(9):
 end = draw(b"2 J 30 w 24 24 m 40 40 l S")
 check("corner of a wide square end", end[63 - 32, 63 - 8 - 1] >= 0 and end[63 - 24 + 20, 24], 255, 1)
 
+# Single segments, of any width and end
+for t in range(30):
+    ends = tuple(random.uniform(12, 52) for _ in range(4))
+    seg = "%d J %d j %s w %.3f %.3f m %.3f %.3f l %s" % ((t % 3, t // 9 % 3, (0.3, 0.7, 1, 1.7, 6, 14)[t % 6]) + ends + ("sS"[t % 5 > 0],))
+    against_large("segment " + seg.split(" m")[0], seg.encode(), 4)
+against_large("segment, flat and round", b"1 J 0.5 w 19.317 37.922 m 43.95 37.781 l S", 4)
+
+# A stroke that the matrix widens in one direction only, and dashes of more than a few lengths
+check("stroke wider than high", draw(b"q 4 0 0 1 0 0 cm 8 w 4 30 m 12 30 l S Q"), draw(b"16 26 32 8 re f"), 0)
+check("dashes of 82 lengths", draw(b"[" + b"1 " * 80 + b"9 9] 0 d 8 w 2 30 m 122 30 l S", 128),
+      draw(b" ".join(b"%d 26 1 8 re" % (2 + 2 * i) for i in range(40)) + b" 82 26 9 8 re 100 26 1 8 re " +
+           b" ".join(b"%d 26 1 8 re" % (102 + 2 * i) for i in range(10)) + b" f", 128), 0)
+check("tiny outline that crosses itself", draw(b"16.125 16.125 m 16.875 16.875 l 16.125 16.875 l 16.875 16.125 l h f")[47, 16], 71.7, 1)
+
+# A path in one stroke or cut in two calls to l: the same
+check("a line cut in pieces", draw(b"6 w 5 9 m " + b" ".join(b"%.4f %.4f l" % (5 + .5 * i, 9 + .4 * i) for i in range(1, 101)) + b" S"),
+      draw(b"6 w 5 9 m 55 49 l S"), 1)
+
+# Thousands of hairlines in a path: each pixel takes the length in it
+for width, n in ((0.0001, 14000), (0.0002, 7000), (0.001, 3000), (0.001, 14000)):
+    hair = b" ".join(b"4 %.4f m 60 %.4f l" % (y, y) for y in (4 + 56 * (i + 0.5) / n for i in range(n)))
+    check("%d hairlines %s wide" % (n, width), draw(b"%.4f w " % width + hair + b" S")[6:58, 6:58], 255 * n / 56 * width, 1)
+
+# Values written apart, as objects of their own
+check("line width in an object", draw(b"/G gs 5 30 m 55 30 l S", res=b"/ExtGState<</G<</LW 5 0 R>>>>", extra=[b"8"]),
+      draw(b"8 w 5 30 m 55 30 l S"), 0)
+none = b"/ColorSpace<</N[/Separation/None/DeviceGray<</FunctionType 2/Domain[0 1]/C0[1]/C1[0]/N 1>>]>>"
+check("the colorant None paints nothing", draw(b"/N cs 1 scn 9 9 40 40 re f", res=none), 0, 0)
+
+# Many round clips, one inside another, over a mask that is not one of them
+ring = b" ".join(b"q 32 %d m %d 32 l 32 %d l %d 32 l h W n %.4f g 0 0 64 64 re f" % (62 - i, 62 - i, 2 + i, 2 + i, (i & 1) * 0.5) for i in range(24))
+for name, first in (("alone", b""), ("over a mask", b"2 2 m 62 2 l 62 40 l 40 62 l 2 62 l h W n ")):
+    against_large("clips one in another, " + name, first + ring, 6)
+
+
+# Functions of type 4 with no shape to recognise, against the same worked out here
+def shade(program):
+    code = program.encode()
+    return draw(b"/S sh", res=b"/Shading<</S<</ShadingType 1/ColorSpace/DeviceGray/Domain[0 64 0 64]/Function 5 0 R>>>>",
+                extra=[b"<</FunctionType 4/Domain[0 64 0 64]/Range[0 1]/Length %d>>stream\n" % len(code) + code + b"\nendstream"])
+
+
+x, y = np.meshgrid(np.arange(64), np.arange(63, -1, -1))
+for t in range(12):
+    program, a, b = ["{ cvi exch cvi exch"], x.astype(np.int64), y.astype(np.int64)
+    for _ in range((3, 40, 400)[t % 3]):
+        k, p, r = random.randint(1, 60000), random.choice((4096, 4093, 60013, 65536, 1021)), random.randrange(4)
+        if r == 0:
+            program.append("dup %d mul 3 -1 roll add %d add %d mod" % (k, k, p))
+            a, b = b, (b * k + a + k) % p
+        elif r == 1:
+            program.append("dup dup mul %d add 65535 and 3 -1 roll xor" % k)
+            a, b = b, ((b * b + k) & 65535) ^ a
+        elif r == 2:
+            program.append("2 copy gt { exch %d add } { %d mod } ifelse" % (k % 99, p))
+            a, b = np.where(a > b, b, a), np.where(a > b, a + k % 99, b % p)
+        else:
+            program.append("dup 7 idiv 3 -1 roll sub abs")
+            a, b = b, np.abs(b // 7 - a)
+    program.append("add 256 mod 255 div }")
+    check("function of %d characters" % len(" ".join(program)), shade(" ".join(program)), 255 - (a + b) % 256, 0)
+check("function that runs out of operands", shade("{ pop pop pop add }").shape == (64, 64), True, 0)
+
 # One thread or several
 many = b"\n".join(b"BT /A 9 Tf 1 0 0 1 %.2f %.2f Tm (ab) Tj ET %.2f %.2f 3 2 re f" % (i * 37.3 % 560, i * 11.7 % 580, i * 3.1 % 590, i * 7.7 % 590)
                   for i in range(20000))
 check("one thread or four", draw(many, 600, threads=1), draw(many, 600, threads=4), 0)
+leaf = b"/S1 gs 4 60 m 4 20 30 4 60 4 c 60 40 40 60 4 60 c h W n 0.2 g 0 0 64 64 re f 32 32 m 60 30 40 60 32 32 c h W n 0.7 g 0 0 64 64 re f"
+check("clips, one thread or three", draw(leaf, 64, 1000, threads=1), draw(leaf, 64, 1000, threads=3), 0)
 
 print("%d failed" % failed)
 sys.exit(1 if failed else 0)

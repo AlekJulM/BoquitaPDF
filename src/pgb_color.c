@@ -40,6 +40,7 @@ struct pgb_cs {
     double adapt[9];        /* XYZ under wp -> linear sRGB */
     pgb_icc *icc;           /* CMYK: its profile, NULL for that of DeviceCMYK. RGB and gray: only if it is not like sRGB */
     bool icc_owned;
+    bool none;              /* Separation and DeviceN: every colorant is /None */
 };
 
 typedef struct color_cache_entry { int num; bool is_fn; void *ptr; } color_cache_entry;
@@ -134,7 +135,7 @@ void pgb_fn_free(pgb_doc *doc, pgb_fn *f) {
 static bool fn_load_sampled(pgb_doc *doc, const pgb_obj *o, pgb_fn *f) {
     double sz[FN_MAX_IN], bps_d = 8;
     if (read_nums(doc, o, "Size", sz, f->n_in) < f->n_in || !f->has_rng) return false;
-    pgb_obj_as_num(pgb_dict_get(o, "BitsPerSample"), &bps_d);
+    pgb_obj_as_num(pgb_dict_val(doc, o, "BitsPerSample"), &bps_d);
     int bps = (int)bps_d;
     if (bps < 1 || bps > 32) return false;
     uint64_t total = (uint64_t)f->n_out;
@@ -185,7 +186,7 @@ static bool fn_load_body(pgb_doc *doc, const pgb_obj *o, pgb_fn *f, int depth) {
         return f->n_subs > 0 && f->n_out <= FN_MAX_OUT;
     }
     int64_t type = -1;
-    if (!pgb_obj_as_int(pgb_dict_get(o, "FunctionType"), &type)) return false;
+    if (!pgb_obj_as_int(pgb_dict_val(doc, o, "FunctionType"), &type)) return false;
     f->type = (int)type;
     int nd = read_nums(doc, o, "Domain", f->dom, FN_MAX_IN * 2);
     if (nd < 2) { f->dom[0] = 0.0; f->dom[1] = 1.0; nd = 2; }
@@ -197,7 +198,7 @@ static bool fn_load_body(pgb_doc *doc, const pgb_obj *o, pgb_fn *f, int depth) {
     if (type == 0 && o->type == PGB_OBJ_STREAM) return fn_load_sampled(doc, o, f);
     if (type == 2) {
         f->N = 1.0;
-        pgb_obj_as_num(pgb_dict_get(o, "N"), &f->N);
+        pgb_obj_as_num(pgb_dict_val(doc, o, "N"), &f->N);
         f->c1[0] = 1.0;
         int n0 = read_nums(doc, o, "C0", f->c0, FN_MAX_OUT);
         int n1 = read_nums(doc, o, "C1", f->c1, FN_MAX_OUT);
@@ -439,6 +440,7 @@ void pgb_cs_to_rgb(const pgb_cs *cs, const double *c, float rgb[3]) {
 const pgb_icc *pgb_cs_profile(const pgb_cs *cs) { return cs->icc; }
 int pgb_cs_components(const pgb_cs *cs) { return cs->n; }
 pgb_cs_kind pgb_cs_get_kind(const pgb_cs *cs) { return cs->kind; }
+bool pgb_cs_is_none(const pgb_cs *cs) { return cs->none || (cs->kind == PGB_CS_INDEXED && cs->base && cs->base->none); }
 const pgb_cs *pgb_cs_base(const pgb_cs *cs) { return cs->base; }
 
 /* Default /Decode of an image in this space (Table 90) */
@@ -549,10 +551,18 @@ static bool cs_load_array(pgb_doc *doc, const pgb_obj *res, const pgb_obj *a, pg
         if (a->u.arr.len < 4) return false;
         cs->kind = PGB_CS_TINT;
         cs->n = 1;
-        if (tag[0] == 'D') {
+        if (tag[0] == 'S') {
+            const pgb_obj *name = pgb_val(doc, a->u.arr.items[1]);
+            cs->none = name && name->type == PGB_OBJ_NAME && strcmp(name->u.name, "None") == 0;
+        } else {
             bool no = false;
             pgb_obj *names = pgb_resolve(doc, a->u.arr.items[1], &no);
             if (names && names->type == PGB_OBJ_ARRAY) cs->n = (int)(names->u.arr.len > 32u ? 32u : names->u.arr.len);
+            cs->none = names && names->type == PGB_OBJ_ARRAY && names->u.arr.len > 0;
+            for (size_t i = 0; cs->none && i < names->u.arr.len; i++) {
+                const pgb_obj *name = pgb_val(doc, names->u.arr.items[i]);
+                cs->none = name && name->type == PGB_OBJ_NAME && strcmp(name->u.name, "None") == 0;
+            }
             if (no) pgb_obj_free(names);
         }
         cs->base = cs_load(doc, res, a->u.arr.items[2], depth + 1);
@@ -564,7 +574,7 @@ static bool cs_load_array(pgb_doc *doc, const pgb_obj *res, const pgb_obj *a, pg
     bool ok = false;
     if (!strcmp(tag, "ICCBased")) {
         int64_t n = 0;
-        pgb_obj_as_int(pgb_dict_get(d, "N"), &n);
+        pgb_obj_as_int(pgb_dict_val(doc, d, "N"), &n);
         pgb_obj *alt = pgb_dict_get(d, "Alternate");
         pgb_cs *ac = alt ? cs_load(doc, res, alt, depth + 1) : NULL;
         if (ac && ac->kind == PGB_CS_LAB && n == 3) {
@@ -592,7 +602,7 @@ static bool cs_load_array(pgb_doc *doc, const pgb_obj *res, const pgb_obj *a, pg
         } else if (tag[3] == 'G') {
             cs->kind = PGB_CS_CALGRAY;
             cs->n = 1;
-            pgb_obj_as_num(pgb_dict_get(d, "Gamma"), &cs->gamma[0]);
+            pgb_obj_as_num(pgb_dict_val(doc, d, "Gamma"), &cs->gamma[0]);
         } else {
             cs->kind = PGB_CS_CALRGB;
             read_nums(doc, d, "Gamma", cs->gamma, 3);

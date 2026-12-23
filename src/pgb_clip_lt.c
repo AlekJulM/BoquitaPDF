@@ -764,10 +764,7 @@ static void lt_flush_dead(pgb_clip_lt *lt) {
     if (lt->dirty_y0 >= lt->dirty_y1) { lt->n_dead = 0; return; }
     if (!lt_ensure_diff(lt)) { lt->n_dead = 0; return; }
     int span = lt->dirty_y1 - lt->dirty_y0;
-    int n_bands = lt->nthreads * 4;
-    if (n_bands < 4) n_bands = 4;
-    if (n_bands > span) n_bands = span;
-    int band_rows = (span + n_bands - 1) / n_bands;
+    const int band_rows = 32; /* not as many as threads: an arc is cut at each band, and that rounds */
     int actual_bands = (span + band_rows - 1) / band_rows;
     lt_band_task_ctx bc = { lt, lt->dirty_y0, lt->dirty_y1, band_rows };
     if (lt->n_dead < 64 || lt->nthreads <= 1) {
@@ -816,6 +813,23 @@ static inline void lt_push_arc(lt_live_arc **arr, int *len, int *cap, const lt_l
     (*arr)[(*len)++] = *a;
 }
 
+/* A side written as a curve: its control points lie on the chord, within a thousandth of a pixel. They may be the ends
+ * themselves, where the curve has no direction to certify */
+static bool lt_is_line(const lt_cubic *c) {
+    const double dx = c->x3 - c->x0, dy = c->y3 - c->y0, l2 = dx * dx + dy * dy, tol = 1e-3;
+    const double px[2] = { c->x1 - c->x0, c->x2 - c->x0 }, py[2] = { c->y1 - c->y0, c->y2 - c->y0 };
+    const double l = sqrt(l2);
+    for (int i = 0; i < 2; i++) {
+        if (l <= 1e-9) {
+            if (hypot(px[i], py[i]) > tol) return false;
+            continue;
+        }
+        const double along = (px[i] * dx + py[i] * dy) / l, off = fabs(px[i] * dy - py[i] * dx) / l;
+        if (off > tol || along < -tol || along > l + tol) return false;
+    }
+    return true;
+}
+
 /* Build a certified non-wrapping angle-sorted arc list over [0, 2*pi) for a raw path around (ox, oy). */
 static bool lt_extract_star_loop(const pgb_path *path, pgb_mat ctm, double ox, double oy,
                                  lt_live_arc *out_arcs, int *out_n, int max_arcs) {
@@ -848,7 +862,13 @@ static bool lt_extract_star_loop(const pgb_path *path, pgb_mat ctm, double ox, d
             pgb_mat_apply(ctm, rs->x1, rs->y1, &x1, &y1);
             pgb_mat_apply(ctm, rs->x2, rs->y2, &x2, &y2);
             pgb_mat_apply(ctm, rs->x3, rs->y3, &x3, &y3);
-            segs[n_segs++] = (lt_cubic){ cx, cy, x1, y1, x2, y2, x3, y3 };
+            const lt_cubic c = { cx, cy, x1, y1, x2, y2, x3, y3 };
+            if (lt_is_line(&c)) {
+                if (hypot(x3 - cx, y3 - cy) <= 1e-9) continue;
+                segs[n_segs++] = lt_line_cubic(cx, cy, x3, y3);
+            } else {
+                segs[n_segs++] = c;
+            }
             cx = x3; cy = y3;
         } else if (rs->kind == 3) {
             if (has_cur && hypot(sx - cx, sy - cy) > 1e-9) {

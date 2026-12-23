@@ -534,8 +534,8 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
     bool rgb8 = (!mcs || (pgb_cs_get_kind(mcs) == PGB_CS_RGB && !pgb_cs_profile(mcs))) && !pgb_dict_get(sh_obj, "Function");
     pgb_cs_free(doc, mcs);
     int64_t bcomp = 8, bcoord = 16;
-    pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerComponent"), &bcomp);
-    pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerCoordinate"), &bcoord);
+    pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "BitsPerComponent"), &bcomp);
+    pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "BitsPerCoordinate"), &bcoord);
     if (!rgb8 || bcomp != 8 || (bcoord != 8 && bcoord != 16 && bcoord != 32)) {
         return render_lattice_general(doc, sh_obj, ctm, dst, alpha, bm, smask, nthreads);
     }
@@ -544,7 +544,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
     pgb_obj *dec_arr = pgb_dict_get(sh_obj, "Decode");
     if (dec_arr && dec_arr->type == PGB_OBJ_ARRAY) {
         for (size_t i = 0; i < dec_arr->u.arr.len && i < 10; i++) {
-            pgb_obj_as_num(dec_arr->u.arr.items[i], &decode[i]);
+            pgb_obj_as_num(pgb_val(doc, dec_arr->u.arr.items[i]), &decode[i]);
         }
     }
 
@@ -566,10 +566,10 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
 
     if (!mesh_rgba) {
         int64_t sh_type = 0, bpc_coord = 16, bpc_comp = 8, vpr = 0;
-        pgb_obj_as_int(pgb_dict_get(sh_obj, "ShadingType"), &sh_type);
-        pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerCoordinate"), &bpc_coord);
-        pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerComponent"), &bpc_comp);
-        pgb_obj_as_int(pgb_dict_get(sh_obj, "VerticesPerRow"), &vpr);
+        pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "ShadingType"), &sh_type);
+        pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "BitsPerCoordinate"), &bpc_coord);
+        pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "BitsPerComponent"), &bpc_comp);
+        pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "VerticesPerRow"), &vpr);
         if (sh_type != 5 || vpr < 2 || bpc_comp != 8 || (bpc_coord != 8 && bpc_coord != 16 && bpc_coord != 32)) {
             return -1;
         }
@@ -594,7 +594,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         st.out_rgba = (uint32_t *)mesh_rgba;
 
         int pred = 1;
-        bool is_flate = pgb_stream_is_flate(sh_obj, &pred, NULL, NULL, NULL);
+        bool is_flate = pgb_stream_is_flate(doc, sh_obj, &pred, NULL, NULL, NULL);
         if (is_flate && pred <= 1) {
             if (doc->fd >= 0) {
                 pgb_inflate_zlib_parallel_stream_fd(doc->fd, sh_obj->u.stm.data_off,
@@ -819,9 +819,9 @@ static bool sh_parse_common(pgb_doc *doc, const pgb_obj *sh_obj,
                             int *bpf, int *bpc_coord, int *bpc_comp,
                             sh_color *col, double dec[SH_DEC_LEN]) {
     int64_t f = 8, cc = 16, cp = 8;
-    pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerFlag"), &f);
-    pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerCoordinate"), &cc);
-    pgb_obj_as_int(pgb_dict_get(sh_obj, "BitsPerComponent"), &cp);
+    pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "BitsPerFlag"), &f);
+    pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "BitsPerCoordinate"), &cc);
+    pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "BitsPerComponent"), &cp);
     if ((f != 2 && f != 4 && f != 8) || cc < 1 || cc > 32 || cp < 1 || cp > 16) return false;
     *bpf = (int)f;
     *bpc_coord = (int)cc;
@@ -833,7 +833,7 @@ static bool sh_parse_common(pgb_doc *doc, const pgb_obj *sh_obj,
     bool da_o = false;
     da = pgb_resolve(doc, da, &da_o);
     if (da && da->type == PGB_OBJ_ARRAY) {
-        for (size_t i = 0; i < da->u.arr.len && i < SH_DEC_LEN; i++) pgb_obj_as_num(da->u.arr.items[i], &dec[i]);
+        for (size_t i = 0; i < da->u.arr.len && i < SH_DEC_LEN; i++) pgb_obj_as_num(pgb_val(doc, da->u.arr.items[i]), &dec[i]);
     }
     if (da_o) pgb_obj_free(da);
 
@@ -942,7 +942,7 @@ static int render_lattice_general(pgb_doc *doc, const pgb_obj *sh_obj, pgb_mat c
     double dec[SH_DEC_LEN];
     sh_color col;
     int64_t vpr = 0;
-    pgb_obj_as_int(pgb_dict_get(sh_obj, "VerticesPerRow"), &vpr);
+    pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "VerticesPerRow"), &vpr);
     if (vpr < 2 || vpr > 1000000 || !sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &col, dec)) return -1;
     uint8_t *data = NULL;
     size_t dlen = 0;

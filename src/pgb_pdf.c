@@ -1924,6 +1924,91 @@ static void kept_clear(pgb_doc *doc) {
     doc_new_uid(doc);
     for (size_t i = 0; i < sizeof(doc->kept) / sizeof(doc->kept[0]); i++) pgb_obj_free(doc->kept[i].obj);
     memset(doc->kept, 0, sizeof(doc->kept));
+    for (size_t i = 0; i < doc->vals_len; i++) pgb_obj_free(doc->vals[i].obj);
+    free(doc->vals);
+    doc->vals = NULL;
+    doc->vals_len = doc->vals_cap = 0;
+    for (size_t i = 0; i < doc->dashes_len; i++) free(doc->dashes[i].v);
+    free(doc->dashes);
+    doc->dashes = NULL;
+    doc->dashes_len = doc->dashes_cap = 0;
+}
+
+const double *pgb_keep_dash(pgb_doc *doc, const double *v, int n) {
+    const size_t bytes = (size_t)n * sizeof(double);
+    double *r = NULL;
+    pthread_mutex_lock(&doc->cache_mu);
+    for (size_t i = doc->dashes_len; i > 0 && doc->dashes_len - i < 64 && !r; i--) {
+        if (doc->dashes[i - 1].n == n && memcmp(doc->dashes[i - 1].v, v, bytes) == 0) r = doc->dashes[i - 1].v;
+    }
+    if (!r) {
+        if (doc->dashes_len == doc->dashes_cap) {
+            size_t cap = doc->dashes_cap ? doc->dashes_cap * 2 : 8;
+            void *p = realloc(doc->dashes, cap * sizeof(doc->dashes[0]));
+            if (p) { doc->dashes = p; doc->dashes_cap = cap; }
+        }
+        if (doc->dashes_len < doc->dashes_cap && (r = (double *)malloc(bytes)) != NULL) {
+            memcpy(r, v, bytes);
+            doc->dashes[doc->dashes_len].v = r;
+            doc->dashes[doc->dashes_len++].n = n;
+        }
+    }
+    pthread_mutex_unlock(&doc->cache_mu);
+    return r;
+}
+
+/* First value whose number is not under `num`; they are kept in order */
+static size_t val_place(const pgb_doc *doc, int num) {
+    size_t a = 0, b = doc->vals_len;
+    while (a < b) {
+        size_t m = (a + b) / 2;
+        if (doc->vals[m].num < num) a = m + 1; else b = m;
+    }
+    return a;
+}
+
+pgb_obj *pgb_val(pgb_doc *doc, pgb_obj *o) {
+    if (PGB_LIKELY(!o || o->type != PGB_OBJ_REF) || !doc) return o;
+    const int num = o->u.ref.num;
+    pthread_mutex_lock(&doc->cache_mu);
+    size_t i = val_place(doc, num);
+    pgb_obj *r = i < doc->vals_len && doc->vals[i].num == num ? doc->vals[i].obj : NULL;
+    pthread_mutex_unlock(&doc->cache_mu);
+    if (r) return r;
+    r = pgb_load_obj(doc, num);
+    if (!r) return o;
+    if (r->type != PGB_OBJ_INT && r->type != PGB_OBJ_REAL && r->type != PGB_OBJ_NAME &&
+        r->type != PGB_OBJ_STRING && r->type != PGB_OBJ_BOOL) {
+        pgb_obj_free(r);
+        return o;
+    }
+    pthread_mutex_lock(&doc->cache_mu);
+    i = val_place(doc, num);
+    if (i < doc->vals_len && doc->vals[i].num == num) { /* another thread came first */
+        pgb_obj_free(r);
+        r = doc->vals[i].obj;
+    } else {
+        if (doc->vals_len == doc->vals_cap) {
+            size_t cap = doc->vals_cap ? doc->vals_cap * 2 : 16;
+            void *p = realloc(doc->vals, cap * sizeof(doc->vals[0]));
+            if (p) { doc->vals = p; doc->vals_cap = cap; }
+        }
+        if (doc->vals_len < doc->vals_cap) {
+            memmove(&doc->vals[i + 1], &doc->vals[i], (doc->vals_len - i) * sizeof(doc->vals[0]));
+            doc->vals[i].num = num;
+            doc->vals[i].obj = r;
+            doc->vals_len++;
+        } else {
+            pgb_obj_free(r);
+            r = o;
+        }
+    }
+    pthread_mutex_unlock(&doc->cache_mu);
+    return r;
+}
+
+pgb_obj *pgb_dict_val(pgb_doc *doc, const pgb_obj *dict, const char *key) {
+    return pgb_val(doc, pgb_dict_get(dict, key));
 }
 
 int pgb_dict_nums(pgb_doc *doc, const pgb_obj *dict, const char *key, double *out, int max) {
@@ -1955,7 +2040,7 @@ bool pgb_dict_mat(pgb_doc *doc, const pgb_obj *dict, const char *key, pgb_mat *o
 /* ============================================================================
  * Stream filters (FlateDecode, ASCIIHex, ASCII85, RLE, PNG predictor)
  * ============================================================================ */
-bool pgb_stream_is_flate(const pgb_obj *stm_obj, int *predictor, int *colors, int *bpc, int *columns) {
+bool pgb_stream_is_flate(pgb_doc *doc, const pgb_obj *stm_obj, int *predictor, int *colors, int *bpc, int *columns) {
     if (predictor) *predictor = 1;
     if (colors) *colors = 1;
     if (bpc) *bpc = 8;
@@ -1971,10 +2056,10 @@ bool pgb_stream_is_flate(const pgb_obj *stm_obj, int *predictor, int *colors, in
     if (dp && dp->type == PGB_OBJ_ARRAY && dp->u.arr.len > 0) dp = dp->u.arr.items[0];
     if (dp && dp->type == PGB_OBJ_DICT) {
         int64_t v;
-        if (predictor && pgb_obj_as_int(pgb_dict_get(dp, "Predictor"), &v)) *predictor = (int)v;
-        if (colors && pgb_obj_as_int(pgb_dict_get(dp, "Colors"), &v)) *colors = (int)v;
-        if (bpc && pgb_obj_as_int(pgb_dict_get(dp, "BitsPerComponent"), &v)) *bpc = (int)v;
-        if (columns && pgb_obj_as_int(pgb_dict_get(dp, "Columns"), &v)) *columns = (int)v;
+        if (predictor && pgb_obj_as_int(pgb_dict_val(doc, dp, "Predictor"), &v)) *predictor = (int)v;
+        if (colors && pgb_obj_as_int(pgb_dict_val(doc, dp, "Colors"), &v)) *colors = (int)v;
+        if (bpc && pgb_obj_as_int(pgb_dict_val(doc, dp, "BitsPerComponent"), &v)) *bpc = (int)v;
+        if (columns && pgb_obj_as_int(pgb_dict_val(doc, dp, "Columns"), &v)) *columns = (int)v;
     }
     return true;
 }
@@ -2038,7 +2123,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
     if (doc->crypt && doc->crypt->active && raw_len > 0 && !stm_obj->u.stm.mem &&
         stm_obj->u.stm.obj_num != doc->crypt->enc_obj_num) {
         bool skip_dec = false;
-        pgb_obj *tp = pgb_dict_get(stm_obj, "Type");
+        pgb_obj *tp = pgb_dict_val(doc, stm_obj, "Type");
         if (tp && tp->type == PGB_OBJ_NAME) {
             if (strcmp(tp->u.name, "XRef") == 0) skip_dec = true;
             else if (strcmp(tp->u.name, "Metadata") == 0 && !doc->crypt->encrypt_metadata) skip_dec = true;
@@ -2092,7 +2177,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
     }
 
     int pred = 1, colors = 1, bpc = 8, cols = 1;
-    if (pgb_stream_is_flate(stm_obj, &pred, &colors, &bpc, &cols)) {
+    if (pgb_stream_is_flate(doc, stm_obj, &pred, &colors, &bpc, &cols)) {
         uint8_t *dec = NULL;
         size_t dlen = 0;
         int rc = (nthreads > 1 && raw_len >= 1536 * 1024)
@@ -2149,10 +2234,10 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             free(cur); cur = nxt; cur_len = nlen;
             if (dp) {
                 int64_t pr = 1, co = 1, bp = 8, cl = 1;
-                pgb_obj_as_int(pgb_dict_get(dp, "Predictor"), &pr);
-                pgb_obj_as_int(pgb_dict_get(dp, "Colors"), &co);
-                pgb_obj_as_int(pgb_dict_get(dp, "BitsPerComponent"), &bp);
-                pgb_obj_as_int(pgb_dict_get(dp, "Columns"), &cl);
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "Predictor"), &pr);
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "Colors"), &co);
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "BitsPerComponent"), &bp);
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "Columns"), &cl);
                 if (pr > 1) apply_png_predictor(cur, cur_len, (int)pr, (int)co, (int)bp, (int)cl, &cur, &cur_len);
             }
         } else if (strcmp(fn, "ASCIIHexDecode") == 0 || strcmp(fn, "AHx") == 0) {
@@ -2175,7 +2260,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             free(cur); cur = nxt; cur_len = nlen;
         } else if (strcmp(fn, "LZWDecode") == 0 || strcmp(fn, "LZW") == 0 || strcmp(fn, "BrotliDecode") == 0) {
             int64_t ec = 1;
-            if (dp) pgb_obj_as_int(pgb_dict_get(dp, "EarlyChange"), &ec);
+            if (dp) pgb_obj_as_int(pgb_dict_val(doc, dp, "EarlyChange"), &ec);
             uint8_t *nxt = NULL; size_t nlen = 0;
             int drc = fn[0] == 'B' ? pgb_decode_brotli(cur, cur_len, &nxt, &nlen)
                                    : pgb_decode_lzw(cur, cur_len, (int)ec, &nxt, &nlen);
@@ -2185,10 +2270,10 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             free(cur); cur = nxt; cur_len = nlen;
             if (dp) {
                 int64_t pr = 1, co = 1, bp = 8, cl = 1;
-                pgb_obj_as_int(pgb_dict_get(dp, "Predictor"), &pr);
-                pgb_obj_as_int(pgb_dict_get(dp, "Colors"), &co);
-                pgb_obj_as_int(pgb_dict_get(dp, "BitsPerComponent"), &bp);
-                pgb_obj_as_int(pgb_dict_get(dp, "Columns"), &cl);
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "Predictor"), &pr);
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "Colors"), &co);
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "BitsPerComponent"), &bp);
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "Columns"), &cl);
                 if (pr > 1) apply_png_predictor(cur, cur_len, (int)pr, (int)co, (int)bp, (int)cl, &cur, &cur_len);
             }
         } else if (strcmp(fn, "RunLengthDecode") == 0 || strcmp(fn, "RL") == 0) {
@@ -2218,17 +2303,17 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             pgb_ccitt_params cp = { 0, 1728, false, true };
             bool black_is_1 = false;
             if (dp) {
-                pgb_obj_as_int(pgb_dict_get(dp, "K"), &kv);
-                pgb_obj_as_int(pgb_dict_get(dp, "Columns"), &cols);
-                pgb_obj_as_int(pgb_dict_get(dp, "Rows"), &rows);
-                pgb_obj *b1 = pgb_dict_get(dp, "BlackIs1");
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "K"), &kv);
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "Columns"), &cols);
+                pgb_obj_as_int(pgb_dict_val(doc, dp, "Rows"), &rows);
+                pgb_obj *b1 = pgb_dict_val(doc, dp, "BlackIs1");
                 if (b1 && b1->type == PGB_OBJ_BOOL) black_is_1 = b1->u.b;
                 b1 = pgb_dict_get(dp, "EncodedByteAlign");
                 if (b1 && b1->type == PGB_OBJ_BOOL) cp.byte_align = b1->u.b;
                 b1 = pgb_dict_get(dp, "EndOfBlock");
                 if (b1 && b1->type == PGB_OBJ_BOOL) cp.end_of_block = b1->u.b;
             }
-            if (rows <= 0) pgb_obj_as_int(pgb_dict_get(stm_obj, "Height"), &rows);
+            if (rows <= 0) pgb_obj_as_int(pgb_dict_val(doc, stm_obj, "Height"), &rows);
             cp.k = kv < 0 ? -1 : (kv > 0 ? 1 : 0);
             cp.columns = cols > 0 && cols <= 100000 ? (int)cols : 1728;
             uint8_t *nxt = NULL; size_t nlen = 0;
@@ -2238,8 +2323,8 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             free(cur); cur = nxt; cur_len = nlen;
         } else if (strcmp(fn, "JBIG2Decode") == 0) {
             int64_t iw = 0, ih = 0;
-            pgb_obj_as_int(pgb_dict_get(stm_obj, "Width"), &iw);
-            pgb_obj_as_int(pgb_dict_get(stm_obj, "Height"), &ih);
+            pgb_obj_as_int(pgb_dict_val(doc, stm_obj, "Width"), &iw);
+            pgb_obj_as_int(pgb_dict_val(doc, stm_obj, "Height"), &ih);
             uint8_t *gl = NULL, *nxt = NULL;
             size_t gl_len = 0, nlen = 0;
             bool gl_owned = false;
@@ -2262,7 +2347,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             free(cur); cur = nxt; cur_len = nlen;
         } else if (strcmp(fn, "DCTDecode") == 0 || strcmp(fn, "DCT") == 0) {
             int64_t ct = -1;
-            if (dp) pgb_obj_as_int(pgb_dict_get(dp, "ColorTransform"), &ct);
+            if (dp) pgb_obj_as_int(pgb_dict_val(doc, dp, "ColorTransform"), &ct);
             uint8_t *nxt = NULL; size_t nlen = 0;
             if (pgb_decode_dct(cur, cur_len, (int)ct, info, &nxt, &nlen) != 0) {
                 free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
@@ -3061,7 +3146,7 @@ static void inherit_from_parents(pgb_doc *doc, int page_num, double mb[4], bool 
         if (!*has_mb && extract_box(doc, node, "MediaBox", v)) { memcpy(mb, v, sizeof(v)); *has_mb = true; }
         if (!*has_cb && extract_box(doc, node, "CropBox", v)) { memcpy(cb, v, sizeof(v)); *has_cb = true; }
         int64_t r;
-        if (!has_rot && pgb_obj_as_int(pgb_dict_get(node, "Rotate"), &r)) { *rot = (int)r; has_rot = true; }
+        if (!has_rot && pgb_obj_as_int(pgb_dict_val(doc, node, "Rotate"), &r)) { *rot = (int)r; has_rot = true; }
         if (!has_res) {
             for (size_t i = 0; i < node->u.dict.len; i++) {
                 if (strcmp(node->u.dict.items[i].key, "Resources") != 0 || !node->u.dict.items[i].val) continue;
@@ -3224,7 +3309,7 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
         pgb_obj *node = pgb_load_obj(doc, cur_num);
         if (!node || node->type != PGB_OBJ_DICT) { pgb_obj_free(node); return -1; }
 
-        pgb_obj *t = pgb_dict_get(node, "Type");
+        pgb_obj *t = pgb_dict_val(doc, node, "Type");
         if (t && t->type == PGB_OBJ_NAME && strcmp(t->u.name, "Page") == 0) {
             /* Reached leaf page! */
             target_page_num = cur_num;
@@ -3237,7 +3322,7 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
         double cb[4];
         if (extract_box(doc, node, "CropBox", cb)) { memcpy(inh_cb, cb, sizeof(cb)); has_cb = true; }
         int64_t rot;
-        if (pgb_obj_as_int(pgb_dict_get(node, "Rotate"), &rot)) inh_rot = (int)rot;
+        if (pgb_obj_as_int(pgb_dict_val(doc, node, "Rotate"), &rot)) inh_rot = (int)rot;
         pgb_obj *res = pgb_dict_get(node, "Resources");
         if (res) {
             if (res->type == PGB_OBJ_REF) {
@@ -3289,11 +3374,11 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
             }
             pgb_obj *ko = pgb_load_obj(doc, knum);
             if (!ko || ko->type != PGB_OBJ_DICT) { pgb_obj_free(ko); continue; }
-            pgb_obj *kt = pgb_dict_get(ko, "Type");
+            pgb_obj *kt = pgb_dict_val(doc, ko, "Type");
             int kc = 1;
             if (kt && kt->type == PGB_OBJ_NAME && strcmp(kt->u.name, "Pages") == 0) {
                 int64_t cv = 0;
-                pgb_obj_as_int(pgb_dict_get(ko, "Count"), &cv);
+                pgb_obj_as_int(pgb_dict_val(doc, ko, "Count"), &cv);
                 kc = (int)cv;
             }
             pgb_obj_free(ko);
@@ -3334,7 +3419,7 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
         }
     }
     int64_t rot;
-    if (pgb_obj_as_int(pgb_dict_get(pdict, "Rotate"), &rot)) inh_rot = (int)rot;
+    if (pgb_obj_as_int(pgb_dict_val(doc, pdict, "Rotate"), &rot)) inh_rot = (int)rot;
     if (fabs(inh_mb[2] - inh_mb[0]) < 1e-6 || fabs(inh_mb[3] - inh_mb[1]) < 1e-6) {
         /* An empty page box cannot be meant: fall back to US Letter as other viewers do */
         inh_mb[0] = inh_mb[1] = 0.0;
@@ -3342,7 +3427,7 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
         inh_mb[3] = 792.0;
     }
     double uu = 1.0;
-    pgb_obj_as_num(pgb_dict_get(pdict, "UserUnit"), &uu);
+    pgb_obj_as_num(pgb_dict_val(doc, pdict, "UserUnit"), &uu);
     if (!(uu > 0.0) || !isfinite(uu)) uu = 1.0;
 
     pgb_obj *final_res = NULL;
@@ -3416,12 +3501,12 @@ static void crypt_lookup_cf(pgb_doc *doc, const pgb_obj *cf_dict, const char *na
     bool own = false;
     entry = pgb_resolve(doc, entry, &own);
     if (entry && entry->type == PGB_OBJ_DICT) {
-        pgb_obj *cfm_o = pgb_dict_get(entry, "CFM");
+        pgb_obj *cfm_o = pgb_dict_val(doc, entry, "CFM");
         if (cfm_o && cfm_o->type == PGB_OBJ_NAME) {
             *out_cfm = parse_cfm_name(cfm_o->u.name);
         }
         int64_t cflen = 0;
-        if (pgb_obj_as_int(pgb_dict_get(entry, "Length"), &cflen) && cflen > 0) {
+        if (pgb_obj_as_int(pgb_dict_val(doc, entry, "Length"), &cflen) && cflen > 0) {
             if (cflen <= 32) *out_bits = (int)(cflen * 8);
             else if (cflen >= 40 && cflen <= 256) *out_bits = (int)cflen;
         }
@@ -3445,17 +3530,17 @@ static void pgb_init_crypt(pgb_doc *doc, const pgb_trailer_crypt *tc) {
         return;
     }
 
-    pgb_obj *filt = pgb_dict_get(ed, "Filter");
+    pgb_obj *filt = pgb_dict_val(doc, ed, "Filter");
     if (filt && filt->type == PGB_OBJ_NAME && strcmp(filt->u.name, "Standard") != 0) {
         if (ed_owned) pgb_obj_free(ed);
         return;
     }
 
     int64_t v = 0, r = 0, top_len = 0, p_val = 0;
-    pgb_obj_as_int(pgb_dict_get(ed, "V"), &v);
-    pgb_obj_as_int(pgb_dict_get(ed, "R"), &r);
-    pgb_obj_as_int(pgb_dict_get(ed, "Length"), &top_len);
-    pgb_obj_as_int(pgb_dict_get(ed, "P"), &p_val);
+    pgb_obj_as_int(pgb_dict_val(doc, ed, "V"), &v);
+    pgb_obj_as_int(pgb_dict_val(doc, ed, "R"), &r);
+    pgb_obj_as_int(pgb_dict_val(doc, ed, "Length"), &top_len);
+    pgb_obj_as_int(pgb_dict_val(doc, ed, "P"), &p_val);
 
     if (v != 1 && v != 2 && v != 4 && v != 5) {
         if (ed_owned) pgb_obj_free(ed);
@@ -3471,7 +3556,7 @@ static void pgb_init_crypt(pgb_doc *doc, const pgb_trailer_crypt *tc) {
     c->r = (int)r;
     c->enc_obj_num = tc->enc_obj_num;
     c->encrypt_metadata = true;
-    pgb_obj *em = pgb_dict_get(ed, "EncryptMetadata");
+    pgb_obj *em = pgb_dict_val(doc, ed, "EncryptMetadata");
     if (em && em->type == PGB_OBJ_BOOL) c->encrypt_metadata = em->u.b;
     if (tc->has_id0 && tc->id0_len > 0) {
         size_t n = tc->id0_len <= sizeof(c->id0) ? tc->id0_len : sizeof(c->id0);
@@ -3494,8 +3579,8 @@ static void pgb_init_crypt(pgb_doc *doc, const pgb_trailer_crypt *tc) {
         pgb_obj *cf = pgb_dict_get(ed, "CF");
         bool cf_own = false;
         cf = pgb_resolve(doc, cf, &cf_own);
-        pgb_obj *strf = pgb_dict_get(ed, "StrF");
-        pgb_obj *stmf = pgb_dict_get(ed, "StmF");
+        pgb_obj *strf = pgb_dict_val(doc, ed, "StrF");
+        pgb_obj *stmf = pgb_dict_val(doc, ed, "StmF");
         const char *strf_name = (strf && strf->type == PGB_OBJ_NAME) ? strf->u.name : "Identity";
         const char *stmf_name = (stmf && stmf->type == PGB_OBJ_NAME) ? stmf->u.name : "Identity";
         int kb = c->key_bits;
@@ -3660,7 +3745,7 @@ static const char *load_structure(pgb_doc *doc, pgb_trailer_crypt *tc) {
         bool d_o = false;
         d = pgb_resolve(doc, d, &d_o);
         if (d && d->type == PGB_OBJ_DICT) {
-            pgb_obj *bs = pgb_dict_get(d, "BaseState");
+            pgb_obj *bs = pgb_dict_val(doc, d, "BaseState");
             if (bs && bs->type == PGB_OBJ_NAME && strcmp(bs->u.name, "OFF") == 0) {
                 doc->ocg_base_off = true;
             }
@@ -3706,7 +3791,7 @@ static const char *load_structure(pgb_doc *doc, pgb_trailer_crypt *tc) {
         return "invalid /Pages root";
     }
     int64_t cnt = 0;
-    pgb_obj_as_int(pgb_dict_get(proot, "Count"), &cnt);
+    pgb_obj_as_int(pgb_dict_val(doc, proot, "Count"), &cnt);
     pgb_obj_free(proot);
     doc->page_count = (int)cnt;
     return NULL;
@@ -3880,7 +3965,7 @@ bool pgb_repair_document(pgb_doc *doc) {
         size_t dlen = 0;
         uint64_t stm_off = doc->xref[stms[i]].f1;
         if (stm && stm->type == PGB_OBJ_STREAM &&
-            pgb_obj_as_int(pgb_dict_get(stm, "N"), &n) && pgb_obj_as_int(pgb_dict_get(stm, "First"), &first) &&
+            pgb_obj_as_int(pgb_dict_val(doc, stm, "N"), &n) && pgb_obj_as_int(pgb_dict_val(doc, stm, "First"), &first) &&
             n > 0 && n <= 2000000 && first > 0 && pgb_decode_stream(doc, stm, 1, &data, &dlen) == 0) {
             size_t p = 0, end = (uint64_t)first < dlen ? (size_t)first : dlen;
             for (int64_t k = 0; k < n && p < end; k++) {
@@ -4090,7 +4175,7 @@ static bool pgb_ocmd_dict_is_hidden(pgb_doc *doc, const pgb_obj *dict) {
     pgb_obj *ocgs = pgb_dict_get(dict, "OCGs");
     if (!ocgs || ocgs->type == PGB_OBJ_NULL) return false;
 
-    pgb_obj *pol_obj = pgb_dict_get(dict, "P");
+    pgb_obj *pol_obj = pgb_dict_val(doc, dict, "P");
     const char *pol = (pol_obj && pol_obj->type == PGB_OBJ_NAME) ? pol_obj->u.name : "AnyOn";
 
     int n_valid = 0, n_on = 0, n_off = 0;
@@ -4102,7 +4187,7 @@ static bool pgb_ocmd_dict_is_hidden(pgb_doc *doc, const pgb_obj *dict) {
                 if (!it || it->type != PGB_OBJ_REF) continue;
                 pgb_obj *g = pgb_load_obj(doc, it->u.ref.num);
                 if (g && g->type == PGB_OBJ_DICT) {
-                    pgb_obj *gt = pgb_dict_get(g, "Type");
+                    pgb_obj *gt = pgb_dict_val(doc, g, "Type");
                     if (!gt || (gt->type == PGB_OBJ_NAME && strcmp(gt->u.name, "OCG") == 0)) {
                         n_valid++;
                         if (pgb_ocg_is_hidden(doc, it->u.ref.num)) n_off++;
@@ -4149,7 +4234,7 @@ bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj) {
             pgb_obj_free(d);
             return pgb_ocg_is_hidden(doc, obj_num);
         }
-        pgb_obj *tp = pgb_dict_get(d, "Type");
+        pgb_obj *tp = pgb_dict_val(doc, d, "Type");
         bool is_ocmd = (tp && tp->type == PGB_OBJ_NAME && strcmp(tp->u.name, "OCMD") == 0) ||
                        ((!tp || tp->type != PGB_OBJ_NAME || strcmp(tp->u.name, "OCG") != 0) &&
                         (pgb_dict_get(d, "OCGs") != NULL || pgb_dict_get(d, "VE") != NULL));
@@ -4158,7 +4243,7 @@ bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj) {
         return hidden;
     }
     if (oc_obj->type == PGB_OBJ_DICT) {
-        pgb_obj *tp = pgb_dict_get(oc_obj, "Type");
+        pgb_obj *tp = pgb_dict_val(doc, oc_obj, "Type");
         if (tp && tp->type == PGB_OBJ_NAME && strcmp(tp->u.name, "OCG") == 0) return false;
         return pgb_ocmd_dict_is_hidden(doc, oc_obj);
     }

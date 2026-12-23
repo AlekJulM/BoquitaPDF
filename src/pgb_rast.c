@@ -537,10 +537,9 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
         if (dy < miny) miny = dy;
         if (dy > maxy) maxy = dy;
     }
-    int x0 = (int)floor(minx) - 1; if (x0 < 0) x0 = 0;
-    int y0 = (int)floor(miny) - 1; if (y0 < 0) y0 = 0;
-    int x1 = (int)ceil(maxx) + 1;  if (x1 > dst->w) x1 = dst->w;
-    int y1 = (int)ceil(maxy) + 1;  if (y1 > dst->h) y1 = dst->h;
+    if (!(minx < dst->w && miny < dst->h && maxx > 0.0 && maxy > 0.0)) return;
+    int x0 = minx > 1.0 ? (int)floor(minx) - 1 : 0, x1 = maxx < dst->w - 1 ? (int)ceil(maxx) + 1 : dst->w;
+    int y0 = miny > 1.0 ? (int)floor(miny) - 1 : 0, y1 = maxy < dst->h - 1 ? (int)ceil(maxy) + 1 : dst->h;
     if (x0 >= x1 || y0 >= y1) return;
 
     comp_surf_ctx ctx = { dst, src, dst_to_src, (float)alpha, bm, smask, x0, x1, y0, y1 };
@@ -741,6 +740,12 @@ static size_t cancel_opposite_edges(rast_edge *edges, size_t ne, uint32_t *ends,
     return out;
 }
 
+/* Points of the paths whose strokes are resolved as outlines */
+#define MAX_STROKE_PTS 65536u
+
+#define PGB_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define PGB_MAX(a, b) ((a) > (b) ? (a) : (b))
+
 /* Where outlines of a path may overlap; elsewhere the winding is 0 or that of the inside */
 typedef struct overlap_box { float x0, x1, y0, y1; } overlap_box;
 
@@ -766,7 +771,41 @@ typedef struct band_scan_ctx {
     int32_t sign;   /* direction of the edges that go in */
     const overlap_box *box; /* where they may */
     size_t n_box;
+    /* Or NULL. The edges of band b, copied: those in doubt from band_off[2 * b] on, the others from band_off[2 * b + 1] on */
+    const rast_edge *band_edges;
+    const uint32_t *band_off;
 } band_scan_ctx;
+
+/* The bands an edge reaches */
+static inline bool edge_bands(const band_scan_ctx *c, const rast_edge *e, int *b0, int *b1) {
+    const int r0 = e->y0 > 0.0f ? (int)e->y0 : 0, r1 = e->y1 < (float)c->H ? (int)ceilf(e->y1) : c->H;
+    *b0 = (PGB_MAX(r0, c->y_min) - c->y_min) / c->band_h;
+    *b1 = (PGB_MIN(r1, c->y_max) - 1 - c->y_min) / c->band_h;
+    return r0 < c->y_max && r1 > c->y_min;
+}
+
+/* Deals the edges out to the bands, so that each one does not have to go through them all */
+static void deal_edges(band_scan_ctx *c, int n_bands) {
+    if (c->ne < 1024 || n_bands < 4) return;
+    uint32_t *off = (uint32_t *)calloc(2u * (size_t)n_bands + 2u, sizeof(uint32_t));
+    if (!off) return;
+    int b0, b1;
+    size_t total = 0;
+    for (size_t i = 0; i < c->ne; i++) {
+        if (!edge_bands(c, &c->edges[i], &b0, &b1)) continue;
+        total += (size_t)(b1 - b0 + 1);
+        for (int b = b0; b <= b1; b++) off[2 * b + (i >= c->n_doubt) + 2]++;
+    }
+    rast_edge *to = total * 2u < c->ne * (size_t)n_bands && total < (1u << 24) ? (rast_edge *)malloc((total + 1u) * sizeof(rast_edge)) : NULL;
+    if (!to) { free(off); return; }
+    for (int b = 0; b < 2 * n_bands; b++) off[b + 1] += off[b]; /* off[k + 1] is now where list k starts, and ends up where it ends */
+    for (size_t i = 0; i < c->ne; i++) {
+        if (!edge_bands(c, &c->edges[i], &b0, &b1)) continue;
+        for (int b = b0; b <= b1; b++) to[off[2 * b + (i >= c->n_doubt) + 1]++] = c->edges[i];
+    }
+    c->band_edges = to;
+    c->band_off = off;
+}
 
 /* What an edge going from xl to xr over a height dy adds to its row: area_b, inside the pixels it touches; cov_b, to
  * every pixel after them */
@@ -818,8 +857,6 @@ static PGB_ALWAYS_INLINE void row_add_edge(float *crow_b, float *arow_b, int x0_
  * of a path overlap or cross inside a pixel it does not: two copies of half a pixel would add up to a whole one.
  * Such a row is cut at every vertex and crossing. Within a strip the edges keep their order, so walking them tells
  * which ones really separate inside from outside, and only those are added */
-#define PGB_MIN(a, b) ((a) < (b) ? (a) : (b))
-#define PGB_MAX(a, b) ((a) > (b) ? (a) : (b))
 
 typedef struct strip_edge { float xa, xb, x0, y0, x1, y1, slope; int32_t dir; uint32_t last; } strip_edge;
 
@@ -1164,6 +1201,14 @@ static inline double cover_even_odd(double v) {
     return v <= 1.0 ? v : 2.0 - v;
 }
 
+static inline bool none_in_16(const float *a, const float *b) {
+    uint32_t u[16], v[16], any = 0;
+    memcpy(u, a, sizeof(u));
+    memcpy(v, b, sizeof(v));
+    for (int i = 0; i < 16; i++) any |= u[i] | v[i];
+    return any == 0;
+}
+
 static void band_scan_task(int band_idx, int wid, void *v) {
     (void)wid;
     const band_scan_ctx *c = (const band_scan_ctx *)v;
@@ -1196,13 +1241,19 @@ static void band_scan_task(int band_idx, int wid, void *v) {
     }
 
     const rast_edge *edges = c->edges;
-    size_t ne = c->ne;
+    size_t ne = c->ne, n_doubt = c->n_doubt;
+    if (c->band_off) {
+        const uint32_t *off = c->band_off + 2 * band_idx;
+        edges = c->band_edges + off[0];
+        n_doubt = off[1] - off[0];
+        ne = off[2] - off[0];
+    }
     float fH = (float)c->H;
     /* Rows where outlines may overlap, and the boxes that reach this band */
     uint8_t doubt[32] = {0};
     overlap_box near_stk[32], *near = near_stk;
     size_t n_near = 0;
-    if (c->n_doubt > 0 && bh <= 32) { /* band_h is more only when short of memory */
+    if (n_doubt > 0 && bh <= 32) { /* band_h is more only when short of memory */
         if (c->n_box > 32) near = (overlap_box *)malloc(c->n_box * sizeof(overlap_box));
         for (size_t i = 0; i < c->n_box && near; i++) {
             const overlap_box *q = &c->box[i];
@@ -1213,14 +1264,14 @@ static void band_scan_task(int band_idx, int wid, void *v) {
         }
     }
     if (n_near > 0) {
-        band_resolve_overlaps(edges, c->n_doubt, by0, by1, c->H, c->sign < 0 ? -1.0f : 1.0f, c->even_odd,
+        band_resolve_overlaps(edges, n_doubt, by0, by1, c->H, c->sign < 0 ? -1.0f : 1.0f, c->even_odd,
                               cov, area, stride, x0_b, x1_b, doubt, near, n_near);
     }
     if (near != near_stk) free(near);
 
     for (int part = 0; part < 2; part++) {
         const bool check = part == 0 && n_near > 0;
-        const size_t e0 = part ? c->n_doubt : 0, e1 = part ? ne : c->n_doubt;
+        const size_t e0 = part ? n_doubt : 0, e1 = part ? ne : n_doubt;
         if (e0 == e1) continue;
 
         for (size_t ei = e0; ei < e1; ei++) {
@@ -1235,17 +1286,15 @@ static void band_scan_task(int band_idx, int wid, void *v) {
             float dxdy = (e->x1 - ex0) / (ey1 - ey0);
             float sdir = (float)e->dir;
 
-            /* Precompute incremental x along interior full-height rows */
-            float cur_sx = ex0 + ((float)r0 - ey0) * dxdy;
-            for (int y = r0; y < r1; y++, cur_sx += dxdy) {
+            for (int y = r0; y < r1; y++) {
                 if (check && doubt[y - by0]) continue;
                 float fy0 = (float)y;
                 float fy1 = (float)(y + 1);
                 float sx0, sx1, dy;
                 if (PGB_LIKELY(ey0 <= fy0 && ey1 >= fy1)) {
                     dy = 1.0f;
-                    sx0 = cur_sx;
-                    sx1 = cur_sx + dxdy;
+                    sx0 = ex0 + (fy0 - ey0) * dxdy; /* from the edge itself: the same in whatever band the row falls */
+                    sx1 = ex0 + (fy1 - ey0) * dxdy;
                 } else {
                     float sy0 = ey0 > fy0 ? ey0 : fy0;
                     float sy1 = ey1 < fy1 ? ey1 : fy1;
@@ -1302,6 +1351,16 @@ static void band_scan_task(int band_idx, int wid, void *v) {
                 memcpy(&solid_u32, spx, 4);
             }
             for (int lx = 0; lx < bw; lx++) {
+                /* No edge in the next 16 pixels: all of them as the last one */
+                while (lx + 16 <= bw && none_in_16(crow_b + lx, arow_b + lx)) {
+                    double ac = c->even_odd ? cover_even_odd(wacc) : fabs(wacc);
+                    if (ac > 1e-5) {
+                        if (!fast_solid || ac < 0.9999) break;
+                        for (int k = 0; k < 16; k++) memcpy(drow + (x0_b + lx + k) * 4, &solid_u32, 4);
+                    }
+                    lx += 16;
+                }
+                if (lx >= bw) break;
                 wacc += (double)crow_b[lx];
                 double v = wacc + (double)arow_b[lx];
                 double ac;
@@ -1791,7 +1850,7 @@ static bool outline_work_init(outline_work *w, size_t pts, size_t subs) {
     return true;
 }
 
-enum { CONVEX_PTS = 16 };
+enum { CONVEX_PTS = 32 };
 
 /* An outline of few points that always turns to the same side, once around; q[n] is q[0] */
 static bool is_convex(const pgb_pt *q, uint32_t n) {
@@ -1979,11 +2038,13 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
                     pair = known[(lo * 31u + hi) % KNOWN];
                     if (pair[0] == lo && pair[1] == hi) continue;
                 }
-                if (runs_apart(&run[i], &run[j], run[i].a, run[i].b, run[j].a, run[j].b, &budget)) continue;
+                /* Two convex ones are told apart as a whole: a side that lies along another is no crossing to go by */
+                const bool both_convex = pair && convex[ci] && convex[cj];
+                if (!both_convex && runs_apart(&run[i], &run[j], run[i].a, run[i].b, run[j].a, run[j].b, &budget)) continue;
                 if (budget < 0) { if (over) over->all = true; return; }
                 if (pair) {
                     pair[0] = PGB_MIN(ci, cj); pair[1] = PGB_MAX(ci, cj);
-                    if (convex[ci] && convex[cj] && convex_apart(op[ci], on[ci], op[cj], on[cj])) continue;
+                    if (both_convex && convex_apart(op[ci], on[ci], op[cj], on[cj])) continue;
                 } else {
                     own[ci] = true;
                 }
@@ -2064,6 +2125,40 @@ static int cmp_sub_box(const void *a, const void *b) {
 }
 #define SUB_MAY_OVERLAP 0x80000000u
 
+/* The convex outlines of a path without repeated points, each one copied when it is first asked for */
+typedef struct convex_set { const pgb_path *p; pgb_pt *q; uint32_t *n; } convex_set; /* n: points, 1 if it is not convex, 0 if not looked at */
+
+/* Whether two outlines whose boxes touch are convex and yet apart. Those of a tilted grid all have boxes that touch */
+static bool subs_apart(convex_set *c, uint32_t i, uint32_t j) {
+    const uint32_t id[2] = { i, j };
+    if (!c->q) {
+        const size_t n = c->p->subs_len;
+        c->q = (pgb_pt *)malloc((c->p->pts_len + n) * sizeof(pgb_pt) + n * sizeof(uint32_t));
+        if (!c->q) return false;
+        c->n = (uint32_t *)(c->q + c->p->pts_len + n);
+        memset(c->n, 0, n * sizeof(uint32_t));
+    }
+    for (int k = 0; k < 2; k++) {
+        const pgb_subpath *sp = &c->p->subs[id[k]];
+        uint32_t *n = &c->n[id[k]];
+        if (*n == 0) {
+            pgb_pt *q = c->q + sp->start + id[k];
+            uint32_t cnt = 0;
+            if (sp->count <= 2 * CONVEX_PTS) {
+                for (uint32_t t = 0; t < sp->count; t++) {
+                    const pgb_pt u = c->p->pts[sp->start + t];
+                    if (cnt == 0 || u.x != q[cnt - 1u].x || u.y != q[cnt - 1u].y) q[cnt++] = u;
+                }
+                while (cnt > 1 && q[cnt - 1u].x == q[0].x && q[cnt - 1u].y == q[0].y) cnt--;
+                q[cnt] = q[0];
+            }
+            *n = cnt >= 3 && is_convex(q, cnt) ? cnt : 1u;
+        }
+        if (*n == 1u) return false;
+    }
+    return convex_apart(c->q + c->p->subs[i].start + i, c->n[i], c->q + c->p->subs[j].start + j, c->n[j]);
+}
+
 /* Tells apart the outlines that may overlap: those are marked in `mark`, one value each, with SUB_MAY_OVERLAP. For the
  * others adding signed areas is right, all with the sign of *sign, and for those marked too, out of the boxes in
  * `over`. False if it was not looked at */
@@ -2090,13 +2185,15 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
 
     /* Those whose boxes touch go together. `up` is by place in `box` */
     size_t budget = 64u * n;
+    convex_set cvx = { p, NULL, NULL };
     for (size_t i = 0; i < n; i++) {
         for (size_t j = i + 1; j < n && box[j].x0 <= box[i].x1; j++) {
-            if (budget-- == 0) { free(box); return false; }
-            if (box[j].y0 > box[i].y1 || box[j].y1 < box[i].y0) continue;
+            if (budget-- == 0) { free(cvx.q); free(box); return false; }
+            if (box[j].y0 > box[i].y1 || box[j].y1 < box[i].y0 || subs_apart(&cvx, box[i].sub, box[j].sub)) continue;
             join_roots(up, (uint32_t)i, (uint32_t)j);
         }
     }
+    free(cvx.q);
     memset(start, 0, (n + 1u) * sizeof(uint32_t));
     size_t most_pts = 0, most_subs = 0;
     for (size_t i = 0; i < n; i++) start[find_root(up, (uint32_t)i) + 1u]++;
@@ -2682,7 +2779,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     band_scan_ctx bctx = {
         edges, ne, g_row_off, g_row_idx, g_row_max_y1,
         W, H, x_min, x_max, y_min, y_max, band_h, sub_y_cnt, even_odd,
-        surf, out_mask, mask_intersect, r, g, b, alpha, bm, smask, path->simple ? 0 : ne, 0, NULL, 0
+        surf, out_mask, mask_intersect, r, g, b, alpha, bm, smask, path->simple ? 0 : ne, 0, NULL, 0, NULL, NULL
     };
     static const overlap_box everywhere = { -1e30f, 1e30f, -1e30f, 1e30f };
     overlap_list over = { NULL, 0, 0, false };
@@ -2713,6 +2810,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         }
     }
     free(sub_ne);
+    if (!use_exact) deal_edges(&bctx, n_bands);
     pgb_parallel_fn task_fn = use_exact ? exact_scan_band_task : band_scan_task;
     if (use_exact && n_bands > 1 && nt > 1) {
         pgb_parallel_for_all_cpus(n_bands, task_fn, &bctx);
@@ -2724,6 +2822,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     free(g_row_off);
     free(g_row_idx);
     free(g_row_max_y1);
+    free((void *)bctx.band_edges);
+    free((void *)bctx.band_off);
     free(edges);
     free(over.v);
 }
@@ -2747,6 +2847,130 @@ void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
 
 /* Draw a single thick or thin line segment (x0,y0)-(x1,y1) of device width `wpx`
  * using exact analytical distance/coverage (ultra-fast for guiones & abismo!). */
+/* Up to this width all the ink of a line goes to one pixel at each step: it is wrong by under 8 levels of 255 */
+#define THIN_LINE 0.02
+
+/* How much of a pixel is in a box: its axis goes along (ux, uy) from -ext to len + ext, `along` and `perp` from the pixel's
+ * centre to its start. Away from the ends sq_proj_cdf is the same and faster */
+static double box_end_area(double along, double perp, double ux, double uy, double half_w, double len, double ext) {
+    double px[2][12], py[2][12];
+    int n = 4, k = 0;
+    for (int i = 0; i < 4; i++) {
+        double x = (i == 0 || i == 3) ? -0.5 : 0.5, y = i < 2 ? -0.5 : 0.5;
+        px[0][i] = along + x * ux + y * uy;
+        py[0][i] = perp - x * uy + y * ux;
+    }
+    for (int side = 0; side < 4 && n > 0; side++) {
+        const double *x = px[k], *y = py[k];
+        double *ox = px[k ^ 1], *oy = py[k ^ 1], d[12];
+        for (int i = 0; i < n; i++) d[i] = side == 0 ? x[i] + ext : side == 1 ? len + ext - x[i] : side == 2 ? y[i] + half_w : half_w - y[i];
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            int j = i + 1 == n ? 0 : i + 1;
+            if (d[i] >= 0.0) { ox[m] = x[i]; oy[m++] = y[i]; }
+            if ((d[i] >= 0.0) != (d[j] >= 0.0)) {
+                double t = d[i] / (d[i] - d[j]);
+                ox[m] = x[i] + t * (x[j] - x[i]);
+                oy[m++] = y[i] + t * (y[j] - y[i]);
+            }
+        }
+        n = m;
+        k ^= 1;
+    }
+    double a = 0.0;
+    for (int i = 0; i < n; i++) {
+        int j = i + 1 == n ? 0 : i + 1;
+        a += px[k][i] * py[k][j] - px[k][j] * py[k][i];
+    }
+    return 0.5 * fabs(a);
+}
+
+/* A line with round ends, rows [by0, by1). Each row of pixels is cut in thin ones, all of the same height and between the
+ * top and the bottom of the shape; in each, the shape is a span, whose ends are exact. */
+static void draw_capsule_rows(pgb_surface *surf, int by0, int by1, double x0, double y0, double x1, double y1, double r,
+                              const float *rgb, float alpha, pgb_blend_mode bm, const uint8_t *smask) {
+    const int W = surf->w;
+    const double len = hypot(x1 - x0, y1 - y0), ux = (x1 - x0) / len, uy = (y1 - y0) / len;
+    enum { CUTS = 16 }; /* the flatter it is, the more a row of pixels has in it */
+    const int cuts = len < 1.0 && r < 0.4 ? 4 : fabs(uy) > 0.15 ? 8 : CUTS;
+    const double lo = fmin(y0, y1) - r, hi = fmax(y0, y1) + r;
+    const uint32_t ink[3] = { pgb_f2u8(rgb[0]), pgb_f2u8(rgb[1]), pgb_f2u8(rgb[2]) };
+    const uint32_t ia = pgb_f2u8(alpha);
+    const double inv_x = fabs(ux) > 1e-9 ? 1.0 / ux : 0.0, inv_y = fabs(uy) > 1e-9 ? 1.0 / uy : 0.0;
+    const double half_x = 0.5 * len * fabs(inv_x), half_y = r * fabs(inv_y);
+    const int bx0 = PGB_MAX((int)(fmin(x0, x1) - r), 0), bx1 = PGB_MIN((int)ceil(fmax(x0, x1) + r), W);
+    if (bx0 >= bx1) return;
+    const int iy0 = lo > (double)by0 ? (int)lo : by0, iy1 = hi < (double)by1 ? (int)ceil(hi) : by1;
+    float cov_stk[256], *cov = cov_stk;
+    const double most = fmin(len + 2.0 * r, (double)W) + 4.0;
+    if (most > 256.0 && !(cov = (float *)malloc((size_t)most * sizeof(float)))) return;
+    for (int y = iy0; y < iy1; y++) {
+        const double ya = fmax(lo, (double)y), yb = fmin(hi, (double)y + 1.0), h = (yb - ya) / cuts;
+        double a[CUTS], b[CUTS], xa = 1e30, xb = -1e30;
+        if (!(h > 0.0)) continue;
+        if (surf->clip && bx1 - bx0 <= 8) { /* nothing gets through here? */
+            const uint8_t *through = surf->clip + (size_t)y * (size_t)W;
+            int x = bx0;
+            while (x < bx1 && through[x] == 0) x++;
+            if (x == bx1) continue;
+        }
+        for (int k = 0; k < cuts; k++) {
+            const double dy = ya + (k + 0.5) * h - y0, dy1 = dy - len * uy;
+            double p = 1e30, q = -1e30, t = r * r - dy * dy;
+            if (t > 0.0) { t = sqrt(t); p = -t; q = t; }
+            t = r * r - dy1 * dy1;
+            if (t > 0.0) { t = sqrt(t); p = fmin(p, len * ux - t); q = fmax(q, len * ux + t); }
+            /* Between the ends: |x uy - dy ux| <= r and 0 <= x ux + dy uy <= len */
+            double e = -1e30, f = 1e30;
+            if (inv_y != 0.0) {
+                const double m = dy * ux * inv_y;
+                e = m - half_y;
+                f = m + half_y;
+            } else if (fabs(dy) > r) e = 1e30;
+            if (inv_x != 0.0) {
+                const double m = (0.5 * len - dy * uy) * inv_x;
+                e = fmax(e, m - half_x);
+                f = fmin(f, m + half_x);
+            } else if (dy * uy < 0.0 || dy * uy > len) e = 1e30;
+            if (e < f) { p = fmin(p, e); q = fmax(q, f); }
+            a[k] = fmax(p + x0, 0.0);
+            b[k] = fmin(q + x0, (double)W);
+            if (a[k] < b[k]) { xa = fmin(xa, a[k]); xb = fmax(xb, b[k]); }
+        }
+        if (!(xa < xb)) continue;
+        const int ix0 = (int)xa, n = PGB_MIN((int)ceil(xb), W) - ix0;
+        if (n <= 0 || (double)n > most) continue;
+        memset(cov, 0, (size_t)n * sizeof(float));
+        for (int k = 0; k < cuts; k++) {
+            if (!(a[k] < b[k])) continue;
+            const double p = a[k] - ix0, q = b[k] - ix0;
+            const int i0 = (int)p, i1 = PGB_MIN((int)q, n - 1);
+            if (i0 >= i1) { cov[i0] += (float)(h * (q - p)); continue; }
+            cov[i0] += (float)(h * (i0 + 1 - p));
+            for (int i = i0 + 1; i < i1; i++) cov[i] += (float)h;
+            cov[i1] += (float)(h * (q - i1));
+        }
+        uint8_t *dp = surf->rgba + ((size_t)y * (size_t)W + (size_t)ix0) * 4u;
+        const uint8_t *crow = surf->clip ? surf->clip + (size_t)y * (size_t)W + ix0 : NULL;
+        const uint8_t *mrow = smask ? smask + (size_t)y * (size_t)W + ix0 : NULL;
+        const bool plain = bm == PGB_BM_NORMAL && !mrow;
+        for (int i = 0; i < n; i++, dp += 4) {
+            float c = fminf(cov[i], 1.0f);
+            if (crow) c *= (float)crow[i] * (1.0f / 255.0f);
+            if (!plain) {
+                float eff = c * alpha * (mrow ? (float)mrow[i] * (1.0f / 255.0f) : 1.0f);
+                pgb_composite_pixel_premul(dp, pgb_f2u8(rgb[0] * eff), pgb_f2u8(rgb[1] * eff), pgb_f2u8(rgb[2] * eff), pgb_f2u8(eff), bm);
+                continue;
+            }
+            const uint32_t sa = (uint32_t)(c * (float)ia + 0.5f), inv = 255u - sa;
+            if (sa == 0) continue;
+            for (int k = 0; k < 3; k++) dp[k] = (uint8_t)((ink[k] * sa + dp[k] * inv + 127u) / 255u);
+            dp[3] = (uint8_t)(sa + (dp[3] * inv + 127u) / 255u);
+        }
+    }
+    if (cov != cov_stk) free(cov);
+}
+
 static void draw_segment_analytic(pgb_surface *surf,
                                   double x0, double y0, double x1, double y1,
                                   double wpx, int line_cap,
@@ -2808,7 +3032,7 @@ static void draw_segment_analytic(pgb_surface *surf,
     if (ix0 >= ix1 || iy0 >= iy1) return;
 
     /* Fast path for thin sub-pixel segments (wpx < 1.0, e.g., abismo grids & small borders!) */
-    if (wpx < 1.0) {
+    if (wpx < THIN_LINE) {
         /* Clip segment parametrically to [-1, W+1] x [-1, H+1] so huge coordinates never hang DDA */
         double t0 = 0.0, t1 = 1.0;
         if (fabs(dx) > 1e-12) {
@@ -2850,10 +3074,15 @@ static void draw_segment_analytic(pgb_surface *surf,
     }
 
     /* Exact analytical rotated-box coverage for thick segments (crushes guiones!) */
+    if (line_cap == 1) {
+        const float rgb[3] = { r, g, b };
+        draw_capsule_rows(surf, iy0, iy1, x0, y0, x1, y1, half_w, rgb, alpha, bm, smask);
+        return;
+    }
     double ux = dx / len, uy = dy / len;
     double nx = -uy, ny = ux;
-    double cap_ext = (line_cap == 2) ? half_w : 0.0; /* butt=0, round=1, square=2 */
-    bool fast_norm = (bm == PGB_BM_NORMAL && !surf->clip && !smask && line_cap != 1);
+    double cap_ext = (line_cap == 2) ? half_w : 0.0; 
+    bool fast_norm = (bm == PGB_BM_NORMAL && !surf->clip && !smask);
     uint32_t cr_u8 = (uint32_t)(r * 255.0f + 0.5f);
     uint32_t cg_u8 = (uint32_t)(g * 255.0f + 0.5f);
     uint32_t cb_u8 = (uint32_t)(b * 255.0f + 0.5f);
@@ -2886,24 +3115,20 @@ static void draw_segment_analytic(pgb_surface *surf,
             double px0 = (double)rx0 + 0.5 - x0;
             double along = px0 * ux + py * uy;
             double perp_s = px0 * nx + py * ny;
-            double hw_in = half_w - 0.5;
-            double hw_out = half_w + 0.5;
+            const double r_half = 0.5 * (fabs(ux) + fabs(uy)), hw_in = half_w - r_half, hw_out = half_w + r_half;
             for (int x = rx0; x < rx1; x++, along += ux, perp_s += nx) {
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
-                if (along <= -cap_ext - 0.5 || along >= len + cap_ext + 0.5) continue;
+                if (along <= -cap_ext - r_half || along >= len + cap_ext + r_half) continue;
                 uint8_t *dp = drow + x * 4;
-                if (ap <= hw_in && along >= -cap_ext + 0.5 && along <= len + cap_ext - 0.5) {
+                if (ap <= hw_in && along >= -cap_ext + r_half && along <= len + cap_ext - r_half) {
                     /* Interior pixel: 100% coverage -> zero float math, pure integer blend! */
                     dp[0] = (uint8_t)(base_sr + ((dp[0] * base_inv + 127u) / 255u));
                     dp[1] = (uint8_t)(base_sg + ((dp[1] * base_inv + 127u) / 255u));
                     dp[2] = (uint8_t)(base_sb + ((dp[2] * base_inv + 127u) / 255u));
                     dp[3] = (uint8_t)(base_a  + ((dp[3] * base_inv + 127u) / 255u));
                 } else {
-                    double cp = hw_out - ap; if (cp > 1.0) cp = 1.0;
-                    double cs = along + cap_ext + 0.5; if (cs > 1.0) cs = 1.0;
-                    double ce = len + cap_ext - along + 0.5; if (ce > 1.0) ce = 1.0;
-                    double cov = cp * (cs < ce ? cs : ce);
+                    double cov = box_end_area(along, perp_s, ux, uy, half_w, len, cap_ext);
                     uint32_t sa = (uint32_t)(cov * alpha * 255.0 + 0.5);
                     if (sa == 0) continue;
                     uint32_t inv = 255u - sa;
@@ -2922,19 +3147,10 @@ static void draw_segment_analytic(pgb_surface *surf,
         for (int x = rx0; x < rx1; x++) {
             double px = (double)x + 0.5 - x0;
             double along = px * ux + py * uy;
-            double perp  = fabs(px * nx + py * ny);
+            double perp  = px * nx + py * ny;
 
-            float cov;
-            if (line_cap == 1) {
-                double cl = along < 0.0 ? 0.0 : (along > len ? len : along);
-                double d = hypot(px - cl * ux, py - cl * uy);
-                cov = (float)pgb_clampd(half_w + 0.5 - d, 0.0, 1.0);
-            } else {
-                double c_perp  = pgb_clampd(half_w + 0.5 - perp, 0.0, 1.0);
-                double c_start = pgb_clampd(along + cap_ext + 0.5, 0.0, 1.0);
-                double c_end   = pgb_clampd(len + cap_ext - along + 0.5, 0.0, 1.0);
-                cov = (float)(c_perp * (c_start < c_end ? c_start : c_end));
-            }
+            if (fabs(perp) >= half_w + 0.71 || along <= -cap_ext - 0.71 || along >= len + cap_ext + 0.71) continue;
+            float cov = (float)box_end_area(along, perp, ux, uy, half_w, len, cap_ext);
             if (cov <= 1e-5f) continue;
             float eff = cov * alpha;
             if (crow) eff *= crow[x] * (1.0f / 255.0f);
@@ -3006,7 +3222,7 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
 
         double wpx = s->wpx;
         if (wpx > (double)(W + H) * 2.0) wpx = (double)(W + H) * 2.0;
-        if (wpx < 1.0) {
+        if (wpx < THIN_LINE) {
             /* Fast sub-pixel segment clipped to the surface */
             double tmin = 0.0, tmax = 1.0;
             if (fabs(dy) > 1e-7) {
@@ -3056,6 +3272,11 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
 
         /* Thick analytical rotated-box stroke clipped to [by0, by1) */
         double half_w = 0.5 * wpx;
+        if (s->cap == 1) {
+            const float rgb[3] = { (float)s->r * (1.0f / 255.0f), (float)s->g * (1.0f / 255.0f), (float)s->b * (1.0f / 255.0f) };
+            draw_capsule_rows(c->surf, by0, by1, x0, y0, x1, y1, half_w, rgb, (float)s->a * (1.0f / 255.0f), PGB_BM_NORMAL, NULL);
+            continue;
+        }
         double pad = (s->cap == 2 ? half_w * M_SQRT2 : half_w) + 1.5; /* a square end reaches further at its corners */
         double bx0_f = fmin(x0, x1) - pad, bx1_f = fmax(x0, x1) + pad;
         double by0_f = fmin(y0, y1) - pad, by1_f = fmax(y0, y1) + pad;
@@ -3110,14 +3331,14 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
                     lo_x = hi_x;
                 }
                 if (fabs(ux) > 1e-9) {
-                    double a0 = (-cap_ext + 0.5 - uy * py) / ux + x0 - 0.5;
-                    double a1 = (len + cap_ext - 0.5 - uy * py) / ux + x0 - 0.5;
+                    double a0 = (-cap_ext + r_half - uy * py) / ux + x0 - 0.5;
+                    double a1 = (len + cap_ext - r_half - uy * py) / ux + x0 - 0.5;
                     if (a0 > a1) { double tmp = a0; a0 = a1; a1 = tmp; }
                     if (a0 > lo_x) lo_x = a0;
                     if (a1 < hi_x) hi_x = a1;
                 } else {
                     double av = uy * py;
-                    if (av < -cap_ext + 0.5 || av > len + cap_ext - 0.5) lo_x = hi_x;
+                    if (av < -cap_ext + r_half || av > len + cap_ext - r_half) lo_x = hi_x;
                 }
                 in_l = (int)ceil(lo_x);
                 in_r = (int)floor(hi_x) + 1;
@@ -3132,9 +3353,9 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
             for (int x = rx0; x < in_l; x++, along += ux, perp_s += nx) {
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
-                if (along <= -cap_ext - 0.5 || along >= len + cap_ext + 0.5) continue;
+                if (along <= -cap_ext - r_half || along >= len + cap_ext + r_half) continue;
                 uint8_t *dp = drow + x * 4;
-                if (ap <= hw_in && along >= -cap_ext + 0.5 && along <= len + cap_ext - 0.5) {
+                if (ap <= hw_in && along >= -cap_ext + r_half && along <= len + cap_ext - r_half) {
                     uint32_t t0 = dp[0] * base_inv + 128u; dp[0] = (uint8_t)(base_sr + ((t0 + (t0 >> 8)) >> 8));
                     uint32_t t1 = dp[1] * base_inv + 128u; dp[1] = (uint8_t)(base_sg + ((t1 + (t1 >> 8)) >> 8));
                     uint32_t t2 = dp[2] * base_inv + 128u; dp[2] = (uint8_t)(base_sb + ((t2 + (t2 >> 8)) >> 8));
@@ -3142,9 +3363,7 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
                 } else {
                     double cp = sq_proj_cdf(half_w - perp_s, a_n, b_n, r_half) -
                                 sq_proj_cdf(-half_w - perp_s, a_n, b_n, r_half);
-                    double cs = along + cap_ext + 0.5; if (cs > 1.0) cs = 1.0;
-                    double ce = len + cap_ext - along + 0.5; if (ce > 1.0) ce = 1.0;
-                    double cov = cp * (cs < ce ? cs : ce);
+                    double cov = fmin(along + cap_ext, len + cap_ext - along) < r_half ? box_end_area(along, perp_s, ux, uy, half_w, len, cap_ext) : cp;
                     uint32_t sa = (uint32_t)(cov * (double)base_a + 0.5);
                     if (sa == 0) continue;
                     uint32_t inv = 255u - sa;
@@ -3218,9 +3437,9 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
             for (x = in_r; x < rx1; x++, along += ux, perp_s += nx) {
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
-                if (along <= -cap_ext - 0.5 || along >= len + cap_ext + 0.5) continue;
+                if (along <= -cap_ext - r_half || along >= len + cap_ext + r_half) continue;
                 uint8_t *dp = drow + x * 4;
-                if (ap <= hw_in && along >= -cap_ext + 0.5 && along <= len + cap_ext - 0.5) {
+                if (ap <= hw_in && along >= -cap_ext + r_half && along <= len + cap_ext - r_half) {
                     uint32_t t0 = dp[0] * base_inv + 128u; dp[0] = (uint8_t)(base_sr + ((t0 + (t0 >> 8)) >> 8));
                     uint32_t t1 = dp[1] * base_inv + 128u; dp[1] = (uint8_t)(base_sg + ((t1 + (t1 >> 8)) >> 8));
                     uint32_t t2 = dp[2] * base_inv + 128u; dp[2] = (uint8_t)(base_sb + ((t2 + (t2 >> 8)) >> 8));
@@ -3228,9 +3447,7 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
                 } else {
                     double cp = sq_proj_cdf(half_w - perp_s, a_n, b_n, r_half) -
                                 sq_proj_cdf(-half_w - perp_s, a_n, b_n, r_half);
-                    double cs = along + cap_ext + 0.5; if (cs > 1.0) cs = 1.0;
-                    double ce = len + cap_ext - along + 0.5; if (ce > 1.0) ce = 1.0;
-                    double cov = cp * (cs < ce ? cs : ce);
+                    double cov = fmin(along + cap_ext, len + cap_ext - along) < r_half ? box_end_area(along, perp_s, ux, uy, half_w, len, cap_ext) : cp;
                     uint32_t sa = (uint32_t)(cov * (double)base_a + 0.5);
                     if (sa == 0) continue;
                     uint32_t inv = 255u - sa;
@@ -3333,14 +3550,14 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
                     lo_x = hi_x;
                 }
                 if (fabs(ux) > 1e-9) {
-                    double a0 = (-cap_ext + 0.5 - uy * py) / ux + x0 - 0.5;
-                    double a1 = (len + cap_ext - 0.5 - uy * py) / ux + x0 - 0.5;
+                    double a0 = (-cap_ext + r_half - uy * py) / ux + x0 - 0.5;
+                    double a1 = (len + cap_ext - r_half - uy * py) / ux + x0 - 0.5;
                     if (a0 > a1) { double tmp = a0; a0 = a1; a1 = tmp; }
                     if (a0 > lo_x) lo_x = a0;
                     if (a1 < hi_x) hi_x = a1;
                 } else {
                     double av = uy * py;
-                    if (av < -cap_ext + 0.5 || av > len + cap_ext - 0.5) lo_x = hi_x;
+                    if (av < -cap_ext + r_half || av > len + cap_ext - r_half) lo_x = hi_x;
                 }
                 in_l = (int)ceil(lo_x);
                 in_r = (int)floor(hi_x) + 1;
@@ -3354,16 +3571,14 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
             for (int x = rx0; x < in_l; x++, along += ux, perp_s += nx) {
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
-                if (along <= -cap_ext - 0.5 || along >= len + cap_ext + 0.5) continue;
+                if (along <= -cap_ext - r_half || along >= len + cap_ext + r_half) continue;
                 float q;
-                if (ap <= hw_in && along >= -cap_ext + 0.5 && along <= len + cap_ext - 0.5) {
+                if (ap <= hw_in && along >= -cap_ext + r_half && along <= len + cap_ext - r_half) {
                     q = 1.0f;
                 } else {
                     double cp = sq_proj_cdf(half_w - perp_s, a_n, b_n, r_half) -
                                 sq_proj_cdf(-half_w - perp_s, a_n, b_n, r_half);
-                    double cs = along + cap_ext + 0.5; if (cs > 1.0) cs = 1.0;
-                    double ce = len + cap_ext - along + 0.5; if (ce > 1.0) ce = 1.0;
-                    q = (float)(cp * (cs < ce ? cs : ce));
+                    q = (float)(fmin(along + cap_ext, len + cap_ext - along) < r_half ? box_end_area(along, perp_s, ux, uy, half_w, len, cap_ext) : cp);
                     if (q <= 1e-6f) continue;
                     if (q > 1.0f) q = 1.0f;
                 }
@@ -3404,16 +3619,14 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
             for (int x = in_r; x < rx1; x++, along += ux, perp_s += nx) {
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
-                if (along <= -cap_ext - 0.5 || along >= len + cap_ext + 0.5) continue;
+                if (along <= -cap_ext - r_half || along >= len + cap_ext + r_half) continue;
                 float q;
-                if (ap <= hw_in && along >= -cap_ext + 0.5 && along <= len + cap_ext - 0.5) {
+                if (ap <= hw_in && along >= -cap_ext + r_half && along <= len + cap_ext - r_half) {
                     q = 1.0f;
                 } else {
                     double cp = sq_proj_cdf(half_w - perp_s, a_n, b_n, r_half) -
                                 sq_proj_cdf(-half_w - perp_s, a_n, b_n, r_half);
-                    double cs = along + cap_ext + 0.5; if (cs > 1.0) cs = 1.0;
-                    double ce = len + cap_ext - along + 0.5; if (ce > 1.0) ce = 1.0;
-                    q = (float)(cp * (cs < ce ? cs : ce));
+                    q = (float)(fmin(along + cap_ext, len + cap_ext - along) < r_half ? box_end_area(along, perp_s, ux, uy, half_w, len, cap_ext) : cp);
                     if (q <= 1e-6f) continue;
                     if (q > 1.0f) q = 1.0f;
                 }
@@ -3489,227 +3702,160 @@ void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size
     }
 }
 
-/* Direct parallel thin-path stroke rasterizer (ZERO stroke_batch copy, 1-pass float CTM,
- * single-instruction sqrtf — crushes 1M+ rectangle grids like abismo Level 10!) */
-typedef struct thin_path_stroke_ctx {
+/* Hairlines by the thousand (the outlines of a whole map in one path). A stroke that thin covers, in each pixel, its length
+ * there times its width, so the lengths are added up, in fixed point so the threads do not matter, and painted once. Where
+ * strokes lie on one another the sum counts them twice, so it only stands if no pixel gathers more than HAIR_MOST: then
+ * whatever it gets wrong is under seven levels of 255. Otherwise the caller resolves the outlines, except with more than
+ * MAX_STROKE_PTS, that nobody resolves: the sum stands then as well. */
+#define HAIR_MOST 0.025
+#define HAIR_WIDEST 0.0625
+#define HAIR_ONE 1048576.0f
+
+typedef struct hair_ctx {
     pgb_surface *surf;
     const pgb_path *path;
     float ma, mb, mc, md, me, mf;
-    float wpx;
-    uint8_t cr, cg, cb, ca;
-    int n_bands;
-} thin_path_stroke_ctx;
+    uint32_t *len; /* one plane of W * rows for each task */
+    int rows, n_tasks;
+    uint32_t most;
+    int over;
+    float width, r, g, b, alpha;
+    pgb_blend_mode bm;
+    const uint8_t *smask;
+} hair_ctx;
 
-static void stroke_thin_path_band_task(int bidx, int wid, void *v) {
-    (void)wid;
-    thin_path_stroke_ctx *c = (thin_path_stroke_ctx *)v;
-    int W = c->surf->w, H = c->surf->h;
-    int by0 = (bidx * H) / c->n_bands;
-    int by1 = ((bidx + 1) * H) / c->n_bands;
-    if (by0 >= by1) return;
+static inline void hair_add(uint32_t *at, float len) {
+    uint32_t v = *at + (uint32_t)(len * HAIR_ONE + 0.5f);
+    *at = v < *at ? UINT32_MAX : v;
+}
 
-    float fby0 = (float)by0, fby1 = (float)by1;
-    float ma = c->ma, mb = c->mb, mc = c->mc, md = c->md, me = c->me, mf = c->mf;
-    float wpx = c->wpx;
-    float fa = (float)c->ca;
-    uint32_t cr = c->cr, cg = c->cg, cb = c->cb;
-    uint8_t *rgba = c->surf->rgba;
-    const pgb_subpath *subs = c->path->subs;
-    const pgb_pt *all_pts = c->path->pts;
-    size_t nsubs = c->path->subs_len;
-
-    bool axis_y = (fabsf(mb) < 1e-9f && fabsf(md) > 1e-12f);
-    float uy_lo = 0.0f, uy_hi = 0.0f;
-    if (axis_y) {
-        float a = (fby0 - mf) / md, b = (fby1 - mf) / md;
-        uy_lo = a < b ? a : b;
-        uy_hi = a < b ? b : a;
+/* Lengths of the segment in the pixels it crosses; both ends are within the plane */
+static void hair_walk(uint32_t *plane, int W, int H, float x0, float y0, float x1, float y1) {
+    const float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
+    int ix = (int)x0, iy = (int)y0, ex = (int)x1, ey = (int)y1;
+    if (ix == ex && iy == ey) {
+        if (ix < W && iy < H) hair_add(plane + (size_t)iy * (size_t)W + (size_t)ix, len);
+        return;
     }
+    const int sx = dx > 0.0f ? 1 : -1, sy = dy > 0.0f ? 1 : -1;
+    const float ax = dx != 0.0f ? 1.0f / fabsf(dx) : 0.0f, ay = dy != 0.0f ? 1.0f / fabsf(dy) : 0.0f;
+    const float fx = sx > 0 ? (float)(ix + 1) - x0 : x0 - (float)ix, fy = sy > 0 ? (float)(iy + 1) - y0 : y0 - (float)iy;
+    int nx = abs(ex - ix), ny = abs(ey - iy), kx = 0, ky = 0;
+    float t = 0.0f;
+    for (;;) {
+        float tx = kx < nx ? (fx + (float)kx) * ax : 2.0f, ty = ky < ny ? (fy + (float)ky) * ay : 2.0f;
+        float u = tx < ty ? tx : ty;
+        if (u > 1.0f) u = 1.0f;
+        if (u > t && ix < W && iy < H) hair_add(plane + (size_t)iy * (size_t)W + (size_t)ix, (u - t) * len);
+        if (u > t) t = u;
+        if (kx == nx && ky == ny) return;
+        if (tx < ty) { ix += sx; kx++; } else { iy += sy; ky++; }
+    }
+}
 
-    for (size_t si = 0; si < nsubs; si++) {
-        uint32_t cnt = subs[si].count;
-        if (cnt < 2) continue;
-        const pgb_pt *pts = all_pts + subs[si].start;
-        bool closed = subs[si].closed;
-
-        /* Fast-path for typical 2..8-vertex subpaths: transform once on stack and cull whole subpath! */
-        if (PGB_LIKELY(cnt <= 8)) {
-            if (axis_y) {
-                float umin = pts[0].y, umax = pts[0].y;
-                for (uint32_t k = 1; k < cnt; k++) {
-                    float py = pts[k].y;
-                    if (py < umin) umin = py;
-                    if (py > umax) umax = py;
-                }
-                if (umax < uy_lo || umin > uy_hi) continue;
-            }
-            float tx[8], ty[8];
-            float miny = 1e30f, maxy = -1e30f;
-            for (uint32_t k = 0; k < cnt; k++) {
-                float px = pts[k].x, py = pts[k].y;
-                float x = ma * px + mc * py + me;
-                float y = mb * px + md * py + mf;
-                tx[k] = x; ty[k] = y;
-                if (y < miny) miny = y;
-                if (y > maxy) maxy = y;
-            }
-            if (maxy < fby0 || miny >= fby1) continue;
-
-            uint32_t nseg = closed ? cnt : (cnt - 1);
-            for (uint32_t k = 0; k < nseg; k++) {
-                uint32_t j = (k + 1 == cnt) ? 0 : (k + 1);
-                float x0 = tx[k], y0 = ty[k], x1 = tx[j], y1 = ty[j];
-                float dx = x1 - x0, dy = y1 - y0;
-                float adx = fabsf(dx), ady = fabsf(dy);
-
-                /* Sub-pixel segment (e.g. abismo L10 4.2M tiny rect edges):
-                 * ZERO clip division, ZERO ceilf, ZERO loop, ZERO sqrtf for axis-aligned edges! */
-                if (PGB_LIKELY(adx <= 1.0f && ady <= 1.0f)) {
-                    float clen;
-                    if (ady <= 1e-6f) clen = adx;
-                    else if (adx <= 1e-6f) clen = ady;
-                    else clen = sqrtf(dx * dx + dy * dy);
-                    if (clen < 1e-6f) continue;
-                    float seg_cov = clen * wpx;
-                    if (seg_cov > 1.0f) seg_cov = 1.0f;
-                    uint32_t sa = (uint32_t)(seg_cov * fa + 0.5f);
-                    if (sa == 0) continue;
-                    float cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1);
-                    int ix = (int)cx, iy = (int)cy;
-                    if (cx < 0.0f) ix--;
-                    if (cy < 0.0f) iy--;
-                    if ((unsigned)ix < (unsigned)W && iy >= by0 && iy < by1) {
-                        uint32_t inv_a = 255u - sa;
-                        uint32_t r0 = cr * sa + 128u, g0 = cg * sa + 128u, b0 = cb * sa + 128u;
-                        uint32_t sr = (r0 + (r0 >> 8)) >> 8;
-                        uint32_t sg = (g0 + (g0 >> 8)) >> 8;
-                        uint32_t sb = (b0 + (b0 >> 8)) >> 8;
-                        uint8_t *dp = rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
-                        uint32_t t0 = dp[0] * inv_a + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
-                        uint32_t t1 = dp[1] * inv_a + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
-                        uint32_t t2 = dp[2] * inv_a + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
-                        uint32_t t3 = dp[3] * inv_a + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
-                    }
-                    continue;
-                }
-
-                float len2 = dx * dx + dy * dy;
-                if (len2 < 1e-12f) continue;
-
-                float tmin = 0.0f, tmax = 1.0f;
-                if (ady > 1e-6f) {
-                    float inv = 1.0f / dy;
-                    float ta = -y0 * inv, tb = ((float)H - y0) * inv;
-                    if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
-                    if (ta > tmin) tmin = ta;
-                    if (tb < tmax) tmax = tb;
-                    if (tmin >= tmax) continue;
-                } else if (y0 < 0.0f || y0 >= (float)H) {
-                    continue;
-                }
-                float cx0 = x0 + dx * tmin, cy0 = y0 + dy * tmin;
-                float cx1 = x0 + dx * tmax, cy1 = y0 + dy * tmax;
-                float cdx = cx1 - cx0, cdy = cy1 - cy0;
-                float cadx = fabsf(cdx), cady = fabsf(cdy);
-                float clen = (cady <= 1e-6f) ? cadx : ((cadx <= 1e-6f) ? cady : sqrtf(cdx * cdx + cdy * cdy));
-                float steps = ceilf(cadx > cady ? cadx : cady);
-                if (steps < 1.0f) steps = 1.0f;
-                float seg_cov = (clen / steps) * wpx;
-                if (seg_cov > 1.0f) seg_cov = 1.0f;
-                uint32_t sa = (uint32_t)(seg_cov * fa + 0.5f);
-                if (sa == 0) continue;
-                uint32_t inv_a = 255u - sa;
-                uint32_t r0 = cr * sa + 128u, g0 = cg * sa + 128u, b0 = cb * sa + 128u;
-                uint32_t sr = (r0 + (r0 >> 8)) >> 8;
-                uint32_t sg = (g0 + (g0 >> 8)) >> 8;
-                uint32_t sb = (b0 + (b0 >> 8)) >> 8;
-                float inv_steps = 1.0f / steps;
-                float sx = cdx * inv_steps, sy = cdy * inv_steps;
-                float cx = cx0 + 0.5f * sx, cy = cy0 + 0.5f * sy;
-                int i0, i1;
-                band_samples(cy, sy, (int)steps, by0, by1, &i0, &i1);
-                for (int i = i0; i < i1; i++) {
-                    float qx = cx + (float)i * sx, qy = cy + (float)i * sy;
-                    int ix = (int)qx, iy = (int)qy;
-                    if (qx < 0.0f) ix--;
-                    if (qy < 0.0f) iy--;
-                    if ((unsigned)ix < (unsigned)W && iy >= by0 && iy < by1) {
-                        uint8_t *dp = rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
-                        uint32_t t0 = dp[0] * inv_a + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
-                        uint32_t t1 = dp[1] * inv_a + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
-                        uint32_t t2 = dp[2] * inv_a + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
-                        uint32_t t3 = dp[3] * inv_a + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
-                    }
-                }
-            }
+static bool hair_clip(float *x0, float *y0, float *x1, float *y1, float W, float H) {
+    const float dx = *x1 - *x0, dy = *y1 - *y0;
+    const float p[4] = { -dx, dx, -dy, dy }, q[4] = { *x0, W - *x0, *y0, H - *y0 };
+    float a = 0.0f, b = 1.0f;
+    for (int i = 0; i < 4; i++) {
+        if (p[i] == 0.0f) {
+            if (q[i] < 0.0f) return false;
         } else {
-            uint32_t nseg = closed ? cnt : (cnt - 1);
-            for (uint32_t k = 0; k < nseg; k++) {
-                uint32_t j = (k + 1 == cnt) ? 0 : (k + 1);
-                float x0 = ma * pts[k].x + mc * pts[k].y + me;
-                float y0 = mb * pts[k].x + md * pts[k].y + mf;
-                float x1 = ma * pts[j].x + mc * pts[j].y + me;
-                float y1 = mb * pts[j].x + md * pts[j].y + mf;
-                if ((y0 < fby0 && y1 < fby0) || (y0 >= fby1 && y1 >= fby1)) continue;
-                float dx = x1 - x0, dy = y1 - y0;
-                float tmin = 0.0f, tmax = 1.0f;
-                if (fabsf(dy) > 1e-6f) {
-                    float inv = 1.0f / dy;
-                    float ta = -y0 * inv, tb = ((float)H - y0) * inv;
-                    if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
-                    if (ta > tmin) tmin = ta;
-                    if (tb < tmax) tmax = tb;
-                    if (tmin >= tmax) continue;
-                }
-                float cx0 = x0 + dx * tmin, cy0 = y0 + dy * tmin;
-                float cx1 = x0 + dx * tmax, cy1 = y0 + dy * tmax;
-                float cdx = cx1 - cx0, cdy = cy1 - cy0;
-                float clen = sqrtf(cdx * cdx + cdy * cdy);
-                if (clen < 1e-6f) continue;
-                float steps = ceilf(fabsf(cdx) > fabsf(cdy) ? fabsf(cdx) : fabsf(cdy));
-                if (steps < 1.0f) steps = 1.0f;
-                float seg_cov = (clen / steps) * wpx;
-                if (seg_cov > 1.0f) seg_cov = 1.0f;
-                uint32_t sa = (uint32_t)(seg_cov * fa + 0.5f);
-                if (sa == 0) continue;
-                uint32_t inv_a = 255u - sa;
-                uint32_t sr = (cr * sa + 127u) / 255u;
-                uint32_t sg = (cg * sa + 127u) / 255u;
-                uint32_t sb = (cb * sa + 127u) / 255u;
-                float sx = cdx / steps, sy = cdy / steps;
-                float cx = cx0 + 0.5f * sx, cy = cy0 + 0.5f * sy;
-                int i0, i1;
-                band_samples(cy, sy, (int)steps, by0, by1, &i0, &i1);
-                for (int i = i0; i < i1; i++) {
-                    int ix = (int)floorf(cx + (float)i * sx), iy = (int)floorf(cy + (float)i * sy);
-                    if ((unsigned)ix < (unsigned)W && iy >= by0 && iy < by1) {
-                        uint8_t *dp = rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
-                        dp[0] = (uint8_t)(sr + ((dp[0] * inv_a + 127u) / 255u));
-                        dp[1] = (uint8_t)(sg + ((dp[1] * inv_a + 127u) / 255u));
-                        dp[2] = (uint8_t)(sb + ((dp[2] * inv_a + 127u) / 255u));
-                        dp[3] = (uint8_t)(sa + ((dp[3] * inv_a + 127u) / 255u));
-                    }
-                }
-            }
+            float t = q[i] / p[i];
+            if (p[i] < 0.0f) { if (t > a) a = t; } else if (t < b) b = t;
+        }
+    }
+    if (!(a < b)) return false;
+    const float ox = *x0, oy = *y0;
+    if (b < 1.0f) { *x1 = pgb_clampf(ox + dx * b, 0.0f, W); *y1 = pgb_clampf(oy + dy * b, 0.0f, H); }
+    if (a > 0.0f) { *x0 = pgb_clampf(ox + dx * a, 0.0f, W); *y0 = pgb_clampf(oy + dy * a, 0.0f, H); }
+    return true;
+}
+
+static void hair_length_task(int idx, int wid, void *v) {
+    (void)wid;
+    hair_ctx *c = (hair_ctx *)v;
+    const pgb_path *path = c->path;
+    const int W = c->surf->w, H = c->rows;
+    const float fw = (float)W, fh = (float)H;
+    uint32_t *plane = c->len + (size_t)idx * (size_t)W * (size_t)H;
+    memset(plane, 0, (size_t)W * (size_t)H * sizeof(*plane));
+    const size_t s0 = path->subs_len * (size_t)idx / (size_t)c->n_tasks, s1 = path->subs_len * (size_t)(idx + 1) / (size_t)c->n_tasks;
+    for (size_t si = s0; si < s1; si++) {
+        const pgb_subpath *sp = &path->subs[si];
+        if (sp->count < 2) continue;
+        const pgb_pt *p = path->pts + sp->start;
+        const uint32_t n = sp->count;
+        uint32_t k = sp->closed ? 0 : 1, prev = sp->closed ? n - 1 : 0;
+        float x0 = c->ma * p[prev].x + c->mc * p[prev].y + c->me, y0 = c->mb * p[prev].x + c->md * p[prev].y + c->mf;
+        for (; k < n; k++) {
+            const float x1 = c->ma * p[k].x + c->mc * p[k].y + c->me, y1 = c->mb * p[k].x + c->md * p[k].y + c->mf;
+            float ax = x0, ay = y0, bx = x1, by = y1;
+            x0 = x1;
+            y0 = y1;
+            if (PGB_UNLIKELY(!(ax >= 0.0f && ay >= 0.0f && bx >= 0.0f && by >= 0.0f && ax <= fw && bx <= fw && ay <= fh && by <= fh)) &&
+                !hair_clip(&ax, &ay, &bx, &by, fw, fh)) continue;
+            hair_walk(plane, W, H, ax, ay, bx, by);
         }
     }
 }
 
-void pgb_raster_stroke_thin_path(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
-                                 float wpx, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca, int nthreads) {
-    if (!path || path->subs_len == 0 || ca == 0) return;
-    int nbands = nthreads > 1 ? nthreads : 1;
-    if (nbands > 16) nbands = 16;
-    thin_path_stroke_ctx ctx = {
-        surf, path,
-        (float)ctm.a, (float)ctm.b, (float)ctm.c, (float)ctm.d, (float)ctm.e, (float)ctm.f,
-        wpx, cr, cg, cb, ca, nbands
-    };
-    if (nbands <= 1) {
-        stroke_thin_path_band_task(0, 0, &ctx);
-    } else {
-        pgb_parallel_for(nbands, nthreads, stroke_thin_path_band_task, &ctx);
+static void hair_paint_task(int idx, int wid, void *v) {
+    (void)wid;
+    hair_ctx *c = (hair_ctx *)v;
+    pgb_surface *surf = c->surf;
+    const size_t W = (size_t)surf->w, plane = W * (size_t)c->rows;
+    const int a = idx * 64, b = a + 64 < c->rows ? a + 64 : c->rows;
+    const bool measure = c->width == 0.0f;
+    if (measure) { /* all the planes into the first one */
+        uint32_t *sum = c->len, most = 0;
+        for (size_t i = (size_t)a * W; i < (size_t)b * W; i++) {
+            uint32_t t = sum[i];
+            for (int k = 1; k < c->n_tasks; k++) {
+                uint32_t u = t + sum[plane * (size_t)k + i];
+                t = u < t ? UINT32_MAX : u;
+            }
+            sum[i] = t;
+            if (t > most) most = t;
+        }
+        if (most > c->most) __atomic_store_n(&c->over, 1, __ATOMIC_RELAXED);
+        return;
     }
+    for (int y = a; y < b; y++) {
+        const size_t row = (size_t)y * W;
+        const uint32_t *len = c->len + (size_t)y * W;
+        for (size_t x = 0; x < W; x++) {
+            if (!len[x]) continue;
+            float eff = PGB_MIN((float)len[x] * (c->width / HAIR_ONE), 1.0f) * c->alpha;
+            if (surf->clip) eff *= surf->clip[row + x] * (1.0f / 255.0f);
+            if (c->smask) eff *= c->smask[row + x] * (1.0f / 255.0f);
+            uint8_t sa = pgb_f2u8(eff);
+            if (sa) pgb_composite_pixel_premul(surf->rgba + (row + x) * 4u, pgb_f2u8(c->r * eff), pgb_f2u8(c->g * eff), pgb_f2u8(c->b * eff), sa, c->bm);
+        }
+    }
+}
+
+bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
+                          float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    const bool any = path->pts_len > MAX_STROKE_PTS;
+    if (!(width > 0.0) || width > (any ? HAIR_WIDEST : HAIR_MOST) || path->subs_len < 4096) return false;
+    const size_t area = (size_t)surf->w * (size_t)surf->h;
+    int n = nthreads < 1 ? 1 : nthreads > 16 ? 16 : nthreads;
+    while (n > 0 && area * (size_t)n > ((size_t)1 << 26)) n--;
+    if (n == 0) return false;
+    hair_ctx c = { surf, path, (float)ctm.a, (float)ctm.b, (float)ctm.c, (float)ctm.d, (float)ctm.e, (float)ctm.f,
+                   malloc(area * (size_t)n * sizeof(uint32_t)), surf->h, n, 0, 0, 0.0f, r, g, b, alpha, bm, smask };
+    if (!c.len) return false;
+    c.most = any ? UINT32_MAX : (uint32_t)fmin(HAIR_MOST / width * (double)HAIR_ONE, 4294967294.0);
+    pgb_parallel_for(n, nthreads, hair_length_task, &c);
+    const int bands = (surf->h + 63) / 64;
+    pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
+    if (!c.over) {
+        c.width = (float)width;
+        pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
+    }
+    free(c.len);
+    return !c.over;
 }
 
 /* Exact 2-moment analytical coverage for straight butt-capped dashed strokes (ISO 32000 §8.4.3.6).
@@ -3718,11 +3864,18 @@ void pgb_raster_stroke_thin_path(pgb_surface *surf, const pgb_path *path, pgb_ma
 typedef struct pgb_dash_moments {
     double T;
     double I0, I1;
-    double on_u[32], on_v[32];
+    double *on_u, *on_v; /* where each dash starts and ends */
+    double *s0, *s1;     /* ink and its moment before it */
     int n_on;
 } pgb_dash_moments;
 
-static void dash_moments_init(pgb_dash_moments *dm, const double *d_arr, int d_cnt) {
+/* `room` holds 2 * d_cnt numbers */
+static void dash_moments_init(pgb_dash_moments *dm, const double *d_arr, int d_cnt, double *room) {
+    const int most = d_cnt / 2;
+    dm->on_u = room;
+    dm->on_v = room + most;
+    dm->s0 = room + 2 * most;
+    dm->s1 = room + 3 * most;
     dm->T = 0.0;
     dm->I0 = 0.0;
     dm->I1 = 0.0;
@@ -3730,10 +3883,12 @@ static void dash_moments_init(pgb_dash_moments *dm, const double *d_arr, int d_c
     double pos = 0.0;
     for (int i = 0; i < d_cnt; i++) {
         double len = d_arr[i] > 0.0 ? d_arr[i] : 0.0;
-        if ((i & 1) == 0 && len > 0.0 && dm->n_on < 32) {
+        if ((i & 1) == 0 && len > 0.0) {
             double u = pos, v = pos + len;
             dm->on_u[dm->n_on] = u;
             dm->on_v[dm->n_on] = v;
+            dm->s0[dm->n_on] = dm->I0;
+            dm->s1[dm->n_on] = dm->I1;
             dm->n_on++;
             dm->I0 += len;
             dm->I1 += 0.5 * (v * v - u * u);
@@ -3750,7 +3905,18 @@ static inline void dash_eval_moments(const pgb_dash_moments *dm, double s,
     double r = s - q * T;
     if (r < 0.0) { r += T; q -= 1.0; }
     double d0r = 0.0, d1r = 0.0;
-    for (int k = 0; k < dm->n_on; k++) {
+    int k = 0;
+    if (dm->n_on > 8) { /* the last dash that starts before r */
+        int a = 0, b = dm->n_on;
+        while (a < b) {
+            int m = (a + b) / 2;
+            if (dm->on_u[m] < r) a = m + 1; else b = m;
+        }
+        k = a > 0 ? a - 1 : 0;
+        d0r = dm->s0[k];
+        d1r = dm->s1[k];
+    }
+    for (; k < dm->n_on; k++) {
         double u = dm->on_u[k], v = dm->on_v[k];
         if (r <= u) break;
         double e = r < v ? r : v;
@@ -3811,10 +3977,9 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
         if (dy < miny) miny = dy;
         if (dy > maxy) maxy = dy;
     }
-    int ix0 = (int)floor(minx); if (ix0 < 0) ix0 = 0;
-    int ix1 = (int)ceil(maxx);  if (ix1 > surf->w) ix1 = surf->w;
-    int iy0 = (int)floor(miny); if (iy0 < 0) iy0 = 0;
-    int iy1 = (int)ceil(maxy);  if (iy1 > surf->h) iy1 = surf->h;
+    if (!(minx < surf->w && miny < surf->h && maxx > 0.0 && maxy > 0.0)) return;
+    int ix0 = minx > 0.0 ? (int)floor(minx) : 0, ix1 = maxx < surf->w ? (int)ceil(maxx) : surf->w;
+    int iy0 = miny > 0.0 ? (int)floor(miny) : 0, iy1 = maxy < surf->h ? (int)ceil(maxy) : surf->h;
     if (ix0 >= ix1 || iy0 >= iy1) return;
 
     /* Map device unit pixel (x, y) linearly to stroke (s, r) coordinates */
@@ -4356,7 +4521,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     float eff_alpha = alpha;
     bool has_dash = false;
     bool use_dash_moments = false;
-    double d_arr[64];
+    double d_stk[3 * 64], *d_arr = d_stk, *d_heap = NULL; /* the pattern, and twice as much for dash_moments_init */
     int d_cnt = 0;
     double total_p = 0.0, on_p = 0.0;
     pgb_dash_moments dm;
@@ -4366,7 +4531,11 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     bool ctm_inv_ok = (det_abs > 1e-18 && pgb_mat_invert(ctm, &inv_ctm));
 
     if (dash && dash_len > 0) {
-        int raw_n = dash_len > 32 ? 32 : dash_len;
+        int raw_n = dash_len > (1 << 24) ? (1 << 24) : dash_len;
+        if (raw_n > 32) {
+            d_heap = (double *)malloc((size_t)raw_n * 6u * sizeof(double));
+            if (d_heap) d_arr = d_heap; else raw_n = 32;
+        }
         if (raw_n & 1) {
             for (int i = 0; i < raw_n; i++) {
                 double v = (isfinite(dash[i]) && dash[i] > 0.0) ? dash[i] : 0.0;
@@ -4387,7 +4556,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         if (total_p > 0.0) {
             has_dash = true;
             if (line_cap == 0 && ctm_inv_ok) {
-                dash_moments_init(&dm, d_arr, d_cnt);
+                dash_moments_init(&dm, d_arr, d_cnt, d_arr + d_cnt);
                 use_dash_moments = (dm.T > 0.0);
             } else if (total_p * scale < 0.002) {
                 /* Micro-dash with round/square cap: if cap extension fills gaps, duty -> 1.0 */
@@ -4402,7 +4571,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
             }
         }
     }
-    if (eff_alpha <= 1e-6f) return;
+    if (eff_alpha <= 1e-6f) { free(d_heap); return; }
 
     /* Check if CTM is isotropic (uniform scale + rotation/reflection) */
     double l1_2 = ctm.a * ctm.a + ctm.b * ctm.b;
@@ -4411,20 +4580,12 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     bool isotropic = (fabs(dot12) <= 1e-6 * (l1_2 + l2_2 + 1e-18) &&
                       fabs(l1_2 - l2_2) <= 1e-5 * (l1_2 + l2_2 + 1e-18));
 
-    /* Unified outline path for thick / joined / anisotropic strokes (eliminates double-alpha!) */
-    bool use_outline = (wpx >= 0.75 || !isotropic);
-    if (use_outline && !has_dash && isotropic && eff_alpha >= 0.999f && bm == PGB_BM_NORMAL) {
-        bool all_simple_segs = true;
-        for (size_t si = 0; si < path->subs_len; si++) {
-            if (path->subs[si].count > 2 || path->subs[si].closed) {
-                all_simple_segs = false;
-                break;
-            }
-        }
-        if (all_simple_segs) use_outline = false; /* independent straight segments with no joins: direct analytic is exact & fast */
-    }
+    /* All that a stroke covers, in one outline; not needed for a single segment, that is a box or a capsule */
+    size_t n_seg = 0;
+    for (size_t i = 0; i < path->subs_len && n_seg < 2; i++) n_seg += path->subs[i].count > 1 ? path->subs[i].count - (path->subs[i].closed ? 0u : 1u) : 0;
+    bool use_outline = !isotropic || n_seg > 1 || (has_dash && wpx >= 0.75);
     /* Guard huge path counts (e.g. hairline maps) from building massive outline paths */
-    if (use_outline && path->pts_len > 65536) use_outline = false;
+    if (use_outline && path->pts_len > MAX_STROKE_PTS) use_outline = false;
 
     pgb_path outline;
     bool outline_inited = false;
@@ -4639,6 +4800,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         }
         pgb_path_free(&outline);
     }
+    free(d_heap);
 }
 
 /* ============================================================================

@@ -2519,7 +2519,7 @@ static bool certify_mont16_domain(ps_keyed_loop *K, bool has_quad, bool has_line
     int32_t half_p = p / 2;
 
     uint16_t p_inv = 1;
-    for (int it = 0; it < 4; it++) p_inv = (uint16_t)(p_inv * (uint16_t)(2u - (uint16_t)p * p_inv));
+    for (int it = 0; it < 4; it++) p_inv = (uint16_t)((uint32_t)p_inv * (uint16_t)(2u - (uint32_t)(uint16_t)p * p_inv));
     if ((uint16_t)((uint16_t)p * p_inv) != 1u) return false;
 
 #if PGB_ARM64
@@ -2773,7 +2773,7 @@ static bool certify_neon5_domain(ps_keyed_loop *K) {
     if (!all_simd || (K->p & 1) == 0 || K->p >= 32768) return false;
 
     uint16_t p_inv = 1;
-    for (int it = 0; it < 4; it++) p_inv = (uint16_t)(p_inv * (uint16_t)(2u - (uint16_t)p * p_inv));
+    for (int it = 0; it < 4; it++) p_inv = (uint16_t)((uint32_t)p_inv * (uint16_t)(2u - (uint32_t)(uint16_t)p * p_inv));
     if ((uint16_t)((uint16_t)p * p_inv) != 1u) return false;
 
     if (has_linear) {
@@ -4234,20 +4234,35 @@ void pgb_ps_free(pgb_ps_func *fn) {
     free(fn);
 }
 
-static void eval_from_pc(const pgb_ps_func *fn, int start_pc, double *stk, int sp, double *out) {
+enum { PS_STACK = 128 };
+
+/* Operands each operator takes */
+static inline int ps_needs(ps_op op) {
+    switch (op) {
+    case PS_NOP: case PS_PUSH: case PS_REPEAT_LOOP: case PS_REPEAT_SEQ: case PS_KEYED_MOD_LOOP: return 0;
+    case PS_NEG: case PS_ABS: case PS_CEIL: case PS_FLOOR: case PS_ROUND: case PS_TRUNC: case PS_SQRT: case PS_SIN: case PS_COS:
+    case PS_LN: case PS_LOG: case PS_CVI: case PS_CVR: case PS_NOT: case PS_DUP: case PS_POP: case PS_INDEX: case PS_COPY:
+    case PS_IF: case PS_IFELSE: return 1;
+    default: return 2;
+    }
+}
+
+/* Runs the code from `pc` up to `stop` on a stack of PS_STACK values, `sp` of them in use. Returns how many are left */
+static int run_code(const pgb_ps_func *fn, int pc, int stop, double *stk, int sp) {
     const ps_inst *code = fn->code;
-    int len = fn->code_len;
-    for (int pc = start_pc; pc < len; pc++) {
+    for (; pc < stop; pc++) {
         const ps_inst *ins = &code[pc];
+        /* How deep the stack is may depend on the values, so each operator looks: one that lacks operands ends the function */
+        if (PGB_UNLIKELY(sp < ps_needs(ins->op) || sp >= PS_STACK)) return 0;
         switch (ins->op) {
         case PS_NOP: if (ins->j1 > 0) pc = ins->j1 - 1; break;
-        case PS_PUSH: if (sp < 128) stk[sp++] = ins->val; break;
+        case PS_PUSH: stk[sp++] = ins->val; break;
         case PS_ADD: stk[sp - 2] += stk[sp - 1]; sp--; break;
         case PS_SUB: stk[sp - 2] -= stk[sp - 1]; sp--; break;
         case PS_MUL: stk[sp - 2] *= stk[sp - 1]; sp--; break;
         case PS_DIV: stk[sp - 2] /= stk[sp - 1]; sp--; break;
-        case PS_IDIV: { int64_t b = (int64_t)stk[sp-1], a = (int64_t)stk[sp-2]; stk[sp-2] = b ? (double)(a/b) : 0.0; sp--; } break;
-        case PS_MOD:  { int64_t b = (int64_t)stk[sp-1], a = (int64_t)stk[sp-2]; stk[sp-2] = b ? (double)(a%b) : 0.0; sp--; } break;
+        case PS_IDIV: { int64_t b = (int64_t)stk[sp-1], a = (int64_t)stk[sp-2]; stk[sp-2] = b == -1 ? -(double)a : b ? (double)(a/b) : 0.0; sp--; } break;
+        case PS_MOD:  { int64_t b = (int64_t)stk[sp-1], a = (int64_t)stk[sp-2]; stk[sp-2] = b && b != -1 ? (double)(a%b) : 0.0; sp--; } break;
         case PS_NEG:   stk[sp - 1] = -stk[sp - 1]; break;
         case PS_ABS:   stk[sp - 1] = fabs(stk[sp - 1]); break;
         case PS_CEIL:  stk[sp - 1] = ceil(stk[sp - 1]); break;
@@ -4275,18 +4290,19 @@ static void eval_from_pc(const pgb_ps_func *fn, int start_pc, double *stk, int s
         case PS_XOR:   stk[sp - 2] = (double)((int64_t)stk[sp - 2] ^ (int64_t)stk[sp - 1]); sp--; break;
         case PS_NOT:   stk[sp - 1] = (stk[sp - 1] == 0.0) ? 1.0 : 0.0; break;
         case PS_BITSHIFT:
-            { int sh = (int)stk[sp-1]; uint64_t v = (uint64_t)(int64_t)stk[sp-2]; stk[sp-2] = (double)(int64_t)(sh >= 0 ? (v<<sh) : (v>>(-sh))); sp--; } break;
+            { int sh = (int)stk[sp-1]; uint64_t v = (uint64_t)(int64_t)stk[sp-2]; stk[sp-2] = sh > 63 || sh < -63 ? 0.0 : (double)(int64_t)(sh >= 0 ? (v<<sh) : (v>>(-sh))); sp--; } break;
         case PS_DUP:   stk[sp] = stk[sp - 1]; sp++; break;
         case PS_POP:   sp--; break;
         case PS_EXCH:  { double t = stk[sp - 1]; stk[sp - 1] = stk[sp - 2]; stk[sp - 2] = t; } break;
-        case PS_INDEX: { int idx = (int)stk[--sp]; stk[sp] = stk[sp - 1 - idx]; sp++; } break;
-        case PS_COPY:  { int n = (int)stk[--sp]; for (int k = 0; k < n; k++) stk[sp + k] = stk[sp - n + k]; sp += n; } break;
+        case PS_INDEX: { double k = stk[--sp]; int idx = k >= 0.0 && k < sp ? (int)k : -1; stk[sp] = idx >= 0 ? stk[sp - 1 - idx] : 0.0; sp++; } break;
+        case PS_COPY:  { double c = stk[--sp]; int n = c >= 0.0 && c <= sp && sp + c <= PS_STACK ? (int)c : 0; for (int k = 0; k < n; k++) stk[sp + k] = stk[sp - n + k]; sp += n; } break;
         case PS_ROLL:
             {
-                int j = (int)stk[--sp], n = (int)stk[--sp];
+                double jd = stk[--sp], nd = stk[--sp];
+                int j = fabs(jd) < 1e9 ? (int)jd : 0, n = nd > 0.0 && nd <= sp ? (int)nd : 0;
                 if (n > 0 && n <= sp) {
                     j %= n; if (j < 0) j += n;
-                    double tmp[32];
+                    double tmp[PS_STACK];
                     for (int k = 0; k < n; k++) tmp[(k + j) % n] = stk[sp - n + k];
                     for (int k = 0; k < n; k++) stk[sp - n + k] = tmp[k];
                 }
@@ -4297,9 +4313,11 @@ static void eval_from_pc(const pgb_ps_func *fn, int start_pc, double *stk, int s
             if (stk[--sp] == 0.0) pc = ins->j1 - 1;
             break;
         case PS_REPEAT_LOOP:
+            if (sp < fn->loops[ins->loop_idx].stack_depth) break;
             exec_rerolled_loop_scalar(&fn->loops[ins->loop_idx], stk + (sp - fn->loops[ins->loop_idx].stack_depth), ins->j1);
             break;
         case PS_REPEAT_SEQ:
+            if (sp < fn->seqs[ins->loop_idx].stack_depth) break;
             exec_seq_loop_scalar(fn, &fn->seqs[ins->loop_idx], stk + (sp - fn->seqs[ins->loop_idx].stack_depth), ins->j1);
             break;
         case PS_KEYED_MOD_LOOP:
@@ -4307,6 +4325,11 @@ static void eval_from_pc(const pgb_ps_func *fn, int start_pc, double *stk, int s
             break;
         }
     }
+    return sp;
+}
+
+static void eval_from_pc(const pgb_ps_func *fn, int start_pc, double *stk, int sp, double *out) {
+    sp = run_code(fn, start_pc, fn->code_len, stk, sp);
     int base = sp - fn->n_out;
     if (base < 0) base = 0;
     for (int i = 0; i < fn->n_out; i++) {
@@ -4335,6 +4358,7 @@ typedef struct ps_grid_ctx {
     double d0, d1, d2, d3;
     pgb_mat dev_to_dom;
     _Atomic uint32_t *pal; /* Shared lock-free 64 KiB count-indexed RGBA8 palette cache */
+    const struct ps_cols *cols;
 } ps_grid_ctx;
 
 static inline void write_rgb_px(uint8_t *p, int n_out, const double *rgb) {
@@ -4989,64 +5013,7 @@ static void exec_avx2_cycle_fast(const ps_rerolled_loop *L, double s4[16][4], in
 #endif
 
 static int eval_prefix_to_pc(const pgb_ps_func *fn, int stop_pc, double *stk, int sp) {
-    const ps_inst *code = fn->code;
-    for (int pc = 0; pc < stop_pc; pc++) {
-        const ps_inst *ins = &code[pc];
-        switch (ins->op) {
-        case PS_PUSH:  if (sp < 128) stk[sp++] = ins->val; break;
-        case PS_ADD:   stk[sp - 2] += stk[sp - 1]; sp--; break;
-        case PS_SUB:   stk[sp - 2] -= stk[sp - 1]; sp--; break;
-        case PS_MUL:   stk[sp - 2] *= stk[sp - 1]; sp--; break;
-        case PS_DIV:   stk[sp - 2] /= stk[sp - 1]; sp--; break;
-        case PS_IDIV:  { int64_t b = (int64_t)stk[sp-1], a = (int64_t)stk[sp-2]; stk[sp-2] = b ? (double)(a/b) : 0.0; sp--; } break;
-        case PS_MOD:   { int64_t b = (int64_t)stk[sp-1], a = (int64_t)stk[sp-2]; stk[sp-2] = b ? (double)(a%b) : 0.0; sp--; } break;
-        case PS_NEG:   stk[sp - 1] = -stk[sp - 1]; break;
-        case PS_ABS:   stk[sp - 1] = fabs(stk[sp - 1]); break;
-        case PS_CEIL:  stk[sp - 1] = ceil(stk[sp - 1]); break;
-        case PS_FLOOR: stk[sp - 1] = floor(stk[sp - 1]); break;
-        case PS_ROUND: stk[sp - 1] = floor(stk[sp - 1] + 0.5); break;
-        case PS_TRUNC: stk[sp - 1] = trunc(stk[sp - 1]); break;
-        case PS_SQRT:  stk[sp - 1] = sqrt(stk[sp - 1]); break;
-        case PS_SIN:   stk[sp - 1] = fast_sin_deg(stk[sp - 1]); break;
-        case PS_COS:   stk[sp - 1] = fast_cos_deg(stk[sp - 1]); break;
-        case PS_ATAN:  { double a = atan2(stk[sp-2], stk[sp-1]) * (180.0 / M_PI); if (a < 0.0) a += 360.0; stk[sp-2] = a; sp--; } break;
-        case PS_EXP:   stk[sp - 2] = pow(stk[sp - 2], stk[sp - 1]); sp--; break;
-        case PS_LN:    stk[sp - 1] = log(stk[sp - 1]); break;
-        case PS_LOG:   stk[sp - 1] = log10(stk[sp - 1]); break;
-        case PS_CVI:   stk[sp - 1] = trunc(stk[sp - 1]); break;
-        case PS_CVR:   break;
-        case PS_EQ:    stk[sp - 2] = (stk[sp - 2] == stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
-        case PS_NE:    stk[sp - 2] = (stk[sp - 2] != stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
-        case PS_GT:    stk[sp - 2] = (stk[sp - 2] >  stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
-        case PS_GE:    stk[sp - 2] = (stk[sp - 2] >= stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
-        case PS_LT:    stk[sp - 2] = (stk[sp - 2] <  stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
-        case PS_LE:    stk[sp - 2] = (stk[sp - 2] <= stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
-        case PS_AND:   stk[sp - 2] = (double)((int64_t)stk[sp - 2] & (int64_t)stk[sp - 1]); sp--; break;
-        case PS_OR:    stk[sp - 2] = (double)((int64_t)stk[sp - 2] | (int64_t)stk[sp - 1]); sp--; break;
-        case PS_XOR:   stk[sp - 2] = (double)((int64_t)stk[sp - 2] ^ (int64_t)stk[sp - 1]); sp--; break;
-        case PS_NOT:   stk[sp - 1] = (stk[sp - 1] == 0.0) ? 1.0 : 0.0; break;
-        case PS_BITSHIFT:
-            { int sh = (int)stk[sp-1]; uint64_t v = (uint64_t)(int64_t)stk[sp-2]; stk[sp-2] = (double)(int64_t)(sh >= 0 ? (v<<sh) : (v>>(-sh))); sp--; } break;
-        case PS_DUP:   stk[sp] = stk[sp - 1]; sp++; break;
-        case PS_POP:   sp--; break;
-        case PS_EXCH:  { double t = stk[sp - 1]; stk[sp - 1] = stk[sp - 2]; stk[sp - 2] = t; } break;
-        case PS_INDEX: { int idx = (int)stk[--sp]; stk[sp] = stk[sp - 1 - idx]; sp++; } break;
-        case PS_COPY:  { int n = (int)stk[--sp]; for (int k = 0; k < n; k++) stk[sp + k] = stk[sp - n + k]; sp += n; } break;
-        case PS_ROLL:
-            {
-                int j = (int)stk[--sp], n = (int)stk[--sp];
-                if (n > 0 && n <= sp) {
-                    j %= n; if (j < 0) j += n;
-                    double tmp[32];
-                    for (int k = 0; k < n; k++) tmp[(k + j) % n] = stk[sp - n + k];
-                    for (int k = 0; k < n; k++) stk[sp - n + k] = tmp[k];
-                }
-            }
-            break;
-        default: break;
-        }
-    }
-    return sp;
+    return run_code(fn, 0, stop_pc, stk, sp);
 }
 
 #if PGB_ARM64 || PGB_AVX2
@@ -7330,6 +7297,641 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
     }
 }
 
+/* ============================================================================
+ * Column evaluator: any function without loops, whatever its shape
+ *
+ * The program becomes a list of values (SSA): the stack operators vanish, and both branches of a conditional are
+ * computed and one is chosen. For each value it is known whether it is an integer, between which bounds, and how many
+ * of its low bits are ever looked at; that says whether it fits in lanes of 16 or 32 bits or needs a double. Then each
+ * operation runs over a strip of pixels at a time. The results are those of run_code, bit for bit.
+ * ============================================================================ */
+enum { COLS_STRIP = 1024, COLS_MAX_NODES = 1 << 23, COLS_MAX_SLOTS = 192, COLS_ALL = 64 };
+typedef enum col_rep { REP_I16, REP_I32, REP_F64 } col_rep;
+/* Besides the operators themselves. COL_WIDEN: the same value in another kind of lane */
+enum { COL_CONST = 64, COL_INPUT, COL_SELECT, COL_WIDEN };
+
+typedef struct col_node {
+    uint8_t op, bits; /* bits: low ones that count */
+    uint8_t rep;
+    bool is_int;
+    int32_t a, b, c;  /* c: for COL_SELECT, whether a (not 0) or b */
+    double lo, hi;    /* a constant is lo */
+} col_node;
+
+typedef struct col_ins {
+    uint8_t op, rep, from, imm; /* from: lanes of the operand of COL_WIDEN; imm: b is k */
+    uint8_t d, a, b, c;
+    double k, hi;
+} col_ins;
+
+struct ps_cols {
+    col_ins *ins;
+    size_t n;
+    int slots, in_slot[2], out_slot[4], n_out;
+    double out_k[4]; /* where out_slot is -1 */
+};
+
+typedef struct col_build { col_node *v; size_t n, cap; bool bad; } col_build;
+
+static int32_t col_add(col_build *b, uint8_t op, int32_t x, int32_t y, int32_t z) {
+    if (b->n == b->cap) {
+        size_t cap = b->cap ? b->cap * 2u : 4096u;
+        col_node *v = cap <= COLS_MAX_NODES ? (col_node *)realloc(b->v, cap * sizeof(col_node)) : NULL;
+        if (!v) { b->bad = true; return 0; }
+        b->v = v;
+        b->cap = cap;
+    }
+    b->v[b->n] = (col_node){ op, 0, REP_F64, false, x, y, z, -INFINITY, INFINITY };
+    return (int32_t)b->n++;
+}
+
+static int32_t col_const(col_build *b, double k) {
+    int32_t i = col_add(b, COL_CONST, -1, -1, -1);
+    if (b->bad) return 0;
+    b->v[i].lo = b->v[i].hi = k;
+    b->v[i].is_int = fabs(k) <= 9007199254740992.0 && trunc(k) == k && !(k == 0.0 && signbit(k));
+    return i;
+}
+
+/* Bounds of an integer result; one that may not be exact is not taken for an integer */
+static void col_int(col_node *n, double lo, double hi) {
+    n->is_int = lo >= -9007199254740992.0 && hi <= 9007199254740992.0;
+    n->lo = lo;
+    n->hi = hi;
+}
+
+static double col_ones(double v) { /* all the bits up to the highest of v */
+    double p = 1.0;
+    while (p <= v) p *= 2.0;
+    return p - 1.0;
+}
+
+static int32_t col_op(col_build *b, ps_op op, int32_t x, int32_t y) {
+    if (b->bad) return 0;
+    if (y >= 0 && b->v[x].op == COL_CONST && (op == PS_ADD || op == PS_MUL || op == PS_AND || op == PS_OR || op == PS_XOR || op == PS_EQ || op == PS_NE)) {
+        const int32_t t = x; /* the constant, if any, is the second */
+        x = y;
+        y = t;
+    }
+    const col_node p = b->v[x], q = y >= 0 ? b->v[y] : p;
+    if (p.op == COL_CONST && q.op == COL_CONST) { /* as run_code does it */
+        ps_inst one = { op, 0.0, 0, 0, -1 };
+        pgb_ps_func f;
+        memset(&f, 0, sizeof(f));
+        f.code = &one;
+        double stk[PS_STACK] = { p.lo, q.lo };
+        run_code(&f, 0, 1, stk, y >= 0 ? 2 : 1);
+        return col_const(b, stk[0]);
+    }
+    int32_t i = col_add(b, (uint8_t)op, x, y, -1);
+    if (b->bad) return 0;
+    col_node *n = &b->v[i];
+    const bool ints = p.is_int && q.is_int, pos = p.lo >= 0.0 && q.lo >= 0.0;
+    const bool finite = isfinite(p.lo) && isfinite(p.hi);
+    switch (op) {
+    case PS_ADD: if (ints) col_int(n, p.lo + q.lo, p.hi + q.hi); break;
+    case PS_SUB: if (ints) col_int(n, p.lo - q.hi, p.hi - q.lo); break;
+    case PS_MUL:
+        if (ints && (pos || (p.hi < 0.0 && q.hi < 0.0))) { /* else a zero could come out negative */
+            const double r[4] = { p.lo * q.lo, p.lo * q.hi, p.hi * q.lo, p.hi * q.hi };
+            col_int(n, fmin(fmin(r[0], r[1]), fmin(r[2], r[3])), fmax(fmax(r[0], r[1]), fmax(r[2], r[3])));
+        }
+        break;
+    case PS_IDIV: if (ints && pos && q.lo > 0.0) col_int(n, floor(p.lo / q.hi), floor(p.hi / q.lo)); break;
+    case PS_MOD:
+        if (ints && pos && q.op == COL_CONST && q.lo > 0.0) {
+            col_int(n, 0.0, fmin(p.hi, q.lo - 1.0));
+            if (q.lo <= 2147483648.0 && col_ones(q.lo - 1.0) == q.lo - 1.0) { /* by a power of two: its low bits */
+                const int32_t m = col_const(b, q.lo - 1.0);
+                if (b->bad) return 0;
+                b->v[i].op = PS_AND;
+                b->v[i].b = m;
+            }
+        }
+        break;
+    case PS_NEG: if (p.is_int && (p.lo > 0.0 || p.hi < 0.0)) col_int(n, -p.hi, -p.lo); break;
+    case PS_ABS: if (p.is_int) col_int(n, p.lo >= 0.0 ? p.lo : 0.0, fmax(fabs(p.lo), fabs(p.hi))); break;
+    case PS_CVI: case PS_TRUNC: case PS_FLOOR:
+        if (finite && p.lo >= 0.0) col_int(n, floor(p.lo), floor(p.hi));
+        break;
+    case PS_ROUND: if (finite && p.lo >= 0.0) col_int(n, floor(p.lo + 0.5), floor(p.hi + 0.5)); break;
+    case PS_EQ: case PS_NE: case PS_GT: case PS_GE: case PS_LT: case PS_LE: case PS_NOT: col_int(n, 0.0, 1.0); break;
+    case PS_AND: if (ints && (p.lo >= 0.0 || q.lo >= 0.0)) col_int(n, 0.0, pos ? fmin(p.hi, q.hi) : p.lo >= 0.0 ? p.hi : q.hi); break;
+    case PS_OR: case PS_XOR: if (ints && pos) col_int(n, 0.0, col_ones(fmax(p.hi, q.hi))); break;
+    default: break;
+    }
+    if (p.is_int && (op == PS_CVI || op == PS_CVR || op == PS_TRUNC || op == PS_FLOOR || op == PS_CEIL)) return x;
+    return i;
+}
+
+static int32_t col_select(col_build *b, int32_t c, int32_t x, int32_t y) {
+    if (x == y || b->bad) return x;
+    int32_t i = col_add(b, COL_SELECT, x, y, c);
+    if (b->bad) return 0;
+    const col_node *p = &b->v[x], *q = &b->v[y];
+    if (p->is_int && q->is_int) col_int(&b->v[i], fmin(p->lo, q->lo), fmax(p->hi, q->hi));
+    return i;
+}
+
+/* Follows code[pc..stop) on a stack of values; -1 if it cannot be told what it does */
+static int col_run(col_build *b, const pgb_ps_func *fn, int pc, int stop, int32_t *stk, int sp, int depth) {
+    const ps_inst *code = fn->code;
+    if (depth > 32) return -1;
+    for (; pc < stop && !b->bad; pc++) {
+        const ps_inst *ins = &code[pc];
+        if (sp < ps_needs(ins->op) || sp >= PS_STACK - 1) return -1;
+        switch (ins->op) {
+        case PS_NOP: if (ins->j1 > 0) return -1; break;
+        case PS_PUSH: stk[sp++] = col_const(b, ins->val); break;
+        case PS_DUP: stk[sp] = stk[sp - 1]; sp++; break;
+        case PS_POP: sp--; break;
+        case PS_EXCH: { int32_t t = stk[sp - 1]; stk[sp - 1] = stk[sp - 2]; stk[sp - 2] = t; } break;
+        case PS_INDEX: case PS_COPY: case PS_ROLL: {
+            double k[2] = { 0.0, 0.0 };
+            const int n_k = ins->op == PS_ROLL ? 2 : 1;
+            for (int i = 0; i < n_k; i++) {
+                const col_node *v = &b->v[stk[--sp]];
+                if (v->op != COL_CONST || fabs(v->lo) > 1e6) return -1;
+                k[i] = v->lo;
+            }
+            if (ins->op == PS_INDEX) {
+                if (k[0] < 0.0 || k[0] >= sp) return -1;
+                stk[sp] = stk[sp - 1 - (int)k[0]];
+                sp++;
+            } else if (ins->op == PS_COPY) {
+                const int n = (int)k[0];
+                if (k[0] < 0.0 || n > sp || sp + n >= PS_STACK) return -1;
+                memcpy(stk + sp, stk + sp - n, (size_t)n * sizeof(*stk));
+                sp += n;
+            } else {
+                int j = (int)k[0], n = (int)k[1];
+                if (n < 0 || n > sp) return -1;
+                if (n == 0) break;
+                j %= n;
+                if (j < 0) j += n;
+                int32_t t[PS_STACK];
+                for (int i = 0; i < n; i++) t[(i + j) % n] = stk[sp - n + i];
+                memcpy(stk + sp - n, t, (size_t)n * sizeof(*stk));
+            }
+            break;
+        }
+        case PS_IF: case PS_IFELSE: {
+            /* if: the body ends at j1. ifelse: the first body ends in a jump over the second, that starts at j1 */
+            const int32_t cond = stk[--sp];
+            const int to = ins->j1;
+            if (to <= pc || to > stop) return -1;
+            int body = to, end = to;
+            if (ins->op == PS_IFELSE) {
+                if (code[to - 1].op != PS_NOP || code[to - 1].j1 < to || code[to - 1].j1 > stop) return -1;
+                body = to - 1;
+                end = code[to - 1].j1;
+            }
+            int32_t x[PS_STACK], y[PS_STACK];
+            memcpy(x, stk, (size_t)sp * sizeof(*stk));
+            memcpy(y, stk, (size_t)sp * sizeof(*stk));
+            const int nx = col_run(b, fn, pc + 1, body, x, sp, depth + 1), ny = col_run(b, fn, to, end, y, sp, depth + 1);
+            if (nx < 0 || nx != ny || b->bad) return -1;
+            const col_node *cv = &b->v[cond];
+            const bool known = cv->op == COL_CONST;
+            const bool yes = known && cv->lo != 0.0;
+            for (int i = 0; i < nx; i++) stk[i] = known ? (yes ? x[i] : y[i]) : col_select(b, cond, x[i], y[i]);
+            sp = nx;
+            pc = end - 1;
+            break;
+        }
+        case PS_REPEAT_LOOP: case PS_REPEAT_SEQ: return -1;
+        case PS_KEYED_MOD_LOOP: {
+            const ps_keyed_loop *K = &fn->keyed_loops[ins->loop_idx];
+            if (sp < 2) return -1;
+            const int32_t p = col_const(b, (double)K->p);
+            for (int r = 0; r < K->n_rounds && !b->bad; r++) {
+                const int32_t x = stk[sp - 2], y = stk[sp - 1];
+                const col_node *vx = &b->v[x], *vy = &b->v[y];
+                if (!vx->is_int || !vy->is_int || vx->lo < 0.0 || vy->lo < 0.0 || vx->hi >= (double)K->p || vy->hi >= (double)K->p) return -1;
+                int32_t t = x;
+                if (K->quad_q[r]) t = col_op(b, PS_ADD, t, col_op(b, PS_MUL, col_op(b, PS_MUL, y, y), col_const(b, K->quad_q[r])));
+                if (K->lin_c[r]) t = col_op(b, PS_ADD, t, col_op(b, PS_MUL, y, col_const(b, K->lin_c[r])));
+                t = col_op(b, PS_ADD, t, col_const(b, (double)K->keys[r]));
+                stk[sp - 2] = y;
+                stk[sp - 1] = col_op(b, PS_MOD, t, p);
+            }
+            break;
+        }
+        default:
+            if (ps_needs(ins->op) == 2) {
+                stk[sp - 2] = col_op(b, ins->op, stk[sp - 2], stk[sp - 1]);
+                sp--;
+            } else {
+                stk[sp - 1] = col_op(b, ins->op, stk[sp - 1], -1);
+            }
+        }
+    }
+    return b->bad ? -1 : sp;
+}
+
+/* Operators whose low bits depend on the same low bits of the operands alone */
+static inline bool col_is_ring(uint8_t op) {
+    return op == PS_ADD || op == PS_SUB || op == PS_MUL || op == PS_NEG || op == PS_AND || op == PS_OR || op == PS_XOR || op == COL_SELECT;
+}
+
+static inline void col_want(col_node *v, int32_t i, int bits) {
+    if (i >= 0 && v[i].bits < bits) v[i].bits = (uint8_t)bits;
+}
+
+static col_rep col_fit(const col_node *n) {
+    if (!n->is_int) return REP_F64;
+    if (n->bits <= 16 || (n->lo >= 0.0 && n->hi <= 65535.0) || (n->lo >= -32768.0 && n->hi <= 32767.0)) return REP_I16;
+    if (n->bits <= 32 || (n->lo >= -2147483648.0 && n->hi <= 2147483647.0)) return REP_I32;
+    return REP_F64;
+}
+
+typedef struct col_emit {
+    col_ins *ins;
+    size_t n, cap;
+    uint8_t free_slot[COLS_MAX_SLOTS];
+    int n_free, slots;
+    bool bad;
+} col_emit;
+
+static uint8_t col_slot(col_emit *e) {
+    if (e->n_free > 0) return e->free_slot[--e->n_free];
+    if (e->slots >= COLS_MAX_SLOTS) { e->bad = true; return 0; }
+    return (uint8_t)e->slots++;
+}
+
+static void col_put(col_emit *e, col_ins i) {
+    if (e->n == e->cap) {
+        size_t cap = e->cap ? e->cap * 2u : 4096u;
+        col_ins *v = (col_ins *)realloc(e->ins, cap * sizeof(col_ins));
+        if (!v) { e->bad = true; return; }
+        e->ins = v;
+        e->cap = cap;
+    }
+    e->ins[e->n++] = i;
+}
+
+static void ps_cols_free(struct ps_cols *c) {
+    if (c) free(c->ins);
+    free(c);
+}
+
+static struct ps_cols *ps_cols_build(const pgb_ps_func *fn) {
+    if (fn->n_in != 2 || fn->n_out < 1 || fn->n_out > 4) return NULL;
+    col_build b = { NULL, 0, 0, false };
+    struct ps_cols *out = NULL;
+    int32_t stk[PS_STACK], *slot = NULL, *last = NULL;
+    col_emit e;
+    memset(&e, 0, sizeof(e));
+    for (int i = 0; i < 2; i++) {
+        stk[i] = col_add(&b, COL_INPUT, i, -1, -1);
+        if (b.bad) goto done;
+        b.v[stk[i]].lo = fn->domain[2 * i];
+        b.v[stk[i]].hi = fn->domain[2 * i + 1];
+    }
+    const int sp = col_run(&b, fn, 0, fn->code_len, stk, 2, 0);
+    if (sp < 0 || sp >= PS_STACK) goto done;
+    const int base = sp > fn->n_out ? sp - fn->n_out : 0;
+
+    /* What is looked at of each value, from the last to the first */
+    const size_t n = b.n;
+    col_node *v = b.v;
+    for (int i = 0; i < fn->n_out && base + i < sp; i++) col_want(v, stk[base + i], COLS_ALL);
+    for (size_t i = n; i-- > 0;) {
+        col_node *q = &v[i];
+        if (q->bits == 0 || q->op == COL_CONST || q->op == COL_INPUT) continue;
+        int want = COLS_ALL;
+        if (q->is_int && col_is_ring(q->op) && v[q->a].is_int && (q->b < 0 || v[q->b].is_int)) {
+            want = q->bits;
+            if (q->op == PS_AND && v[q->b].op == COL_CONST && v[q->b].lo >= 0.0 && v[q->b].lo < 4294967296.0) {
+                const uint32_t m = (uint32_t)v[q->b].lo;
+                const int len = m ? 32 - __builtin_clz(m) : 1;
+                if (len < want) want = len;
+            }
+        }
+        col_want(v, q->a, want);
+        col_want(v, q->b, want);
+        col_want(v, q->c, COLS_ALL);
+    }
+    /* A mask that only takes away bits nobody looks at does nothing: the value is its operand */
+    last = (int32_t *)malloc(n * 2u * sizeof(int32_t));
+    if (!last) goto done;
+    slot = last + n;
+    for (size_t i = 0; i < n; i++) {
+        last[i] = -1;
+        slot[i] = (int32_t)i; /* for now, the value it stands for */
+    }
+    for (size_t i = 0; i < n; i++) {
+        col_node *q = &v[i];
+        if (q->bits == 0) continue;
+        if (q->a >= 0 && q->op != COL_INPUT) q->a = slot[q->a];
+        if (q->b >= 0) q->b = slot[q->b];
+        if (q->c >= 0) q->c = slot[q->c];
+        if (q->op == PS_AND && q->is_int && q->bits <= 32 && v[q->b].op == COL_CONST && v[q->a].is_int && v[q->b].lo >= 0.0) {
+            const uint64_t need = ((uint64_t)1 << q->bits) - 1u;
+            if (((uint64_t)v[q->b].lo & need) == need && col_fit(&v[q->a]) <= REP_I32) { slot[i] = q->a; continue; }
+        }
+        q->rep = (uint8_t)col_fit(q);
+        if (q->op == COL_INPUT || q->op == COL_CONST) continue;
+        last[q->a] = (int32_t)i;
+        if (q->b >= 0) last[q->b] = (int32_t)i;
+        if (q->c >= 0) last[q->c] = (int32_t)i;
+    }
+    out = (struct ps_cols *)calloc(1, sizeof(*out));
+    if (!out) goto done;
+    out->n_out = fn->n_out;
+    int32_t res[4];
+    for (int i = 0; i < fn->n_out; i++) {
+        res[i] = base + i < sp ? slot[stk[base + i]] : -1;
+        if (res[i] >= 0) last[res[i]] = INT32_MAX;
+    }
+    out->in_slot[0] = out->in_slot[1] = -1;
+    for (size_t i = 0; i < n && !e.bad; i++) {
+        const col_node *q = &v[i];
+        if (q->bits == 0 || slot[i] != (int32_t)i || q->op == COL_CONST) continue;
+        slot[i] = -1;
+        if (last[i] < 0) continue;
+        if (q->op == COL_INPUT) {
+            slot[i] = out->in_slot[q->a] = col_slot(&e);
+            continue;
+        }
+        /* In which lanes it is worked out: those of the result if the operands may be cut, else the widest there is */
+        const bool ring = q->is_int && col_is_ring(q->op) && v[q->a].is_int && (q->b < 0 || v[q->b].is_int);
+        int rep = q->rep;
+        if (!ring || rep == REP_F64) {
+            rep = REP_I32;
+            const int32_t in[2] = { q->a, q->b };
+            for (int k = 0; k < 2; k++) {
+                if (in[k] < 0) continue;
+                const col_node *o = &v[in[k]];
+                if (!o->is_int || o->lo < -2147483648.0 || o->hi > 2147483647.0) rep = REP_F64;
+            }
+            if (q->rep == REP_F64) rep = REP_F64;
+            const bool in32 = (q->op >= PS_EQ && q->op <= PS_LE) || q->op == PS_ABS || q->op == PS_NOT || col_is_ring(q->op) ||
+                              (q->op == PS_MOD && v[q->a].lo >= 0.0 && v[q->b].op == COL_CONST && v[q->b].lo > 0.0) ||
+                              (q->op == PS_IDIV && v[q->a].lo >= 0.0 && v[q->b].op == COL_CONST && v[q->b].lo > 0.0);
+            if (!in32) rep = REP_F64;
+        }
+        const int32_t in[3] = { q->a, q->b, q->c };
+        int s[3] = { 0, 0, 0 }, tmp[3] = { -1, -1, -1 };
+        col_ins ins = { q->op, (uint8_t)rep, 0, 0, 0, 0, 0, 0, 0.0, 0.0 };
+        for (int k = 0; k < 3; k++) {
+            if (in[k] < 0) continue;
+            const col_node *o = &v[in[k]];
+            const int need = k == 2 ? REP_I16 : rep; /* a condition is 0 or 1, or anything: then a double */
+            if (o->op == COL_CONST && k == 1 && q->op != COL_SELECT) {
+                ins.imm = 1;
+                ins.k = o->lo;
+                continue;
+            }
+            if (o->op != COL_CONST && (int)o->rep == need) { s[k] = slot[in[k]]; continue; }
+            s[k] = tmp[k] = col_slot(&e);
+            if (o->op == COL_CONST) {
+                col_put(&e, (col_ins){ COL_CONST, (uint8_t)need, 0, 1, (uint8_t)s[k], 0, 0, 0, k == 2 ? (double)(o->lo != 0.0) : o->lo, 0.0 });
+            } else {
+                /* Lanes made wider keep the sign if the value may have one */
+                col_put(&e, (col_ins){ COL_WIDEN, (uint8_t)need, o->rep, (uint8_t)(k == 2 ? 2 : o->lo < 0.0), (uint8_t)s[k],
+                                       (uint8_t)slot[in[k]], 0, 0, 0.0, 0.0 });
+            }
+        }
+        ins.a = (uint8_t)s[0]; ins.b = (uint8_t)s[1]; ins.c = (uint8_t)s[2];
+        ins.hi = v[q->a].hi;
+        ins.d = col_slot(&e); /* never where an operand is */
+        col_put(&e, ins);
+        for (int k = 0; k < 3; k++) if (tmp[k] >= 0 && e.n_free < COLS_MAX_SLOTS) e.free_slot[e.n_free++] = (uint8_t)tmp[k];
+        for (int k = 0; k < 3; k++) {
+            if (in[k] < 0 || v[in[k]].op == COL_CONST || last[in[k]] != (int32_t)i || slot[in[k]] < 0) continue;
+            if ((k > 0 && in[k] == in[0]) || (k > 1 && in[k] == in[1])) continue;
+            if (e.n_free < COLS_MAX_SLOTS) e.free_slot[e.n_free++] = (uint8_t)slot[in[k]];
+        }
+        if (rep != q->rep) {
+            const uint8_t from = ins.d, to = col_slot(&e);
+            col_put(&e, (col_ins){ COL_WIDEN, q->rep, (uint8_t)rep, q->lo < 0.0, to, from, 0, 0, 0.0, 0.0 });
+            if (e.n_free < COLS_MAX_SLOTS) e.free_slot[e.n_free++] = from;
+            ins.d = to;
+        }
+        slot[i] = ins.d;
+    }
+    for (int i = 0; i < fn->n_out && !e.bad; i++) {
+        out->out_slot[i] = -1;
+        if (res[i] < 0) continue;
+        const col_node *q = &v[res[i]];
+        if (q->op == COL_CONST) { out->out_k[i] = q->lo; continue; }
+        if (q->rep == REP_F64) { out->out_slot[i] = slot[res[i]]; continue; }
+        const uint8_t to = col_slot(&e);
+        col_put(&e, (col_ins){ COL_WIDEN, REP_F64, q->rep, q->lo < 0.0, to, (uint8_t)slot[res[i]], 0, 0, 0.0, 0.0 });
+        out->out_slot[i] = to;
+    }
+    out->ins = e.ins;
+    out->n = e.n;
+    out->slots = e.slots;
+    e.ins = NULL;
+    if (e.bad) { ps_cols_free(out); out = NULL; }
+done:
+    free(e.ins);
+    free(last);
+    free(b.v);
+    return out;
+}
+
+#define COL_LOOP(expr) for (int i = 0; i < COLS_STRIP; i++) d[i] = (expr)
+/* The two forms of an operator: with a column and with a constant */
+#define COL_CASE(name, expr_v, expr_k) \
+    case name: if (q->imm) { COL_LOOP(expr_k); } else { COL_LOOP(expr_v); } break
+
+static void col_exec_i16(const col_ins *q, uint16_t *restrict d, const uint16_t *a, const uint16_t *b, const uint16_t *c) {
+    const uint16_t k = q->imm ? (uint16_t)(int64_t)q->k : 0;
+    switch (q->op) {
+    COL_CASE(PS_ADD, (uint16_t)(a[i] + b[i]), (uint16_t)(a[i] + k));
+    COL_CASE(PS_SUB, (uint16_t)(a[i] - b[i]), (uint16_t)(a[i] - k));
+    COL_CASE(PS_MUL, (uint16_t)((uint32_t)a[i] * b[i]), (uint16_t)((uint32_t)a[i] * k));
+    COL_CASE(PS_AND, (uint16_t)(a[i] & b[i]), (uint16_t)(a[i] & k));
+    COL_CASE(PS_OR, (uint16_t)(a[i] | b[i]), (uint16_t)(a[i] | k));
+    COL_CASE(PS_XOR, (uint16_t)(a[i] ^ b[i]), (uint16_t)(a[i] ^ k));
+    case PS_NEG: COL_LOOP((uint16_t)(0u - a[i])); break;
+    case COL_SELECT: COL_LOOP(c[i] ? a[i] : b[i]); break;
+    case COL_CONST: COL_LOOP(k); break;
+    default: break;
+    }
+}
+
+static void col_exec_i32(const col_ins *q, int32_t *restrict d, const int32_t *a, const int32_t *b, const uint16_t *c) {
+    const int32_t k = q->imm ? (int32_t)(uint32_t)(int64_t)q->k : 0;
+    switch (q->op) {
+    COL_CASE(PS_ADD, (int32_t)((uint32_t)a[i] + (uint32_t)b[i]), (int32_t)((uint32_t)a[i] + (uint32_t)k));
+    COL_CASE(PS_SUB, (int32_t)((uint32_t)a[i] - (uint32_t)b[i]), (int32_t)((uint32_t)a[i] - (uint32_t)k));
+    COL_CASE(PS_MUL, (int32_t)((uint32_t)a[i] * (uint32_t)b[i]), (int32_t)((uint32_t)a[i] * (uint32_t)k));
+    COL_CASE(PS_AND, a[i] & b[i], a[i] & k);
+    COL_CASE(PS_OR, a[i] | b[i], a[i] | k);
+    COL_CASE(PS_XOR, a[i] ^ b[i], a[i] ^ k);
+    COL_CASE(PS_EQ, a[i] == b[i], a[i] == k);
+    COL_CASE(PS_NE, a[i] != b[i], a[i] != k);
+    COL_CASE(PS_GT, a[i] > b[i], a[i] > k);
+    COL_CASE(PS_GE, a[i] >= b[i], a[i] >= k);
+    COL_CASE(PS_LT, a[i] < b[i], a[i] < k);
+    COL_CASE(PS_LE, a[i] <= b[i], a[i] <= k);
+    case PS_NOT: COL_LOOP(a[i] == 0); break;
+    case PS_NEG: COL_LOOP((int32_t)(0u - (uint32_t)a[i])); break;
+    case PS_ABS: COL_LOOP(a[i] < 0 ? (int32_t)(0u - (uint32_t)a[i]) : a[i]); break;
+    case PS_IDIV: case PS_MOD: /* of what is not negative, by a constant */
+        if (q->hi < 16777216.0 && q->k < 16777216.0) {
+            const float inv = 1.0f / (float)k; /* the quotient is right, or one off */
+            const bool mod = q->op == PS_MOD;
+            for (int i = 0; i < COLS_STRIP; i++) {
+                int32_t t = (int32_t)((float)a[i] * inv), r = a[i] - t * k;
+                const int32_t under = r >> 31, over = ~((r - k) >> 31);
+                d[i] = mod ? r + (under & k) - (over & k) : t + under - over;
+            }
+        } else {
+            const double inv = 1.0 / (double)k;
+            const bool mod = q->op == PS_MOD;
+            for (int i = 0; i < COLS_STRIP; i++) {
+                int32_t t = (int32_t)((double)a[i] * inv);
+                int64_t r = (int64_t)a[i] - (int64_t)t * k;
+                if (r < 0) { r += k; t--; } else if (r >= k) { r -= k; t++; }
+                d[i] = mod ? (int32_t)r : t;
+            }
+        }
+        break;
+    case COL_SELECT: COL_LOOP(c[i] ? a[i] : b[i]); break;
+    case COL_CONST: COL_LOOP(k); break;
+    default: break;
+    }
+}
+
+static void col_exec_f64(const col_ins *q, double *restrict d, const double *a, const double *b, const uint16_t *c) {
+    const double k = q->k;
+    switch (q->op) {
+    COL_CASE(PS_ADD, a[i] + b[i], a[i] + k);
+    COL_CASE(PS_SUB, a[i] - b[i], a[i] - k);
+    COL_CASE(PS_MUL, a[i] * b[i], a[i] * k);
+    COL_CASE(PS_DIV, a[i] / b[i], a[i] / k);
+    COL_CASE(PS_EQ, a[i] == b[i] ? 1.0 : 0.0, a[i] == k ? 1.0 : 0.0);
+    COL_CASE(PS_NE, a[i] != b[i] ? 1.0 : 0.0, a[i] != k ? 1.0 : 0.0);
+    COL_CASE(PS_GT, a[i] > b[i] ? 1.0 : 0.0, a[i] > k ? 1.0 : 0.0);
+    COL_CASE(PS_GE, a[i] >= b[i] ? 1.0 : 0.0, a[i] >= k ? 1.0 : 0.0);
+    COL_CASE(PS_LT, a[i] < b[i] ? 1.0 : 0.0, a[i] < k ? 1.0 : 0.0);
+    COL_CASE(PS_LE, a[i] <= b[i] ? 1.0 : 0.0, a[i] <= k ? 1.0 : 0.0);
+    case PS_NOT: COL_LOOP(a[i] == 0.0 ? 1.0 : 0.0); break;
+    case PS_NEG: COL_LOOP(-a[i]); break;
+    case PS_ABS: COL_LOOP(fabs(a[i])); break;
+    case PS_SQRT: COL_LOOP(sqrt(a[i])); break;
+    case PS_FLOOR: COL_LOOP(floor(a[i])); break;
+    case PS_CEIL: COL_LOOP(ceil(a[i])); break;
+    case PS_CVI: case PS_TRUNC: COL_LOOP(trunc(a[i])); break;
+    case PS_ROUND: COL_LOOP(floor(a[i] + 0.5)); break;
+    case PS_CVR: COL_LOOP(a[i]); break;
+    case COL_SELECT: COL_LOOP(c[i] ? a[i] : b[i]); break;
+    case COL_CONST: COL_LOOP(k); break;
+    default: { /* the rest, one by one, as run_code does */
+        ps_inst one = { (ps_op)q->op, 0.0, 0, 0, -1 };
+        pgb_ps_func f;
+        memset(&f, 0, sizeof(f));
+        f.code = &one;
+        const int n = ps_needs(one.op);
+        double stk[PS_STACK];
+        for (int i = 0; i < COLS_STRIP; i++) {
+            stk[0] = a[i];
+            stk[1] = q->imm ? k : n == 2 ? b[i] : 0.0;
+            run_code(&f, 0, 1, stk, n);
+            d[i] = stk[0];
+        }
+    }
+    }
+}
+
+static void col_widen(const col_ins *q, void *dst, const void *src) {
+    if (q->imm == 2) { /* whether it is not 0 */
+        uint16_t *restrict d = (uint16_t *)dst;
+        if (q->from == REP_I32) { const int32_t *a = (const int32_t *)src; COL_LOOP(a[i] != 0); }
+        else if (q->from == REP_F64) { const double *a = (const double *)src; COL_LOOP(a[i] != 0.0); }
+        else { const uint16_t *a = (const uint16_t *)src; COL_LOOP(a[i]); }
+        return;
+    }
+    const bool sign = q->imm != 0;
+    if (q->rep == REP_I16) {
+        uint16_t *restrict d = (uint16_t *)dst;
+        if (q->from == REP_I32) { const int32_t *a = (const int32_t *)src; COL_LOOP((uint16_t)a[i]); }
+        else { const double *a = (const double *)src; COL_LOOP((uint16_t)(int64_t)a[i]); }
+    } else if (q->rep == REP_I32) {
+        int32_t *restrict d = (int32_t *)dst;
+        if (q->from == REP_I16) {
+            const uint16_t *a = (const uint16_t *)src;
+            if (sign) COL_LOOP((int16_t)a[i]); else COL_LOOP(a[i]);
+        } else { const double *a = (const double *)src; COL_LOOP((int32_t)(uint32_t)(int64_t)a[i]); }
+    } else {
+        double *restrict d = (double *)dst;
+        if (q->from == REP_I16) {
+            const uint16_t *a = (const uint16_t *)src;
+            if (sign) COL_LOOP((int16_t)a[i]); else COL_LOOP(a[i]);
+        } else { const int32_t *a = (const int32_t *)src; COL_LOOP(a[i]); }
+    }
+}
+
+/* `mem`: slots of COLS_STRIP doubles; the inputs are in theirs */
+static void ps_cols_run(const struct ps_cols *c, double *mem) {
+#define SLOT(k) (void *)(mem + (size_t)(k) * COLS_STRIP)
+    for (size_t i = 0; i < c->n; i++) {
+        const col_ins *q = &c->ins[i];
+        if (q->op == COL_WIDEN) col_widen(q, SLOT(q->d), SLOT(q->a));
+        else if (q->rep == REP_I16) col_exec_i16(q, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c));
+        else if (q->rep == REP_I32) col_exec_i32(q, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c));
+        else col_exec_f64(q, SLOT(q->d), SLOT(q->a), SLOT(q->b), SLOT(q->c));
+    }
+}
+
+/* One strip of the pixels in x, y: writes them */
+static void ps_cols_flush(const ps_grid_ctx *g, double *mem, const uint32_t *at, int n) {
+    const pgb_ps_func *fn = g->fn;
+    const struct ps_cols *c = g->cols;
+    for (int k = 0; k < 2; k++) {
+        if (c->in_slot[k] < 0) continue;
+        double *in = SLOT(c->in_slot[k]);
+        for (int i = n; i < COLS_STRIP; i++) in[i] = in[0];
+    }
+    ps_cols_run(c, mem);
+    for (int i = 0; i < n; i++) {
+        double rgb[4] = { 0 };
+        for (int k = 0; k < c->n_out; k++) {
+            const double v = c->out_slot[k] < 0 ? c->out_k[k] : ((const double *)SLOT(c->out_slot[k]))[i];
+            rgb[k] = pgb_clampd(v, fn->range[2 * k], fn->range[2 * k + 1]);
+        }
+        write_rgb_px(g->out_rgba + (size_t)at[i] * 4u, fn->n_out, rgb);
+    }
+}
+
+static void ps_cols_task(int idx, int wid, void *v) {
+    (void)wid;
+    const ps_grid_ctx *g = (const ps_grid_ctx *)v;
+    const pgb_ps_func *fn = g->fn;
+    const struct ps_cols *c = g->cols;
+    double *room = (double *)malloc(((size_t)c->slots * COLS_STRIP + 8u) * sizeof(double));
+    if (!room) return;
+    double *mem = (double *)(((uintptr_t)room + 63u) & ~(uintptr_t)63u);
+    double *in[2] = { c->in_slot[0] < 0 ? NULL : (double *)SLOT(c->in_slot[0]), c->in_slot[1] < 0 ? NULL : (double *)SLOT(c->in_slot[1]) };
+    uint32_t at[COLS_STRIP];
+    int n = 0;
+    const pgb_mat m = g->dev_to_dom;
+    const int y0 = idx * g->rows_per_task, y1 = y0 + g->rows_per_task < g->h ? y0 + g->rows_per_task : g->h;
+    for (int y = y0; y < y1; y++) {
+        const double py = (double)y + 0.5, bx = m.c * py + m.e + m.a * 0.5, by = m.d * py + m.f + m.b * 0.5;
+        for (int x = 0; x < g->w; x++) {
+            const double u = bx + m.a * (double)x, w = by + m.b * (double)x;
+            const uint32_t px = (uint32_t)y * (uint32_t)g->w + (uint32_t)x;
+            if (!(u >= g->d0 && u <= g->d1 && w >= g->d2 && w <= g->d3)) {
+                memset(g->out_rgba + (size_t)px * 4u, 0, 4);
+                continue;
+            }
+            if (in[0]) in[0][n] = pgb_clampd(u, fn->domain[0], fn->domain[1]);
+            if (in[1]) in[1][n] = pgb_clampd(w, fn->domain[2], fn->domain[3]);
+            at[n++] = px;
+            if (n == COLS_STRIP) { ps_cols_flush(g, mem, at, n); n = 0; }
+        }
+    }
+    if (n > 0) ps_cols_flush(g, mem, at, n);
+#undef SLOT
+    free(room);
+}
+
 void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
                              double x0, double dx, double y0, double dy,
                              int w, int h, int nthreads,
@@ -7344,6 +7946,18 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
     ctx.d2 = clip_domain ? clip_domain[2] : fn->domain[2];
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
+    /* The kernels for the loops found, unless a good part of the program is out of them */
+    const bool kept = fn->main_keyed_pc >= 0 ? fn->code_len - fn->main_keyed_pc < 128 : fn->main_loop_pc >= 0;
+    struct ps_cols *cols = kept || (uint64_t)w * (uint64_t)h >= UINT32_MAX ? NULL : ps_cols_build(fn);
+    if (cols) {
+        ctx.cols = cols;
+        ctx.pal = NULL;
+        ctx.rows_per_task = 4;
+        pgb_parallel_for((h + 3) / 4, nthreads, ps_cols_task, &ctx);
+        ps_cols_free(cols);
+        return;
+    }
+    ctx.cols = NULL;
     ctx.pal = (fn->epilogue_slot >= 0) ? (_Atomic uint32_t *)calloc(PS_PALETTE_MAX, sizeof(_Atomic uint32_t)) : NULL;
     int rows_per_task = (fn->main_keyed_pc >= 0) ? 2 : ((fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0) ? 8 : 4);
     ctx.rows_per_task = rows_per_task;
