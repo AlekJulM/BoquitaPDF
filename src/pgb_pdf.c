@@ -2331,7 +2331,13 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             size_t gl_len = 0, nlen = 0;
             bool gl_owned = false;
             pgb_obj *go = dp ? pgb_resolve(doc, pgb_dict_get(dp, "JBIG2Globals"), &gl_owned) : NULL;
-            if (go && go->type == PGB_OBJ_STREAM && go != stm_obj) pgb_decode_stream(doc, go, nthreads, &gl, &gl_len);
+            /* Globals have none of their own: any they name is not followed, as it may be themselves */
+            static _Thread_local bool in_globals;
+            if (go && go->type == PGB_OBJ_STREAM && go != stm_obj && !in_globals) {
+                in_globals = true;
+                pgb_decode_stream(doc, go, nthreads, &gl, &gl_len);
+                in_globals = false;
+            }
             if (gl_owned) pgb_obj_free(go);
             int jr = iw > 0 && ih > 0 && iw <= 100000 && ih <= 100000
                          ? pgb_decode_jbig2(cur, cur_len, gl, gl_len, (int)iw, (int)ih, &nxt, &nlen) : -1;

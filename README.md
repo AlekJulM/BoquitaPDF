@@ -112,7 +112,7 @@ Medición de la rama `v5-wip` (semilla `82905655`) en un contenedor Linux x86_64
 
 En los casos que comparte con `v3.1.1` no siempre es más rápida: `babel` y `ovillo` tardan más porque ahora muestrean lo necesario para salir bien.
 
-En la suite de CI (macOS arm64, Ubuntu x86_64 y Ubuntu arm64, generando semillas aleatorias en cada corrida) se verifican con cero avisos de compilación en AppleClang y GCC los ejes de la arena: 68/68 pruebas de conformidad ISO 32000-1, 41/41 PDFs hostiles más 150/150 ficheros de fuzzing bajo AddressSanitizer y UBSan sin cierres ni cuelgues ni errores de sanitizer, latencias interactivas de scroll/salto/zoom 4000 px en `pergamino`, las sesiones de estrés con sus referencias exactas y los casos a escala completa (`malla` de 36M triángulos, `abismo` de 520 MB, `helipuerto` de 22.5M puntos y `gigapixel` con margen). El adaptador listo para usar el motor dentro de `pdf-arena` está en [adapters/pdf-arena/](adapters/pdf-arena/).
+En la suite de CI (macOS arm64, Ubuntu x86_64 y Ubuntu arm64, generando semillas aleatorias en cada corrida) se verifican con cero avisos de compilación en AppleClang y GCC los ejes de la arena: 68/68 pruebas de conformidad ISO 32000-1, 47/47 PDFs hostiles más 150/150 ficheros de fuzzing bajo AddressSanitizer y UBSan sin cierres ni cuelgues ni errores de sanitizer, latencias interactivas de scroll/salto/zoom 4000 px en `pergamino`, las sesiones de estrés con sus referencias exactas y los casos a escala completa (`malla` de 36M triángulos, `abismo` de 520 MB, `helipuerto` de 22.5M puntos y `gigapixel` con margen). El adaptador listo para usar el motor dentro de `pdf-arena` está en [adapters/pdf-arena/](adapters/pdf-arena/).
 
 ## Licencia
 
