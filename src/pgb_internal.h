@@ -358,6 +358,7 @@ struct pgb_doc {
     unsigned pat_general_len;
     int nested_cells;
     int window_groups;            /* groups drawn only in the part that is seen, on this page */
+    uint64_t inline_work;         /* what forms drawn in place have cost, on this page */
     const pgb_obj *page_res;      /* resources of the page being drawn */
     int page_obj_num;
     pgb_obj *acroform;            /* loaded when the first form field is drawn */

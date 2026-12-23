@@ -5,6 +5,7 @@ Usage: coverage.py path/to/boquitapdf
 """
 import os
 import random
+import re
 import subprocess
 import sys
 import zlib
@@ -384,6 +385,50 @@ for name, sets, uses in LASTS:
     one = draw(b"", 600, 300, threads=1, packed=page)
     for n in (2, 4):
         check("%s, set in one piece and used in another, %d threads" % (name.decode(), n), draw(b"", 600, 300, threads=n, packed=page), one, 0)
+
+# A form that is not a group is its content written in place of the Do (ISO 32000-1, 8.10.1): it inherits, and each of
+# its objects blends on its own
+PLAIN = b"<</Type/XObject/Subtype/Form/BBox[0 0 64 64]/Resources<<>>/Length %d>>stream\n%s\nendstream"
+TWO = b"0 1 0 rg 6 6 32 32 re f .4 0 1 rg 26 26 32 32 re f"
+for name, sets, body in ((b"opacity", b"/K gs", TWO), (b"multiply", b".6 1 1 rg 0 0 64 64 re f /M gs", TWO),
+                         (b"colour", b".5 0 0 rg", b"6 6 32 32 re 26 26 32 32 re f"), (b"stroke", b"9 w 1 J .3 1 0 RG", b"10 30 m 50 40 l S"),
+                         (b"dash", b"4 w [5 3] 0 d", b"10 30 m 50 40 l S")):
+    for m in (b"", b".7 0 0 .7 10 10 cm", b".7 .1 -.1 .7 15 10 cm", b".3 0 0 .3 5 5 cm q /F Do Q 1 0 0 1 90 90 cm"):
+        page = sets + b" " + m + b" /F Do"
+        want = draw(page.replace(b"/F Do", b"q 0 0 64 64 re W n " + body + b" Q"), res=SEE)
+        check("form in place, %s, %s" % (name.decode(), m.decode()[:20]), draw(page, res=SEE + b"/XObject<</F 5 0 R>>", extra=[PLAIN % (len(body), body)]), want, 1)
+
+# Nor does what it leaves unbalanced reach whoever draws it
+for name, body in (("Q", b"Q Q 0 1 0 rg 6 6 32 32 re f"), ("q", b"q .5 0 0 .5 0 0 cm 0 1 0 rg 6 6 32 32 re f"), ("path", b"0 1 0 rg 6 6 32 32 re f 0 0 64 64 re"),
+                   ("clip", b"0 1 0 rg 6 6 32 32 re f 0 0 9 9 re W"), ("text", b"0 1 0 rg 6 6 32 32 re f BT 9 0 0 9 5 5 Tm"), ("EMC", b"EMC 0 1 0 rg 6 6 32 32 re f")):
+    page = b".5 0 0 rg q .8 0 0 .8 9 9 cm %s Q 40 40 20 20 re f"
+    want = draw(page % (b"q " + body.replace(b"Q Q", b"").replace(b"EMC", b"").replace(b"0 0 64 64 re", b"").replace(b"0 0 9 9 re W", b"").replace(b"BT 9 0 0 9 5 5 Tm", b"") + b" Q" * (1 + body.startswith(b"q"))))
+    check("form that leaves open or closes too much, " + name, draw(page % b"/F Do", res=b"/XObject<</F 5 0 R>>", extra=[PLAIN % (len(body), body)]), want, 1)
+
+# Dots, lines of next to no length and tiny squares of one colour that lie on one another cover their union
+def specks(n, step, wide, seed):
+    rnd, out = random.Random(seed), []
+    for j in range(n):
+        kind = rnd.randrange(4)
+        for i in range(n):
+            x, y, d = 20.2 + i * step, 20.3 + j * step, 0.9 * wide
+            out.append(("%.4f %.4f m %.4f %.4f l S" % (x, y, x, y), "%.4f %.4f m %.4f %.4f l S" % (x, y, x + .004, y),
+                        "%.4f %.4f %.4f %.4f re f" % (x - d / 2, y - d / 2, d, d),
+                        "%.4f %.4f m %.4f %.4f l %.4f %.4f l %.4f %.4f l h f" % (x - d / 2, y - d / 2, x + d / 2, y - d / 2, x + d / 2, y + d / 2, x - d / 2, y + d / 2))[kind])
+    return "\n".join(out).encode()
+
+
+for step, wide in ((0.08, 0.24), (0.3, 0.25), (0.3, 0.5), (0.45, 0.8)):
+    against_large("specks of %.2f every %.2f" % (wide, step), b"1 J %.2f w " % wide + specks(int(20 / step) + 1, step, wide, 5), 24)
+for name, first in (("", b""), (" in a rectangle", b"30.3 40.4 500 490.7 re W n ")):
+    marks = [first + b"1 J .3 w 0 1 0 RG 0 1 0 rg"]
+    for k in range(12):
+        marks.append(re.sub(rb"(\d+\.\d+) (\d+\.\d+)(?= [ml]| \d)", lambda m: b"%.4f %.4f" % (float(m[1]) + k * 40, float(m[2]) + k * 38), specks(60, 0.4, 0.3, k)))
+        marks.append((b".5 0 1 rg", b".6 w", b".5 0 1 RG", b"100 100 80 80 re f", b"2 w 50 60 m 400 300 l S .3 w", b"0 1 0 RG 0 1 0 rg")[k % 6])
+    page = zlib.compress(b"\n".join(marks), 1)
+    one = draw(b"", 600, 300, threads=1, packed=page)
+    for n in (2, 4):
+        check("specks in pieces%s, %d threads" % (name, n), draw(b"", 600, 300, threads=n, packed=page), one, 0)
 
 print("%d failed" % failed)
 sys.exit(1 if failed else 0)
