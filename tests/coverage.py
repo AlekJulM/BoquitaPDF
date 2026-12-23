@@ -355,6 +355,22 @@ want = draw(zlib.decompressobj().decompress(half), 600, threads=1)
 for n in (1, 4):
     check("long content that breaks off, %d threads" % n, draw(b"", 600, threads=n, packed=half), want, 0)
 
+# Fill and stroke at once are one object: the stroke hides the fill it covers (ISO 32000-1, 11.7.4.4), in a group too
+SEE = b"/ExtGState<</K<</CA .4/ca .9>>/M<</CA .4/ca .9/BM/Multiply>>/N<</CA 1/ca 1/BM/Normal>>>>"
+FORM = b"<</Type/XObject/Subtype/Form/BBox[0 0 64 64]/Group<</S/Transparency/K %s>>/Resources<<%s%s>>/Length %d>>stream\n%s\nendstream"
+for gs in (b"/K gs ", b"/M gs "):
+    INK = b".9 g 0 0 64 64 re f " + gs + b".1 g .6 G 12 w "
+    alone = draw(INK + b"16 16 32 32 re S", res=SEE)
+    inner = draw(INK + b"16 16 32 32 re f", res=SEE)
+    want = np.where(np.pad(np.ones((20, 20), bool), 22), inner, alone)
+    check("fill and stroke, %s" % gs.decode(), draw(INK + b"16 16 32 32 re B", res=SEE), want, 1)
+    for k in (b"true", b"false"):
+        body = INK[20:] + b"16 16 32 32 re B"
+        form = FORM % (k, FONT, SEE, len(body), body)
+        check("fill and stroke in a group, /K %s, %s" % (k.decode(), gs.decode()), draw(INK[:20] + b"/F Do", res=SEE + b"/XObject<</F 5 0 R>>", extra=[form]), want, 1)
+text = b".9 g 0 0 64 64 re f /K gs .1 g .6 G 9 w BT /A 90 Tf %d Tr 4 2 Td (I) Tj ET"
+check("fill and stroke of text", draw(text % 2, res=SEE)[30, 16:18], draw(text % 1, res=SEE)[30, 16:18], 1)
+
 # What a piece sets lasts beyond it, even when set among marks that leave no ink
 TINY = b"\n".join(b"%d.3 %d.6 m %d.9 %d.6 l %d.5 %d.9 l h f" % ((300 + i * 7 % 280, 300 + i * 13 % 280) * 3) for i in range(30000))
 LASTS = ((b"font of tiny text", b"BT /A 40 Tf ET BT /B .3 Tf 10 10 Td (abc) Tj ET", b"BT 60 0 0 60 40 40 Tm (Hola) Tj ET"),

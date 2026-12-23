@@ -4793,6 +4793,96 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
     pgb_path_free(&user);
 }
 
+/* Pixels a stroke of `path` can touch, inside the surface */
+static bool stroke_box(const render_ctx *rc, const pgb_path *path, pgb_mat m, int box[4]) {
+    const gs_state *g = &rc->stk[rc->sp];
+    double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+    for (size_t i = 0; i < path->pts_len; i++) {
+        double x, y;
+        pgb_mat_apply(m, path->pts[i].x, path->pts[i].y, &x, &y);
+        x0 = fmin(x0, x); x1 = fmax(x1, x); y0 = fmin(y0, y); y1 = fmax(y1, y);
+    }
+    const double reach = 0.5 * fabs(g->lw) * fmax(g->line_join == 0 ? g->miter_limit : 1.0, 1.5) *
+                         hypot(hypot(g->ctm.a, g->ctm.b), hypot(g->ctm.c, g->ctm.d)) + 3.0;
+    box[0] = (int)pgb_clampd(floor(x0 - reach), 0.0, rc->surf->w); box[1] = (int)pgb_clampd(floor(y0 - reach), 0.0, rc->surf->h);
+    box[2] = (int)pgb_clampd(ceil(x1 + reach), 0.0, rc->surf->w); box[3] = (int)pgb_clampd(ceil(y1 + reach), 0.0, rc->surf->h);
+    return box[2] > box[0] && box[3] > box[1];
+}
+
+static void copy_box(uint8_t *to, size_t to_row, const uint8_t *from, size_t from_row, int w, int h) {
+    for (int y = 0; y < h; y++) memcpy(to + (size_t)y * to_row, from + (size_t)y * from_row, (size_t)w * 4u);
+}
+
+/* Fill and stroke of one object (§11.7.4.4): a knockout group, where the stroke covers what it meets of the fill */
+static void paint_both(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, bool eo) {
+    gs_state *g = &rc->stk[rc->sp];
+    int box[4];
+    if ((g->CA >= 0.999f && g->bm == PGB_BM_NORMAL && !g->smask) || !stroke_box(rc, path, path_mat, box)) {
+        paint_fill(rc, path, path_mat, eo);
+        paint_stroke(rc, path, path_mat);
+        return;
+    }
+    if (rc->grp) {
+        pgb_group_plane *outer = rc->grp, *both = group_plane_create(0, 0, outer->w, outer->h, false, true, NULL, outer);
+        if (both) {
+            both->gray = outer->gray;
+            rc->grp = both;
+        }
+        paint_fill(rc, path, path_mat, eo);
+        paint_stroke(rc, path, path_mat);
+        rc->grp = outer;
+        if (both) group_plane_composite_exit(both, NULL, outer, 1.0f, PGB_BM_NORMAL, NULL); /* each object has the clip already */
+        group_plane_free(both);
+        return;
+    }
+    /* The stroke goes over what was there before the fill; the fill stays in the share of each pixel it leaves free */
+    pgb_surface *surf = rc->surf;
+    const int w = box[2] - box[0], h = box[3] - box[1];
+    const size_t row = (size_t)surf->w * 4u, small = (size_t)w * 4u;
+    uint8_t *at = surf->rgba + (size_t)box[1] * row + (size_t)box[0] * 4u;
+    uint8_t *before = (uint8_t *)malloc(small * (size_t)h * 2u), *filled = before ? before + small * (size_t)h : NULL;
+    pgb_surface shape = pgb_surface_create(w, h, 0);
+    const bool ready = before && shape.rgba;
+    if (ready) copy_box(before, small, at, row, w, h);
+    paint_fill(rc, path, path_mat, eo);
+    if (ready) {
+        const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)box[0], -(double)box[1] };
+        const gs_state saved = *g;
+        copy_box(filled, small, at, row, w, h);
+        copy_box(at, row, before, small, w, h);
+        g->ctm = pgb_mat_mul(g->ctm, shift);
+        g->stroke_pat_base = pgb_mat_mul(g->stroke_pat_base, shift);
+        g->CA = 1.0f;
+        g->bm = PGB_BM_NORMAL;
+        g->smask = NULL;
+        rc->surf = &shape;
+        paint_stroke(rc, path, pgb_mat_mul(path_mat, shift));
+        rc->surf = surf;
+        g->ctm = saved.ctm;
+        g->stroke_pat_base = saved.stroke_pat_base;
+        g->CA = saved.CA;
+        g->bm = saved.bm;
+        g->smask = saved.smask;
+    }
+    paint_stroke(rc, path, path_mat);
+    for (int y = 0; ready && y < h; y++) {
+        const uint8_t *clip = surf->clip ? surf->clip + (size_t)(box[1] + y) * (size_t)surf->w + box[0] : NULL;
+        const uint8_t *b = before + (size_t)y * small, *f = filled + (size_t)y * small, *sh = shape.rgba + (size_t)y * small;
+        uint8_t *d = at + (size_t)y * row;
+        for (int x = 0; x < w; x++, b += 4, f += 4, sh += 4, d += 4) {
+            if (memcmp(b, f, 4) == 0) continue;
+            const int left = 255 * 255 - sh[3] * (clip ? clip[x] : 255);
+            for (int k = 0; k < 4; k++) {
+                const int v = d[k] * 65025 + left * (f[k] - b[k]);
+                d[k] = v <= 0 ? 0 : (uint8_t)((v + 32512) / 65025 > 255 ? 255 : (v + 32512) / 65025);
+            }
+            for (int k = 0; k < 3; k++) if (d[k] > d[3]) d[k] = d[3];
+        }
+    }
+    pgb_surface_free(&shape);
+    free(before);
+}
+
 static void path_append(pgb_path *dst, const pgb_path *src) {
     for (size_t i = 0; i < src->subs_len; i++) {
         const pgb_subpath *sp = &src->subs[i];
@@ -4869,18 +4959,19 @@ static void end_path(render_ctx *rc, path_end_op op) {
                     ensure_bg_cleared(rc);
                 }
             }
-            paint_fill(rc, &rc->path, g->ctm, fill_eo);
+            if (do_stroke) paint_both(rc, &rc->path, g->ctm, fill_eo);
+            else paint_fill(rc, &rc->path, g->ctm, fill_eo);
             rc->surf_is_uniform = false;
         }
     }
 
-    if (do_stroke) {
+    if (do_stroke && !do_fill) {
         materialize_lt_if_active(rc, true);
         if (!rc->grp) ensure_bg_cleared(rc);
         pgb_path_ensure_flat(&rc->path);
         rc->surf_is_uniform = false;
-        bool batched = (!rc->grp && !g->stroke_is_pat && !do_fill && !rc->clip_pending && (try_stroke_zero_len_dots(rc, g) || try_stroke_specks(rc, g)));
-        if (!batched && !rc->grp && !g->stroke_is_pat && !do_fill && !rc->clip_pending && g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
+        bool batched = (!rc->grp && !g->stroke_is_pat && !rc->clip_pending && (try_stroke_zero_len_dots(rc, g) || try_stroke_specks(rc, g)));
+        if (!batched && !rc->grp && !g->stroke_is_pat && !rc->clip_pending && g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
             double scale = g->ctm_scale;
             double wpx = g->lw * scale;
             if (wpx <= 0.0) wpx = PGB_THINNEST_PX;
@@ -5536,8 +5627,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                                           7, &glyphs, &adv_x, &adv_y);
                         if (handled && glyphs.subs_len > 0) {
                             pgb_path_ensure_flat(&glyphs);
-                            if (text_fills) paint_fill(rc, &glyphs, pgb_mat_ident(), false);
-                            if (text_strokes) paint_stroke(rc, &glyphs, pgb_mat_ident());
+                            if (text_fills && text_strokes) paint_both(rc, &glyphs, pgb_mat_ident(), false);
+                            else if (text_fills) paint_fill(rc, &glyphs, pgb_mat_ident(), false);
+                            else paint_stroke(rc, &glyphs, pgb_mat_ident());
                             if (trm >= 4) path_append(&rc->text_clip_path, &glyphs);
                         }
                         pgb_path_free(&glyphs);
