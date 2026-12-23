@@ -1567,7 +1567,7 @@ typedef struct giant_pred {
     size_t *start;
     int n_bufs;
     size_t rows;
-    size_t cut[4 * PGB_GIANT_MAX_WORKERS + 1];
+    size_t cut[PGB_GIANT_MAX_WORKERS + 1];
     bool failed;
 } giant_pred;
 
@@ -1621,6 +1621,7 @@ static void row_unfilter(uint8_t filter, uint8_t *out, const uint8_t *in, const 
 }
 
 static void giant_pred_task(int t, int wid, void *v) {
+    (void)wid;
     giant_pred *c = (giant_pred *)v;
     const size_t rb = c->g->src_row_bytes, r0 = c->cut[t], r1 = c->cut[t + 1];
     if (r0 >= r1) return;
@@ -1642,7 +1643,7 @@ static void giant_pred_task(int t, int wid, void *v) {
         }
         uint8_t *out = row[r & 1u];
         row_unfilter(c->tag ? in[0] : 1, out, in + c->tag, up, rb, c->g->ncomp);
-        giant_img_par_cb(out, rb, (c->row + r) * rb, wid, c->g);
+        giant_img_par_cb(out, rb, (c->row + r) * rb, t, c->g); /* `wid` may be shared by two tasks at once */
         up = out;
     }
     if (r1 == c->rows) memcpy(c->next, up, rb);
@@ -1669,7 +1670,7 @@ static int giant_pred_wave(const uint8_t *const *bufs, const size_t *lens, int n
     c->rows = start[n] / c->stride;
     if (c->rows > 0) {
         const int nt = PGB_MAX(1, PGB_MIN(c->g->nthreads, PGB_GIANT_MAX_WORKERS));
-        const int tasks = (int)PGB_MIN((size_t)nt * 4u, c->rows);
+        const int tasks = (int)PGB_MIN((size_t)PGB_MIN(nt * 4, PGB_GIANT_MAX_WORKERS), c->rows);
         c->cut[0] = 0;
         c->cut[tasks] = c->rows;
         for (int t = 1; t < tasks; t++) {
