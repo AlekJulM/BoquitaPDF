@@ -630,6 +630,7 @@ typedef struct pgb_raw_seg {
     double x0, y0, x1, y1, x2, y2, x3, y3;
 } pgb_raw_seg;
 
+#define PGB_MAX_BENDS 64
 typedef struct pgb_path {
     pgb_pt *pts;
     size_t pts_len, pts_cap;
@@ -645,6 +646,8 @@ typedef struct pgb_path {
     double straight_tol; /* in units of the points: see pgb_cubic_is_straight. 0: all curves are split alike */
     double px_tol; /* set when the points are already pixels: curves are not split finer than this */
     bool has_deferred_cubics;
+    pgb_pt bends[PGB_MAX_BENDS]; /* points within a curve where it turns sharply: no corners, a stroke is round there */
+    int n_bends;
     bool simple; /* known to go in and out only once anywhere: no outline meets itself or another */
 } pgb_path;
 
@@ -652,6 +655,7 @@ void pgb_path_init(pgb_path *p);
 void pgb_path_free(pgb_path *p);
 void pgb_path_grow_pts(pgb_path *p, size_t need);
 void pgb_path_grow_subs(pgb_path *p);
+#define PGB_STRAIGHT_PX 0.004 /* straight_tol of a path, in pixels */
 /* Exact collinearity test for straight-line cubics (e.g. Pluma.lado):
  * requires control points inside [0,1] chord span AND perp deviation <= min(0.004 dev px, 0.01 * chord),
  * so NO circular arc of ANY radius is ever flattened while 100% of straight cubics become O(1) lines! */
@@ -685,6 +689,7 @@ bool pgb_path_piece_apart(const pgb_path *p, size_t prev, size_t mid, float ux, 
 static inline void pgb_path_reset(pgb_path *p) {
     p->pts_len = 0; p->subs_len = 0; p->has_cur = false;
     p->raw_len = 0; p->raw_overflow = false; p->has_deferred_cubics = false; p->simple = false;
+    p->n_bends = 0;
 }
 
 static inline void pgb_path_moveto(pgb_path *p, double x, double y) {

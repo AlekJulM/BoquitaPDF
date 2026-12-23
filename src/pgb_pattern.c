@@ -1478,6 +1478,15 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
         return -1;
     }
 
+    /* Curves and slanted lines with no patterns within: drawn once, and right, as any other content. Sampling is for the
+     * patterns that go on inside, and for cells as small as a pixel */
+    const pat_node *top = &dag.pats[root_idx];
+    if (top->has_poly && dag.n_pats == 1 && top->xstep * hypot(pat_to_dev.a, pat_to_dev.b) >= 2.0 &&
+        top->ystep * hypot(pat_to_dev.c, pat_to_dev.d) >= 2.0) {
+        pat_dag_free(&dag);
+        return 1;
+    }
+
     /* Exact scale-skipping for extreme zooms (e.g. 10^20x!) */
     int cur_pat = root_idx;
     pgb_mat cur_d2p = dev_to_pat;

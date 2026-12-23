@@ -692,6 +692,16 @@ void pgb_path_grow_subs(pgb_path *p) {
     if (ns) { p->subs = ns; p->subs_cap = nc; }
 }
 
+/* How far the control points may be from the chord, both together: the curve is within 3/8 of it. In proportion to the
+ * curve, which is crisp at any scale, and no more than a small part of a pixel where the size of a pixel is known */
+static inline double curve_tol(const pgb_path *p, double span) {
+    double tol = span * 0.002;
+    if (p->straight_tol > 0.0) tol = fmin(tol, p->straight_tol * (0.05 / PGB_STRAIGHT_PX));
+    else if (p->px_tol > 0.0) tol = fmin(tol, 0.01);
+    if (tol < 1e-4 && !(p->straight_tol > 0.0 && p->straight_tol < 1e-5)) tol = 1e-4;
+    return tol < p->px_tol ? p->px_tol : tol;
+}
+
 static void flatten_cubic(pgb_path *p,
                           double x0, double y0, double x1, double y1,
                           double x2, double y2, double x3, double y3,
@@ -712,6 +722,22 @@ static void flatten_cubic(pgb_path *p,
     double xm = 0.5 * (x012 + x123), ym = 0.5 * (y012 + y123);
     flatten_cubic(p, x0, y0, x01, y01, x012, y012, xm, ym, tol2, depth + 1);
     flatten_cubic(p, xm, ym, x123, y123, x23, y23, x3, y3, tol2, depth + 1);
+}
+
+/* A curve, in chords. If its direction may change by a right angle or more it may do so all at once, near a cusp */
+static void flatten_curve(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3, double tol) {
+    const double x0 = p->cur_x, y0 = p->cur_y;
+    const double ax = x1 - x0, ay = y1 - y0, bx = x2 - x1, by = y2 - y1, cx = x3 - x2, cy = y3 - y2;
+    const size_t from = p->pts_len;
+    flatten_cubic(p, x0, y0, x1, y1, x2, y2, x3, y3, tol * tol, 0);
+    if (ax * bx + ay * by >= 0.0 && bx * cx + by * cy >= 0.0 && ax * cx + ay * cy >= 0.0) return;
+    for (size_t i = from; i > 0 && i + 1 < p->pts_len && p->n_bends < PGB_MAX_BENDS; i++) {
+        const pgb_pt *q = p->pts + i;
+        const double ux = (double)q[0].x - q[-1].x, uy = (double)q[0].y - q[-1].y;
+        const double vx = (double)q[1].x - q[0].x, vy = (double)q[1].y - q[0].y;
+        const double dot = ux * vx + uy * vy, cross = ux * vy - uy * vx;
+        if (dot < 10.0 * fabs(cross)) p->bends[p->n_bends++] = *q;
+    }
 }
 
 void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3) {
@@ -740,14 +766,11 @@ void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, d
         p->raw_overflow = ovf;
         return;
     }
-    /* Tolerance relative to curve span so flattening is crisp at any coordinate scale */
     double span = fabs(x3 - p->cur_x) + fabs(y3 - p->cur_y) + fabs(x1 - p->cur_x) + fabs(y1 - p->cur_y);
-    double tol = span * 0.002;
-    if (tol < 1e-4) tol = 1e-4;
-    if (tol < p->px_tol) tol = p->px_tol;
+    double tol = curve_tol(p, span);
     bool prev_ovf = p->raw_overflow;
     p->raw_overflow = true; /* do not pollute raw[] with flattened polyline segments */
-    flatten_cubic(p, p->cur_x, p->cur_y, x1, y1, x2, y2, x3, y3, tol * tol, 0);
+    flatten_curve(p, x1, y1, x2, y2, x3, y3, tol);
     p->raw_overflow = prev_ovf;
 }
 
@@ -760,6 +783,7 @@ void pgb_path_ensure_flat(pgb_path *p) {
     p->raw_overflow = true; /* don't re-append into raw[] while flattening! */
     p->pts_len = 0;
     p->subs_len = 0;
+    p->n_bends = 0;
     p->has_cur = false;
     for (int i = 0; i < rlen; i++) {
         const pgb_raw_seg *rs = &p->raw[i];
@@ -771,10 +795,8 @@ void pgb_path_ensure_flat(pgb_path *p) {
         } else if (rs->kind == 2) {
             double span = fabs(rs->x3 - p->cur_x) + fabs(rs->y3 - p->cur_y) +
                           fabs(rs->x1 - p->cur_x) + fabs(rs->y1 - p->cur_y);
-            double tol = span * 0.002;
-            if (tol < 1e-4) tol = 1e-4;
-            if (tol < p->px_tol) tol = p->px_tol;
-            flatten_cubic(p, p->cur_x, p->cur_y, rs->x1, rs->y1, rs->x2, rs->y2, rs->x3, rs->y3, tol * tol, 0);
+            double tol = curve_tol(p, span);
+            flatten_curve(p, rs->x1, rs->y1, rs->x2, rs->y2, rs->x3, rs->y3, tol);
         } else if (rs->kind == 3) {
             pgb_path_close(p);
         }
@@ -4589,7 +4611,7 @@ static void stroke_emit_cap(pgb_path *out, double px, double py, double dx, doub
     }
 }
 
-typedef struct stroke_pen { pgb_path *out; bool started; } stroke_pen;
+typedef struct stroke_pen { pgb_path *out; bool started; const pgb_path *of; } stroke_pen; /* of: the path it follows */
 
 static void pen_to(stroke_pen *pen, double x, double y) {
     if (pen->started) pgb_path_lineto(pen->out, x, y);
@@ -4626,6 +4648,10 @@ static void stroke_emit_turn(stroke_pen *pen, double px, double py, double u0x, 
         return;
     }
     /* A turn too slight for any join to be told from another, or a miter within its limit: L^2 (1 - cos) >= 2 */
+    const bool sharp = dot < 10.0 * fabs(cross); /* as those that flatten_curve writes down */
+    for (int i = 0; sharp && i < pen->of->n_bends && line_join != 1; i++) {
+        if (pen->of->bends[i].x == (float)px && pen->of->bends[i].y == (float)py) line_join = 1;
+    }
     const bool slight = dot > 0.0 && half_w * cross * cross < tol_u;
     if (slight || (line_join == 0 && fabs(cross) > 1e-9 && both > 1e-12 && miter_limit * miter_limit * both >= 2.0)) {
         pen_to(pen, mx, my);
@@ -4641,7 +4667,7 @@ static void stroke_emit_turn(stroke_pen *pen, double px, double py, double u0x, 
 
 /* The outline of a stroked polyline, anticlockwise, into `out` (in user space): all around it if it is open; if it is
  * closed, its right side and, the other way, its left one */
-static void stroke_emit_polyline_outline(pgb_path *out, const double *px, const double *py,
+static void stroke_emit_polyline_outline(pgb_path *out, const pgb_path *of, const double *px, const double *py,
                                          size_t np, bool closed, double half_w,
                                          int line_cap, int line_join, double miter_limit,
                                          double tol_u) {
@@ -4668,7 +4694,7 @@ static void stroke_emit_polyline_outline(pgb_path *out, const double *px, const 
     if (nv == 1) {
         if (line_cap == 1) stroke_emit_round_dot_path(out, vx[0], vy[0], half_w, tol_u);
     } else if (closed) {
-        stroke_pen right = { out, false }, left = { out, false };
+        stroke_pen right = { out, false, of }, left = { out, false, of };
         for (size_t k = 0; k < nv; k++) {
             const size_t p = k ? k - 1 : nv - 1;
             stroke_emit_turn(&right, vx[k], vy[k], ux[p], uy[p], ux[k], uy[k], len[p], len[k], half_w, line_join, miter_limit, tol_u);
@@ -4681,7 +4707,7 @@ static void stroke_emit_polyline_outline(pgb_path *out, const double *px, const 
         pgb_path_close(out);
     } else {
         const size_t e = nv - 1, z = nv - 2; /* last vertex, last segment */
-        stroke_pen pen = { out, false };
+        stroke_pen pen = { out, false, of };
         pen_to(&pen, vx[0] + half_w * uy[0], vy[0] - half_w * ux[0]);
         for (size_t k = 1; k < e; k++) {
             stroke_emit_turn(&pen, vx[k], vy[k], ux[k - 1], uy[k - 1], ux[k], uy[k], len[k - 1], len[k], half_w, line_join, miter_limit, tol_u);
@@ -4876,7 +4902,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         if (!has_dash) {
             if (use_outline) {
                 if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
-                stroke_emit_polyline_outline(&outline, vx, vy, nv, sp->closed,
+                stroke_emit_polyline_outline(&outline, path, vx, vy, nv, sp->closed,
                                              half_w, line_cap, line_join, miter_limit, tol_u);
             } else {
                 for (size_t i = 0; i < nseg; i++) {
@@ -4974,7 +5000,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                                     cur_dx[cur_n] = bx; cur_dy[cur_n] = by; cur_n++;
                                 } else {
                                     if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
-                                    stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false,
+                                    stroke_emit_polyline_outline(&outline, path, cur_dx, cur_dy, cur_n, false,
                                                                  half_w, line_cap, line_join, miter_limit, tol_u);
                                     cur_dx[0] = cur_dx[cur_n - 1]; cur_dy[0] = cur_dy[cur_n - 1];
                                     cur_dx[1] = bx; cur_dy[1] = by; cur_n = 2;
@@ -4991,7 +5017,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                         if (rem <= 1e-12) {
                             if (on && use_outline && cur_n >= 2) {
                                 if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
-                                stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false,
+                                stroke_emit_polyline_outline(&outline, path, cur_dx, cur_dy, cur_n, false,
                                                              half_w, line_cap, line_join, miter_limit, tol_u);
                                 cur_n = 0;
                             }
@@ -5003,7 +5029,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                 }
                 if (use_outline && cur_n >= 2) {
                     if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
-                    stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false,
+                    stroke_emit_polyline_outline(&outline, path, cur_dx, cur_dy, cur_n, false,
                                                  half_w, line_cap, line_join, miter_limit, tol_u);
                 }
             }

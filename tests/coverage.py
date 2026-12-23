@@ -99,7 +99,7 @@ for t in range(6):
 for t in range(9):
     pts = " ".join("%.3f %.3f %s" % (random.uniform(12, 52), random.uniform(12, 52), "l" if i else "m") for i in range(4))
     stroke = "%d J %d j %s w %s 10 50 50 60 40 15 c %s" % (t % 3, t // 3, (2.5, 5, 9)[t % 3], pts, "s" if t & 1 else "S")
-    against_large("stroke, ends %d, joins %d" % (t % 3, t // 3), stroke.encode(), 6)
+    against_large("stroke, ends %d, joins %d" % (t % 3, t // 3), stroke.encode(), 26)  # wide, along a curve with a cusp
 end = draw(b"2 J 30 w 24 24 m 40 40 l S")
 check("corner of a wide square end", end[63 - 32, 63 - 8 - 1] >= 0 and end[63 - 24 + 20, 24], 255, 1)
 
@@ -288,6 +288,13 @@ grid = (np.arange(64 * 16) + 0.5) / 16
 gx, gy = np.meshgrid(grid, 64 - grid)
 inside = (np.hypot(gx / 6 + 22, gy / 6 - 13) < 30).reshape(64, 16, 64, 16).mean((1, 3))
 check("the edge of a disc, 6 times larger", tiled(b"1 g 0 0 100 100 re f " + near, 6), 255 * inside, 16)  # four curves are 0.05 px off a circle here
+check("the edge of a disc, 6 times larger, no pattern", draw(b"q 6 0 0 6 0 0 cm " + near + b" Q"), 255 * inside, 16)
+# Cells that overlap: each one 40 wide, every 20
+rings = b"<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 40 40]/XStep 20/YStep 20/Resources<<>>/Length %d>>stream\n%s\nendstream"
+ring = b"4 w 20 2 m 38 20 l 20 38 l 2 20 l h S"
+copies = b"".join(b"q 1 0 0 1 %d %d cm %s Q " % (i, j, ring) for j in range(-40, 80, 20) for i in range(-40, 80, 20))
+check("cells that overlap", draw(b"/Pattern cs /P scn 0 0 64 64 re f", res=b"/Pattern<</P 5 0 R>>", extra=[rings % (len(ring), ring)]),
+      draw(copies), 3)
 
 # Dots that lie on one another, each a stroke of its own: together they are the union of all
 def dots(step, width, n):
@@ -485,7 +492,8 @@ LASTS = ((b"font of tiny text", b"BT /A 40 Tf ET BT /B .3 Tf 10 10 Td (abc) Tj E
          (b"TD of tiny text", b"BT /A .3 Tf 1 -33 TD (abc) Tj ET", b"BT /A 30 Tf 40 200 Td (Uno) Tj T* (Dos) Tj ET"),
          (b"cs", b"1 0 0 rg /DeviceRGB cs", b"40 40 100 100 re f"), (b"CS", b"1 0 0 RG /DeviceRGB CS 6 w", b"40 40 100 100 re S"),
          (b"k", b"0 .2 .9 .5 k", b"40 40 100 100 re f"), (b"w", b"[.5] 0 d 1.286 w 2 J .823 G", b"\n".join(b"%d.06 232.33 m 65.96 68.45 l 20.17 143.06 547.53 3%d.62 92.86 308.23 c h S" % (i, i) for i in range(10, 99))),
-         (b"curve", b"0 J", b"349.12 49.23 m 542.35 142.24 l 272.41 420.55 545.73 381.22 256.52 82.90 c f 9 w 100 300 m 150 500 250 500 280 300 c h S"))
+         (b"curve", b"0 J", b"349.12 49.23 m 542.35 142.24 l 272.41 420.55 545.73 381.22 256.52 82.90 c f 9 w 100 300 m 150 500 250 500 280 300 c h S"),
+         (b"cusp", b"2 j", b"\n".join(b"9 w 3%d.26 51.884 m 1%d 250 550 260 340 %d c S" % (i, i, i) for i in range(10, 99))))
 for name, sets, uses in LASTS:
     page = zlib.compress(b"\n".join((TINY, sets, TINY, uses, TINY)), 1)
     one = draw(b"", 600, 300, threads=1, packed=page)

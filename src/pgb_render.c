@@ -1100,7 +1100,7 @@ static void flush_dot_batch(render_ctx *rc) {
 }
 
 /* A curve that strays from a line less than 1/25 of a pixel is that line */
-static inline double straight_tol_of(const gs_state *g) { return 0.004 / (g->ctm_scale + 1e-9); }
+static inline double straight_tol_of(const gs_state *g) { return PGB_STRAIGHT_PX / (g->ctm_scale + 1e-9); }
 
 static inline void flush_stroke_batch(render_ctx *rc) {
     if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
@@ -7233,9 +7233,10 @@ static inline bool ir_push_pt(ir_slice *sl, float x, float y) {
 
 static bool ir_flush_lpath(ir_slice *sl, pgb_path *lp) {
     if (lp->subs_len == 0) return true;
-    if (sl->pts_len + lp->pts_len > sl->pts_cap) {
+    const size_t n_pts = lp->pts_len + (size_t)lp->n_bends; /* the bends after the points */
+    if (sl->pts_len + n_pts > sl->pts_cap) {
         size_t nc = sl->pts_cap ? sl->pts_cap * 2u : 1024u;
-        while (nc < sl->pts_len + lp->pts_len) nc *= 2u;
+        while (nc < sl->pts_len + n_pts) nc *= 2u;
         pgb_pt *np = (pgb_pt *)realloc(sl->pts, nc * sizeof(pgb_pt));
         if (!np) return false;
         sl->pts = np; sl->pts_cap = nc;
@@ -7251,7 +7252,8 @@ static bool ir_flush_lpath(ir_slice *sl, pgb_path *lp) {
     uint32_t sub_base = (uint32_t)sl->subs_len;
     memcpy(sl->pts + pt_base, lp->pts, lp->pts_len * sizeof(pgb_pt));
     memcpy(sl->subs + sub_base, lp->subs, lp->subs_len * sizeof(pgb_subpath));
-    sl->pts_len += lp->pts_len;
+    memcpy(sl->pts + pt_base + lp->pts_len, lp->bends, (size_t)lp->n_bends * sizeof(pgb_pt));
+    sl->pts_len += n_pts;
     sl->subs_len += lp->subs_len;
     sl->end_cur_x = lp->cur_x; sl->end_cur_y = lp->cur_y;
     sl->end_start_x = lp->start_x; sl->end_start_y = lp->start_y;
@@ -7259,6 +7261,7 @@ static bool ir_flush_lpath(ir_slice *sl, pgb_path *lp) {
     ir_op op;
     memset(&op, 0, sizeof(op));
     op.kind = IR_PATH_APPEND;
+    op.flags = (uint8_t)lp->n_bends;
     op.u.path.pt_start = pt_base;
     op.u.path.pt_cnt = (uint32_t)lp->pts_len;
     op.u.path.sub_start = sub_base;
@@ -8730,7 +8733,8 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     }
 
     int all_cpus = pgb_num_all_cpus();
-    bool use_all_cpus = (rem_total >= 524288u && all_cpus > rc->nthreads);
+    /* The slow cores help only if there is nothing else to do meanwhile: the slice that ends last holds up the rest */
+    bool use_all_cpus = (rem_total >= 524288u && all_cpus > rc->nthreads && !rc->spare);
     int eff_threads = use_all_cpus ? all_cpus : rc->nthreads;
     int max_sl = (wctx.stroke_dot_ok && wctx.stroke_cap == 1 && !fine0 && rc->surf->clip != NULL)
                  ? (rc->nthreads < 16 ? rc->nthreads : 16) : IR_MAX_SLICES;
@@ -9006,6 +9010,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     }
                     uint32_t dst_pbase = (uint32_t)rc->path.pts_len;
                     const pgb_pt *src_p = sl->pts + op->u.path.pt_start;
+                    for (int b = 0; b < op->flags && rc->path.n_bends < PGB_MAX_BENDS; b++) rc->path.bends[rc->path.n_bends++] = src_p[pcnt + (uint32_t)b];
                     if (owed.n == (int)(sizeof(owed.c) / sizeof(owed.c[0]))) ir_owed_pay(rc, &owed);
                     owed.c[owed.n].src = src_p;
                     owed.c[owed.n].dst = dst_pbase;
