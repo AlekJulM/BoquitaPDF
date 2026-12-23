@@ -17,11 +17,13 @@ FONT = b"/Font<</A<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>"
 failed = 0
 
 
-def draw(content, box=64, side=None, threads=None, res=b"", extra=()):
-    """Darkness of each pixel, 0 to 255."""
+def draw(content, box=64, side=None, threads=None, res=b"", extra=(), packed=None):
+    """Darkness of each pixel, 0 to 255. `packed` is the content compressed, to go in its place."""
     objs = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
             b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 %d %d]/Contents 4 0 R/Resources<<%s>>>>" % (box, box, FONT + res),
             b"<</Length %d>>stream\n" % len(content) + content + b"\nendstream"] + list(extra)
+    if packed:
+        objs[3] = b"<</Filter/FlateDecode/Length %d>>stream\n" % len(packed) + packed + b"\nendstream"
     out, at = b"%PDF-1.7\n", []
     for i, o in enumerate(objs):
         at.append(len(out))
@@ -285,6 +287,46 @@ many = b"\n".join(b"BT /A 9 Tf 1 0 0 1 %.2f %.2f Tm (ab) Tj ET %.2f %.2f 3 2 re 
 check("one thread or four", draw(many, 600, threads=1), draw(many, 600, threads=4), 0)
 leaf = b"/S1 gs 4 60 m 4 20 30 4 60 4 c 60 40 40 60 4 60 c h W n 0.2 g 0 0 64 64 re f 32 32 m 60 30 40 60 32 32 c h W n 0.7 g 0 0 64 64 re f"
 check("clips, one thread or three", draw(leaf, 64, 1000, threads=1), draw(leaf, 64, 1000, threads=3), 0)
+
+# A compressed content is read piece by piece: wherever the cuts fall, it is what it is when read whole
+STATE = (b"q 80 90 400 380 re W n", b"Q", b"q 0.96 0 0 0.83 5 7 cm", b"0.2 0.6 0.4 rg", b"1 0 0 RG", b"[5 3] 0 d", b"[] 0 d", b"1 J", b"0 J", b"Q Q Q")
+WORDS = (b"to", b"f", b" ET ", b"S\n", b"(a f b)", b"\\)", b"\\101", b"%no", b"1 0 0 rg", b"<<", b"q", b"]")
+
+
+def long_content(size, words, seed):
+    rnd = random.Random(seed)
+    out, n = [], 0
+    while n < size:
+        k, x, y = rnd.random(), rnd.uniform(0, 590), rnd.uniform(0, 590)
+        if k < 0.0004:
+            s = rnd.choice(STATE)
+        elif k < words:
+            t = b" ".join(rnd.choice(WORDS) for _ in range(rnd.randrange(2, 40)))
+            s = (b"BT /A %.1f Tf %.2f %.2f Td (%s) Tj [(%s) -50 <41 4\n2>] TJ ET %% f (\n" % (rnd.uniform(4, 12), x, y, t, t[:9].replace(b"(", b"").replace(b"\\", b"")
+                 .replace(b")", b"")))
+        elif k < 0.5:
+            s = b"%.3f %.3f %.3f %.3f re f" % (x, y, rnd.uniform(0.01, 3), rnd.uniform(0.01, 3))
+        elif k < 0.6:
+            s = b"%.3f %.3f m %.3f %.3f l %.3f %.3f l h f" % (x, y, x + 0.6, y + 0.2, x + 0.1, y + 0.7)
+        elif k < 0.65:
+            s = b"%.3f %.3f m %.3f %.3f %.3f %.3f %.3f %.3f c S" % (x, y, x + 1, y, x + 2, y + rnd.random(), x + 3, y)
+        else:
+            s = b"%.3f %.3f m %.3f %.3f l S" % (x, y, x + rnd.uniform(-2, 2), y + rnd.uniform(-2, 2))
+        out.append(s)
+        n += len(s) + 1
+    return b"\n".join(out)
+
+
+for size, words, seed in ((2 << 20, 0.35, 1), (2 << 20, 0.35, 2), (22 << 20, 0.05, 3)):
+    whole = long_content(size, words, seed)
+    packed = zlib.compress(whole, 1)
+    want = draw(whole, 600, threads=1)
+    for n in (1, 2, 4):
+        check("content of %d MB in pieces, %d threads" % (size >> 20, n), draw(b"", 600, threads=n, packed=packed), want, 0)
+half = packed[:len(packed) * 6 // 10]
+want = draw(zlib.decompressobj().decompress(half), 600, threads=1)
+for n in (1, 4):
+    check("long content that breaks off, %d threads" % n, draw(b"", 600, threads=n, packed=half), want, 0)
 
 print("%d failed" % failed)
 sys.exit(1 if failed else 0)

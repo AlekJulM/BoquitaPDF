@@ -612,6 +612,13 @@ void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, d
         p->cur_y = y3;
         return;
     }
+    if (p->straight_tol > 0.0 && pgb_cubic_is_straight(p->cur_x, p->cur_y, x1, y1, x2, y2, x3, y3, p->straight_tol)) {
+        const bool ovf = p->raw_overflow;
+        p->raw_overflow = true;
+        pgb_path_lineto(p, x3, y3);
+        p->raw_overflow = ovf;
+        return;
+    }
     /* Tolerance relative to curve span so flattening is crisp at any coordinate scale */
     double span = fabs(x3 - p->cur_x) + fabs(y3 - p->cur_y) + fabs(x1 - p->cur_x) + fabs(y1 - p->cur_y);
     double tol = span * 0.002;
@@ -637,7 +644,10 @@ void pgb_path_ensure_flat(pgb_path *p) {
         const pgb_raw_seg *rs = &p->raw[i];
         if (rs->kind == 0) pgb_path_moveto(p, rs->x0, rs->y0);
         else if (rs->kind == 1) pgb_path_lineto(p, rs->x0, rs->y0);
-        else if (rs->kind == 2) {
+        else if (rs->kind == 2 && p->straight_tol > 0.0 &&
+                 pgb_cubic_is_straight(p->cur_x, p->cur_y, rs->x1, rs->y1, rs->x2, rs->y2, rs->x3, rs->y3, p->straight_tol)) {
+            pgb_path_lineto(p, rs->x3, rs->y3);
+        } else if (rs->kind == 2) {
             double span = fabs(rs->x3 - p->cur_x) + fabs(rs->y3 - p->cur_y) +
                           fabs(rs->x1 - p->cur_x) + fabs(rs->y1 - p->cur_y);
             double tol = span * 0.002;

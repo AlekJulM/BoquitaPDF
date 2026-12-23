@@ -557,6 +557,7 @@ typedef struct render_ctx {
 
     pgb_path path;
     bool clip_pending;
+    pgb_async *spare; /* work for the other cores while this one goes alone; may be NULL */
     bool clip_eo;
 
     /* Streaming lifetime-telescoping clip-paint engine (optional) */
@@ -635,8 +636,10 @@ typedef struct render_ctx {
     uint8_t *ir_bridges;
     int wave_depth;    /* waves being replayed inside another */
 
-    /* Leftover tail bytes from previous streaming chunk */
-    uint8_t tail[8192];
+    /* What the last chunk left halfway: a token, or a whole statement. It goes on in the next one */
+    uint8_t *tail;
+    size_t tail_cap;
+    bool in_comment; /* the last chunk ended inside one */
     /* Inline image whose end has not come yet, from after its BI: the data may span chunks, slices or /Contents */
     uint8_t *bi_buf;
     size_t bi_len, bi_cap;
@@ -999,6 +1002,9 @@ static void flush_dot_batch(render_ctx *rc) {
     rc->dot_x1 = 0;
     rc->surf_is_uniform = false;
 }
+
+/* A curve that strays from a line less than 1/25 of a pixel is that line */
+static inline double straight_tol_of(const gs_state *g) { return 0.04 / (g->ctm_scale + 1e-9); }
 
 static inline void flush_stroke_batch(render_ctx *rc) {
     if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
@@ -1658,7 +1664,8 @@ static void giant_pred_task(int t, int wid, void *v) {
     free(mem);
 }
 
-static int giant_pred_wave(const uint8_t *const *bufs, const size_t *lens, int n_bufs, void *v) {
+static int giant_pred_wave(const uint8_t *const *bufs, const size_t *lens, int n_bufs, pgb_async *spare, void *v) {
+    (void)spare; /* all of it is shared out: there are no idle cores */
     giant_pred *c = (giant_pred *)v;
     const uint8_t **piece = (const uint8_t **)malloc(((size_t)n_bufs + 1u) * sizeof(*piece));
     size_t *start = (size_t *)malloc(((size_t)n_bufs + 2u) * sizeof(*start));
@@ -4979,13 +4986,10 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
                                 const double bbox[4], pgb_mat full_ctm, bool bbox_covers_dst) {
     if (rc->depth > 32) return;
     /* Save outer streaming tail & state */
-    uint8_t saved_tail[8192];
-    size_t saved_tail_len = rc->tail_len;
-    if (saved_tail_len > 0) {
-        if (saved_tail_len > sizeof(saved_tail)) saved_tail_len = sizeof(saved_tail);
-        memcpy(saved_tail, rc->tail, saved_tail_len);
-        rc->tail_len = 0;
-    }
+    uint8_t *saved_tail = rc->tail;
+    size_t saved_tail_len = rc->tail_len, saved_tail_cap = rc->tail_cap;
+    rc->tail = NULL;
+    rc->tail_len = rc->tail_cap = 0;
     const pgb_obj *saved_res = rc->resources;
     pgb_mat saved_p2d = rc->page_to_dev;
     int saved_depth = rc->depth;
@@ -5075,10 +5079,10 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
         pgb_obj_free(fres);
     }
 
-    if (saved_tail_len > 0) {
-        memcpy(rc->tail, saved_tail, saved_tail_len);
-        rc->tail_len = saved_tail_len;
-    }
+    free(rc->tail);
+    rc->tail = saved_tail;
+    rc->tail_len = saved_tail_len;
+    rc->tail_cap = saved_tail_cap;
 }
 
 /* Colour operators (§8.6.8), shared by the fill and stroke sides of the state */
@@ -5246,12 +5250,15 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             if (nn >= 2) pgb_path_lineto(&rc->path, N[nn - 2], N[nn - 1]);
             break;
         case 'c':
+            rc->path.straight_tol = straight_tol_of(g);
             if (nn >= 6) pgb_path_curveto(&rc->path, N[nn - 6], N[nn - 5], N[nn - 4], N[nn - 3], N[nn - 2], N[nn - 1]);
             break;
         case 'v':
+            rc->path.straight_tol = straight_tol_of(g);
             if (nn >= 4) pgb_path_curveto(&rc->path, rc->path.cur_x, rc->path.cur_y, N[nn - 4], N[nn - 3], N[nn - 2], N[nn - 1]);
             break;
         case 'y':
+            rc->path.straight_tol = straight_tol_of(g);
             if (nn >= 4) pgb_path_curveto(&rc->path, N[nn - 4], N[nn - 3], N[nn - 2], N[nn - 1], N[nn - 2], N[nn - 1]);
             break;
         case 'h':
@@ -6026,77 +6033,106 @@ static void exec_content_end(render_ctx *rc) {
     free(rc->bi_buf);
     rc->bi_buf = NULL;
     rc->bi_cap = 0;
+    free(rc->tail);
+    rc->tail = NULL;
+    rc->tail_len = rc->tail_cap = 0;
+    rc->in_comment = false;
 }
 
+/* Leaves `n` bytes for the next chunk to go on with */
+static void tail_put(render_ctx *rc, const uint8_t *p, size_t n) {
+    if (n > rc->tail_cap) {
+        uint8_t *nb = (uint8_t *)malloc(n + 256u);
+        if (!nb) { rc->tail_len = 0; return; }
+        free(rc->tail);
+        rc->tail = nb;
+        rc->tail_cap = n + 256u;
+    }
+    memcpy(rc->tail, p, n);
+    rc->tail_len = n;
+}
+
+/* The bytes of a chunk that belong to a comment of the one before */
+static size_t comment_rest(render_ctx *rc, const uint8_t *p, size_t n) {
+    size_t k = 0;
+    while (rc->in_comment && k < n) {
+        if (p[k] == '\n' || p[k] == '\r') rc->in_comment = false;
+        else k++;
+    }
+    return k;
+}
+
+static inline bool ends_token(uint8_t c) {
+    return c <= ' ' || c == '/' || c == '[' || c == ']' || c == '(' || c == ')' || c == '<' || c == '>' || c == '%';
+}
+
+static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t stop_at, bool is_final);
+
+enum { TOKEN_MOST = 1 << 20 }; /* one still without its end after so many bytes ends there */
+
 static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chunk_len, bool is_final) {
-    /* If there is a small leftover tail from the previous chunk, splice ONLY up to the first
-     * safe whitespace/newline boundary in `chunk` on the stack, execute it, and stream the rest ZERO-COPY! */
+    const size_t skip = comment_rest(rc, chunk, chunk_len);
+    if (skip > 0) { chunk += skip; chunk_len -= skip; }
     if (rc->tail_len > 0) {
-        size_t take = 0;
-        while (take < chunk_len && take < 4096 && chunk[take] != '\n' && chunk[take] != '\r' && chunk[take] != ' ') {
-            take++;
-        }
-        if (take < chunk_len && (chunk[take] == '\n' || chunk[take] == '\r' || chunk[take] == ' ')) take++;
-        if (rc->tail_len + take <= sizeof(rc->tail)) {
-            uint8_t splice_buf[8192];
-            size_t slen = rc->tail_len + take;
-            memcpy(splice_buf, rc->tail, rc->tail_len);
-            if (take > 0) memcpy(splice_buf + rc->tail_len, chunk, take);
-            rc->tail_len = 0;
-            chunk += take;
-            chunk_len -= take;
-            if (chunk_len == 0) {
-                exec_content_bytes(rc, splice_buf, slen, is_final);
+        /* Joined with as much of this chunk as it takes to complete it; the rest is run where it is */
+        uint8_t *held = rc->tail;
+        size_t n = rc->tail_len, cap = rc->tail_cap, from = 0;
+        rc->tail = NULL;
+        rc->tail_len = rc->tail_cap = 0;
+        for (size_t want = 256;; want *= 8) {
+            const size_t take = PGB_MIN(want, chunk_len);
+            if (n + take > cap) {
+                uint8_t *nb = (uint8_t *)realloc(held, n + take);
+                if (!nb) { free(held); return; }
+                held = nb;
+                cap = n + take;
+            }
+            if (take > 0) memcpy(held + n, chunk, take);
+            const bool all = take == chunk_len, last = all && is_final;
+            from += exec_tokens(rc, held + from, n + take - from, n - from, last);
+            if (from >= n) break;
+            if (all) {
+                tail_put(rc, held + from, n + take - from);
+                free(held);
                 return;
             }
-            exec_content_bytes(rc, splice_buf, slen, true);
         }
+        free(held);
+        chunk += from - n;
+        chunk_len -= from - n;
     }
+    if (chunk_len == 0) return;
     if (PGB_UNLIKELY(rc->bi_len > 0)) {
-        if (chunk_len > 0) inline_image_feed(rc, chunk, chunk_len, is_final, false);
+        inline_image_feed(rc, chunk, chunk_len, is_final, false);
         return;
     }
-    const uint8_t *buf = chunk;
-    size_t len = chunk_len;
-    uint8_t *merged = NULL;
+    size_t done = exec_tokens(rc, chunk, chunk_len, chunk_len, is_final);
+    if (done < chunk_len) tail_put(rc, chunk + done, chunk_len - done);
+}
 
-    /* When not final, hold back a safe tail to the last newline (or whole small chunk) so a
-     * token, string, comment, or #xx name escape is never split across chunk or /Contents boundaries! */
-    size_t parse_end = len;
-    if (!is_final && len > 0) {
-        if (len <= 512 && len < sizeof(rc->tail)) {
-            memcpy(rc->tail, buf, len);
-            rc->tail_len = len;
-            return;
-        }
-        size_t lim = (len > 512) ? (len - 512) : 0;
-        size_t cut = len - 1;
-        while (cut > lim && buf[cut] != '\n' && buf[cut] != '\r') cut--;
-        if (buf[cut] != '\n' && buf[cut] != '\r') {
-            cut = len - 1;
-            while (cut > lim && buf[cut] != ' ') cut--;
-        }
-        if (buf[cut] == '\n' || buf[cut] == '\r' || buf[cut] == ' ') {
-            parse_end = cut + 1;
-            size_t rem = len - parse_end;
-            if (rem < sizeof(rc->tail)) {
-                memcpy(rc->tail, buf + parse_end, rem);
-                rc->tail_len = rem;
-            }
-        }
-    }
-
+/* Runs the tokens that start before `stop_at`. Returns where it got to: unless it is_final, a token that touches the end
+ * may go on in what comes next, and is left whole */
+static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t stop_at, bool is_final) {
     const uint8_t *p = buf;
-    const uint8_t *end = buf + parse_end;
+    const uint8_t *const end = buf + len, *const stop = buf + stop_at;
+    const uint8_t *near = end; /* where the name, number or operator that touches the end starts */
+    while (!is_final && near > buf && !ends_token(near[-1])) near--;
+    if (!is_final && near > buf && near[-1] == '/') near--;
+    if (end - near > TOKEN_MOST) near = end;
 
-    while (p < end) {
+    while (p < stop) {
         uint8_t c = *p;
         if (c <= ' ') { p++; continue; }
         if (c == '%') {
             p++;
             while (p < end && *p != '\n' && *p != '\r') p++;
+            if (p == end) rc->in_comment = !is_final;
             continue;
         }
+        const uint8_t *const from = p;
+        if (PGB_UNLIKELY(p >= near)) return (size_t)(from - buf);
+        const bool cut = end - from > TOKEN_MOST + 8;
+        const uint8_t *const most = cut ? from + TOKEN_MOST : end;
 
         /* Number (tight consecutive-number fast loop for 35M+ numbers in huge vector streams!) */
         if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') {
@@ -6113,7 +6149,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 }
                 p = np;
                 while (p < end && *p <= ' ') p++;
-                if (p >= end) break;
+                if (p >= near) break;
                 uint8_t nc = *p;
                 if (!((nc >= '0' && nc <= '9') || nc == '-' || nc == '+' || nc == '.')) break;
             }
@@ -6157,7 +6193,8 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             p++;
             int parens = 1;
             begin_string(rc);
-            while (p < end && parens > 0) {
+            const size_t before = rc->str_len;
+            while (p < most && parens > 0) {
                 uint8_t ch = *p++;
                 if (ch == '\\' && p < end) {
                     uint8_t e = *p++;
@@ -6184,24 +6221,31 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 }
                 if (rc->str_len + 1 < sizeof(rc->str_buf)) rc->str_buf[rc->str_len++] = ch;
             }
+            if (PGB_UNLIKELY(parens > 0) && !cut && !is_final) {
+                rc->str_len = before;
+                return (size_t)(from - buf);
+            }
             rc->has_str = true;
             continue;
         }
         if (c == '<') {
+            if (p + 1 == end && !is_final) return (size_t)(from - buf);
             if (p + 1 < end && p[1] == '<') {
                 /* Inline dictionary in content stream (e.g. BMC/BDC properties) -> skip */
                 int d = 1; p += 2;
-                while (p + 1 < end && d > 0) {
+                while (p + 1 < most && d > 0) {
                     if (p[0] == '<' && p[1] == '<') { d++; p += 2; }
                     else if (p[0] == '>' && p[1] == '>') { d--; p += 2; }
                     else p++;
                 }
+                if (d > 0 && !cut && !is_final) return (size_t)(from - buf);
                 continue;
             }
             p++;
             begin_string(rc);
+            const size_t before = rc->str_len;
             int hi = -1;
-            while (p < end && *p != '>') {
+            while (p < most && *p != '>') {
                 int hv = hex_nibble(*p++);
                 if (hv < 0) continue;
                 if (hi < 0) hi = hv;
@@ -6209,6 +6253,10 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     if (rc->str_len + 1 < sizeof(rc->str_buf)) rc->str_buf[rc->str_len++] = (uint8_t)((hi << 4) | hv);
                     hi = -1;
                 }
+            }
+            if (p == end && !cut && !is_final) {
+                rc->str_len = before;
+                return (size_t)(from - buf);
             }
             if (hi >= 0 && rc->str_len + 1 < sizeof(rc->str_buf)) rc->str_buf[rc->str_len++] = (uint8_t)(hi << 4);
             if (p < end && *p == '>') p++;
@@ -6236,6 +6284,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
             }
             if (oc == 'c' && rc->n_nums >= 6) {
                 int nn = rc->n_nums;
+                rc->path.straight_tol = straight_tol_of(&rc->stk[rc->sp]);
                 pgb_path_curveto(&rc->path, rc->nums[nn - 6], rc->nums[nn - 5],
                                  rc->nums[nn - 4], rc->nums[nn - 3],
                                  rc->nums[nn - 2], rc->nums[nn - 1]);
@@ -6302,9 +6351,10 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                     }
                 }
             }
-            if (oc == 'f' && !rc->grp && rc->stroke_len == 0 && !rc->dot_active && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt) && rc->oc_hidden_depth == 0) {
+            if (oc == 'f' && !rc->grp && !rc->clip_pending && !pgb_clip_lt_is_active(rc->lt) && rc->oc_hidden_depth == 0) {
                 gs_state *g = &rc->stk[rc->sp];
                 if (!g->fill_is_pat) {
+                    flush_stroke_batch(rc);
                     if (!try_fast_subpixel_fill(rc, g)) {
                         pgb_path_ensure_flat(&rc->path);
                         if (rc->bg_pending) {
@@ -6373,14 +6423,14 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                 rc->n_nums = 0;
                 continue;
             case (('B' << 8) | 'I'): {
-                const uint8_t *from = p;
-                pgb_obj *img = parse_inline_image(rc, buf, parse_end, &p, end, true);
+                const uint8_t *data = p;
+                pgb_obj *img = parse_inline_image(rc, buf, len, &p, end, true);
                 rc->n_nums = 0;
                 if (img) {
                     draw_inline_image(rc, img);
                 } else {
                     p = end;
-                    if (from < end) inline_image_open(rc, from, (size_t)(end - from));
+                    if (data < end) inline_image_open(rc, data, (size_t)(end - data));
                     else inline_image_open(rc, (const uint8_t *)" ", 1);
                 }
                 rc->n_nums = 0;
@@ -6436,7 +6486,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
         }
     }
 
-    free(merged);
+    return (size_t)(p - buf);
 }
 
 /* ============================================================================
@@ -6552,6 +6602,8 @@ typedef struct ir_wave_ctx {
     int n_neutral_gs;
     bool keep_tiny; /* some font has its scale in /FontMatrix, or text also clips: its size alone says nothing */
     double tz;
+    int n_slices;
+    pgb_async *spare;
 } ir_wave_ctx;
 
 static inline bool ir_push_op(ir_slice *sl, ir_op op) {
@@ -6588,6 +6640,16 @@ static inline bool ir_push_dot(ir_slice *sl, uint16_t ix, uint16_t iy,
     return ir_push_op(sl, op);
 }
 
+/* A fill that leaves no ink closes, like any other, the strokes that wait to be painted together */
+static inline bool ir_push_no_ink(ir_slice *sl) {
+    if (sl->ops_len > 0 && sl->ops[sl->ops_len - 1].kind == IR_DOT_RUN) return true;
+    ir_op op;
+    memset(&op, 0, sizeof(op));
+    op.kind = IR_DOT_RUN;
+    op.u.run.start = (uint32_t)sl->dots_len;
+    return ir_push_op(sl, op);
+}
+
 static PGB_ALWAYS_INLINE int ir_emit_subpx_poly(ir_slice *sl, const float *tx, const float *ty, int n,
                                      float minx, float miny, float maxx, float maxy,
                                      int W, int H, float fr, float fg, float fb) {
@@ -6595,6 +6657,7 @@ static PGB_ALWAYS_INLINE int ir_emit_subpx_poly(ir_slice *sl, const float *tx, c
     float pix_cov[4];
     int np = subpx_poly_to_pixels(tx, ty, n, minx, miny, maxx, maxy, W, H, pix_x, pix_y, pix_cov);
     if (np < 0) return -1;
+    if (!ir_push_no_ink(sl)) return -2;
     for (int k = 0; k < np; k++) {
         if (pix_x[k] >= 65536 || pix_y[k] >= 65536) return -1;
         uint32_t sa = (uint32_t)(pix_cov[k] * 255.0f + 0.5f);
@@ -6683,31 +6746,6 @@ static inline void ir_flush_sp(pgb_path *lpath, const float *spx, const float *s
     *sp_closed = false;
 }
 
-/* Exact collinearity test for straight-line cubics (e.g. Pluma.lado):
- * requires control points inside [0,1] chord span AND perp deviation <= min(0.04 dev px, 0.01 * chord),
- * so NO circular arc of ANY radius is ever flattened while 100% of straight cubics become O(1) lines! */
-static PGB_ALWAYS_INLINE bool ir_cubic_is_straight(double x0, double y0, double x1, double y1,
-                                        double x2, double y2, double x3, double y3,
-                                        double flat_tol_u) {
-    double dx = x3 - x0, dy = y3 - y0;
-    double len2 = dx * dx + dy * dy;
-    double tol2 = flat_tol_u * flat_tol_u;
-    double t1 = (x1 - x0) * dx + (y1 - y0) * dy;
-    double t2 = (x2 - x0) * dx + (y2 - y0) * dy;
-    if (t1 < -tol2 || t1 > len2 + tol2) return false;
-    if (t2 < -tol2 || t2 > len2 + tol2) return false;
-    if (len2 <= tol2) {
-        double r1 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0);
-        double r2 = (x2 - x0) * (x2 - x0) + (y2 - y0) * (y2 - y0);
-        return r1 <= tol2 && r2 <= tol2;
-    }
-    double d1 = fabs((x1 - x0) * dy - (y1 - y0) * dx);
-    double d2 = fabs((x2 - x0) * dy - (y2 - y0) * dx);
-    double dm = d1 > d2 ? d1 : d2;
-    double dm2 = dm * dm;
-    return dm2 <= tol2 * len2 && dm2 <= 1e-4 * len2 * len2;
-}
-
 static inline bool ir_lpath_covers_surface(const pgb_path *lp, pgb_mat ctm, int W, int H) {
     if (lp->subs_len != 1) return false;
     uint32_t cnt = lp->subs[0].count;
@@ -6749,6 +6787,7 @@ static inline bool ir_lpath_covers_surface(const pgb_path *lp, pgb_mat ctm, int 
 static void content_ir_slice_task(int idx, int wid, void *v) {
     (void)wid;
     ir_wave_ctx *ctx = (ir_wave_ctx *)v;
+    if (idx == ctx->n_slices - 1) pgb_async_go(ctx->spare); /* who asks for another slice finds none left */
     ir_slice *sl = &ctx->slices[idx];
     const uint8_t *sbuf = ctx->s_ptr[idx];
     const uint8_t *p = sbuf;
@@ -6757,6 +6796,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     pgb_path lpath;
     pgb_path_init(&lpath);
     lpath.raw_overflow = true;
+    lpath.straight_tol = ctx->flat_tol_u;
 
     double nums[64];
     int n_nums = 0;
@@ -6832,6 +6872,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
         if (c == '%') {
             p++;
             while (p < end && *p != '\n' && *p != '\r') p++;
+            if (p == end) { ok = false; break; } /* it may go on in the next slice */
             continue;
         }
         if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') {
@@ -6871,6 +6912,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if (c == '(') {
+                const uint8_t *const s0 = p;
                 p++;
                 int parens = 1;
                 while (p < end && parens > 0) {
@@ -6879,7 +6921,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     else if (ch == '(') parens++;
                     else if (ch == ')') parens--;
                 }
-                if (parens != 0) { ok = false; break; }
+                if (parens != 0 || p - s0 > TOKEN_MOST) { ok = false; break; }
                 continue;
             }
             if (c == '<') {
@@ -7137,7 +7179,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         x2 = x3;               y2 = y3;
                     }
                     if (!sp_closed && sp_n < 16 &&
-                        ir_cubic_is_straight(raw_cx, raw_cy, x1, y1, x2, y2, x3, y3, ctx->flat_tol_u)) {
+                        pgb_cubic_is_straight(raw_cx, raw_cy, x1, y1, x2, y2, x3, y3, ctx->flat_tol_u)) {
                         spx[sp_n] = (float)x3; spy[sp_n] = (float)y3; sp_n++;
                         raw_cx = x3; raw_cy = y3;
                         n_nums = 0;
@@ -7199,11 +7241,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         x3 = nums[n_nums - 2]; y3 = nums[n_nums - 1];
                         x2 = x3;               y2 = y3;
                     }
-                    if (ir_cubic_is_straight(lpath.cur_x, lpath.cur_y, x1, y1, x2, y2, x3, y3, ctx->flat_tol_u)) {
-                        pgb_path_lineto(&lpath, x3, y3);
-                    } else {
-                        pgb_path_curveto(&lpath, x1, y1, x2, y2, x3, y3);
-                    }
+                    pgb_path_curveto(&lpath, x1, y1, x2, y2, x3, y3);
                     n_nums = 0;
                     continue;
                 } else if (in_cont && cont_cnt > 0) {
@@ -7222,7 +7260,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         x3 = nums[n_nums - 2]; y3 = nums[n_nums - 1];
                         x2 = x3;               y2 = y3;
                     }
-                    if (ir_cubic_is_straight(x0, y0, x1, y1, x2, y2, x3, y3, ctx->flat_tol_u)) {
+                    if (pgb_cubic_is_straight(x0, y0, x1, y1, x2, y2, x3, y3, ctx->flat_tol_u)) {
                         if (!ir_push_pt(sl, (float)x3, (float)y3)) { ok = false; break; }
                         cont_cnt++;
                         n_nums = 0;
@@ -7311,6 +7349,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         }
                         if (maxx <= 0.0f || minx >= (float)ctx->W || maxy <= 0.0f || miny >= (float)ctx->H) {
                             if (!had_paint) sl->needs_empty_path_at_entry = true;
+                            if (!ir_push_no_ink(sl)) { ok = false; break; }
                             had_paint = true;
                             sp_active = false; sp_n = 0; sp_closed = false;
                             n_nums = 0;
@@ -7366,6 +7405,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     }
                     if (maxx <= 0.0f || minx >= (float)ctx->W || maxy <= 0.0f || miny >= (float)ctx->H) {
                         if (!had_paint) sl->needs_empty_path_at_entry = true;
+                        if (!ir_push_no_ink(sl)) { ok = false; break; }
                         had_paint = true;
                         pgb_path_reset(&lpath); lpath.raw_overflow = true;
                         n_nums = 0;
@@ -7783,7 +7823,6 @@ static size_t ir_find_stmt_split(const uint8_t *data, size_t start, size_t limit
 
 typedef struct ir_wave_item {
     bool is_slice;
-    bool is_complete;
     int slice_idx;
     const uint8_t *ptr;
     size_t len;
@@ -7844,32 +7883,94 @@ static void ir_owed_pay(render_ctx *rc, ir_owed *o) {
     o->pts = 0;
 }
 
+/* Whether what a slice was reduced to is still right with the state its turn finds */
+static bool slice_fits(const render_ctx *rc, const ir_wave_ctx *w, const ir_slice *sl) {
+    const gs_state *g = &rc->stk[rc->sp];
+    bool slice_lt_ok = (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt));
+    bool slice_clip_ok = (!rc->surf->clip && !w->has_rect_clip) ||
+                         (rc->surf->clip && w->has_rect_clip && g->clip_is_rect &&
+                          g->clip_x0 == w->clip_x0 && g->clip_y0 == w->clip_y0 &&
+                          g->clip_x1 == w->clip_x1 && g->clip_y1 == w->clip_y1);
+    bool dot_state_ok = (!sl->used_stroke_cap || g->line_cap == w->stroke_cap) &&
+                        ((!sl->has_dots) ||
+                         (g->dash_len == 0 && g->line_cap == 1 && g->CA >= 0.999f &&
+                          (sl->dot_has_own_lw || g->lw == w->init_lw) &&
+                          (sl->dot_has_own_rgb ||
+                           (g->sr == w->init_sr && g->sg == w->init_sg && g->sb == w->init_sb))));
+    return rc->bi_len == 0 && rc->tail_len == 0 && !rc->in_comment && !rc->in_text && !rc->in_array &&
+                  !rc->clip_pending && slice_lt_ok && slice_clip_ok && dot_state_ok &&
+                  rc->oc_hidden_depth == 0 && !g->smask &&
+                  g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->fill_is_pat && !g->stroke_is_pat &&
+                  g->text_render_mode < 4 &&
+                  g->fill_cs_name[0] == '\0' && g->stroke_cs_name[0] == '\0' &&
+                  memcmp(&g->ctm, &w->ctm, sizeof(pgb_mat)) == 0 &&
+                  (!sl->has_disk_clip || (!rc->surf->clip && rc->lt != NULL &&
+                                          (!pgb_clip_lt_is_active(rc->lt) || rc->sp <= rc->lt_base_sp))) &&
+                  (!sl->read_inherited_frgb ||
+                   (g->fr == w->init_fr && g->fg == w->init_fg && g->fb == w->init_fb)) &&
+                  (!sl->needs_empty_path_at_entry || rc->path.subs_len == 0) &&
+                  (!sl->has_cont || (rc->path.has_cur && rc->path.subs_len > 0));
+}
+
+/* A slice that is not going to be used leaves its dots clean for the next one */
+static void slice_drop_dots(const ir_slice *sl, int W, int H) {
+    if (!sl->has_dots || !sl->dot_mask) return;
+    const int y0 = PGB_MAX(sl->dot_y0, 0), y1 = PGB_MIN(sl->dot_y1, H);
+    if (y0 < y1) memset(sl->dot_mask + (size_t)y0 * (size_t)W, 0, (size_t)(y1 - y0) * (size_t)W * sizeof(uint16_t));
+}
+
+/* Runs text that follows on as a wave of its own, split again with the state there is now */
+static void exec_as_new_wave(render_ctx *rc, const uint8_t *const *bufs, const size_t *lens, int n) {
+    struct ir_slice *pool = rc->ir_pool;
+    uint8_t *bridges = rc->ir_bridges;
+    rc->ir_pool = NULL;
+    rc->ir_bridges = NULL;
+    rc->wave_depth++;
+    exec_content_parallel_wave(rc, bufs, lens, n);
+    rc->wave_depth--;
+    free_ir_pool(rc);
+    rc->ir_pool = pool;
+    rc->ir_bridges = bridges;
+}
+
+/* The items of a wave from the first that no longer fits on, and the end of statement it was to keep. False if it is
+ * too little or too scattered to be worth it, and nothing was done */
+static bool replan_wave(render_ctx *rc, const ir_wave_item *items, int n, const uint8_t *carry, size_t carry_len) {
+    enum { MOST = 64 };
+    const uint8_t *seg[MOST];
+    size_t len[MOST], total = 0;
+    int m = 0;
+    if (rc->wave_depth >= 6) return false;
+    for (int i = 0; i <= n; i++) {
+        const uint8_t *p = i < n ? items[i].ptr : carry;
+        const size_t l = i < n ? items[i].len : carry_len;
+        if (l == 0) continue;
+        total += l;
+        if (m > 0 && seg[m - 1] + len[m - 1] == p) { len[m - 1] += l; continue; }
+        if (m == MOST) return false;
+        seg[m] = p;
+        len[m++] = l;
+    }
+    if (total < 393216u) return false;
+    exec_as_new_wave(rc, seg, len, m);
+    return true;
+}
+
 /* The rest of a slice that met something only the serial path does, `stop` bytes in: run up to there one by one, and
  * split again among the cores what follows, now with the state it left */
 static void replay_slice_rest(render_ctx *rc, const uint8_t *p, size_t len, size_t stop) {
-    bool ws_end = len > 0 && ir_is_ws(p[len - 1]);
     bool inline_image = rc->bi_len > 0 || (stop >= 2 && stop <= len && p[stop - 2] == 'B' && p[stop - 1] == 'I'); /* binary data */
     if (!inline_image && rc->wave_depth < 6 && rc->tail_len == 0 && stop < len && len - stop >= 393216u) {
         size_t cut = ir_find_stmt_split(p, stop, len);
         if (cut < len) {
-            exec_content_bytes(rc, p, cut, true);
+            exec_content_bytes(rc, p, cut, false);
             p += cut;
             len -= cut;
-            struct ir_slice *pool = rc->ir_pool;
-            uint8_t *bridges = rc->ir_bridges;
-            rc->ir_pool = NULL;
-            rc->ir_bridges = NULL;
-            rc->wave_depth++;
-            exec_content_parallel_wave(rc, &p, &len, 1);
-            if (ws_end) exec_content_bytes(rc, NULL, 0, true);
-            rc->wave_depth--;
-            free_ir_pool(rc);
-            rc->ir_pool = pool;
-            rc->ir_bridges = bridges;
+            exec_as_new_wave(rc, &p, &len, 1);
             return;
         }
     }
-    exec_content_bytes(rc, p, len, ws_end);
+    exec_content_bytes(rc, p, len, false);
 }
 
 static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *bufs,
@@ -7891,27 +7992,18 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     }
     if (m == 0) return;
 
-    /* 1. Drain any leftover rc->tail from the previous wave cleanly onto stack */
+    /* 1. What the previous wave left halfway, up to the end of a statement */
     int s0 = 0;
-    while (rc->tail_len > 0 && s0 < m) {
-        size_t lim = seg_l[s0] < 3072 ? seg_l[s0] : 3072;
-        size_t take = ir_find_stmt_split(seg_p[s0], 0, lim);
-        if (take > lim) take = lim;
-        if (rc->tail_len + take <= sizeof(rc->tail)) {
-            uint8_t splice_buf[8192];
-            size_t slen = rc->tail_len + take;
-            memcpy(splice_buf, rc->tail, rc->tail_len);
-            if (take > 0) memcpy(splice_buf + rc->tail_len, seg_p[s0], take);
-            rc->tail_len = 0;
-            bool ws_end = (take > 0 && ir_is_ws(seg_p[s0][take - 1]));
-            exec_content_bytes(rc, splice_buf, slen, ws_end);
-            seg_p[s0] += take;
-            seg_l[s0] -= take;
-            if (seg_l[s0] == 0) s0++;
-            if (rc->tail_len > 0) break;
-        } else {
-            break;
+    for (int tries = 0; (rc->tail_len > 0 || rc->in_comment) && s0 < m && tries < 16; tries++) {
+        size_t take = rc->in_comment ? comment_rest(rc, seg_p[s0], seg_l[s0]) : 0;
+        if (rc->tail_len > 0) {
+            const size_t lim = PGB_MIN(seg_l[s0], (size_t)3072);
+            take = PGB_MIN(ir_find_stmt_split(seg_p[s0], 0, lim), lim);
+            exec_content_bytes(rc, seg_p[s0], take, false);
         }
+        seg_p[s0] += take;
+        seg_l[s0] -= take;
+        if (seg_l[s0] == 0) s0++;
     }
 
     size_t rem_total = 0;
@@ -7919,11 +8011,12 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     const gs_state *g0 = &rc->stk[rc->sp];
     bool lt_ok = (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt));
     bool clip_ok = (!rc->surf->clip || g0->clip_is_rect);
-    if (rc->grp || rc->bi_len > 0 || rc->tail_len > 0 || rem_total < 131072 || rc->in_text || rc->in_array ||
+    if (rc->grp || rc->bi_len > 0 || rc->tail_len > 0 || rc->in_comment || rem_total < 131072 || rc->in_text || rc->in_array ||
         rc->clip_pending || !lt_ok || rc->oc_hidden_depth != 0 ||
         !clip_ok || g0->smask || g0->bm != PGB_BM_NORMAL || g0->ca < 0.999f ||
         g0->fill_is_pat || g0->stroke_is_pat || g0->text_render_mode >= 4 ||
         g0->fill_cs_name[0] != '\0' || g0->stroke_cs_name[0] != '\0') {
+        pgb_async_go(rc->spare);
         for (int i = s0; i < m; i++) {
             if (seg_l[i] > 0) exec_content_bytes(rc, seg_p[i], seg_l[i], false);
         }
@@ -7959,7 +8052,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     wctx.tz = g0->tz;
     wctx.ctm_scale = g0->ctm_scale;
     wctx.ctm_scale2 = text_scale2(pgb_mat_ident(), g0->ctm, g0->tz);
-    wctx.flat_tol_u = 0.04 / (g0->ctm_scale + 1e-9);
+    wctx.flat_tol_u = straight_tol_of(g0);
     wctx.ma = (float)g0->ctm.a; wctx.mb = (float)g0->ctm.b;
     wctx.mc = (float)g0->ctm.c; wctx.md = (float)g0->ctm.d;
     wctx.me = (float)g0->ctm.e; wctx.mf = (float)g0->ctm.f;
@@ -8020,7 +8113,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 n_bridges++;
                 memcpy(b, carry, carry_len);
                 memcpy(b + carry_len, p, take);
-                items[n_items++] = (ir_wave_item){ false, ir_is_ws(p[take - 1]), 0, b, carry_len + take };
+                items[n_items++] = (ir_wave_item){ false, 0, b, carry_len + take };
                 carry_len = 0;
                 p += take;
                 l -= take;
@@ -8029,9 +8122,9 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 uint8_t *b = rc->ir_bridges + (size_t)n_bridges * IR_BRIDGE_SZ;
                 n_bridges++;
                 memcpy(b, carry, carry_len);
-                items[n_items++] = (ir_wave_item){ false, false, 0, b, carry_len };
+                items[n_items++] = (ir_wave_item){ false, 0, b, carry_len };
                 carry_len = 0;
-                items[n_items++] = (ir_wave_item){ false, false, 0, p, l };
+                items[n_items++] = (ir_wave_item){ false, 0, p, l };
                 continue;
             } else {
                 plan_ok = false;
@@ -8043,13 +8136,13 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             if (n_items >= 192) { plan_ok = false; break; }
             size_t sbody = (i + 1 < m) ? ir_find_stmt_end(p, l) : 0;
             if (sbody > 0 && (l - sbody) <= sizeof(carry)) {
-                items[n_items++] = (ir_wave_item){ false, true, 0, p, sbody };
+                items[n_items++] = (ir_wave_item){ false, 0, p, sbody };
                 if (l > sbody) {
                     memcpy(carry, p + sbody, l - sbody);
                     carry_len = l - sbody;
                 }
             } else {
-                items[n_items++] = (ir_wave_item){ false, false, 0, p, l };
+                items[n_items++] = (ir_wave_item){ false, 0, p, l };
             }
             continue;
         }
@@ -8058,7 +8151,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
         size_t tail_l = (body_len > 0) ? (l - body_len) : l;
         if (body_len < 32768u || tail_l > sizeof(carry)) {
             if (n_items >= 192) { plan_ok = false; break; }
-            items[n_items++] = (ir_wave_item){ false, false, 0, p, l };
+            items[n_items++] = (ir_wave_item){ false, 0, p, l };
             continue;
         }
 
@@ -8079,7 +8172,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 if (n_slices >= max_sl || n_items >= 192) { plan_ok = false; break; }
                 wctx.s_ptr[n_slices] = p + cur_off;
                 wctx.s_len[n_slices] = pos - cur_off;
-                items[n_items++] = (ir_wave_item){ true, true, n_slices, p + cur_off, pos - cur_off };
+                items[n_items++] = (ir_wave_item){ true, n_slices, p + cur_off, pos - cur_off };
                 n_slices++;
                 cur_off = pos;
             }
@@ -8089,7 +8182,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             if (n_slices >= max_sl || n_items >= 192) { plan_ok = false; break; }
             wctx.s_ptr[n_slices] = p + cur_off;
             wctx.s_len[n_slices] = body_len - cur_off;
-            items[n_items++] = (ir_wave_item){ true, true, n_slices, p + cur_off, body_len - cur_off };
+            items[n_items++] = (ir_wave_item){ true, n_slices, p + cur_off, body_len - cur_off };
             n_slices++;
         }
 
@@ -8100,6 +8193,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     }
 
     if (!plan_ok || n_slices < 1) {
+        pgb_async_go(rc->spare);
         for (int i = s0; i < m; i++) {
             if (seg_l[i] > 0) exec_content_bytes(rc, seg_p[i], seg_l[i], false);
         }
@@ -8116,6 +8210,9 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
         sl->has_cont = false; sl->has_disk_clip = false;
     }
 
+    wctx.n_slices = n_slices;
+    wctx.spare = rc->spare;
+
     /* 3. Parse & pre-reduce ALL slices across the entire wave in ONE parallel barrier! */
     if (n_slices == 1) {
         content_ir_slice_task(0, 0, &wctx);
@@ -8124,6 +8221,8 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     } else {
         pgb_parallel_for(n_slices, rc->nthreads, content_ir_slice_task, &wctx);
     }
+
+    pgb_async_go(rc->spare); /* from here on it is mostly this thread */
 
     /* 4. Commit all items (parallel slices + tiny boundary bridges) in exact stream order */
     int W = rc->surf->w, H = rc->surf->h;
@@ -8135,46 +8234,22 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     for (int ii = 0; ii < n_items; ii++) {
         if (!items[ii].is_slice) {
             ir_owed_pay(rc, &owed);
-            exec_content_bytes(rc, items[ii].ptr, items[ii].len, items[ii].is_complete);
+            exec_content_bytes(rc, items[ii].ptr, items[ii].len, false);
             continue;
         }
         int k = items[ii].slice_idx;
         ir_slice *sl = &wctx.slices[k];
-        gs_state *g = &rc->stk[rc->sp];
-        bool slice_lt_ok = (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt));
-        bool slice_clip_ok = (!rc->surf->clip && !wctx.has_rect_clip) ||
-                             (rc->surf->clip && wctx.has_rect_clip && g->clip_is_rect &&
-                              g->clip_x0 == wctx.clip_x0 && g->clip_y0 == wctx.clip_y0 &&
-                              g->clip_x1 == wctx.clip_x1 && g->clip_y1 == wctx.clip_y1);
-        bool dot_state_ok = (!sl->used_stroke_cap || g->line_cap == wctx.stroke_cap) &&
-                            ((!sl->has_dots) ||
-                             (g->dash_len == 0 && g->line_cap == 1 && g->CA >= 0.999f &&
-                              (sl->dot_has_own_lw || g->lw == wctx.init_lw) &&
-                              (sl->dot_has_own_rgb ||
-                               (g->sr == wctx.init_sr && g->sg == wctx.init_sg && g->sb == wctx.init_sb))));
-        bool cur_ok = sl->ok && rc->bi_len == 0 && rc->tail_len == 0 && !rc->in_text && !rc->in_array &&
-                      !rc->clip_pending && slice_lt_ok && slice_clip_ok && dot_state_ok &&
-                      rc->oc_hidden_depth == 0 && !g->smask &&
-                      g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->fill_is_pat && !g->stroke_is_pat &&
-                      g->text_render_mode < 4 &&
-                      g->fill_cs_name[0] == '\0' && g->stroke_cs_name[0] == '\0' &&
-                      memcmp(&g->ctm, &wctx.ctm, sizeof(pgb_mat)) == 0 &&
-                      (!sl->has_disk_clip || (!rc->surf->clip && rc->lt != NULL &&
-                                              (!pgb_clip_lt_is_active(rc->lt) || rc->sp <= rc->lt_base_sp))) &&
-                      (!sl->read_inherited_frgb ||
-                       (g->fr == wctx.init_fr && g->fg == wctx.init_fg && g->fb == wctx.init_fb)) &&
-                      (!sl->needs_empty_path_at_entry || rc->path.subs_len == 0) &&
-                      (!sl->has_cont || (rc->path.has_cur && rc->path.subs_len > 0));
-        if (!cur_ok) {
+        const bool fits = slice_fits(rc, &wctx, sl);
+        if (!fits && sl->ok) {
+            /* The slices were reduced with a state that is gone: so will be the ones after */
             ir_owed_pay(rc, &owed);
-            if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
-                int cy0 = sl->dot_y0 < 0 ? 0 : sl->dot_y0;
-                int cy1 = sl->dot_y1 > H ? H : sl->dot_y1;
-                if (cy0 < cy1) {
-                    memset(sl->dot_mask + (size_t)cy0 * (size_t)W, 0,
-                           (size_t)(cy1 - cy0) * (size_t)W * sizeof(uint16_t));
-                }
-            }
+            for (int j = k; j < n_slices; j++) slice_drop_dots(&wctx.slices[j], W, H);
+            if (replan_wave(rc, items + ii, n_items - ii, carry, carry_len)) return;
+        }
+        gs_state *g = &rc->stk[rc->sp];
+        if (!fits || !sl->ok) {
+            ir_owed_pay(rc, &owed);
+            slice_drop_dots(sl, W, H);
             replay_slice_rest(rc, items[ii].ptr, items[ii].len, sl->ok ? items[ii].len : sl->stop_off);
         } else {
             uint8_t *rgba = rc->surf->rgba;
@@ -8310,6 +8385,11 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                         materialize_lt_if_active(rc, true);
                     }
                     if (rc->stroke_len > 0 || rc->dot_active) flush_stroke_batch(rc);
+                    if (!op->flags && try_fast_subpixel_fill(rc, g)) { /* a slice that starts halfway through a path leaves them here */
+                        rc->surf_is_uniform = false;
+                        pgb_path_reset(&rc->path);
+                        break;
+                    }
                     if (rc->bg_pending) {
                         if (path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
                             rc->bg_pending = false;
@@ -8392,9 +8472,8 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
 
     /* 5. Store final trailing partial statement into rc->tail (or flush if rc->tail already has data) */
     if (carry_len > 0) {
-        if (rc->tail_len == 0 && carry_len < sizeof(rc->tail)) {
-            memcpy(rc->tail, carry, carry_len);
-            rc->tail_len = carry_len;
+        if (rc->tail_len == 0 && !rc->in_comment && rc->bi_len == 0) {
+            tail_put(rc, carry, carry_len);
         } else {
             exec_content_bytes(rc, carry, carry_len, false);
         }
@@ -8412,9 +8491,11 @@ static int content_stream_cb(const uint8_t *data, size_t len, uint64_t byte_offs
     return 0;
 }
 
-static int content_wave_cb(const uint8_t *const *bufs, const size_t *lens, int n_bufs, void *v) {
+static int content_wave_cb(const uint8_t *const *bufs, const size_t *lens, int n_bufs, pgb_async *spare, void *v) {
     render_ctx *rc = (render_ctx *)v;
+    rc->spare = spare;
     exec_content_parallel_wave(rc, bufs, lens, n_bufs);
+    rc->spare = NULL;
     return 0;
 }
 

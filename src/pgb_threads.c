@@ -1,8 +1,15 @@
 #include "pgb_internal.h"
+#include <time.h>
 #include <unistd.h>
 #if PGB_APPLE
 #include <sys/sysctl.h>
 #endif
+
+double pgb_now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
 
 int pgb_num_cpus(void) {
     const char *env = getenv("PGB_THREADS");
@@ -81,6 +88,37 @@ void pgb_parallel_for_all_cpus(int count, pgb_parallel_fn fn, void *ctx) {
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     dispatch_apply_f((size_t)count, q, &g, pgb_gcd_trampoline);
 }
+
+bool pgb_in_parallel(void) { return tls_in_gcd > 0; }
+
+static void async_run(pgb_async *a) {
+    tls_in_gcd++;
+    for (int i; (i = atomic_fetch_add_explicit(&a->next_idx, 1, memory_order_relaxed)) < a->count;) a->fn(i, 0, a->ctx);
+    tls_in_gcd--;
+}
+
+static void async_block(void *v) { async_run((pgb_async *)v); }
+
+void pgb_async_go(pgb_async *a) {
+    if (!a || a->gone) return;
+    a->gone = true;
+    int nw = PGB_MIN(a->max_threads - 1, a->count);
+    if (nw <= 0) return;
+    dispatch_group_t group = dispatch_group_create();
+    if (!group) return;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (int i = 0; i < nw; i++) dispatch_group_async_f(group, q, a, async_block);
+    a->handle = (void *)group;
+}
+
+void pgb_async_wait(pgb_async *a) {
+    pgb_async_go(a);
+    async_run(a);
+    if (!a->handle) return;
+    dispatch_group_wait((dispatch_group_t)a->handle, DISPATCH_TIME_FOREVER);
+    dispatch_release((dispatch_group_t)a->handle);
+    a->handle = NULL;
+}
 #else
 /* ============================================================================
  * Ultra-low-latency persistent pthread worker pool (Linux/POSIX)
@@ -100,6 +138,7 @@ typedef struct pgb_job {
     bool live;       /* open to more workers. This and joined, under the pool mutex */
     atomic_int next_idx;
     atomic_int active; /* workers inside right now */
+    bool last;         /* of a pgb_async: only for workers with nothing else, who look again after each piece */
     bool used;
 } pgb_job;
 
@@ -140,9 +179,24 @@ static void job_run(pgb_job *j, int wid) {
 static pgb_job *job_join(int *wid) {
     for (int i = 0; i < PGB_POOL_JOBS; i++) {
         pgb_job *j = &g_pool.jobs[i];
-        if (!j->live || j->joined >= j->max_helpers) continue;
+        if (!j->live || j->last || j->joined >= j->max_helpers) continue;
         if (atomic_load_explicit(&j->next_idx, memory_order_relaxed) >= j->count) continue;
         *wid = ++j->joined;
+        atomic_fetch_add_explicit(&j->active, 1, memory_order_relaxed);
+        return j;
+    }
+    return NULL;
+}
+
+/* A piece of a job that can wait. Pool mutex held */
+static pgb_job *job_take_last(int *idx) {
+    for (int i = 0; i < PGB_POOL_JOBS; i++) {
+        pgb_job *j = &g_pool.jobs[i];
+        if (!j->live || !j->last || atomic_load_explicit(&j->active, memory_order_relaxed) >= j->max_helpers) continue;
+        if ((*idx = atomic_fetch_add_explicit(&j->next_idx, 1, memory_order_relaxed)) >= j->count) {
+            j->live = false;
+            continue;
+        }
         atomic_fetch_add_explicit(&j->active, 1, memory_order_relaxed);
         return j;
     }
@@ -154,12 +208,14 @@ static void *pgb_pool_worker_main(void *arg) {
     tls_in_pool = 1;
     pthread_mutex_lock(&g_pool.mu);
     for (;;) {
-        int wid = 0;
+        int wid = 0, piece = -1;
         int seen = atomic_load_explicit(&g_pool.generation, memory_order_relaxed);
         pgb_job *j = job_join(&wid);
+        if (!j) j = job_take_last(&piece);
         if (j) {
             pthread_mutex_unlock(&g_pool.mu);
-            job_run(j, wid);
+            if (piece >= 0) j->fn(piece, 0, j->ctx);
+            else            job_run(j, wid);
             pthread_mutex_lock(&g_pool.mu);
             if (atomic_fetch_sub_explicit(&j->active, 1, memory_order_acq_rel) == 1) pthread_cond_broadcast(&g_pool.cv_done);
             continue;
@@ -196,50 +252,65 @@ static void pgb_pool_init(void) {
     g_pool.n_workers = created;
 }
 
-void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx) {
-    if (count <= 0) return;
-    int nt = max_threads > 0 ? max_threads : pgb_num_cpus();
-    pgb_job *j = NULL;
-    if (nt > 1 && count > 1 && !tls_in_pool) {
-        pthread_once(&g_pool_once, pgb_pool_init);
-        int nw = nt - 1;
-        if (nw > g_pool.n_workers) nw = g_pool.n_workers;
-        if (nw > count - 1) nw = count - 1;
-        if (nw > 0) {
-            pthread_mutex_lock(&g_pool.mu);
-            for (int i = 0; i < PGB_POOL_JOBS && !j; i++) if (!g_pool.jobs[i].used) j = &g_pool.jobs[i];
-            if (j) {
-                j->fn = fn;
-                j->ctx = ctx;
-                j->count = count;
-                j->max_helpers = nw;
-                j->joined = 0;
-                atomic_store_explicit(&j->next_idx, 0, memory_order_relaxed);
-                atomic_store_explicit(&j->active, 0, memory_order_relaxed);
-                j->used = j->live = true;
-                atomic_fetch_add_explicit(&g_pool.generation, 1, memory_order_release);
-                pthread_cond_broadcast(&g_pool.cv_work);
-            }
-            pthread_mutex_unlock(&g_pool.mu);
-        }
-    }
-    if (!j) {
-        for (int i = 0; i < count; i++) fn(i, 0, ctx);
-        return;
-    }
+bool pgb_in_parallel(void) { return tls_in_pool != 0; }
 
-    /* The thread that asks takes part as worker 0 */
+/* A job with up to nt - 1 workers, or NULL if none can help */
+static pgb_job *job_open(int count, int nt, int max_helpers, bool last, pgb_parallel_fn fn, void *ctx) {
+    if (nt <= 1) return NULL;
+    pthread_once(&g_pool_once, pgb_pool_init);
+    int nw = PGB_MIN(PGB_MIN(nt - 1, g_pool.n_workers), max_helpers);
+    if (nw <= 0) return NULL;
+    pgb_job *j = NULL;
+    pthread_mutex_lock(&g_pool.mu);
+    for (int i = 0; i < PGB_POOL_JOBS && !j; i++) if (!g_pool.jobs[i].used) j = &g_pool.jobs[i];
+    if (j) {
+        j->fn = fn;
+        j->ctx = ctx;
+        j->count = count;
+        j->max_helpers = nw;
+        j->joined = 0;
+        j->last = last;
+        atomic_store_explicit(&j->next_idx, 0, memory_order_relaxed);
+        atomic_store_explicit(&j->active, 0, memory_order_relaxed);
+        j->used = j->live = true;
+        atomic_fetch_add_explicit(&g_pool.generation, 1, memory_order_release);
+        pthread_cond_broadcast(&g_pool.cv_work);
+    }
+    pthread_mutex_unlock(&g_pool.mu);
+    return j;
+}
+
+/* Does what is left of a job, as worker 0, and waits for what others are still doing */
+static void job_finish(pgb_job *j) {
     tls_in_pool = 1;
     job_run(j, 0);
     tls_in_pool = 0;
-
-    /* All handed out: wait for the ones still being done (brief spin before the condvar) */
     for (int sp = 0; sp < 4096 && atomic_load_explicit(&j->active, memory_order_acquire) > 0; sp++) cpu_relax();
     pthread_mutex_lock(&g_pool.mu);
     j->live = false;
     while (atomic_load_explicit(&j->active, memory_order_acquire) > 0) pthread_cond_wait(&g_pool.cv_done, &g_pool.mu);
     j->used = false;
     pthread_mutex_unlock(&g_pool.mu);
+}
+
+void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx) {
+    if (count <= 0) return;
+    pgb_job *j = tls_in_pool ? NULL : job_open(count, max_threads > 0 ? max_threads : pgb_num_cpus(), count - 1, false, fn, ctx);
+    if (j) job_finish(j);
+    else   for (int i = 0; i < count; i++) fn(i, 0, ctx);
+}
+
+void pgb_async_go(pgb_async *a) {
+    if (!a || a->gone) return;
+    a->gone = true;
+    a->handle = job_open(a->count, a->max_threads, a->count, true, a->fn, a->ctx);
+}
+
+void pgb_async_wait(pgb_async *a) {
+    pgb_async_go(a);
+    if (a->handle) job_finish((pgb_job *)a->handle);
+    else           for (int i = 0; i < a->count; i++) a->fn(i, 0, a->ctx);
+    a->handle = NULL;
 }
 
 void pgb_parallel_for_all_cpus(int count, pgb_parallel_fn fn, void *ctx) {

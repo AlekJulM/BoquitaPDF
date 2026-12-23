@@ -76,6 +76,25 @@ typedef void (*pgb_parallel_fn)(int task_idx, int worker_id, void *ctx);
 void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx);
 void pgb_parallel_for_all_cpus(int count, pgb_parallel_fn fn, void *ctx);
 
+double pgb_now_s(void); /* clock for lapses of time */
+
+bool pgb_in_parallel(void); /* inside a task: what it shares out it does alone */
+
+/* Work for the cores that the caller leaves idle meanwhile. Set the first four and leave the rest at zero;
+ * pgb_async_go hands it out, once at most, and pgb_async_wait does what is left of it and waits for the rest.
+ * Any pgb_parallel_for goes before it. A task may hand it out for whoever set it up, but not wait for it */
+typedef struct pgb_async {
+    pgb_parallel_fn fn;
+    void *ctx;
+    int count;
+    int max_threads;
+    bool gone;
+    void *handle;
+    atomic_int next_idx;
+} pgb_async;
+void pgb_async_go(pgb_async *a);
+void pgb_async_wait(pgb_async *a);
+
 /* ========================== 2D Affine Matrix ========================== */
 /* [a b 0; c d 0; e f 1] -> x' = a*x + c*y + e, y' = b*x + d*y + f */
 typedef struct pgb_mat {
@@ -177,9 +196,10 @@ int pgb_inflate_zlib_parallel_stream_par(const uint8_t *src, size_t src_len,
 
 /* Ordered wave-batch callback: delivers ALL resolved/clean segments of one decoded wave
  * at once in exact stream order so content-stream IR parses the entire ~12-17 MB wave
- * in ONE parallel pass (10x fewer thread-pool barriers, zero nested-pool stalls!). */
+ * in ONE parallel pass (10x fewer thread-pool barriers, zero nested-pool stalls!).
+ * `spare`, if there is one, is work for when the callback has no more use for the other cores: pgb_async_go */
 typedef int (*pgb_inflate_wave_cb)(const uint8_t *const *bufs, const size_t *lens,
-                                   int n_bufs, void *ctx);
+                                   int n_bufs, pgb_async *spare, void *ctx);
 
 int pgb_inflate_zlib_parallel_stream_wave(const uint8_t *src, size_t src_len,
                                           int nthreads,
@@ -610,6 +630,7 @@ typedef struct pgb_path {
     int raw_len;
     bool raw_overflow;
     bool defer_flatten;
+    double straight_tol; /* in units of the points: see pgb_cubic_is_straight. 0: all curves are split alike */
     double px_tol; /* set when the points are already pixels: curves are not split finer than this */
     bool has_deferred_cubics;
     bool simple; /* known to go in and out only once anywhere: no outline meets itself or another */
@@ -619,6 +640,31 @@ void pgb_path_init(pgb_path *p);
 void pgb_path_free(pgb_path *p);
 void pgb_path_grow_pts(pgb_path *p, size_t need);
 void pgb_path_grow_subs(pgb_path *p);
+/* Exact collinearity test for straight-line cubics (e.g. Pluma.lado):
+ * requires control points inside [0,1] chord span AND perp deviation <= min(0.04 dev px, 0.01 * chord),
+ * so NO circular arc of ANY radius is ever flattened while 100% of straight cubics become O(1) lines! */
+static inline bool pgb_cubic_is_straight(double x0, double y0, double x1, double y1,
+                                        double x2, double y2, double x3, double y3,
+                                        double flat_tol_u) {
+    double dx = x3 - x0, dy = y3 - y0;
+    double len2 = dx * dx + dy * dy;
+    double tol2 = flat_tol_u * flat_tol_u;
+    double t1 = (x1 - x0) * dx + (y1 - y0) * dy;
+    double t2 = (x2 - x0) * dx + (y2 - y0) * dy;
+    if (t1 < -tol2 || t1 > len2 + tol2) return false;
+    if (t2 < -tol2 || t2 > len2 + tol2) return false;
+    if (len2 <= tol2) {
+        double r1 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0);
+        double r2 = (x2 - x0) * (x2 - x0) + (y2 - y0) * (y2 - y0);
+        return r1 <= tol2 && r2 <= tol2;
+    }
+    double d1 = fabs((x1 - x0) * dy - (y1 - y0) * dx);
+    double d2 = fabs((x2 - x0) * dy - (y2 - y0) * dx);
+    double dm = d1 > d2 ? d1 : d2;
+    double dm2 = dm * dm;
+    return dm2 <= tol2 * len2 && dm2 <= 1e-4 * len2 * len2;
+}
+
 void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3);
 void pgb_path_ensure_flat(pgb_path *p);
 int pgb_path_simple_sign(const pgb_path *p);
