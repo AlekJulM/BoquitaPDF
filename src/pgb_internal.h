@@ -135,6 +135,9 @@ static inline void pgb_buf_free(pgb_buf *b) {
     b->len = b->cap = 0;
 }
 
+#define PGB_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define PGB_MAX(a, b) ((a) > (b) ? (a) : (b))
+
 /* ========================== DEFLATE / ZLIB ========================== */
 /* Inflate single zlib or raw deflate stream to newly allocated buffer. */
 int pgb_inflate_zlib(const uint8_t *src, size_t src_len,

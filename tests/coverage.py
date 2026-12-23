@@ -7,6 +7,7 @@ import os
 import random
 import subprocess
 import sys
+import zlib
 import tempfile
 import numpy as np
 
@@ -178,6 +179,65 @@ grid = (np.arange(64 * 16) + 0.5) / 16
 gx, gy = np.meshgrid(grid, 64 - grid)
 inside = (np.hypot(gx / 6 + 22, gy / 6 - 13) < 30).reshape(64, 16, 64, 16).mean((1, 3))
 check("the edge of a disc, 6 times larger", tiled(b"1 g 0 0 100 100 re f " + near, 6), 255 * inside, 16)  # four curves are 0.05 px off a circle here
+
+# Dots that lie on one another, each a stroke of its own: together they are the union of all
+def dots(step, width, n):
+    at = [(10.3 + i * step, 12.6 + j * step) for j in range(n) for i in range(n)]
+    got = draw(b"0 G 1 J %.4f w " % width + b"".join(b"%.4f %.4f m %.4f %.4f l S\n" % (x, y, x + 0.004, y) for x, y in at))
+    k = (np.arange(64 * 24) + 0.5) / 24
+    held = np.zeros((64 * 24, 64 * 24), bool)
+    for x, y in at:
+        i0, i1 = int((64 - y - 1) * 24), int((64 - y + 1) * 24)
+        j0, j1 = int((x - 1) * 24), int((x + 1) * 24)
+        held[i0:i1, j0:j1] |= np.hypot(k[None, j0:j1] - x - 0.002, (64 - k[i0:i1])[:, None] - y) <= width / 2
+    return got, 255 * held.reshape(64, 24, 64, 24).mean((1, 3))
+
+
+for step, width, n, most in ((0.075, 0.24, 60, 14), (0.3, 0.24, 20, 10), (1.7, 0.6, 12, 4), (0.5, 1.0, 20, 14)):
+    got, want = dots(step, width, n)
+    check("dots of %.2f px every %.3f" % (width, step), got, want, most)
+
+# Images too large to be held whole, with a predictor: undone as they come
+def big_image(pred, colors, indirect, cut=1.0):
+    w, h = 4096, 4000
+    rnd = np.random.default_rng(pred * 10 + colors)
+    img = np.repeat(np.repeat(rnd.integers(0, 256, (h // 500, w // 512, colors), np.uint8), 500, 0), 512, 1)
+    img = img ^ rnd.integers(0, 8, img.shape, np.uint8)
+    x = img.reshape(h, -1).astype(np.int16)
+    left, up = np.zeros_like(x), np.zeros_like(x)
+    left[:, colors:] = x[:, :-colors]
+    up[1:] = x[:-1]
+    if pred == 2:
+        data = (x - left).astype(np.uint8)
+    else:
+        corner = np.zeros_like(x)
+        corner[:, colors:] = up[:, :-colors]
+        pa, pb, pc = abs(up - corner), abs(left - corner), abs(left + up - 2 * corner)
+        paeth = np.where((pa <= pb) & (pa <= pc), left, np.where(pb <= pc, up, corner))
+        kind = rnd.integers(0, 5, h)
+        kind[1000:3000] = np.maximum(kind[1000:3000], 2)  # a long way without a row that starts afresh
+        by = np.choose(kind[:, None], [0 * x, left, up, (left + up) >> 1, paeth])
+        data = np.concatenate([kind[:, None].astype(np.uint8), (x - by).astype(np.uint8)], 1)
+    raw = zlib.compress(data.tobytes(), 1)
+    raw = raw[:int(len(raw) * cut)]
+    parms = b"<</Predictor %d/Colors %d/Columns %d>>" % (pred, colors, w)
+    space = {1: b"/DeviceGray", 3: b"/DeviceRGB"}[colors]
+    obj = b"<</Subtype/Image/Width %d/Height %d/BitsPerComponent 8/ColorSpace%s" % (w, h, space)
+    obj += b"/Filter 6 0 R/DecodeParms[7 0 R]" if indirect else b"/Filter/FlateDecode/DecodeParms" + parms
+    obj += b"/Length %d>>stream\n" % len(raw) + raw + b"\nendstream"
+    got = draw(b"q 64 0 0 64 0 0 cm /I Do Q", res=b"/XObject<</I 5 0 R>>", extra=[obj, b"[/FlateDecode]", parms])
+    rows = np.add.reduceat(img[:, :, 0].astype(float), np.arange(0, w, w // 64), 1) / (w // 64)
+    edge = np.arange(65) * h / 64
+    part = np.array([[max(0.0, min(b, r + 1) - max(a, r)) for r in range(int(a), int(np.ceil(b)))] + [0] * 65
+                     for a, b in zip(edge[:-1], edge[1:])], dtype=object)
+    want = np.array([sum(p * rows[int(a) + k] for k, p in enumerate(q) if p) for a, q in zip(edge, part)]) / (h / 64)
+    return got, 255 - want
+
+
+for pred, colors, indirect in ((15, 3, False), (15, 1, True), (2, 3, True), (2, 1, False)):
+    check("large image, predictor %d, %d colours" % (pred, colors), *big_image(pred, colors, indirect), 1.5)
+got, want = big_image(15, 3, False, 0.5)
+check("large image, only half of it", got[:28], want[:28], 1.5)
 
 # One thread or several
 many = b"\n".join(b"BT /A 9 Tf 1 0 0 1 %.2f %.2f Tm (ab) Tj ET %.2f %.2f 3 2 re f" % (i * 37.3 % 560, i * 11.7 % 580, i * 3.1 % 590, i * 7.7 % 590)

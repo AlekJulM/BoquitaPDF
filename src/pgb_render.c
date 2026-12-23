@@ -618,6 +618,9 @@ typedef struct render_ctx {
     uint8_t dot_r, dot_g, dot_b;
     int dot_y0, dot_y1;
     int dot_x0, dot_x1;
+    bool dot_specks;        /* the pending ones are in `specks`, not in dot_mask */
+    struct speck_px *specks;
+    struct speck_tab *speck_tab;
 
     /* Reusable parallel IR slice pool (eliminates 2,500+ realloc/free cycles on abismo/cebolla) */
     struct ir_slice *ir_pool;
@@ -867,7 +870,79 @@ static inline void stamp_dot_4x4_ellipse(uint16_t *mask, int W, float scx, float
     }
 }
 
+/* Specks: round dots of up to a pixel, one after the other in the same opaque colour. Together they cover the union of
+ * all, not each a part of what the others left. For each pixel, the exact area of each one in it, added, and which of
+ * 8 x 8 samples they hold: how much they lie on one another is told by the samples */
+typedef struct speck_px { uint64_t held; float area; uint32_t hits; } speck_px;
+enum { SPECK_AT = 64 }; /* places told apart in a pixel, each way */
+typedef struct speck_shape { uint64_t held[4]; float area[4]; uint32_t hits[4]; bool made; } speck_shape; /* in 2 x 2 pixels */
+typedef struct speck_tab { double r; speck_shape at[SPECK_AT * SPECK_AT]; } speck_tab;
+
+static void speck_shape_make(speck_shape *s, double cx, double cy, double r) {
+    enum { CUTS = 32 };
+    memset(s, 0, sizeof(*s));
+    const double h = 2.0 * r / CUTS;
+    for (int k = 0; k < CUTS; k++) { /* cut in rows; those that go across y = 1 are cut there */
+        const double ya = cy - r + k * h, yb = ya + h, half = sqrt(fmax(r * r - (ya + 0.5 * h - cy) * (ya + 0.5 * h - cy), 0.0));
+        const double up = fmin(fmax(1.0 - ya, 0.0), h), left = fmax(fmin(cx + half, 1.0) - (cx - half), 0.0);
+        s->area[0] += (float)(up * left);
+        s->area[1] += (float)(up * (2.0 * half - left));
+        s->area[2] += (float)((yb - ya - up) * left);
+        s->area[3] += (float)((yb - ya - up) * (2.0 * half - left));
+    }
+    double sum = 0.0, near_d = 1e30;
+    int near_i = 0;
+    for (int k = 0; k < 4; k++) sum += s->area[k];
+    for (int i = 0; i < 256; i++) {
+        const int gx = i & 15, gy = i >> 4, q = (gy >> 3) * 2 + (gx >> 3);
+        const double dx = (gx + 0.5) / 8.0 - cx, dy = (gy + 0.5) / 8.0 - cy, d = dx * dx + dy * dy;
+        if (d <= r * r) s->held[q] |= 1ull << ((gy & 7) * 8 + (gx & 7));
+        if (d < near_d) { near_d = d; near_i = i; }
+    }
+    if (!(s->held[0] | s->held[1] | s->held[2] | s->held[3])) { /* between the samples: the nearest one stands for it */
+        const int gx = near_i & 15, gy = near_i >> 4;
+        s->held[(gy >> 3) * 2 + (gx >> 3)] = 1ull << ((gy & 7) * 8 + (gx & 7));
+    }
+    for (int k = 0; k < 4; k++) {
+        s->hits[k] = (uint32_t)__builtin_popcountll(s->held[k]);
+        s->area[k] *= (float)(M_PI * r * r / sum);
+    }
+    s->made = true;
+}
+
+static void flush_specks(render_ctx *rc) {
+    const int W = rc->surf->w;
+    const uint32_t ink[3] = { rc->dot_r, rc->dot_g, rc->dot_b };
+    for (int y = rc->dot_y0; y < rc->dot_y1; y++) {
+        const size_t row = (size_t)y * (size_t)W;
+        for (int x = rc->dot_x0; x < rc->dot_x1; x++) {
+            speck_px *q = &rc->specks[row + (size_t)x];
+            if (q->area == 0.0f) continue;
+            float cov = q->area;
+            if (q->hits) cov *= (float)__builtin_popcountll(q->held) / (float)q->hits;
+            if (cov > 1.0f || q->held == UINT64_MAX) cov = 1.0f;
+            *q = (speck_px){ 0, 0.0f, 0 };
+            uint32_t sa = (uint32_t)(cov * 255.0f + 0.5f);
+            if (rc->surf->clip) sa = (sa * rc->surf->clip[row + (size_t)x] + 127u) / 255u;
+            const uint32_t inv = 255u - sa;
+            uint8_t *dp = rc->surf->rgba + (row + (size_t)x) * 4u;
+            for (int k = 0; k < 3; k++) dp[k] = (uint8_t)((ink[k] * sa + dp[k] * inv + 127u) / 255u);
+            dp[3] = (uint8_t)(sa + (dp[3] * inv + 127u) / 255u);
+        }
+    }
+}
+
 static void flush_dot_batch(render_ctx *rc) {
+    if (rc->dot_active && rc->dot_specks) {
+        ensure_bg_cleared(rc);
+        flush_specks(rc);
+        rc->dot_active = rc->dot_specks = false;
+        rc->dot_y0 = rc->surf->h;
+        rc->dot_x0 = rc->surf->w;
+        rc->dot_y1 = rc->dot_x1 = 0;
+        rc->surf_is_uniform = false;
+        return;
+    }
     if (!rc->dot_active || !rc->dot_mask) return;
     ensure_bg_cleared(rc);
     int W = rc->surf->w, H = rc->surf->h;
@@ -1128,6 +1203,7 @@ typedef struct giant_img_ctx {
 
     /* Per-worker L1 accumulators + bounded active-row ring */
     giant_worker_acc workers[PGB_GIANT_MAX_WORKERS];
+    int nthreads;
     pthread_mutex_t mu;
     giant_dy_slot *slots;
     int slots_cap;
@@ -1476,6 +1552,171 @@ static int giant_img_par_cb(const uint8_t *data, size_t len,
         if (row_off == rb) { row_off = 0; sy++; }
     }
     return 0;
+}
+
+/* Undoes the predictor of an image as it is inflated. A row whose filter does not look at the one above starts afresh:
+ * from there on, another core can go ahead */
+typedef struct giant_pred {
+    giant_img_ctx *g;
+    size_t stride, tag;     /* bytes of a row as stored, and how many of those are for its filter */
+    uint8_t *carry;         /* row cut by the end of what came before */
+    size_t carry_len;
+    uint8_t *above, *next;  /* last row done; and the one that will be */
+    uint64_t row;           /* rows done */
+    const uint8_t *const *bufs; /* what is at hand now, with where each piece starts */
+    size_t *start;
+    int n_bufs;
+    size_t rows;
+    size_t cut[4 * PGB_GIANT_MAX_WORKERS + 1];
+    bool failed;
+} giant_pred;
+
+static int giant_pred_piece(const giant_pred *c, size_t at) {
+    int a = 0, b = c->n_bufs - 1;
+    while (a < b) {
+        const int m = (a + b + 1) / 2;
+        if (c->start[m] <= at) a = m; else b = m - 1;
+    }
+    return a;
+}
+
+static uint8_t giant_pred_filter(const giant_pred *c, size_t row) {
+    if (c->tag == 0) return 1;
+    const size_t at = row * c->stride;
+    const int k = giant_pred_piece(c, at);
+    return c->bufs[k][at - c->start[k]];
+}
+
+static PGB_ALWAYS_INLINE uint8_t paeth(int a, int b, int c) {
+    const int pa = abs(b - c), pb = abs(a - c), pc = abs(a + b - 2 * c);
+    const int bc = pb <= pc ? b : c;
+    return (uint8_t)(pa <= pb && pa <= pc ? a : bc);
+}
+
+static PGB_ALWAYS_INLINE void row_unfilter_n(uint8_t filter, uint8_t *restrict out, const uint8_t *restrict in,
+                                             const uint8_t *restrict up, size_t n, const size_t bpp) {
+    uint8_t a[4] = {0}, c[4] = {0};
+    if (filter == 1) {
+        for (size_t i = 0; i + bpp <= n; i += bpp) for (size_t k = 0; k < bpp; k++) out[i + k] = a[k] = (uint8_t)(a[k] + in[i + k]);
+    } else if (filter == 2) {
+        for (size_t i = 0; i < n; i++) out[i] = (uint8_t)(in[i] + up[i]);
+    } else if (filter == 3) {
+        for (size_t i = 0; i + bpp <= n; i += bpp) for (size_t k = 0; k < bpp; k++) out[i + k] = a[k] = (uint8_t)(in[i + k] + ((a[k] + up[i + k]) >> 1));
+    } else if (filter == 4) {
+        for (size_t i = 0; i + bpp <= n; i += bpp) {
+            for (size_t k = 0; k < bpp; k++) {
+                out[i + k] = a[k] = (uint8_t)(in[i + k] + paeth(a[k], up[i + k], c[k]));
+                c[k] = up[i + k];
+            }
+        }
+    } else {
+        memcpy(out, in, n);
+    }
+}
+
+static void row_unfilter(uint8_t filter, uint8_t *out, const uint8_t *in, const uint8_t *up, size_t n, int bpp) {
+    if (bpp == 3) row_unfilter_n(filter, out, in, up, n, 3);
+    else if (bpp == 4) row_unfilter_n(filter, out, in, up, n, 4);
+    else row_unfilter_n(filter, out, in, up, n, 1);
+}
+
+static void giant_pred_task(int t, int wid, void *v) {
+    giant_pred *c = (giant_pred *)v;
+    const size_t rb = c->g->src_row_bytes, r0 = c->cut[t], r1 = c->cut[t + 1];
+    if (r0 >= r1) return;
+    uint8_t *mem = (uint8_t *)malloc(2u * rb + c->stride);
+    if (!mem) { __atomic_store_n(&c->failed, true, __ATOMIC_RELAXED); return; }
+    uint8_t *row[2] = { mem, mem + rb }, *whole = mem + 2u * rb;
+    const uint8_t *up = c->above;
+    for (size_t r = r0; r < r1; r++) {
+        const size_t at = r * c->stride;
+        int k = giant_pred_piece(c, at);
+        const uint8_t *in = c->bufs[k] + (at - c->start[k]);
+        if (c->start[k + 1] - at < c->stride) { /* in more than one piece */
+            for (size_t got = 0; got < c->stride; k++) {
+                const size_t off = at + got - c->start[k], n = PGB_MIN(c->start[k + 1] - (at + got), c->stride - got);
+                memcpy(whole + got, c->bufs[k] + off, n);
+                got += n;
+            }
+            in = whole;
+        }
+        uint8_t *out = row[r & 1u];
+        row_unfilter(c->tag ? in[0] : 1, out, in + c->tag, up, rb, c->g->ncomp);
+        giant_img_par_cb(out, rb, (c->row + r) * rb, wid, c->g);
+        up = out;
+    }
+    if (r1 == c->rows) memcpy(c->next, up, rb);
+    free(mem);
+}
+
+static int giant_pred_wave(const uint8_t *const *bufs, const size_t *lens, int n_bufs, void *v) {
+    giant_pred *c = (giant_pred *)v;
+    const uint8_t **piece = (const uint8_t **)malloc(((size_t)n_bufs + 1u) * sizeof(*piece));
+    size_t *start = (size_t *)malloc(((size_t)n_bufs + 2u) * sizeof(*start));
+    if (!piece || !start) { free(piece); free(start); return -1; }
+    int n = 0;
+    start[0] = 0;
+    if (c->carry_len) { piece[0] = c->carry; start[1] = c->carry_len; n = 1; }
+    for (int i = 0; i < n_bufs; i++) {
+        if (lens[i] == 0) continue;
+        piece[n] = bufs[i];
+        start[n + 1] = start[n] + lens[i];
+        n++;
+    }
+    c->bufs = piece;
+    c->start = start;
+    c->n_bufs = n;
+    c->rows = start[n] / c->stride;
+    if (c->rows > 0) {
+        const int nt = PGB_MAX(1, PGB_MIN(c->g->nthreads, PGB_GIANT_MAX_WORKERS));
+        const int tasks = (int)PGB_MIN((size_t)nt * 4u, c->rows);
+        c->cut[0] = 0;
+        c->cut[tasks] = c->rows;
+        for (int t = 1; t < tasks; t++) {
+            size_t r = PGB_MAX(c->rows * (size_t)t / (size_t)tasks, c->cut[t - 1]);
+            while (r < c->rows) {
+                const uint8_t f = giant_pred_filter(c, r);
+                if (f < 2 || f > 4) break;
+                r++;
+            }
+            c->cut[t] = r;
+        }
+        pgb_parallel_for(tasks, nt, giant_pred_task, c);
+        uint8_t *q = c->above;
+        c->above = c->next;
+        c->next = q;
+        c->row += c->rows;
+    }
+    /* What is left, less than a row; it may be, whole or in part, the one kept before */
+    const size_t done = c->rows * c->stride, left = start[n] - done;
+    for (size_t got = 0, at = done; got < left;) {
+        const int k = giant_pred_piece(c, at);
+        const size_t m = start[k + 1] - at;
+        if (piece[k] != c->carry || at != start[k]) memmove(c->carry + got, piece[k] + (at - start[k]), m);
+        got += m;
+        at += m;
+    }
+    c->carry_len = left;
+    free(piece);
+    free(start);
+    return c->failed || c->row >= (uint64_t)c->g->src_h ? 1 : 0;
+}
+
+enum { GIANT_PRED_PX = 16000000 }; /* smaller ones fit in memory */
+
+static bool giant_pred_run(giant_img_ctx *g, render_ctx *rc, const pgb_obj *img, bool tagged) {
+    const size_t rb = g->src_row_bytes;
+    uint8_t *mem = (uint8_t *)calloc(3u * rb + 1u, 1);
+    if (!mem) return false;
+    g->nthreads = rc->nthreads;
+    giant_pred c = { .g = g, .tag = tagged ? 1u : 0u, .stride = rb + (tagged ? 1u : 0u), .above = mem, .next = mem + rb, .carry = mem + 2u * rb };
+    if (rc->doc->fd >= 0) {
+        pgb_inflate_zlib_parallel_stream_fd_wave(rc->doc->fd, img->u.stm.data_off, img->u.stm.data_len, rc->nthreads, giant_pred_wave, &c);
+    } else {
+        pgb_inflate_zlib_parallel_stream_wave(rc->doc->map + img->u.stm.data_off, img->u.stm.data_len, rc->nthreads, giant_pred_wave, &c);
+    }
+    free(mem);
+    return !c.failed;
 }
 
 static inline bool render_mat_eq(pgb_mat a, pgb_mat b) {
@@ -1872,9 +2113,12 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             return -1;
         }
 
-        int pred = 1;
+        int pred = 1, p_colors = 1, p_bpc = 8, p_cols = 1;
         bool is_enc = (rc->doc->crypt && rc->doc->crypt->active);
-        if (!dec && !is_enc && !img_obj->u.stm.mem && pgb_stream_is_flate(rc->doc, img_obj, &pred, NULL, NULL, NULL) && pred <= 1) {
+        const bool in_file = !dec && !is_enc && !img_obj->u.stm.mem && pgb_stream_is_flate(rc->doc, img_obj, &pred, &p_colors, &p_bpc, &p_cols);
+        if (in_file && (pred == 2 || pred >= 10) && p_colors == ncomp && p_bpc == 8 && p_cols == iw && total_px >= GIANT_PRED_PX) {
+            giant_pred_run(&gi, rc, img_obj, pred >= 10);
+        } else if (in_file && pred <= 1) {
             if (rc->doc->fd >= 0) {
                 pgb_inflate_zlib_parallel_stream_fd_par(rc->doc->fd, img_obj->u.stm.data_off,
                                                         img_obj->u.stm.data_len, rc->nthreads,
@@ -3494,6 +3738,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             exec_content_end(&sub);
             flush_stroke_batch(&sub);
             free(sub.dot_mask);
+            free(sub.specks);
+            free(sub.speck_tab);
             free(sub.stroke_batch);
             gs_stack_free(&sub);
             mask_ref_release(sub.clip_ref);
@@ -3589,6 +3835,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         flush_stroke_batch(&sub);
         free_ir_pool(&sub);
         free(sub.dot_mask);
+        free(sub.specks);
+        free(sub.speck_tab);
         free(sub.stroke_batch);
         gs_stack_free(&sub);
         mask_ref_release(sub.clip_ref);
@@ -3655,6 +3903,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             doc->tex_nesting--;
             pgb_clip_lt_free(sub.lt);
             free(sub.dot_mask);
+            free(sub.specks);
+            free(sub.speck_tab);
             free(sub.stroke_batch);
             gs_stack_free(&sub);
             mask_ref_release(sub.clip_ref);
@@ -3763,6 +4013,8 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     exec_content_end(&sub);
     flush_stroke_batch(&sub);
     free(sub.dot_mask);
+    free(sub.specks);
+    free(sub.speck_tab);
     free(sub.stroke_batch);
     gs_stack_free(&sub);
     mask_ref_release(sub.clip_ref);
@@ -3795,6 +4047,62 @@ typedef enum path_end_op {
     PGB_END_B_CLOSE_EO
 } path_end_op;
 
+/* Strokes with round ends so short that they are dots */
+static bool try_stroke_specks(render_ctx *rc, const gs_state *g) {
+    const double wpx = g->lw * g->ctm_scale;
+    const int W = rc->surf->w, H = rc->surf->h;
+    if (g->line_cap != 1 || !(wpx > 0.0) || wpx > 1.0 || rc->grp || rc->path.has_deferred_cubics || rc->path.subs_len == 0 ||
+        g->bm != PGB_BM_NORMAL || g->CA < 0.999f || g->smask || g->dash_len > 0 ||
+        (int64_t)W * (int64_t)H > 4194304 || !ctm_is_isotropic(g->ctm)) return false;
+    enum { SHORT = 20 }; /* less than 1/20 of a pixel */
+    for (size_t si = 0; si < rc->path.subs_len; si++) {
+        const pgb_subpath *sp = &rc->path.subs[si];
+        const pgb_pt *p = rc->path.pts + sp->start;
+        if (sp->count != 2 || sp->closed) return false;
+        if (!(hypot((double)p[1].x - p[0].x, (double)p[1].y - p[0].y) * g->ctm_scale * SHORT <= 1.0)) return false;
+    }
+    if (rc->stroke_len > 0) flush_stroke_batch(rc);
+    const uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb);
+    if (rc->dot_active && (!rc->dot_specks || rc->dot_r != cr || rc->dot_g != cg || rc->dot_b != cb)) flush_dot_batch(rc);
+    if (!rc->specks && !(rc->specks = (speck_px *)calloc((size_t)W * (size_t)H, sizeof(speck_px)))) return false;
+    const double r = 0.5 * wpx;
+    if (!rc->speck_tab || rc->speck_tab->r != r) {
+        if (!rc->speck_tab && !(rc->speck_tab = (speck_tab *)malloc(sizeof(speck_tab)))) return false;
+        memset(rc->speck_tab, 0, sizeof(speck_tab));
+        rc->speck_tab->r = r;
+    }
+    if (!rc->dot_active) {
+        rc->dot_y0 = H; rc->dot_y1 = 0;
+        rc->dot_x0 = W; rc->dot_x1 = 0;
+        rc->dot_active = rc->dot_specks = true;
+        rc->dot_r = cr; rc->dot_g = cg; rc->dot_b = cb;
+    }
+    for (size_t si = 0; si < rc->path.subs_len; si++) {
+        const pgb_pt *p = rc->path.pts + rc->path.subs[si].start;
+        const double mx = 0.5 * ((double)p[0].x + p[1].x), my = 0.5 * ((double)p[0].y + p[1].y);
+        const double x = g->ctm.a * mx + g->ctm.c * my + g->ctm.e, y = g->ctm.b * mx + g->ctm.d * my + g->ctm.f;
+        if (!(x > -1.0 && y > -1.0 && x < W + 1.0 && y < H + 1.0)) continue;
+        const int qx = (int)((x + 2.0) * SPECK_AT + 0.5), qy = (int)((y + 2.0) * SPECK_AT + 0.5), ax = qx % SPECK_AT, ay = qy % SPECK_AT;
+        speck_shape *s = &rc->speck_tab->at[ay * SPECK_AT + ax];
+        /* From the pixel before, if it is in the first half of its own */
+        const int left = ax * 2 < SPECK_AT, up = ay * 2 < SPECK_AT, x0 = qx / SPECK_AT - 2 - left, y0 = qy / SPECK_AT - 2 - up;
+        if (!s->made) speck_shape_make(s, (double)ax / SPECK_AT + left, (double)ay / SPECK_AT + up, r);
+        for (int k = 0; k < 4; k++) {
+            const int px = x0 + (k & 1), py = y0 + (k >> 1);
+            if (s->area[k] <= 0.0f || (unsigned)px >= (unsigned)W || (unsigned)py >= (unsigned)H) continue;
+            speck_px *q = &rc->specks[(size_t)py * (size_t)W + (size_t)px];
+            q->held |= s->held[k];
+            q->area += s->area[k];
+            q->hits += s->hits[k];
+            if (px < rc->dot_x0) rc->dot_x0 = px;
+            if (px >= rc->dot_x1) rc->dot_x1 = px + 1;
+            if (py < rc->dot_y0) rc->dot_y0 = py;
+            if (py >= rc->dot_y1) rc->dot_y1 = py + 1;
+        }
+    }
+    return true;
+}
+
 static bool try_stroke_zero_len_dots(render_ctx *rc, const gs_state *g) {
     if (rc->grp || rc->path.has_deferred_cubics || rc->path.subs_len == 0) return false;
     for (size_t si = 0; si < rc->path.subs_len; si++) {
@@ -3819,7 +4127,7 @@ static bool try_stroke_zero_len_dots(render_ctx *rc, const gs_state *g) {
         wpx <= 8.0 && (int64_t)W * (int64_t)H <= 4194304) {
         if (rc->stroke_len > 0) flush_stroke_batch(rc);
         uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb);
-        if (rc->dot_active && (rc->dot_r != cr || rc->dot_g != cg || rc->dot_b != cb)) {
+        if (rc->dot_active && (rc->dot_specks || rc->dot_r != cr || rc->dot_g != cg || rc->dot_b != cb)) {
             flush_dot_batch(rc);
         }
         if (!rc->dot_mask) {
@@ -4467,7 +4775,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
         if (!rc->grp) ensure_bg_cleared(rc);
         pgb_path_ensure_flat(&rc->path);
         rc->surf_is_uniform = false;
-        bool batched = (!rc->grp && !g->stroke_is_pat && !do_fill && !rc->clip_pending && try_stroke_zero_len_dots(rc, g));
+        bool batched = (!rc->grp && !g->stroke_is_pat && !do_fill && !rc->clip_pending && (try_stroke_zero_len_dots(rc, g) || try_stroke_specks(rc, g)));
         if (!batched && !rc->grp && !g->stroke_is_pat && !do_fill && !rc->clip_pending && g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
             double scale = g->ctm_scale;
             double wpx = g->lw * scale;
@@ -5857,6 +6165,10 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
                             rc->n_nums = 0;
                             continue;
                         }
+                    } else if (g->line_cap == 1 && sp0->count == 2 && try_stroke_specks(rc, g)) {
+                        pgb_path_reset(&rc->path);
+                        rc->n_nums = 0;
+                        continue;
                     }
                 }
                 if (PGB_LIKELY(g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask && g->dash_len == 0 &&
@@ -7929,7 +8241,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
                 if (rc->stroke_len > 0) flush_stroke_batch(rc);
                 uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb);
-                if (rc->dot_active && (rc->dot_r != cr || rc->dot_g != cg || rc->dot_b != cb)) {
+                if (rc->dot_active && (rc->dot_specks || rc->dot_r != cr || rc->dot_g != cg || rc->dot_b != cb)) {
                     flush_dot_batch(rc);
                 }
                 if (!rc->dot_mask) {
@@ -8730,6 +9042,8 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     free_ir_pool(&rc);
     pgb_clip_lt_free(rc.lt);
     free(rc.dot_mask);
+    free(rc.specks);
+    free(rc.speck_tab);
     free(rc.stroke_batch);
     gs_stack_free(&rc);
     mask_ref_release(rc.clip_ref);

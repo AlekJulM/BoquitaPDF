@@ -2046,14 +2046,14 @@ bool pgb_stream_is_flate(pgb_doc *doc, const pgb_obj *stm_obj, int *predictor, i
     if (bpc) *bpc = 8;
     if (columns) *columns = 1;
     if (!stm_obj || stm_obj->type != PGB_OBJ_STREAM) return false;
-    pgb_obj *flt = pgb_dict_get(stm_obj, "Filter");
-    bool ok = false;
-    if (flt && flt->type == PGB_OBJ_NAME && strcmp(flt->u.name, "FlateDecode") == 0) ok = true;
-    if (flt && flt->type == PGB_OBJ_ARRAY && flt->u.arr.len == 1 &&
-        flt->u.arr.items[0]->type == PGB_OBJ_NAME && strcmp(flt->u.arr.items[0]->u.name, "FlateDecode") == 0) ok = true;
+    bool own_f = false, own_d = false, own_p = false;
+    pgb_obj *flt = pgb_resolve(doc, pgb_dict_get(stm_obj, "Filter"), &own_f);
+    const pgb_obj *name = flt && flt->type == PGB_OBJ_ARRAY && flt->u.arr.len == 1 ? pgb_val(doc, flt->u.arr.items[0]) : flt;
+    const bool ok = name && name->type == PGB_OBJ_NAME && strcmp(name->u.name, "FlateDecode") == 0;
+    if (own_f) pgb_obj_free(flt);
     if (!ok) return false;
-    pgb_obj *dp = pgb_dict_get(stm_obj, "DecodeParms");
-    if (dp && dp->type == PGB_OBJ_ARRAY && dp->u.arr.len > 0) dp = dp->u.arr.items[0];
+    pgb_obj *top = pgb_resolve(doc, pgb_dict_get(stm_obj, "DecodeParms"), &own_d), *dp = top;
+    if (top && top->type == PGB_OBJ_ARRAY) dp = top->u.arr.len > 0 ? pgb_resolve(doc, top->u.arr.items[0], &own_p) : NULL;
     if (dp && dp->type == PGB_OBJ_DICT) {
         int64_t v;
         if (predictor && pgb_obj_as_int(pgb_dict_val(doc, dp, "Predictor"), &v)) *predictor = (int)v;
@@ -2061,6 +2061,8 @@ bool pgb_stream_is_flate(pgb_doc *doc, const pgb_obj *stm_obj, int *predictor, i
         if (bpc && pgb_obj_as_int(pgb_dict_val(doc, dp, "BitsPerComponent"), &v)) *bpc = (int)v;
         if (columns && pgb_obj_as_int(pgb_dict_val(doc, dp, "Columns"), &v)) *columns = (int)v;
     }
+    if (own_p) pgb_obj_free(dp);
+    if (own_d) pgb_obj_free(top);
     return true;
 }
 

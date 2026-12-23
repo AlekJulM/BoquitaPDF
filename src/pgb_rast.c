@@ -743,8 +743,6 @@ static size_t cancel_opposite_edges(rast_edge *edges, size_t ne, uint32_t *ends,
 /* Points of the paths whose strokes are resolved as outlines */
 #define MAX_STROKE_PTS 65536u
 
-#define PGB_MIN(a, b) ((a) < (b) ? (a) : (b))
-#define PGB_MAX(a, b) ((a) > (b) ? (a) : (b))
 
 /* Where outlines of a path may overlap; elsewhere the winding is 0 or that of the inside */
 typedef struct overlap_box { float x0, x1, y0, y1; } overlap_box;
@@ -1202,11 +1200,18 @@ static inline double cover_even_odd(double v) {
 }
 
 static inline bool none_in_16(const float *a, const float *b) {
+#if defined(__SSE2__)
+    __m128 o = _mm_or_ps(_mm_loadu_ps(a), _mm_loadu_ps(b));
+    for (int i = 4; i < 16; i += 4) o = _mm_or_ps(o, _mm_or_ps(_mm_loadu_ps(a + i), _mm_loadu_ps(b + i)));
+    const __m128i z = _mm_cmpeq_epi32(_mm_castps_si128(o), _mm_setzero_si128());
+    return _mm_movemask_epi8(z) == 0xffff;
+#else
     uint32_t u[16], v[16], any = 0;
     memcpy(u, a, sizeof(u));
     memcpy(v, b, sizeof(v));
     for (int i = 0; i < 16; i++) any |= u[i] | v[i];
     return any == 0;
+#endif
 }
 
 static void band_scan_task(int band_idx, int wid, void *v) {
@@ -1350,9 +1355,11 @@ static void band_scan_task(int band_idx, int wid, void *v) {
                 uint8_t spx[4] = { pgb_f2u8(c->r), pgb_f2u8(c->g), pgb_f2u8(c->b), 255 };
                 memcpy(&solid_u32, spx, 4);
             }
+            int look = 0; /* with an edge just ahead, not to be looked for again until here */
             for (int lx = 0; lx < bw; lx++) {
                 /* No edge in the next 16 pixels: all of them as the last one */
-                while (lx + 16 <= bw && none_in_16(crow_b + lx, arow_b + lx)) {
+                while (lx >= look && lx + 16 <= bw) {
+                    if (!none_in_16(crow_b + lx, arow_b + lx)) { look = lx + 4; break; }
                     double ac = c->even_odd ? cover_even_odd(wacc) : fabs(wacc);
                     if (ac > 1e-5) {
                         if (!fast_solid || ac < 0.9999) break;
@@ -1785,8 +1792,15 @@ static bool runs_apart(const mono_run *m, const mono_run *q, const pgb_pt *a, co
                        const pgb_pt *c, const pgb_pt *d, int *budget) {
     for (;;) {
         if (--*budget < 0) return false;
+#if defined(__SSE2__)
+        const __m128 p0 = _mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)(const void *)a), p1 = _mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)(const void *)b);
+        const __m128 q0 = _mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)(const void *)c), q1 = _mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)(const void *)d);
+        const __m128 past = _mm_or_ps(_mm_cmplt_ps(_mm_max_ps(p0, p1), _mm_min_ps(q0, q1)), _mm_cmplt_ps(_mm_max_ps(q0, q1), _mm_min_ps(p0, p1)));
+        if (_mm_movemask_ps(past)) return true;
+#else
         if (PGB_MAX(a->x, b->x) < PGB_MIN(c->x, d->x) || PGB_MAX(c->x, d->x) < PGB_MIN(a->x, b->x) ||
             PGB_MAX(a->y, b->y) < PGB_MIN(c->y, d->y) || PGB_MAX(c->y, d->y) < PGB_MIN(a->y, b->y)) return true;
+#endif
         const ptrdiff_t lm = b - a, lq = d - c;
         if (lm == 1 && lq == 1) {
             /* One after the other: they only meet at their vertex, unless the second goes back over the first */

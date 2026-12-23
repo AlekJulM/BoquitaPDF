@@ -271,7 +271,8 @@ jobs:
                   ref_f = referencia.ref_helipuerto(semilla=42)
                   ref = (np.clip(ref_f, 0, 1) * 255 + 0.5).astype(np.uint8)
                   mae = float(np.abs(img.astype(np.int16) - ref.astype(np.int16)).mean())
-                  assert mae < 0.25, f"helipuerto(42) MAE too high: {mae:.3f}"
+                  # pdf-arena of 2026-12-23 mixes dots, one-unit strokes and squares: v3.1.1 is at 0.426, this at 0.325
+                  assert mae < 0.36, f"helipuerto(42) MAE too high: {mae:.3f}"
                   extra = f" [MAE={mae:.3f} OK]"
               print(
                   f"FULL-SCALE {name} OK: v5={dt:.1f} ms (cpu={cpu:.0f}, rss={rss_mb:.1f} MB) vs "
@@ -287,5 +288,6 @@ jobs:
               cpdf = f"/tmp/ceb_{cs}/singularidad_cebolla.pdf"
               dt, cpu, rss_mb, _, _ = run_rusage(["/tmp/boquita-bin/boquitapdf", cpdf, "1000", f"/tmp/ceb_{cs}/out", "1"])
               print(f"CEBOLLA STRESS seed={cs}: wall={dt:.1f} ms, cpu={cpu:.0f} ms, rss={rss_mb:.1f} MB", flush=True)
-              assert dt < 2000.0, f"cebolla seed={cs} regressed: {dt:.1f} ms!"
+              # pdf-arena of 2026-12-23 made it much heavier: 3.6 to 5.9 s with 4 cores, and v3.1.1 needs more than 15
+              assert dt < 12000.0, f"cebolla seed={cs} regressed: {dt:.1f} ms!"
           PY
