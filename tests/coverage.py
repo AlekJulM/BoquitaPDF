@@ -13,7 +13,7 @@ import numpy as np
 
 EXE = os.path.abspath(sys.argv[1])
 TMP = tempfile.mkdtemp()
-FONT = b"/Font<</A<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>"
+FONT = b"/Font<</A<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>/B<</Type/Font/Subtype/Type1/BaseFont/Times-Bold>>>>"
 failed = 0
 
 
@@ -354,6 +354,20 @@ half = packed[:len(packed) * 6 // 10]
 want = draw(zlib.decompressobj().decompress(half), 600, threads=1)
 for n in (1, 4):
     check("long content that breaks off, %d threads" % n, draw(b"", 600, threads=n, packed=half), want, 0)
+
+# What a piece sets lasts beyond it, even when set among marks that leave no ink
+TINY = b"\n".join(b"%d.3 %d.6 m %d.9 %d.6 l %d.5 %d.9 l h f" % ((300 + i * 7 % 280, 300 + i * 13 % 280) * 3) for i in range(30000))
+LASTS = ((b"font of tiny text", b"BT /A 40 Tf ET BT /B .3 Tf 10 10 Td (abc) Tj ET", b"BT 60 0 0 60 40 40 Tm (Hola) Tj ET"),
+         (b"size from before", b"/A 40 Tf", b"BT .5 0 0 .5 40 40 Tm (Hola) Tj ET"),
+         (b"TD of tiny text", b"BT /A .3 Tf 1 -33 TD (abc) Tj ET", b"BT /A 30 Tf 40 200 Td (Uno) Tj T* (Dos) Tj ET"),
+         (b"cs", b"1 0 0 rg /DeviceRGB cs", b"40 40 100 100 re f"), (b"CS", b"1 0 0 RG /DeviceRGB CS 6 w", b"40 40 100 100 re S"),
+         (b"k", b"0 .2 .9 .5 k", b"40 40 100 100 re f"), (b"w", b"[.5] 0 d 1.286 w 2 J .823 G", b"\n".join(b"%d.06 232.33 m 65.96 68.45 l 20.17 143.06 547.53 3%d.62 92.86 308.23 c h S" % (i, i) for i in range(10, 99))),
+         (b"curve", b"0 J", b"349.12 49.23 m 542.35 142.24 l 272.41 420.55 545.73 381.22 256.52 82.90 c f 9 w 100 300 m 150 500 250 500 280 300 c h S"))
+for name, sets, uses in LASTS:
+    page = zlib.compress(b"\n".join((TINY, sets, TINY, uses, TINY)), 1)
+    one = draw(b"", 600, 300, threads=1, packed=page)
+    for n in (2, 4):
+        check("%s, set in one piece and used in another, %d threads" % (name.decode(), n), draw(b"", 600, 300, threads=n, packed=page), one, 0)
 
 print("%d failed" % failed)
 sys.exit(1 if failed else 0)

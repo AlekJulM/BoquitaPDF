@@ -2221,7 +2221,7 @@ typedef struct pgb_wave_ctx {
     const uint8_t *pred_win;
     pgb_chunk_res *results;
     double secs[32];
-    double t_end[32]; /* when each chunk was done */
+    double t_start[32]; /* when each chunk was taken */
 } pgb_wave_ctx;
 
 static inline double thread_cpu_s(void) {
@@ -2254,63 +2254,59 @@ static void decode_chunk_task(int idx, int wid, void *v) {
         return;
     }
     bool known = (idx == 0 && w->chunk0_has_win);
+    w->t_start[idx] = pgb_now_s();
     double t0 = thread_cpu_s();
     decode_speculative_chunk(w->raw, w->raw_len, sb, eb, false,
                              known, known ? w->chunk0_win : NULL,
                              !known && w->use_two_probe, w->pred_win,
                              &w->results[idx]);
     w->secs[idx] = thread_cpu_s() - t0;
-    w->t_end[idx] = pgb_now_s();
 }
 
-/* How many times faster the first chunk of a wave goes, the only one that knows what came before it. It depends on the
- * machine, on the system's libz and on the data: so it is measured, not assumed. It only sets where a wave is cut */
-static double measured_ratio(const pgb_wave_ctx *w, const pgb_chunk_res *res, double old) {
-    double bits = 0, secs = 0;
-    for (int i = 1; i < w->n_chunks; i++) {
-        if (!res[i].ok || res[i].actual_end_bit <= res[i].start_bit) return old;
-        bits += (double)(res[i].actual_end_bit - res[i].start_bit);
-        secs += w->secs[i];
-    }
-    double bits0 = (double)(res[0].actual_end_bit - res[0].start_bit);
-    if (!res[0].ok || !(bits > 0 && bits0 > 0 && secs > 1e-5 && w->secs[0] > 1e-5)) return old;
-    double now = (bits0 / w->secs[0]) / (bits / secs);
-    now = now < 1.0 ? 1.0 : (now > 4.0 ? 4.0 : now);
-    return 0.5 * (old + now);
+/* How the next waves are cut, so that all the cores end at once. The span stays the same, since what comes next may be
+ * already read */
+typedef struct wave_cut { size_t span, size[32]; } wave_cut;
+
+static void cut_even(wave_cut *c, int n) {
+    for (int i = 0; i < n; i++) c->size[i] = c->span / (size_t)n;
 }
 
-/* Bytes that the last chunk of a wave should have had less than it did, to end with the others */
-static double measured_excess(const pgb_wave_ctx *w) {
-    const int last = w->n_chunks - 1;
-    double bits = 0, secs = 0, others = 0;
-    for (int i = 0; i <= last; i++) {
-        if (!w->results[i].ok) return 0.0;
-        if (i < last) others += w->t_end[i] / (double)last;
-        if (i > 0) { bits += (double)(w->results[i].actual_end_bit - w->results[i].start_bit); secs += w->secs[i]; }
-    }
-    return last > 0 && secs > 1e-5 ? (w->t_end[last] - others) * bits / secs / 8.0 : 0.0;
-}
-
-/* How the next waves are cut, so that all the cores end at once: the first chunk goes `ratio` times faster than the
- * others, and whoever takes the last one starts `late` bytes after them. The span stays the same, since what comes next
- * may be already read */
-typedef struct wave_cut { size_t span, first, mid, last; double ratio, late; } wave_cut;
-
-static void cut_wave(wave_cut *c, int n) {
+/* Each chunk starts when a core gets free, and the first one, the only one that knows what came before it, goes several
+ * times faster. How much depends on the machine, on the system's libz and on the data: so it is measured, not assumed.
+ * With the start and the speed of each, the end they would all share follows, and halfway there is the next cut */
+static void cut_again(wave_cut *c, const pgb_wave_ctx *w) {
     enum { LEAST = 128 * 1024 };
-    const double span = (double)c->span;
-    double mid = (span + c->late) / (c->ratio + (double)(n - 1)), last = mid - c->late;
-    if (last < (double)LEAST && n > 1) {
-        last = (double)LEAST;
-        mid = (span - last) / (c->ratio + (double)(n - 2));
+    const int n = w->n_chunks;
+    double speed[32], left = (double)c->span, all = 0.0, end = 0.0;
+    bool least[32] = { false };
+    if (left <= (double)LEAST * n) return;
+    for (int i = 0; i < n; i++) {
+        const pgb_chunk_res *r = &w->results[i];
+        if (!r->ok || r->actual_end_bit <= r->start_bit || w->secs[i] <= 1e-5) return;
+        speed[i] = (double)(r->actual_end_bit - r->start_bit) / 8.0 / w->secs[i];
+        all += speed[i];
+        left += (w->t_start[i] - w->t_start[0]) * speed[i];
     }
-    c->mid = (size_t)mid;
-    c->last = (size_t)last;
-    c->first = c->span - (n > 1 ? c->last + c->mid * (size_t)(n - 2) : 0);
-}
-
-static size_t cut_at(const wave_cut *c, int i, int n) {
-    return i == 0 ? c->first : i == n - 1 ? c->last : c->mid;
+    for (bool again = true; again;) {
+        again = false;
+        end = left / all;
+        for (int i = 0; i < n; i++) {
+            const double from = w->t_start[i] - w->t_start[0];
+            if (least[i] || (end - from) * speed[i] >= (double)LEAST) continue;
+            least[i] = again = true;
+            all -= speed[i];
+            left -= from * speed[i] + (double)LEAST;
+            break;
+        }
+        if (all <= 0.0) return;
+    }
+    size_t rest = c->span;
+    for (int i = n - 1; i > 0; i--) {
+        const double to = least[i] ? (double)LEAST : (end - (w->t_start[i] - w->t_start[0])) * speed[i];
+        c->size[i] = PGB_MIN((size_t)(0.5 * ((double)c->size[i] + to)), rest);
+        rest -= c->size[i];
+    }
+    c->size[0] = rest;
 }
 
 static inline void build_resolve_lut(const uint8_t *win, uint8_t *lut) {
@@ -2695,7 +2691,7 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, pgb_chunk_res *results
         int n_chunks = 0;
         size_t wave_span = 0;
         for (int i = 0; i < max_wave; i++) {
-            size_t sz = cut_at(&w->cut, i, max_wave);
+            size_t sz = w->cut.size[i];
             if (i > 0 && wave_span + min_chunk > rem_bytes) break;
             wave_span += sz;
             n_chunks++;
@@ -2751,7 +2747,7 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, pgb_chunk_res *results
         uint64_t acc_bits = local_start_bit;
         int actual_n = 1;
         for (int i = 1; i < n_chunks; i++) {
-            uint64_t chunk_bits = (uint64_t)cut_at(&w->cut, i - 1, max_wave) * 8ULL;
+            uint64_t chunk_bits = (uint64_t)w->cut.size[i - 1] * 8ULL;
             acc_bits += chunk_bits;
             if (acc_bits >= (uint64_t)local_len * 8u - 65536u) {
                 break;
@@ -2759,7 +2755,7 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, pgb_chunk_res *results
             boundaries[actual_n++] = acc_bits;
         }
         n_chunks = actual_n;
-        uint64_t end_guess = acc_bits + (uint64_t)cut_at(&w->cut, n_chunks - 1, max_wave) * 8ULL;
+        uint64_t end_guess = acc_bits + (uint64_t)w->cut.size[n_chunks - 1] * 8ULL;
         bool last_wave = covers_eof && (end_guess + 512ULL * 1024ULL * 8ULL >= (uint64_t)local_len * 8u);
         int n_find = last_wave ? (n_chunks - 1) : n_chunks;
         if (!last_wave) {
@@ -2800,7 +2796,7 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, pgb_chunk_res *results
         if (valid_chunks == 0) {
             if (!covers_eof) {
                 w->cut.span *= 2;
-                cut_wave(&w->cut, max_wave);
+                cut_even(&w->cut, max_wave);
                 continue;
             }
             clean_b[1] = UINT64_MAX;
@@ -2851,7 +2847,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     int max_wave = nt;
     if (max_wave > 16) max_wave = 16;
 
-    /* Waves start in equal chunks, and then the first one is sized by measured_ratio */
+    /* Waves start in equal chunks, and cut_again moves the cuts from then on */
     size_t cbytes = raw_len / (size_t)max_wave;
     size_t max_cbytes;
     if (raw_len >= 200 * 1024 * 1024) max_cbytes = 768 * 1024;
@@ -2871,7 +2867,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     pgb_chunk_res *results = sets[0];
     w->mem_raw = mem_raw; w->fd = fd; w->stream_len = raw_len; w->raw_file_off = raw_file_off;
     w->nt = nt; w->max_wave = max_wave;
-    w->cut = (wave_cut){ cbytes * (size_t)max_wave, cbytes, cbytes, cbytes, 1.0, 0.0 };
+    w->cut.span = cbytes * (size_t)max_wave;
+    cut_even(&w->cut, max_wave);
     if (fd >= 0 && raw_len >= 16 * 1024 * 1024) {
         io_prefetch_init(&w->pf, fd, raw_file_off);
     }
@@ -2918,13 +2915,8 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         /* Phase 2: Speculatively decode all chunks of the wave in parallel into persistent buffers! */
         if (opened) pgb_async_wait(&ahead);
         else        pgb_parallel_for(valid_chunks, nt, decode_chunk_task, &w->ctx);
-        const bool overlapped = opened;
         opened = false;
-        if (valid_chunks == max_wave && max_wave > 1) {
-            w->cut.ratio = measured_ratio(&w->ctx, results, w->cut.ratio);
-            if (overlapped) w->cut.late = PGB_MAX(0.0, w->cut.late + 0.5 * measured_excess(&w->ctx));
-            cut_wave(&w->cut, max_wave);
-        }
+        if (valid_chunks == max_wave && max_wave > 1) cut_again(&w->cut, &w->ctx);
 
         /* Fast check: did every chunk align cleanly? (99.9%+ of waves!) */
         bool all_ok = (wave_wins != NULL);
@@ -3323,7 +3315,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         }
         if (reread) {
             w->cut.span *= 2;
-            cut_wave(&w->cut, max_wave);
+            cut_even(&w->cut, max_wave);
         }
     }
 
