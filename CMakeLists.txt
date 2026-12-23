@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(boquitapdf VERSION 3.1.1 LANGUAGES C)
+project(boquitapdf VERSION 3.2.0 LANGUAGES C)
 
 option(BOQUITA_BUILD_CLI "Build standalone boquitapdf CLI" ON)
 

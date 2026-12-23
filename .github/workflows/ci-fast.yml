@@ -32,7 +32,7 @@ jobs:
           cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-v311-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/boquita-v311-bin -DBOQUITAPDF_FUENTE=/tmp/boquita-v311
           cmake --build /tmp/boquita-v311-build --parallel
 
-      - name: Verify Conformidad (56/56 ISO 32000-1)
+      - name: Verify Conformidad (ISO 32000-1)
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q numpy
@@ -52,10 +52,24 @@ jobs:
           assert len(rows) >= 56 and len(bad) == 0, f"{len(bad)} conformidad failures (total={len(rows)})"
           PY
 
+      - name: Verify ordinary pages (96, random seed)
+        if: runner.os == 'Linux' && runner.arch == 'X64' # the output is the same on all, and the answers take minutes
+        run: |
+          /tmp/venv/bin/pip install -q pillow
+          /tmp/venv/bin/python3 /tmp/pdf-arena/corrientes.py
+          rm -f /tmp/pdf-arena/medir/paginas_corrientes.jsonl
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/paginas_corrientes.py medir --lectores boquitapdf
+          /tmp/venv/bin/python3 - <<'PY'
+          import json
+          r = json.loads(open("/tmp/pdf-arena/medir/paginas_corrientes.jsonl").readline())
+          print("Seed", r["semilla"], r["cuenta"], "worst", max(d if d is not None else 100 for d in r["dif"]), "%")
+          assert r["cuenta"].get("bien") == r["paginas"] == 96, r["cuenta"]
+          PY
+
       - name: Verify exact coverage (text, polygons, strokes, clips, functions)
         run: /tmp/venv/bin/python3 tests/coverage.py /tmp/boquita-bin/boquitapdf
 
-      - name: Verify Estabilidad (29 hostile + 150 fuzz under ASan + UBSan)
+      - name: Verify Estabilidad (hostile + 150 fuzz under ASan + UBSan)
         run: |
           mkdir -p /tmp/pdf-arena/lectores/bin-asan
           # GCC en Linux ARM64: la pila falsa de ASan no libera sus marcos y cada llamada recorre la tabla entera
