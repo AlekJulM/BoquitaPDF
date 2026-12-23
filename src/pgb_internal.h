@@ -321,6 +321,23 @@ typedef struct pgb_tex_cache_entry {
     uint8_t *drawn; /* see pgb_surface; made when it is first used again */
 } pgb_tex_cache_entry;
 
+/* A form as drawn on a page, for the pages that show it again: a letterhead, a border, a watermark. It is the same
+ * drawing if it goes to the same place and all it may inherit is the same */
+#define PGB_KEPT_FORMS 3
+typedef struct pgb_form_look {
+    double lw, miter_limit;
+    float fill[3], stroke[3];
+    int w, h, line_cap, line_join;
+    char fill_cs[64], stroke_cs[64];
+} pgb_form_look;
+typedef struct pgb_kept_form {
+    int obj_num;
+    bool never; /* it depends on what is under it, or on the page */
+    pgb_mat ctm;
+    pgb_form_look look;
+    uint8_t *rgba, *drawn; /* as in pgb_surface; NULL until it is seen again */
+} pgb_kept_form;
+
 /* Cached rendered SMask (8-bit W*H, keyed by exact CTM, /BC, and /TR!) */
 typedef struct pgb_smask_cache_entry {
     int obj_num;
@@ -425,6 +442,8 @@ struct pgb_doc {
     /* Masks of images, reduced to about the size they are seen at */
     struct { int num, w, h; uint8_t *data; } small_masks[8];
     int small_masks_len;
+    pgb_kept_form kept_forms[PGB_KEPT_FORMS];
+    int kept_forms_next;
 
     /* SMask cache (avoids re-rendering identical radial/form soft masks across levels!) */
     pgb_smask_cache_entry smask_cache[PGB_SMASK_CACHE_MAX];

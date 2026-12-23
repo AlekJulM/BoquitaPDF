@@ -18,10 +18,10 @@ FONT = b"/Font<</A<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>/B<</Type/Font/
 failed = 0
 
 
-def draw(content, box=64, side=None, threads=None, res=b"", extra=(), packed=None):
+def draw(content, box=64, side=None, threads=None, res=b"", extra=(), packed=None, media=None):
     """Darkness of each pixel, 0 to 255. `packed` is the content compressed, to go in its place."""
     objs = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
-            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 %d %d]/Contents 4 0 R/Resources<<%s>>>>" % (box, box, FONT + res),
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 %g %g]/Rotate %d/Contents 4 0 R/Resources<<%s>>>>" % ((media or (box, box, 0)) + (FONT + res,)),
             b"<</Length %d>>stream\n" % len(content) + content + b"\nendstream"] + list(extra)
     if packed:
         objs[3] = b"<</Filter/FlateDecode/Length %d>>stream\n" % len(packed) + packed + b"\nendstream"
@@ -271,6 +271,47 @@ def shrunk(w, h, bits, kind, seed):
 for w, h, tol in ((130, 170, 1.0), (530, 1210, 1.0), (2503, 2101, 9.0)):
     for bits, kind in ((1, "plain"), (4, "plain"), (8, "plain"), (16, "plain"), (1, "stencil"), (1, "smask"), (8, "smask")):
         check("%dx%d image, %d bits, %s" % (w, h, bits, kind), shrunk(w, h, bits, kind, w + bits), 0, tol)
+
+# A page whose width is not a whole number of pixels: what it draws is not stretched to fill the last one
+for turn, w, h in ((0, 66.55, 100), (90, 100, 66.55), (180, 66.55, 100), (270, 100, 66.55)):
+    got = draw(b"0 0 0 rg 60 0 1 100 re f" if turn in (0, 180) else b"0 0 0 rg 0 60 100 1 re f", 100, 100, media=(w, h, turn))
+    at = 60 if turn in (0, 90) else 5  # from the other side, 66.55 - 61 = 5.55
+    check("page of 66.55 x 100, turned %d" % turn, got[50, at:at + 2], [255, 0] if at == 60 else [114.75, 140.25], 1)
+
+# A form that many pages show, kept from the second on: it must look as if drawn each time, whatever each page sets before
+def pages(contents, form, box="0 0 64 64", res=b""):
+    n = len(contents)
+    objs = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Count %d/Kids[%s]>>" % (n, b" ".join(b"%d 0 R" % (4 + 2 * i) for i in range(n))),
+            b"<</Type/XObject/Subtype/Form/BBox[%s]%s/Length %d>>stream\n%s\nendstream" % (box.encode(), res, len(form), form)]
+    for i, c in enumerate(contents):
+        objs += [b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 64 64]/Contents %d 0 R/Resources<</XObject<</F 3 0 R>>/ExtGState<</G<</ca .5/CA .5>>>>>>>>" % (5 + 2 * i),
+                 b"<</Length %d>>stream\n%s\nendstream" % (len(c), c)]
+    out, at = b"%PDF-1.7\n", []
+    for i, o in enumerate(objs):
+        at.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (i + 1, o)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % k for k in at)
+    out += b"trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % (len(objs) + 1, out.rindex(b"xref\n0 "))
+    pdf, img = os.path.join(TMP, "p.pdf"), os.path.join(TMP, "p")
+    with open(pdf, "wb") as f:
+        f.write(out)
+
+    def show(which):
+        subprocess.run([EXE, pdf, "64", img] + [str(k + 1) for k in which], check=True, capture_output=True)
+        pics = []
+        for k in which:
+            with open("%s_p%d.ppm" % (img, k + 1), "rb") as f:
+                pics.append(np.frombuffer(f.read().split(b"\n", 3)[3], np.uint8).astype(float))
+        return pics
+    return max(np.abs(a - show([k])[0]).max() for k, a in enumerate(show(range(n))))
+
+
+border = b" ".join(b"%d %d m %d %d l %d %d l h f" % (x, y, x + 9, y + 2, x + 3, y + 8) for x in range(0, 60, 5) for y in range(0, 60, 5))
+befores = [b"", b"1 0 0 rg", b"1 0 0 rg", b"0 0 1 rg", b"0 0 1 rg", b".5 g 0 0 40 40 re f", b".5 g 0 0 40 40 re f", b"/G gs", b"/G gs", b"1 0 0 1 7.3 2.1 cm",
+           b"1 0 0 1 7.3 2.1 cm", b"0 0 30 30 re W n 1 0 0 rg", b"0 0 30 30 re W n 1 0 0 rg", b"1 0 0 rg", b"0 0 1 rg"]
+for name, form in ((b"colour inherited", border), (b"stroked", border.replace(b"h f", b"s")), (b"own colour", b"0 .6 .2 rg " + border)):
+    for box in ("0 0 64 64", "10 10 45.5 50"):
+        check("form on many pages, %s, %s" % (name.decode(), box), pages([b"q %s /F Do Q 1 0 1 rg 20 20 9 9 re f" % b for b in befores], form, box), 0, 2)
 
 # Patterns seen from very far, down to their mean, and from very near
 def tiled(cell, size, step=100):
