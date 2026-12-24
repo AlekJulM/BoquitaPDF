@@ -1,5 +1,6 @@
 #include "pgb_internal.h"
 #include "pgb_font_tables.h"
+#include <dirent.h>
 
 /* ============================================================================
  * Pure-C11 ISO 32000-1 Embedded & Standard-14 Font Engine:
@@ -510,6 +511,9 @@ typedef struct sub_glyph {
 /* Finds a glyph by name, else by Unicode value, else (code >= 0) through the font's own encoding. */
 static bool sub_font_glyph(std14_id sid, const char *name, uint32_t uni, int code, sub_glyph *out);
 static void sub_glyph_append(pgb_path *dst, const sub_glyph *gl, std14_id sid, double pdf_w, pgb_mat g2t, pgb_mat t2d);
+/* The installed font that has the name the PDF asks for, or -1; and one of its glyphs, by Unicode value. */
+static int installed_font(const char *base_name);
+static bool installed_glyph(int font, uint32_t uni, sub_glyph *out);
 
 /* A word under a pixel high: a band with the ink that Helvetica has on average */
 static void tiny_word(pgb_surface *surf, pgb_mat t2d, double u0, double u1, double v, double dev_h,
@@ -540,6 +544,7 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
     }
     std14_id sid = match_std14_font(bname, flags);
     const bool twin = is_metric_twin(bname);
+    int inst = -2; /* not looked for yet */
     pgb_obj *enc_raw = font_dict ? pgb_dict_get(font_dict, "Encoding") : NULL;
     double th = tz * 0.01;
     pgb_mat t2d = pgb_mat_mul(tm, ctm);
@@ -608,9 +613,11 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
         char gname[64];
         const char *gn = lookup_encoding_name_base(doc, enc_raw, code, implicit, gname, sizeof(gname));
         sub_glyph gl = { NULL, 0.0 };
-        bool have_gl = sub_font_glyph(sid, gn, gn ? glyph_name_to_unicode(gn) : 0u, gn ? -1 : (int)code, &gl);
+        if (inst == -2) inst = installed_font(bname);
+        const bool real = gn && installed_glyph(inst, glyph_name_to_unicode(gn), &gl);
+        bool have_gl = real || sub_font_glyph(sid, gn, gn ? glyph_name_to_unicode(gn) : 0u, gn ? -1 : (int)code, &gl);
         uint32_t cp = gn ? glyph_name_to_unicode(gn) : (uint32_t)code;
-        double own_w = (cp >= 32 && cp <= 126 && implicit) ? std14_glyph_width(sid, cp)
+        double own_w = real ? gl.width : (cp >= 32 && cp <= 126 && implicit) ? std14_glyph_width(sid, cp)
                                                            : (have_gl ? gl.width : std14_glyph_width(sid, cp));
         if (gn && strcmp(gn, ".notdef") == 0) own_w = std14_glyph_width(sid, ' '); /* blank, as wide as a space */
         double w = own_w;
@@ -624,7 +631,7 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
             }
         }
         if (render_mode != 3 && have_gl && gl.path) {
-            sub_glyph_append(&dev_path, &gl, sid, from_pdf && !twin ? w : 0.0,
+            sub_glyph_append(&dev_path, &gl, real ? STD14_HELV : sid, from_pdf && !twin ? w : 0.0,
                              (pgb_mat){ 0.001 * font_size * th, 0.0, 0.0, 0.001 * font_size, pen_x, trise }, t2d);
         }
         pen_x += ((w * 0.001 + tj_take(&tj, i + 1u)) * font_size + tc + (code == 0x20 ? tw : 0.0)) * th;
@@ -2845,20 +2852,50 @@ static sys_entry *sys_slot(sys_entry *map, size_t cap, uint32_t key) {
     return &map[i];
 }
 
-/* Called with g_sub_mu held. Outlines are in thousandths, like those of the built-in fonts */
-static bool sys_font_glyph(uint32_t uni, int style, sub_glyph *out) {
-    if (uni < 0x80 || uni > 0x10FFFFu) return false;
+/* The entry of a key, new if it has no key yet. NULL when out of memory */
+static sys_entry *sys_entry_of(uint32_t key) {
     if (g_sys_len * 2 >= g_sys_cap) {
         size_t cap = g_sys_cap ? g_sys_cap * 2 : 512;
         sys_entry *n = (sys_entry *)calloc(cap, sizeof(*n));
-        if (!n) return false;
+        if (!n) return NULL;
         for (size_t i = 0; i < g_sys_cap; i++) if (g_sys_map[i].key) *sys_slot(n, cap, g_sys_map[i].key) = g_sys_map[i];
         free(g_sys_map);
         g_sys_map = n;
         g_sys_cap = cap;
     }
+    return sys_slot(g_sys_map, g_sys_cap, key);
+}
+
+/* Outlines are in thousandths, like those of the built-in fonts */
+static bool sys_entry_fill(sys_entry *e, const sys_face *f, uint32_t uni) {
+    uint16_t gid = ttf_cmap_lookup(&f->tf, uni);
+    pgb_path *p = gid ? (pgb_path *)malloc(sizeof(pgb_path)) : NULL;
+    if (!p) return false;
+    pgb_path_init(p);
+    if (f->is_cff) {
+        pgb_mat m;
+        pgb_path raw;
+        pgb_path_init(&raw);
+        e->width = cff_face_glyph(&f->cff, gid, &raw, &m) * m.a * 1000.0;
+        pgb_path_ensure_flat(&raw);
+        append_transformed_path(p, &raw, pgb_mat_mul(m, (pgb_mat){ 1000, 0, 0, 1000, 0, 0 }));
+        pgb_path_free(&raw);
+    } else {
+        double s = 1000.0 / f->tf.units_per_em;
+        e->width = ttf_advance_width(&f->tf, gid) * s;
+        ttf_build_glyph_path(&f->tf, gid, (pgb_mat){ s, 0, 0, s, 0, 0 }, p);
+        pgb_path_ensure_flat(p);
+    }
+    e->path = p;
+    return true;
+}
+
+/* Called with g_sub_mu held */
+static bool sys_font_glyph(uint32_t uni, int style, sub_glyph *out) {
+    if (uni < 0x80 || uni > 0x10FFFFu) return false;
     uint32_t key = (uint32_t)(style + 1) << 24 | uni;
-    sys_entry *e = sys_slot(g_sys_map, g_sys_cap, key);
+    sys_entry *e = sys_entry_of(key);
+    if (!e) return false;
     if (!e->key) {
         e->key = key;
         g_sys_len++;
@@ -2866,30 +2903,138 @@ static bool sys_font_glyph(uint32_t uni, int style, sub_glyph *out) {
         for (size_t k = 0; k < 2 * nf && !e->path; k++) { /* first the ones of the wanted style, then any */
             sys_face *f = &g_sys_faces[k % nf];
             if ((k < nf) != (f->style == style) || !sys_face_open(f)) continue;
-            uint16_t gid = ttf_cmap_lookup(&f->tf, uni);
-            pgb_path *p = gid ? (pgb_path *)malloc(sizeof(pgb_path)) : NULL;
-            if (!p) continue;
-            pgb_path_init(p);
-            if (f->is_cff) {
-                pgb_mat m;
-                pgb_path raw;
-                pgb_path_init(&raw);
-                e->width = cff_face_glyph(&f->cff, gid, &raw, &m) * m.a * 1000.0;
-                pgb_path_ensure_flat(&raw);
-                append_transformed_path(p, &raw, pgb_mat_mul(m, (pgb_mat){ 1000, 0, 0, 1000, 0, 0 }));
-                pgb_path_free(&raw);
-            } else {
-                double s = 1000.0 / f->tf.units_per_em;
-                e->width = ttf_advance_width(&f->tf, gid) * s;
-                ttf_build_glyph_path(&f->tf, gid, (pgb_mat){ s, 0, 0, s, 0, 0 }, p);
-                pgb_path_ensure_flat(p);
-            }
-            e->path = p;
+            sys_entry_fill(e, f, uni);
         }
     }
     out->path = e->path;
     out->width = e->width;
     return e->path != NULL;
+}
+
+/* ============================================================================
+ * 3d. Installed fonts by name: a font that the PDF asks for and does not bring, or brings damaged
+ * ============================================================================ */
+enum { FONT_KEY = 48, FONT_DEPTH = 4, FONT_FILES = 20000, NAMED_FONTS = 128, NAMED_STYLE = 16 };
+
+typedef struct font_file { char key[FONT_KEY]; char *path; } font_file;
+
+static font_file *g_font_files;
+static size_t g_n_font_files, g_cap_font_files;
+static bool g_font_files_read;
+static struct { char key[FONT_KEY]; sys_face face; bool here; } g_named[NAMED_FONTS];
+static int g_n_named;
+
+/* What is left of the name of a font, or of its file, once the many ways to write it are taken away: only small letters
+ * and digits, with no "PS", "MT" nor "Regular". False if it does not fit */
+static bool font_key(const char *name, size_t len, char key[FONT_KEY]) {
+    static const struct { const char *from, *to; } word[] = {
+        { "PSMT", "" }, { "PS", "" }, { "MT", "" }, { "Regular", "" }, { "Oblique", "italic" }
+    };
+    size_t n = 0;
+    for (size_t i = 0; i < len;) {
+        size_t k = 0, l = 0;
+        for (; k < sizeof(word) / sizeof(word[0]); k++) {
+            l = strlen(word[k].from);
+            if (i > 0 && i + l <= len && memcmp(name + i, word[k].from, l) == 0) break;
+        }
+        char one[2] = { 0, 0 };
+        const char *add = one;
+        if (k < sizeof(word) / sizeof(word[0])) {
+            add = word[k].to;
+            i += l;
+        } else {
+            const unsigned char c = (unsigned char)name[i++];
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c >= 0x80) one[0] = (char)c;
+            else if (c >= 'A' && c <= 'Z') one[0] = (char)(c + 32);
+        }
+        for (; *add; add++) {
+            if (n + 1 >= FONT_KEY) return false;
+            key[n++] = *add;
+        }
+    }
+    key[n] = '\0';
+    return n > 0;
+}
+
+static void read_font_dir(const char *dir, int depth) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    for (struct dirent *e; (e = readdir(d)) != NULL && g_n_font_files < FONT_FILES;) {
+        const char *const name = e->d_name;
+        if (name[0] == '.') continue;
+        char path[1024];
+        if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) continue;
+        const char *const dot = strrchr(name, '.');
+        if (!dot) {
+            if (depth > 1) read_font_dir(path, depth - 1); /* fails at once if it is a file */
+            continue;
+        }
+        if (strcmp(dot, ".ttf") != 0 && strcmp(dot, ".otf") != 0 && strcmp(dot, ".TTF") != 0 && strcmp(dot, ".OTF") != 0) continue;
+        if (g_n_font_files == g_cap_font_files) {
+            const size_t cap = g_cap_font_files ? 2 * g_cap_font_files : 512;
+            font_file *const more = (font_file *)realloc(g_font_files, cap * sizeof(*more));
+            if (!more) break;
+            g_font_files = more;
+            g_cap_font_files = cap;
+        }
+        font_file *const f = &g_font_files[g_n_font_files];
+        if (font_key(name, (size_t)(dot - name), f->key) && (f->path = strdup(path)) != NULL) g_n_font_files++;
+    }
+    closedir(d);
+}
+
+static int installed_font(const char *base_name) {
+    static const char *const dirs[] = { "/System/Library/Fonts/Supplemental", "/System/Library/Fonts", "/Library/Fonts",
+                                        "/usr/share/fonts", "/usr/local/share/fonts", "C:/Windows/Fonts" };
+    static const char *const own[] = { "Helvetica", "Times", "Courier", "Symbol", "ZapfDingbats" };
+    if (!base_name) return -1;
+    const char *p = base_name;
+    if (strlen(p) > 7 && p[6] == '+') p += 7;
+    /* The 14 standard fonts are built in */
+    for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+        const size_t n = strlen(own[i]);
+        if (strncmp(p, own[i], n) == 0 && (p[n] == '\0' || p[n] == '-' || p[n] == ',')) return -1;
+    }
+    char key[FONT_KEY];
+    if (!font_key(p, strlen(p), key)) return -1;
+    pthread_mutex_lock(&g_sub_mu);
+    int at = 0;
+    while (at < g_n_named && strcmp(g_named[at].key, key) != 0) at++;
+    if (at == g_n_named && at < NAMED_FONTS) {
+        g_n_named++;
+        memcpy(g_named[at].key, key, sizeof(key));
+        if (!g_font_files_read) {
+            g_font_files_read = true;
+            for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) read_font_dir(dirs[i], FONT_DEPTH);
+        }
+        for (size_t i = 0; i < g_n_font_files && !g_named[at].here; i++) {
+            if (strcmp(g_font_files[i].key, key) != 0) continue;
+            memset(&g_named[at].face, 0, sizeof(g_named[at].face));
+            g_named[at].face.file = g_font_files[i].path;
+            g_named[at].here = sys_face_open(&g_named[at].face);
+        }
+    }
+    const int found = at < g_n_named && g_named[at].here ? at : -1;
+    pthread_mutex_unlock(&g_sub_mu);
+    return found;
+}
+
+static bool installed_glyph(int font, uint32_t uni, sub_glyph *out) {
+    if (font < 0 || uni == 0 || uni > 0x10FFFFu) return false;
+    const uint32_t key = ((uint32_t)(NAMED_STYLE + font) << 24) | uni;
+    pthread_mutex_lock(&g_sub_mu);
+    sys_entry *const e = sys_entry_of(key);
+    if (e && !e->key) {
+        e->key = key;
+        g_sys_len++;
+        sys_entry_fill(e, &g_named[font].face, uni);
+    }
+    if (e) {
+        out->path = e->path;
+        out->width = e->width;
+    }
+    pthread_mutex_unlock(&g_sub_mu);
+    return out->path != NULL;
 }
 
 static bool sub_font_glyph(std14_id sid, const char *name, uint32_t uni, int code, sub_glyph *out) {
@@ -3941,6 +4086,7 @@ static void render_substitute_run(pgb_doc *doc, const pgb_obj *cidf, const pgb_o
     int64_t flags = 0;
     if (fd) pgb_obj_as_int(pgb_dict_val(doc, fd, "Flags"), &flags);
     std14_id sid = match_std14_font((bf && bf->type == PGB_OBJ_NAME) ? bf->u.name : NULL, flags);
+    const int inst = installed_font((bf && bf->type == PGB_OBJ_NAME) ? bf->u.name : NULL);
     pgb_mat t2d = pgb_mat_mul(tm, ctm);
     pgb_path dev_path;
     pgb_path_init(&dev_path);
@@ -3948,7 +4094,8 @@ static void render_substitute_run(pgb_doc *doc, const pgb_obj *cidf, const pgb_o
     double px = 0.0, py = 0.0;
     for (size_t i = 0; i < ng; i++) {
         sub_glyph gl = { NULL, 0.0 };
-        if (items[i].uni != 0 && sub_font_glyph(sid, NULL, items[i].uni, -1, &gl)) {
+        const bool real = installed_glyph(inst, items[i].uni, &gl);
+        if (real || (items[i].uni != 0 && sub_font_glyph(sid, NULL, items[i].uni, -1, &gl))) {
             pgb_mat g2t = { 0.001 * font_size * th, 0.0, 0.0, 0.001 * font_size,
                             px + items[i].off_x, py + items[i].off_y + trise };
             /* A quarter turn around the middle of the em box, which goes from -120 to 880 */
@@ -3958,7 +4105,7 @@ static void render_substitute_run(pgb_doc *doc, const pgb_obj *cidf, const pgb_o
             if (turned) g2t = pgb_mat_mul(turn, g2t);
             /* Ideographs and kana are square in every font: other widths only set them apart */
             const bool square = turned || (u >= 0x2E80 && !(u >= 0xFF61 && u <= 0xFFDC));
-            sub_glyph_append(&dev_path, &gl, sid, square ? 0.0 : items[i].width, g2t, t2d);
+            sub_glyph_append(&dev_path, &gl, real ? STD14_HELV : sid, square ? 0.0 : items[i].width, g2t, t2d);
         }
         px += items[i].adv_x;
         py += items[i].adv_y;

@@ -1,0 +1,77 @@
+name: Real pages on macOS
+on:
+  push:
+    branches: [ v5-wip ]
+    paths: [ .github/workflows/bench-real.yml ]
+jobs:
+  real:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/arena
+          cp -r adapters/pdf-arena /tmp/arena/medir/adaptadores/boquitapdf
+          git worktree add --detach /tmp/base d8ce1e1
+          b() { cmake -S /tmp/arena/medir/adaptadores/boquitapdf -B /tmp/b_$1 -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/o_$1 -DBOQUITAPDF_FUENTE="$2" >/dev/null && cmake --build /tmp/b_$1 --parallel >/dev/null; }
+          b old /tmp/base
+          b new "$PWD"
+          swiftc -O /tmp/arena/medir/adaptadores/pdfkit.swift -o /tmp/pdfkit
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install -q poppler >/dev/null 2>&1 || true
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy pypdfium2 pymupdf pillow
+          git clone -q --filter=blob:none --no-checkout https://github.com/mozilla/pdf.js.git /tmp/pdfjs
+          cd /tmp/pdfjs && git sparse-checkout set test/pdfs && git checkout -q $(grep -o 'PDFJS_COMMIT = "[0-9a-f]*"' /tmp/arena/medir/reales.py | cut -d'"' -f2)
+          cat > /tmp/r.py <<'P'
+          import json, os, subprocess, tempfile, time, glob
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pypdfium2 as pdfium, pymupdf
+          PG = json.load(open("/tmp/arena/medir/reales_corpus.json"))["paginas"]
+          D = "/tmp/pdfjs/test/pdfs/"
+          def blk(a):
+              h, w = a.shape[0] // 8, a.shape[1] // 8
+              return a[:h*8, :w*8].reshape(h, 8, w, 8, 3).mean((1, 3)).round().astype(int)
+          def ppm(f):
+              b = open(f, "rb").read(); p = b.split(None, 4)[:4]; w, h = int(p[1]), int(p[2])
+              return np.frombuffer(b[-w*h*3:], np.uint8).reshape(h, w, 3)
+          def run(cmd, out):
+              try: subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+              except subprocess.TimeoutExpired: return None
+              g = glob.glob(out)
+              return blk(ppm(g[0])) if g and os.path.getsize(g[0]) else None
+          def one(n):
+              f = D + n + ".pdf"; r = {}
+              with tempfile.TemporaryDirectory() as t:
+                  for k, e in (("old", "/tmp/o_old/boquitapdf"), ("new", "/tmp/o_new/boquitapdf"), ("pdfkit", "/tmp/pdfkit")):
+                      r[k] = run([e, f, "800", t + "/" + k, "1"], t + "/" + k + "_p1.ppm")
+                  r["poppler"] = run(["pdftoppm", "-f", "1", "-l", "1", "-cropbox", "-scale-to", "800", f, t + "/pop"], t + "/pop*.ppm")
+              return n, r
+          def dis(a, b):
+              if a is None or b is None or abs(a.shape[0]-b.shape[0]) > 1 or abs(a.shape[1]-b.shape[1]) > 1: return 1.0
+              h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+              return float((abs(a[:h, :w] - b[:h, :w]).max(2) > 32).mean())
+          with ThreadPoolExecutor(4) as x: R = dict(x.map(one, sorted(PG)))
+          def inproc(n):
+              f = D + n + ".pdf"
+              try:
+                  p = pdfium.PdfDocument(f)[0]; s = 800 / max(p.get_size())
+                  R[n]["pdfium"] = blk(np.asarray(p.render(scale=s).to_pil().convert("RGB")))
+              except Exception: R[n]["pdfium"] = None
+              try:
+                  p = pymupdf.open(f)[0]; s = 800 / max(p.rect.width, p.rect.height)
+                  q = p.get_pixmap(matrix=pymupdf.Matrix(s, s), alpha=False); R[n]["mupdf"] = blk(np.frombuffer(q.samples, np.uint8).reshape(q.h, q.w, 3))
+              except Exception: R[n]["mupdf"] = None
+          ch = [n for n in R if dis(R[n]["old"], R[n]["new"]) > 0 or (R[n]["old"] is not None and R[n]["new"] is not None and (R[n]["old"] != R[n]["new"]).any())]
+          print("REAL", len(R), "pages,", len(ch), "changed")
+          bad = {"old": [], "new": []}
+          for n in sorted(R):
+              inproc(n)
+              ju = PG[n]["jueces"]
+              for k in bad:
+                  if sum(dis(R[n][k], R[n][j]) <= 0.01 for j in ju) == 0: bad[k].append(n)
+              if n in ch or n in ("bug1050040", "issue4934"):
+                  print("REAL", n, *["%s old %.2f new %.2f |" % (j, 100*dis(R[n]["old"], R[n][j]), 100*dis(R[n]["new"], R[n][j])) for j in ju])
+          for k in bad: print("REAL agrees with no judge,", k, len(bad[k]), bad[k])
+          P
+          /tmp/venv/bin/python3 /tmp/r.py
