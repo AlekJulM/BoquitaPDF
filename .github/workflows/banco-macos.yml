@@ -21,30 +21,19 @@ jobs:
           sysctl -n machdep.cpu.brand_string hw.ncpu
           git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
-          for v in A B C D; do
+          for v in A D; do
             rm -rf /tmp/src$v; cp -R "$PWD" /tmp/src$v
             (cd /tmp/src$v
              case $v in
                A) git checkout -q 69cbeed;;
-               B|C) python3 - $v <<'PY'
-          import sys
-          p='src/pgb_deflate.c';s=open(p).read()
-          def r(a,b):
-              global s
-              assert s.count(a)==1,a; s=s.replace(a,b)
-          r("nt > 1 ? nt + nt / 2 : nt;","nt;"); r("(7680 * 1024)","(5120 * 1024)"); r("(6 * 1024 * 1024)","(4 * 1024 * 1024)"); r("(4608 * 1024)","(3 * 1024 * 1024)")
-          if sys.argv[1]=='B': r("    w->nt = nt; w->max_wave = max_wave;","    w->eager = true;\n    w->nt = nt; w->max_wave = max_wave;")
-          open(p,'w').write(s)
-          PY
-               ;;
              esac
              cmake -S . -B b -DCMAKE_BUILD_TYPE=Release > /tmp/c$v.log 2>&1 && cmake --build b --parallel > /tmp/m$v.log 2>&1 || grep error /tmp/m$v.log)
           done
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/full --niveles 10 --semilla 42
           cat > /tmp/alt.py <<'PY'
           import subprocess,re,os,random,hashlib,statistics as st
-          F='/tmp/full/singularidad_abismo.pdf';B='ABCD';T={b:[] for b in B};C={b:[] for b in B};H={}
-          for i in range(24):
+          F='/tmp/full/singularidad_abismo.pdf';B='AD';T={b:[] for b in B};C={b:[] for b in B};H={}
+          for i in range(50):
               O=list(B);random.shuffle(O)
               for b in O:
                   a=os.times();o=subprocess.run(['/tmp/src%s/b/boquitapdf'%b,F,'1000','/tmp/o'+b,'1'],capture_output=True,text=True).stdout;z=os.times()

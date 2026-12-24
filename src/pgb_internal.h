@@ -904,6 +904,15 @@ bool pgb_render_font_text_ex(pgb_doc *doc, const pgb_obj *font_dict,
                              int render_mode, pgb_path *clip_out,
                              double *out_adv_x, double *out_adv_y);
 
+/* Text to be drawn later, all at once: what pgb_render_font_text_ex is given between pgb_font_set_later(l) and
+ * pgb_font_set_later(NULL) may be left for pgb_text_later_settle, which has to come before anything else is painted and
+ * before the clip or the soft mask change */
+typedef struct pgb_text_later pgb_text_later;
+pgb_text_later *pgb_text_later_new(pgb_surface *surf, int nthreads);
+void pgb_text_later_settle(pgb_text_later *l);
+void pgb_text_later_free(pgb_text_later *l);
+void pgb_font_set_later(pgb_text_later *l);
+
 /* Execute a PDF content stream fragment into a surface (used by Type 3 glyph CharProcs). */
 void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
                            const uint8_t *code, size_t clen, pgb_mat glyph_to_dev,

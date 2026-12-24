@@ -252,6 +252,8 @@ static void append_path_subpaths(pgb_path *dst, const pgb_path *src) {
 /* Glyph outlines are built in pixels. The chord stays within 0.4 of this, under half a level of ink in 255 */
 #define GLYPH_PX_TOL 0.01
 
+static inline void text_settle(void);
+
 static void emit_dev_glyph_path(pgb_path *dev_path, pgb_surface *surf,
                                 float fr, float fg, float fb, float fa,
                                 pgb_blend_mode bm, const uint8_t *smask,
@@ -260,6 +262,7 @@ static void emit_dev_glyph_path(pgb_path *dev_path, pgb_surface *surf,
     pgb_path_ensure_flat(dev_path);
     if (dev_path->subs_len == 0) return;
 
+    text_settle();
     bool do_fill   = (render_mode == 0 || render_mode == 2 || render_mode == 4 || render_mode == 6);
     bool do_stroke = (render_mode == 1 || render_mode == 2 || render_mode == 5 || render_mode == 6);
     bool do_clip   = (render_mode >= 4 && render_mode <= 7 && clip_out != NULL);
@@ -819,6 +822,7 @@ static ttf_cache_slot *ttf_cache_get(pgb_doc *doc, const pgb_obj *ff2_stm) {
 
     int idx = (free_i >= 0) ? free_i : lru_i;
     ttf_cache_slot *slot = &slots[idx];
+    text_settle(); /* it may hold the font of some of it */
     ttf_cache_slot_clear(slot);
 
     uint8_t *ttf_data = NULL;
@@ -1306,6 +1310,205 @@ typedef struct glyph_run_item {
     bool vertical;
 } glyph_run_item;
 
+/* A line of glyphs as an outline of the page, and whether they are known not to overlap */
+static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_run_item *items, size_t n_glyphs,
+                         double scale, double th, double trise, pgb_mat t2d, bool draw, pgb_path *dev_path,
+                         double *out_adv_x, double *out_adv_y) {
+    double pen_x = 0.0, pen_y = 0.0;
+    /* Glyphs that do not overlap themselves nor the one before: then the whole line does not */
+    bool apart = slot != NULL && draw;
+    int line_sign = 0;
+    size_t prev_sub = 0;
+    float reach_prev = -1e30f, reach = -1e30f;
+    const double ul = hypot(t2d.a, t2d.b);
+    const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
+    for (size_t i = 0; i < n_glyphs; i++) {
+        if (draw) {
+            const size_t first_sub = dev_path->subs_len;
+            pgb_mat g2t = { scale * th, 0.0, 0.0, scale,
+                            pen_x + items[i].off_x, pen_y + items[i].off_y + trise };
+            pgb_mat g2d = pgb_mat_mul(g2t, t2d);
+            ttf_build_glyph_path(tf, items[i].gid, g2d, dev_path, 0);
+            if (apart && dev_path->subs_len > first_sub) {
+                int sign = ttf_glyph_simple_sign(slot, tf, items[i].gid);
+                if (line_sign == 0) line_sign = sign;
+                apart = sign != 0 && sign == line_sign &&
+                        pgb_path_piece_apart(dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                prev_sub = first_sub;
+            }
+        }
+        if (items[i].has_adv) {
+            pen_x += items[i].adv_x;
+            pen_y += items[i].adv_y;
+        } else {
+            pen_x += ttf_advance_width(tf, items[i].gid) * scale * th;
+        }
+    }
+    if (out_adv_x) *out_adv_x = pen_x;
+    if (out_adv_y) *out_adv_y = pen_y;
+    return apart;
+}
+
+/* Lines of text that follow one another, kept to be drawn among all the cores. The page goes in strips and each one
+ * takes its lines in the order they came, so it ends up as if they had been drawn one by one */
+typedef struct text_job {
+    ttf_cache_slot *slot;
+    size_t items, n_items;
+    double scale, th, trise;
+    pgb_mat t2d;
+    float r, g, b, alpha;
+    pgb_blend_mode bm;
+    const uint8_t *smask;
+    pgb_path path;
+    int strip0, strip1; /* [strip0, strip1): those it reaches */
+    atomic_int to_come; /* how many of them have yet to get to it */
+} text_job;
+
+struct pgb_text_later {
+    pgb_surface *surf;
+    int nthreads;
+    text_job *jobs;
+    size_t n, cap;
+    glyph_run_item *items;
+    size_t n_items, cap_items;
+    /* While they are drawn: the jobs of strip s are list[first[s]..first[s + 1]), and at[s] the next one */
+    uint32_t *first, *at, *list;
+    int n_strips;
+};
+
+enum { TEXT_STRIP = 32, TEXT_JOBS = 4096, TEXT_FEW = 512, TEXT_PIECE = 2 };
+
+static _Thread_local pgb_text_later *g_text_later = NULL;
+
+void pgb_font_set_later(pgb_text_later *l) { g_text_later = l; }
+
+pgb_text_later *pgb_text_later_new(pgb_surface *surf, int nthreads) {
+    pgb_text_later *l = (pgb_text_later *)calloc(1, sizeof(*l));
+    if (l) { l->surf = surf; l->nthreads = nthreads; }
+    return l;
+}
+
+void pgb_text_later_free(pgb_text_later *l) {
+    if (!l) return;
+    free(l->jobs);
+    free(l->items);
+    free(l);
+}
+
+static void text_job_draw(const pgb_text_later *l, text_job *j) {
+    if (j->path.subs_len > 0)
+        pgb_raster_fill(l->surf, &j->path, pgb_mat_ident(), false, j->r, j->g, j->b, j->alpha, j->bm, j->smask, 1);
+    pgb_path_free(&j->path);
+}
+
+static void text_job_outline(const pgb_text_later *l, text_job *j) {
+    pgb_path_init(&j->path);
+    j->path.px_tol = GLYPH_PX_TOL;
+    const bool apart = ttf_run_path(j->slot, &j->slot->tf, l->items + j->items, j->n_items, j->scale, j->th, j->trise, j->t2d, true, &j->path, NULL, NULL);
+    j->path.simple = apart;
+    pgb_path_ensure_flat(&j->path);
+}
+
+static void text_outline_task(int idx, int wid, void *v) {
+    (void)wid;
+    pgb_text_later *l = (pgb_text_later *)v;
+    const size_t to = PGB_MIN(((size_t)idx + 1u) * TEXT_PIECE, l->n);
+    for (size_t i = (size_t)idx * TEXT_PIECE; i < to; i++) {
+        text_job *j = &l->jobs[i];
+        text_job_outline(l, j);
+        float y0 = 1e30f, y1 = -1e30f;
+        bool known = true;
+        for (size_t s = 0; s < j->path.subs_len; s++) {
+            const pgb_pt *q = j->path.pts + j->path.subs[s].start;
+            for (uint32_t k = 0; k < j->path.subs[s].count; k++) {
+                known = known && isfinite(q[k].y);
+                y0 = PGB_MIN(y0, q[k].y);
+                y1 = PGB_MAX(y1, q[k].y);
+            }
+        }
+        j->strip0 = 0;
+        j->strip1 = l->n_strips;
+        if (known) {
+            j->strip0 = PGB_MIN(PGB_MAX(pgb_ifloorf(y0) - 1, 0) / TEXT_STRIP, l->n_strips);
+            j->strip1 = PGB_MIN(PGB_MAX(pgb_iceilf(y1) + 1 + TEXT_STRIP - 1, 0) / TEXT_STRIP, l->n_strips);
+        }
+        if (j->strip1 <= j->strip0) { j->strip0 = j->strip1 = 0; pgb_path_free(&j->path); pgb_path_init(&j->path); } /* off the page */
+        atomic_store_explicit(&j->to_come, j->strip1 - j->strip0, memory_order_relaxed);
+    }
+}
+
+/* One that reaches several strips is drawn by the last to get to it, which then goes on with the others too */
+static void text_strip_task(int idx, int wid, void *v) {
+    (void)wid;
+    pgb_text_later *l = (pgb_text_later *)v;
+    int s = idx;
+    for (;;) {
+        if (l->at[s] == l->first[s + 1]) return;
+        text_job *j = &l->jobs[l->list[l->at[s]]];
+        if (atomic_fetch_sub_explicit(&j->to_come, 1, memory_order_acq_rel) != 1) return;
+        const int from = j->strip0, to = j->strip1;
+        text_job_draw(l, j);
+        for (int t = from; t < to; t++) l->at[t]++;
+        for (int t = from; t < to; t++) if (t != s) text_strip_task(t, 0, v);
+    }
+}
+
+void pgb_text_later_settle(pgb_text_later *l) {
+    if (!l || l->n == 0) return;
+    pgb_text_later *const was = g_text_later;
+    g_text_later = NULL;
+    l->n_strips = (l->surf->h + TEXT_STRIP - 1) / TEXT_STRIP;
+    const size_t ns = (size_t)l->n_strips;
+    l->first = l->n_items >= TEXT_FEW && l->n > 1 ? (uint32_t *)calloc(2u * ns + 2u, sizeof(uint32_t)) : NULL;
+    if (!l->first) {
+        for (size_t i = 0; i < l->n; i++) { text_job_outline(l, &l->jobs[i]); text_job_draw(l, &l->jobs[i]); }
+    } else {
+        pgb_parallel_for((int)((l->n + TEXT_PIECE - 1u) / TEXT_PIECE), l->nthreads, text_outline_task, l);
+        l->at = l->first + ns + 1u;
+        for (size_t i = 0; i < l->n; i++) for (int t = l->jobs[i].strip0; t < l->jobs[i].strip1; t++) l->first[t + 1]++;
+        for (size_t t = 0; t < ns; t++) l->first[t + 1u] += l->first[t];
+        l->list = (uint32_t *)malloc(((size_t)l->first[ns] + 1u) * sizeof(uint32_t));
+        if (l->list) {
+            memcpy(l->at, l->first, ns * sizeof(uint32_t));
+            for (size_t i = 0; i < l->n; i++) for (int t = l->jobs[i].strip0; t < l->jobs[i].strip1; t++) l->list[l->at[t]++] = (uint32_t)i;
+            memcpy(l->at, l->first, ns * sizeof(uint32_t));
+            pgb_parallel_for(l->n_strips, l->nthreads, text_strip_task, l);
+        } else {
+            for (size_t i = 0; i < l->n; i++) text_job_draw(l, &l->jobs[i]);
+        }
+        free(l->list);
+        free(l->first);
+    }
+    l->first = l->at = l->list = NULL;
+    l->n = l->n_items = 0;
+    g_text_later = was;
+}
+
+static inline void text_settle(void) { if (g_text_later && g_text_later->n > 0) pgb_text_later_settle(g_text_later); }
+
+static bool text_job_add(pgb_text_later *l, const text_job *j, const glyph_run_item *items) {
+    if (l->n == TEXT_JOBS) pgb_text_later_settle(l);
+    if (l->n == l->cap) {
+        const size_t cap = l->cap ? l->cap * 2u : 64u;
+        text_job *n = (text_job *)realloc(l->jobs, cap * sizeof(*n));
+        if (!n) return false;
+        l->jobs = n;
+        l->cap = cap;
+    }
+    if (l->n_items + j->n_items > l->cap_items) {
+        const size_t cap = PGB_MAX(l->cap_items * 2u, l->n_items + j->n_items + 256u);
+        glyph_run_item *n = (glyph_run_item *)realloc(l->items, cap * sizeof(*n));
+        if (!n) return false;
+        l->items = n;
+        l->cap_items = cap;
+    }
+    l->jobs[l->n] = *j;
+    l->jobs[l->n++].items = l->n_items;
+    memcpy(l->items + l->n_items, items, j->n_items * sizeof(*items));
+    l->n_items += j->n_items;
+    return true;
+}
+
 static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_data, size_t ttf_len,
                                        const glyph_run_item *items, size_t n_glyphs,
                                        double font_size, double tc, double tw, double tz, double trise,
@@ -1332,6 +1535,7 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
     bool need_clip = (render_mode >= 4 && render_mode <= 7 && clip_out != NULL);
     if (!need_clip && render_mode == 0 && dev_h < 1.5 && dev_h > 1e-6 && surf &&
         bm == PGB_BM_NORMAL && !surf->clip && !smask) {
+        text_settle();
         int W = surf->w, H = surf->h;
         double em_px_area = fabs(font_size * font_size * th * (t2d.a * t2d.d - t2d.b * t2d.c));
         for (size_t i = 0; i < n_glyphs; i++) {
@@ -1371,40 +1575,21 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
         return true;
     }
 
+    if (g_text_later && slot && render_mode == 0 && surf && surf == g_text_later->surf && n_glyphs > 0) {
+        ttf_run_path(slot, tf, items, n_glyphs, scale, th, trise, t2d, false, NULL, out_adv_x, out_adv_y);
+        for (size_t i = 0; i < n_glyphs; i++) ttf_glyph_simple_sign(slot, tf, items[i].gid); /* kept in the slot, which is of this thread */
+        text_job j;
+        memset(&j, 0, sizeof(j));
+        j.slot = slot; j.n_items = n_glyphs; j.scale = scale; j.th = th; j.trise = trise; j.t2d = t2d;
+        j.r = r; j.g = g; j.b = b; j.alpha = alpha; j.bm = bm; j.smask = smask;
+        if (text_job_add(g_text_later, &j, items)) return true;
+        text_settle();
+    }
+
     pgb_path dev_path;
     pgb_path_init(&dev_path);
     dev_path.px_tol = GLYPH_PX_TOL;
-    /* Glyphs that do not overlap themselves nor the one before: then the whole line does not */
-    bool apart = slot != NULL && render_mode != 3;
-    int line_sign = 0;
-    size_t prev_sub = 0;
-    float reach_prev = -1e30f, reach = -1e30f;
-    const double ul = hypot(t2d.a, t2d.b);
-    const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
-    for (size_t i = 0; i < n_glyphs; i++) {
-        if (render_mode != 3) {
-            const size_t first_sub = dev_path.subs_len;
-            pgb_mat g2t = { scale * th, 0.0, 0.0, scale,
-                            pen_x + items[i].off_x, pen_y + items[i].off_y + trise };
-            pgb_mat g2d = pgb_mat_mul(g2t, t2d);
-            ttf_build_glyph_path(tf, items[i].gid, g2d, &dev_path, 0);
-            if (apart && dev_path.subs_len > first_sub) {
-                int sign = ttf_glyph_simple_sign(slot, tf, items[i].gid);
-                if (line_sign == 0) line_sign = sign;
-                apart = sign != 0 && sign == line_sign &&
-                        pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
-                prev_sub = first_sub;
-            }
-        }
-        if (items[i].has_adv) {
-            pen_x += items[i].adv_x;
-            pen_y += items[i].adv_y;
-        } else {
-            pen_x += ttf_advance_width(tf, items[i].gid) * scale * th;
-        }
-    }
-    if (out_adv_x) *out_adv_x = pen_x;
-    if (out_adv_y) *out_adv_y = pen_y;
+    const bool apart = ttf_run_path(slot, tf, items, n_glyphs, scale, th, trise, t2d, render_mode != 3, &dev_path, out_adv_x, out_adv_y);
 
     if (dev_path.subs_len > 0) {
         dev_path.simple = apart;

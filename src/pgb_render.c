@@ -573,6 +573,8 @@ typedef struct render_ctx {
      * reach lt_run_need, which doubles each time it gathers too few to pay */
     int lt_run, lt_run_need, lt_session;
     bool surf_is_uniform;
+    pgb_text_later *later; /* or NULL. Text that waits to be drawn; anything that is not text draws it first */
+    bool later_waits, later_goes_on; /* there may be some; more text may come after this content */
 
     /* Parametric (F, A, R) transparency group plane when rendering /I false or /K true group */
     pgb_group_plane *grp;
@@ -1038,6 +1040,12 @@ static void flush_specks(render_ctx *rc) {
             dp[3] = (uint8_t)(sa + (dp[3] * inv + 127u) / 255u);
         }
     }
+}
+
+static void text_later_settle(render_ctx *rc) {
+    if (!rc->later_waits) return;
+    rc->later_waits = false;
+    pgb_text_later_settle(rc->later);
 }
 
 static void flush_dot_batch(render_ctx *rc) {
@@ -4735,6 +4743,7 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
 }
 
 static void commit_text_clip(render_ctx *rc) {
+    if (rc->has_text_clip) text_later_settle(rc);
     if (!rc->has_text_clip) return;
     rc->has_text_clip = false;
     if (rc->text_clip_path.subs_len > 0) {
@@ -6171,6 +6180,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     bool handled = false;
                     bool text_fills = (trm == 0 || trm == 2 || trm == 4 || trm == 6);
                     pgb_font_set_tj(rc->tj, rc->n_tj);
+                    const bool can_wait = rc->later && !rc->grp && trm == 0 && font_obj && !is_type3 && !g->fill_is_pat;
+                    if (!can_wait) text_later_settle(rc);
                     bool text_strokes = (trm == 1 || trm == 2 || trm == 5 || trm == 6);
                     if (is_type3) {
                         handled = show_type3_text(rc, trm != 3 && trm != 7, &adv_x, &adv_y);
@@ -6210,6 +6221,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                 pgb_surface_free(&obj);
                             }
                         } else {
+                            if (can_wait) { rc->later_waits = true; pgb_font_set_later(rc->later); }
                             handled = pgb_render_font_text_ex(rc->doc, font_obj, rc->str_buf, rc->str_len,
                                                               rc->font_size, g->tc, g->tw, g->tz, g->trise,
                                                               rc->tm, g->ctm, rc->surf,
@@ -6223,7 +6235,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                         rc->tm.f += adv_x * rc->tm.b + adv_y * rc->tm.d;
                     }
                     pgb_font_set_tj(NULL, 0);
+                    pgb_font_set_later(NULL);
                     if (!handled && paints) {
+                        text_later_settle(rc);
                         if (rc->grp) {
                             pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
                             if (obj.rgba) {
@@ -6725,7 +6739,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
 
 enum { TOKEN_MOST = 1 << 20 }; /* one still without its end after so many bytes ends there */
 
-static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chunk_len, bool is_final) {
+static void exec_content_chunk(render_ctx *rc, const uint8_t *chunk, size_t chunk_len, bool is_final) {
     const size_t skip = comment_rest(rc, chunk, chunk_len);
     if (skip > 0) { chunk += skip; chunk_len -= skip; }
     if (rc->tail_len > 0) {
@@ -6763,6 +6777,20 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
     }
     size_t done = exec_tokens(rc, chunk, chunk_len, chunk_len, is_final);
     if (done < chunk_len) tail_put(rc, chunk + done, chunk_len - done);
+}
+
+static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chunk_len, bool is_final) {
+    exec_content_chunk(rc, chunk, chunk_len, is_final);
+    if (!rc->later_goes_on) text_later_settle(rc);
+}
+
+/* Operators after which the text before them can still wait to be drawn: they paint nothing else, and the clip, the
+ * soft mask and the page stay as they were */
+static bool op_goes_with_text(const uint8_t *op, size_t len) {
+    static const char two[] = "BTETTfTmTdTDT*TjTJTcTwTzTLTsTrcmrgRG";
+    if (len == 1) return *op == 'q' || *op == 'g' || *op == 'G' || *op == 'k' || *op == 'K' || *op == 'w' || *op == '\'' || *op == '"';
+    if (len == 2) for (size_t i = 0; i + 1 < sizeof(two); i += 2) if (op[0] == (uint8_t)two[i] && op[1] == (uint8_t)two[i + 1]) return true;
+    return false;
 }
 
 /* Runs the tokens that start before `stop_at`. Returns where it got to: unless it is_final, a token that touches the end
@@ -6925,6 +6953,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
             p++;
         }
         size_t olen = (size_t)(p - os);
+        if (PGB_UNLIKELY(rc->later_waits) && !op_goes_with_text(os, olen)) text_later_settle(rc);
         if (olen == 1) {
             uint8_t oc = os[0];
             if (oc == 'l' && rc->n_nums >= 2) {
@@ -8829,6 +8858,8 @@ static void replay_slice_rest(render_ctx *rc, const uint8_t *p, size_t len, size
     exec_content_bytes(rc, p, len, false);
 }
 
+enum { HALFWAY_MOST = 65536 };
+
 static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *bufs,
                                        const size_t *lens, int n_bufs) {
     size_t total_len = 0;
@@ -8857,14 +8888,18 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
         seg_l[s0] -= take;
     }
 
-    /* 1. What the previous wave left halfway, up to the end of a statement */
-    for (int tries = 0; (rc->tail_len > 0 || rc->in_comment) && s0 < m && tries < 16; tries++) {
+    /* 1. What the previous wave left halfway, up to the end of a statement, of a text object or of an array */
+    size_t halfway = 0;
+    for (int tries = 0; s0 < m; tries++) {
+        const bool token = rc->tail_len > 0 || rc->in_comment, object = rc->in_text || rc->in_array || rc->clip_pending;
+        if ((!token && !object) || (token && tries >= 16) || halfway >= HALFWAY_MOST) break;
         size_t take = rc->in_comment ? comment_rest(rc, seg_p[s0], seg_l[s0]) : 0;
-        if (rc->tail_len > 0) {
+        if (rc->tail_len > 0 || (object && !token)) {
             const size_t lim = PGB_MIN(seg_l[s0], (size_t)3072);
             take = PGB_MIN(ir_find_stmt_split(seg_p[s0], 0, lim), lim);
             exec_content_bytes(rc, seg_p[s0], take, false);
         }
+        halfway += take;
         seg_p[s0] += take;
         seg_l[s0] -= take;
         if (seg_l[s0] == 0) s0++;
@@ -9126,10 +9161,13 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             replay_slice_rest(rc, items[ii].ptr, items[ii].len, sl->ok ? items[ii].len : sl->stop_off);
         } else {
             uint8_t *rgba = rc->surf->rgba;
+            rc->later_goes_on = true;
             for (size_t oi = 0; oi < sl->ops_len; oi++) {
                 const ir_op *op = &sl->ops[oi];
                 if (op->kind == IR_FILL || op->kind == IR_STROKE || op->kind == IR_PATH_CONT || op->kind == IR_DISK_CLIP)
                     ir_owed_pay(rc, &owed);
+                if (rc->later_waits && op->kind != IR_TEXT_BLOCK && op->kind != IR_SET_FRGB && op->kind != IR_SET_SRGB &&
+                    op->kind != IR_SET_LW && op->kind != IR_SET_FONT && op->kind != IR_SET_TL) text_later_settle(rc);
                 switch (op->kind) {
                 case IR_DOT_RUN: {
                     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) materialize_lt_if_active(rc, true);
@@ -9301,6 +9339,8 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 }
                 }
             }
+            rc->later_goes_on = false;
+            text_later_settle(rc);
             /* Merge per-slice zero-length round-cap dot mask AFTER any preceding IR_SET_SRGB/LW! */
             if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
                 if (rc->stroke_len > 0) flush_stroke_batch(rc);
@@ -10057,6 +10097,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     rc.lt = pgb_clip_lt_create(w, h, bg_rgba, rc.nthreads);
     rc.lt_run_need = LT_RUN_NEED;
     rc.surf_is_uniform = true;
+    if (rc.nthreads > 1) rc.later = pgb_text_later_new(&surf, rc.nthreads);
 
     pgb_obj *contents = pgb_dict_get(pr.page_dict, "Contents");
     bool c_owned = false;
@@ -10200,6 +10241,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
         surf.clip = saved_page_clip;
     }
 
+    pgb_text_later_free(rc.later);
     free_ir_pool(&rc);
     pgb_clip_lt_free(rc.lt);
     free(rc.dot_mask);
