@@ -3288,7 +3288,7 @@ static void free_ir_pool(render_ctx *rc);
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
                                   pgb_mat ctm, pgb_surface *dst, pgb_group_plane *parent_grp,
                                   double alpha, pgb_blend_mode bm, const uint8_t *smask,
-                                  int nthreads, int depth, bool force_isolated);
+                                  int nthreads, int depth, bool force_isolated, const render_ctx *from);
 
 static bool extgstate_dict_is_neutral(const pgb_obj *gs) {
     if (!gs || gs->type != PGB_OBJ_DICT) return false;
@@ -3536,7 +3536,7 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                             /* Per ISO §11.6.5.2, /G is ALWAYS rendered as an isolated group! */
                             render_form_xobject_ex(rc->doc, gnum, gform, st->ctm, &msurf, NULL,
                                                    1.0, PGB_BM_NORMAL, NULL, rc->nthreads,
-                                                   rc->depth + 1, true);
+                                                   rc->depth + 1, true, NULL);
                             for (size_t i = 0; i < npx; i++) {
                                 uint8_t mv;
                                 if (is_lum) {
@@ -3610,11 +3610,11 @@ static void parse_form_bbox_matrix(pgb_doc *doc, const pgb_obj *form_obj, double
     pgb_dict_mat(doc, form_obj, "Matrix", fmat);
 }
 
-static pgb_tex_cache_entry *find_tex_cache_entry(pgb_doc *doc, int form_obj_num, int cw, int ch) {
+static pgb_tex_cache_entry *find_tex_cache_entry(pgb_doc *doc, int form_obj_num, int cw, int ch, uint64_t look) {
     if (form_obj_num <= 0) return NULL;
     for (int i = 0; i < doc->tex_cache_len; i++) {
         pgb_tex_cache_entry *e = &doc->tex_cache[i];
-        if (e->obj_num == form_obj_num && !e->is_mesh && e->w == cw && e->h == ch) {
+        if (e->obj_num == form_obj_num && !e->is_mesh && e->w == cw && e->h == ch && e->look == look) {
             return e;
         }
     }
@@ -3640,7 +3640,8 @@ static bool mat_turns(pgb_mat m) {
 /* Size of the texture for a group that measures proj_w x proj_h on its destination. Groups are drawn finer than the
  * page, once: what they nest already lands on a fine surface. A group that cannot be kept is drawn again wherever it
  * appears, and nested ones multiply, so when room runs out the texture gets smaller instead. */
-static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, double proj_h, int max_dim, bool turned, int *w, int *h) {
+static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, double proj_h, int max_dim, bool turned, uint64_t look,
+                                    int *w, int *h) {
     int fine = doc->tex_nesting > 0 ? 1 : turned ? PGB_TURNED_OVERSAMPLE : PGB_GROUP_OVERSAMPLE;
     *w = quantize_res_bucket(proj_w, max_dim, fine);
     *h = quantize_res_bucket(proj_h, max_dim, fine);
@@ -3650,7 +3651,7 @@ static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, do
         *h = quantize_res_bucket(proj_h, max_dim, fine);
     }
     while (*w > 64 && *h > 64) {
-        const pgb_tex_cache_entry *e = find_tex_cache_entry(doc, obj_num, *w, *h);
+        const pgb_tex_cache_entry *e = find_tex_cache_entry(doc, obj_num, *w, *h, look);
         if ((e && e->rgba) || group_texture_fits(doc, *w, *h)) break;
         *w /= 2;
         *h /= 2;
@@ -3969,10 +3970,75 @@ static bool resources_have_type3(render_ctx *rc) {
     return found;
 }
 
+/* What a form takes from whoever draws it (§8.10.1): all but blending, opacity and mask, which apply to it as a whole
+ * when it is drawn apart (§11.6.6). `to`: the space of the form in what it is drawn on, `was` on the surface of `from` */
+static void form_inherits(render_ctx *sub, const render_ctx *from, pgb_mat was, pgb_mat to) {
+    gs_state *g = &sub->stk[0];
+    gs_init_default(g, to);
+    if (!from) return;
+    const gs_state *o = &from->stk[from->sp];
+    g->fr = o->fr; g->fg = o->fg; g->fb = o->fb;
+    g->sr = o->sr; g->sg = o->sg; g->sb = o->sb;
+    g->lw = o->lw; g->line_cap = o->line_cap; g->line_join = o->line_join; g->miter_limit = o->miter_limit;
+    memcpy(g->dash, o->dash, (size_t)PGB_MIN(o->dash_len, 32) * sizeof(double));
+    g->dash_long = o->dash_long; g->dash_len = o->dash_len; g->dash_phase = o->dash_phase;
+    g->text_render_mode = o->text_render_mode;
+    g->tc = o->tc; g->tw = o->tw; g->tz = o->tz; g->tl = o->tl; g->trise = o->trise;
+    g->fill_none = o->fill_none; g->stroke_none = o->stroke_none;
+    snprintf(g->fill_cs_name, sizeof(g->fill_cs_name), "%s", o->fill_cs_name);
+    snprintf(g->stroke_cs_name, sizeof(g->stroke_cs_name), "%s", o->stroke_cs_name);
+    sub->uncolored = from->uncolored;
+    sub->font_size = from->font_size;
+    snprintf(sub->font_name, sizeof(sub->font_name), "%s", from->font_name);
+    pgb_mat back;
+    if ((o->fill_is_pat || o->stroke_is_pat) && pgb_mat_invert(was, &back)) {
+        const pgb_mat move = pgb_mat_mul(back, to);
+        g->fill_is_pat = o->fill_is_pat; g->stroke_is_pat = o->stroke_is_pat;
+        memcpy(g->fill_pat_name, o->fill_pat_name, sizeof(g->fill_pat_name));
+        memcpy(g->stroke_pat_name, o->stroke_pat_name, sizeof(g->stroke_pat_name));
+        g->fill_pat_res = o->fill_pat_res; g->stroke_pat_res = o->stroke_pat_res;
+        g->fill_pat_base = pgb_mat_mul(o->fill_pat_base, move);
+        g->stroke_pat_base = pgb_mat_mul(o->stroke_pat_base, move);
+    }
+}
+
+/* A number for all of that, 0 if nothing was set. `own` false: with a pattern, which stays still while the form moves */
+static uint64_t form_look(const pgb_doc *doc, const render_ctx *from, bool *own) {
+    *own = true;
+    if (!from) return 0;
+    const gs_state *o = &from->stk[from->sp];
+    *own = !o->fill_is_pat && !o->stroke_is_pat;
+    const double nums[] = { o->fr, o->fg, o->fb, o->sr, o->sg, o->sb, o->lw, o->line_cap, o->line_join, o->miter_limit, o->dash_len,
+                            o->dash_len ? o->dash_phase : 0.0, o->text_render_mode, o->tc, o->tw, o->tz, o->tl, o->trise,
+                            from->uncolored, o->fill_none, o->stroke_none };
+    static const double unset[] = { 0, 0, 0, 0, 0, 0, 1.0, 0, 0, 10.0, 0, 0, 0, 0, 0, 100.0, 0, 0, 0, 0, 0 };
+    _Static_assert(sizeof(nums) == sizeof(unset), "one for each");
+    bool same = !o->fill_cs_name[0] && !o->stroke_cs_name[0] && !from->font_name[0];
+    uint64_t h = 14695981039346656037ull;
+#define LOOK_AT(p, len) do { const uint8_t *q_ = (const uint8_t *)(p); \
+        for (size_t i_ = 0; i_ < (len); i_++) h = (h ^ q_[i_]) * 1099511628211ull; } while (0)
+    for (size_t i = 0; i < sizeof(nums) / sizeof(nums[0]); i++) {
+        const double v = nums[i] + 0.0; /* no -0 */
+        same = same && v == unset[i];
+        LOOK_AT(&v, sizeof(v));
+    }
+    if (same) return 0;
+    if (o->dash_len > 0) LOOK_AT(gs_dash(o), (size_t)o->dash_len * sizeof(double));
+    LOOK_AT(o->fill_cs_name, strlen(o->fill_cs_name) + 1);
+    LOOK_AT(o->stroke_cs_name, strlen(o->stroke_cs_name) + 1);
+    if (from->font_name[0]) { /* the name may be of the page */
+        LOOK_AT(from->font_name, strlen(from->font_name) + 1);
+        LOOK_AT(&from->font_size, sizeof(from->font_size));
+        LOOK_AT(&doc->page_obj_num, sizeof(doc->page_obj_num));
+    }
+#undef LOOK_AT
+    return h ? h : 1;
+}
+
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
                                   pgb_mat ctm, pgb_surface *dst, pgb_group_plane *parent_grp,
                                   double alpha, pgb_blend_mode bm, const uint8_t *smask,
-                                  int nthreads, int depth, bool force_isolated) {
+                                  int nthreads, int depth, bool force_isolated, const render_ctx *from) {
     if (!form_obj || form_obj->type != PGB_OBJ_STREAM || depth > 32) return -1;
 
     double bbox[4];
@@ -4051,7 +4117,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             sub.doc = doc; sub.surf = &sub_surf; sub.resources = res;
             sub.page_to_dev = sub_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
             sub.grp = gp;
-            gs_init_default(&sub.stk[0], sub_ctm);
+            form_inherits(&sub, from, full_ctm, sub_ctm);
             pgb_path_init(&sub.path);
             pgb_path_init(&sub.text_clip_path);
             exec_content_bytes(&sub, code, clen, true);
@@ -4075,6 +4141,14 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         return 0;
     }
 
+    /* Drawn once for each look it is given. Past what a page can take, forms within forms are drawn as if given none */
+    bool own_look = true;
+    uint64_t look = form_look(doc, from, &own_look);
+    if (look || !own_look) {
+        enum { ROOM = 2000000000 };
+        if (doc->inline_work > ROOM) { from = NULL; look = 0; own_look = true; }
+    }
+
     int max_dim = dst->w > dst->h ? dst->w : dst->h;
     if (max_dim < 64) max_dim = 64;
     int cw, ch;
@@ -4095,17 +4169,17 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         cw = dst->w * fine;
         ch = dst->h * fine;
     } else {
-        pick_group_texture_size(doc, form_obj_num, proj_w, proj_h, max_dim, mat_turns(full_ctm), &cw, &ch);
+        pick_group_texture_size(doc, form_obj_num, proj_w, proj_h, max_dim, mat_turns(full_ctm), look, &cw, &ch);
     }
 
     bool bbox_covers_dst = (bminx <= 0.5 && bminy <= 0.5 &&
                             bmaxx >= (double)dst->w - 0.5 && bmaxy >= (double)dst->h - 0.5);
-    bool too_big_for_cache = window || !group_texture_fits(doc, cw, ch);
+    bool too_big_for_cache = window || !own_look || !group_texture_fits(doc, cw, ch);
 
     /* Check Form XObject texture cache with Theorem 9 minimax reuse threshold:
      *  - depth == 0 (top-level page Form, e.g. envolver / pergamino): B = 2 (render direct on 1st use, cache on 2nd!)
      *  - depth >= 1 (nested Form DAG, e.g. fractal): B = 1 (cache on 1st use to keep O(d) DAG complexity!) */
-    pgb_tex_cache_entry *ce = window ? NULL : find_tex_cache_entry(doc, form_obj_num, cw, ch);
+    pgb_tex_cache_entry *ce = window || !own_look ? NULL : find_tex_cache_entry(doc, form_obj_num, cw, ch, look);
     uint8_t *cached_rgba = (ce && ce->rgba) ? ce->rgba : NULL;
     if (ce) ce->use_count++;
 
@@ -4124,6 +4198,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             ne->obj_num = form_obj_num;
             ne->w = cw; ne->h = ch;
             ne->is_mesh = false;
+            ne->look = look;
             ne->use_count = 1;
             ne->rgba = NULL;
         }
@@ -4149,7 +4224,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         sub.doc = doc; sub.surf = dst; sub.resources = res;
         sub.ext_clip = dst->clip;
         sub.page_to_dev = full_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
-        gs_init_default(&sub.stk[0], full_ctm);
+        form_inherits(&sub, from, full_ctm, full_ctm);
         pgb_path_init(&sub.path);
         pgb_path_init(&sub.text_clip_path);
         run_content_stream_obj(&sub, form_obj);
@@ -4181,6 +4256,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     } else {
         tex = pgb_surface_create(cw, ch, 0x00000000u); /* transparent isolated group backdrop */
         owned_tex = true;
+        if (look || !own_look) doc->inline_work += (uint64_t)cw * (uint64_t)ch + 64u * (uint64_t)form_obj->u.stm.data_len + 20000u;
 
         pgb_mat form_to_tex = {
             (double)cw / bw, 0.0,
@@ -4212,7 +4288,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             sub.doc = doc; sub.surf = &tex; sub.resources = res;
             sub.ext_clip = box_clip;
             sub.page_to_dev = form_to_tex; sub.nthreads = nthreads; sub.depth = depth + 1;
-            gs_init_default(&sub.stk[0], form_to_tex);
+            form_inherits(&sub, from, full_ctm, form_to_tex);
             pgb_path_init(&sub.path);
             pgb_path_init(&sub.text_clip_path);
             if (is_group && !window && depth == 1 && (uint64_t)cw * (uint64_t)ch <= 4194304ULL) {
@@ -4260,6 +4336,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                 ne->obj_num = form_obj_num;
                 ne->w = cw; ne->h = ch;
                 ne->is_mesh = false;
+                ne->look = look;
                 ne->use_count = 1;
                 ne->rgba = tex.rgba;
                 owned_tex = false;
@@ -4296,7 +4373,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
                             double alpha, pgb_blend_mode bm, const uint8_t *smask,
                             int nthreads, int depth) {
     return render_form_xobject_ex(doc, form_obj_num, form_obj, ctm, dst, NULL,
-                                  alpha, bm, smask, nthreads, depth, false);
+                                  alpha, bm, smask, nthreads, depth, false, NULL);
 }
 
 /* Stroke colour for the next Type 3 glyph, set by show_type3_text */
@@ -5970,10 +6047,10 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                             fabs(proj_h - (double)rc->surf->h) < 1.5) {
                                             cw = rc->surf->w; ch = rc->surf->h;
                                         } else {
-                                            pick_group_texture_size(rc->doc, xnum, proj_w, proj_h, max_dim, mat_turns(full_ctm), &cw, &ch);
+                                            pick_group_texture_size(rc->doc, xnum, proj_w, proj_h, max_dim, mat_turns(full_ctm), 0, &cw, &ch);
                                         }
                                         bool too_big = (uint64_t)cw * (uint64_t)ch > 8000000ULL;
-                                        pgb_tex_cache_entry *ce = find_tex_cache_entry(rc->doc, xnum, cw, ch);
+                                        pgb_tex_cache_entry *ce = find_tex_cache_entry(rc->doc, xnum, cw, ch, 0);
                                         bool has_cached = (ce && ce->rgba != NULL);
                                         bool can_inline = (rc->grp != NULL ||
                                                            (!has_cached && bbox_covers_dst &&
@@ -6004,7 +6081,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                         rc->surf_is_uniform = false;
                                         render_form_xobject_ex(rc->doc, xnum, xo, g->ctm, rc->surf, rc->grp,
                                                                g->ca, g->bm, g->smask, rc->nthreads,
-                                                               rc->depth + 1, false);
+                                                               rc->depth + 1, false, rc);
                                     }
                                 } else if (strcmp(st->u.name, "Image") == 0) {
                                     materialize_lt_if_active(rc, true);
@@ -10025,7 +10102,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
                                             pgb_mat a_mat = { sx, 0.0, 0.0, sy, rx0 - bx0 * sx, ry0 - by0 * sy };
                                             pgb_mat ann_ctm = pgb_mat_mul(a_mat, page_to_dev);
                                             render_form_xobject_ex(doc, ap_num, ap_stm, ann_ctm, &surf, NULL,
-                                                                   1.0, PGB_BM_NORMAL, NULL, rc.nthreads, 0, false);
+                                                                   1.0, PGB_BM_NORMAL, NULL, rc.nthreads, 0, false, NULL);
                                         }
                                     }
                                     if (sub_no) pgb_obj_free(ap_stm);

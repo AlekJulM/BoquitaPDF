@@ -52,7 +52,7 @@ jobs:
           assert len(rows) >= 56 and len(bad) == 0, f"{len(bad)} conformidad failures (total={len(rows)})"
           PY
 
-      - name: Verify ordinary pages (96, random seed)
+      - name: Verify ordinary pages (random seed)
         if: runner.os == 'Linux' && runner.arch == 'X64' # the output is the same on all, and the answers take minutes
         run: |
           /tmp/venv/bin/pip install -q pillow
@@ -63,7 +63,7 @@ jobs:
           import json
           r = json.loads(open("/tmp/pdf-arena/medir/paginas_corrientes.jsonl").readline())
           print("Seed", r["semilla"], r["cuenta"], "worst", max(d if d is not None else 100 for d in r["dif"]), "%")
-          assert r["cuenta"].get("bien") == r["paginas"] == 96, r["cuenta"]
+          assert r["cuenta"].get("bien") == r["paginas"] >= 96, r["cuenta"]
           PY
 
       - name: Verify exact coverage (text, polygons, strokes, clips, functions)

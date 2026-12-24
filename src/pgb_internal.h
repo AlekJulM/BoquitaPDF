@@ -316,6 +316,7 @@ typedef struct pgb_tex_cache_entry {
     bool is_mesh;
     pgb_mat ctm;
     double decode[10];
+    uint64_t look; /* of what a form inherits; 0 if nothing was set */
     uint32_t use_count;
     uint8_t *rgba; /* premultiplied RGBA8 (NULL until Theorem 9 reuse threshold reached) */
     uint8_t *drawn; /* see pgb_surface; made when it is first used again */

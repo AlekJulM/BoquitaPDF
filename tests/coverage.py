@@ -313,6 +313,25 @@ for name, form in ((b"colour inherited", border), (b"stroked", border.replace(b"
     for box in ("0 0 64 64", "10 10 45.5 50"):
         check("form on many pages, %s, %s" % (name.decode(), box), pages([b"q %s /F Do Q 1 0 1 rg 20 20 9 9 re f" % b for b in befores], form, box), 0, 2)
 
+# A group takes colours, widths, dashes, patterns and text state from whoever draws it (8.10.1): the same as one that is not
+symbol = b"8 8 20 20 re f 6 40 m 30 58 l 56 40 l S 34 10 20 22 re B"
+cell = b"<</PatternType 1/PaintType 1/TilingType 1/BBox[0 0 8 8]/XStep 8/YStep 8/Resources<<>>/Length 32>>stream\n1 0 0 rg 0 0 4 8 re f 0 0 4 4 re f\nendstream"
+sets = {"colours": b".2 .5 .7 rg .8 .1 .1 RG 5 w", "joins": b"6 w 1 j 1 J .6 G", "dashes": b"4 w [7 5] 2 d .3 G", "pattern": b"/Pattern cs /P scn /Pattern CS /P SCN 6 w",
+        "opacity": b"/H gs .3 0 .9 rg 3 w", "text": b".4 g /F1 20 Tf 3 Tc"}
+for name, before in sets.items():
+    body = b"BT 4 24 Td (Hx) Tj ET" if name == "text" else symbol.replace(b"B", b"f") if name == "opacity" else symbol
+    for kind in (b"/I true", b"/I false", b"/K true"):
+        for inside in (False, True):
+            got = []
+            for group in (b"/Group<</S/Transparency%s>>" % kind, b""):
+                form = b"<</Type/XObject/Subtype/Form/BBox[0 0 64 64]%s/Resources<<%s%s>>/Length %d>>stream\n%s\nendstream"
+                extra = [form % (group, b"", FONT, len(body), body), form % (group, b"/XObject<</F 5 0 R>>", FONT, 5, b"/F Do"), cell]
+                res = b"/XObject<</F %d 0 R>>/Pattern<</P 7 0 R>>/ExtGState<</H<</ca .5/CA .5>>>>" % (6 if inside else 5)
+                got.append(draw(b"q %s /F Do Q q .5 0 0 .5 30 30 cm 1 0 0 rg /F Do Q" % before, 64, 256, res=res, extra=extra))
+            # A form is drawn apart and laid on the page, so only edges may differ
+            off = np.abs(got[0] - got[1])
+            check("group %s inherits %s%s" % (kind.decode(), name, ", nested" if inside else ""), 100.0 * (off > 40).mean(), 0, 1.5)
+
 # Patterns seen from very far, down to their mean, and from very near
 def tiled(cell, size, step=100):
     pat = b"<</Type/Pattern/PatternType 1/PaintType 1/TilingType 2/BBox[0 0 %d %d]/XStep %d/YStep %d" % ((step,) * 4)
