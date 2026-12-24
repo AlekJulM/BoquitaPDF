@@ -904,14 +904,18 @@ bool pgb_render_font_text_ex(pgb_doc *doc, const pgb_obj *font_dict,
                              int render_mode, pgb_path *clip_out,
                              double *out_adv_x, double *out_adv_y);
 
-/* Text to be drawn later, all at once: what pgb_render_font_text_ex is given between pgb_font_set_later(l) and
- * pgb_font_set_later(NULL) may be left for pgb_text_later_settle, which has to come before anything else is painted and
- * before the clip or the soft mask change */
-typedef struct pgb_text_later pgb_text_later;
-pgb_text_later *pgb_text_later_new(pgb_surface *surf, int nthreads);
-void pgb_text_later_settle(pgb_text_later *l);
-void pgb_text_later_free(pgb_text_later *l);
-void pgb_font_set_later(pgb_text_later *l);
+/* What is left to be drawn later, all at once: text, with what pgb_render_font_text_ex is given between
+ * pgb_font_set_later(l) and pgb_font_set_later(NULL), and the fills and strokes it takes (true). pgb_later_settle draws
+ * it, and has to come before anything else is painted and before the clip or the soft mask change */
+typedef struct pgb_later pgb_later;
+pgb_later *pgb_later_new(pgb_surface *surf, int nthreads);
+void pgb_later_settle(pgb_later *l);
+void pgb_later_free(pgb_later *l);
+void pgb_font_set_later(pgb_later *l);
+bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, const pgb_path *path, pgb_mat m, bool even_odd,
+                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask);
+bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width, int cap, int join, double miter,
+                      const double *dash, int n_dash, double phase, float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask);
 
 /* Execute a PDF content stream fragment into a surface (used by Type 3 glyph CharProcs). */
 void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,

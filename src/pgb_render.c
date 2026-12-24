@@ -573,7 +573,7 @@ typedef struct render_ctx {
      * reach lt_run_need, which doubles each time it gathers too few to pay */
     int lt_run, lt_run_need, lt_session;
     bool surf_is_uniform;
-    pgb_text_later *later; /* or NULL. Text that waits to be drawn; anything that is not text draws it first */
+    pgb_later *later; /* or NULL. What waits to be drawn; anything it does not take draws it first */
     bool later_waits, later_goes_on; /* there may be some; more text may come after this content */
 
     /* Parametric (F, A, R) transparency group plane when rendering /I false or /K true group */
@@ -1042,13 +1042,15 @@ static void flush_specks(render_ctx *rc) {
     }
 }
 
-static void text_later_settle(render_ctx *rc) {
+/* Draws what waits, before something else is painted or the clip changes */
+static void later_settle(render_ctx *rc) {
     if (!rc->later_waits) return;
     rc->later_waits = false;
-    pgb_text_later_settle(rc->later);
+    pgb_later_settle(rc->later);
 }
 
 static void flush_dot_batch(render_ctx *rc) {
+    if (rc->dot_active) later_settle(rc);
     if (rc->dot_active && rc->dot_specks) {
         ensure_bg_cleared(rc);
         flush_specks(rc);
@@ -1114,6 +1116,7 @@ static inline double straight_tol_of(const gs_state *g) { return PGB_STRAIGHT_PX
 static inline void flush_stroke_batch(render_ctx *rc) {
     if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
     if (rc->stroke_len > 0) {
+        later_settle(rc);
         ensure_bg_cleared(rc);
         pgb_raster_stroke_batch(rc->surf, rc->stroke_batch, rc->stroke_len, rc->nthreads);
         rc->stroke_len = 0;
@@ -4743,7 +4746,7 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
 }
 
 static void commit_text_clip(render_ctx *rc) {
-    if (rc->has_text_clip) text_later_settle(rc);
+    if (rc->has_text_clip) later_settle(rc);
     if (!rc->has_text_clip) return;
     rc->has_text_clip = false;
     if (rc->text_clip_path.subs_len > 0) {
@@ -5105,6 +5108,12 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
         }
         pgb_path_free(&box);
     }
+    if (rc->later && !rc->grp && !g->fill_is_pat && !rc->clip_pending &&
+        pgb_later_fill(rc->later, rc->surf, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask)) {
+        rc->later_waits = true;
+        return;
+    }
+    later_settle(rc);
     if (g->fill_is_pat) {
         paint_path_with_pattern(rc, path, path_mat, eo, false);
     } else if (rc->grp) {
@@ -5143,6 +5152,14 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
         pgb_path_ensure_flat(&user);
         path = &user;
     }
+    if (rc->later && !rc->grp && !g->stroke_is_pat && !rc->clip_pending && path->subs_len < 4096 && /* those may be hairlines */
+        pgb_later_stroke(rc->later, rc->surf, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit, gs_dash(g), g->dash_len,
+                         g->dash_phase, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask)) {
+        rc->later_waits = true;
+        pgb_path_free(&user);
+        return;
+    }
+    later_settle(rc);
     if (g->stroke_is_pat) {
         paint_path_with_pattern(rc, path, g->ctm, false, true);
     } else {
@@ -5212,6 +5229,9 @@ static void paint_both(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
         group_plane_free(both);
         return;
     }
+    later_settle(rc);
+    pgb_later *const later = rc->later;
+    rc->later = NULL; /* what is painted here is read back at once */
     /* The stroke goes over what was there before the fill; the fill stays in the share of each pixel it leaves free */
     pgb_surface *surf = rc->surf;
     const int w = box[2] - box[0], h = box[3] - box[1];
@@ -5258,6 +5278,7 @@ static void paint_both(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
     }
     pgb_surface_free(&shape);
     free(before);
+    rc->later = later;
 }
 
 static void path_append(pgb_path *dst, const pgb_path *src) {
@@ -5723,10 +5744,10 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
     rc->oc_hidden_depth = saved_oc_hidden;
     memcpy(rc->font_name, saved_font, sizeof(saved_font));
     rc->font_size = saved_size;
-    if (r_owned) {
-        if (rc->cached_fdict_res == fres) clear_cached_font(rc);
-        pgb_obj_free(fres);
-    }
+    /* They may go away now, or with the form they are written in, and others take their address */
+    if (fres && rc->cached_fdict_res == fres) clear_cached_font(rc);
+    if (fres && rc->neutral_gs_res == fres) rc->neutral_gs_res = NULL;
+    if (r_owned) pgb_obj_free(fres);
 
     free(rc->tail);
     rc->tail = saved_tail;
@@ -5869,6 +5890,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             if (rc->lost_q > 0) {
                 rc->lost_q--;
             } else if (rc->sp > rc->sp_floor) {
+                if (rc->later_waits && (pgb_clip_lt_is_active(rc->lt) || g->saved_clip_ref != rc->clip_ref || g->smask != rc->stk[rc->sp - 1].smask))
+                    later_settle(rc);
                 if (pgb_clip_lt_is_active(rc->lt)) {
                     if (!g->lt_saved_clip) {
                         /* lt started inside this q..Q frame -> materialize pixels and restore outer clip */
@@ -6181,7 +6204,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     bool text_fills = (trm == 0 || trm == 2 || trm == 4 || trm == 6);
                     pgb_font_set_tj(rc->tj, rc->n_tj);
                     const bool can_wait = rc->later && !rc->grp && trm == 0 && font_obj && !is_type3 && !g->fill_is_pat;
-                    if (!can_wait) text_later_settle(rc);
+                    if (!can_wait) later_settle(rc);
                     bool text_strokes = (trm == 1 || trm == 2 || trm == 5 || trm == 6);
                     if (is_type3) {
                         handled = show_type3_text(rc, trm != 3 && trm != 7, &adv_x, &adv_y);
@@ -6237,7 +6260,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     pgb_font_set_tj(NULL, 0);
                     pgb_font_set_later(NULL);
                     if (!handled && paints) {
-                        text_later_settle(rc);
+                        later_settle(rc);
                         if (rc->grp) {
                             pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
                             if (obj.rgba) {
@@ -6526,6 +6549,7 @@ static inline bool try_fast_subpixel_fill(render_ctx *rc, const gs_state *g) {
     int np = subpx_poly_to_pixels(tx, ty, (int)n, minx, miny, maxx, maxy, W, H, pix_x, pix_y, pix_cov);
     if (np < 0) return false;
     if (np > 0) {
+        later_settle(rc);
         ensure_bg_cleared(rc);
         for (int k = 0; k < np; k++) {
             uint32_t sa = (uint32_t)(pix_cov[k] * g->ca * 255.0f + 0.5f);
@@ -6781,20 +6805,18 @@ static void exec_content_chunk(render_ctx *rc, const uint8_t *chunk, size_t chun
 
 static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chunk_len, bool is_final) {
     exec_content_chunk(rc, chunk, chunk_len, is_final);
-    if (!rc->later_goes_on) text_later_settle(rc);
+    if (!rc->later_goes_on) later_settle(rc);
 }
 
-/* Operators after which the text before them can still wait to be drawn: they paint nothing else, and the clip, the
- * soft mask and the page stay as they were */
-static bool op_goes_with_text(const uint8_t *op, size_t len) {
-    static const char two[] = "BTETTfTmTdTDT*TjTJTcTwTzTLTsTrcmrgRG";
-    if (len == 1) return *op == 'q' || *op == 'g' || *op == 'G' || *op == 'k' || *op == 'K' || *op == 'w' || *op == '\'' || *op == '"';
+/* Operators before which what waits to be drawn need not be: they paint nothing, or what paints for them sees to it,
+ * and the clip and the soft mask stay as they were (Q looks) */
+static bool op_lets_wait(const uint8_t *op, size_t len) {
+    static const char one[] = "mlcvyhSsfFBbqQgGkKwdiJjM'\"", two[] = "BTETTfTmTdTDT*TjTJTcTwTzTLTsTrcmrgRGref*B*b*csCSscSC";
+    if (len == 1) return memchr(one, *op, sizeof(one) - 1) != NULL;
     if (len == 2) for (size_t i = 0; i + 1 < sizeof(two); i += 2) if (op[0] == (uint8_t)two[i] && op[1] == (uint8_t)two[i + 1]) return true;
     return false;
 }
 
-/* Runs the tokens that start before `stop_at`. Returns where it got to: unless it is_final, a token that touches the end
- * may go on in what comes next, and is left whole */
 static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t stop_at, bool is_final) {
     const uint8_t *p = buf;
     const uint8_t *const end = buf + len, *const stop = buf + stop_at;
@@ -6953,7 +6975,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
             p++;
         }
         size_t olen = (size_t)(p - os);
-        if (PGB_UNLIKELY(rc->later_waits) && !op_goes_with_text(os, olen)) text_later_settle(rc);
+        if (PGB_UNLIKELY(rc->later_waits) && !op_lets_wait(os, olen)) later_settle(rc);
         if (olen == 1) {
             uint8_t oc = os[0];
             if (oc == 'l' && rc->n_nums >= 2) {
@@ -9166,8 +9188,9 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 const ir_op *op = &sl->ops[oi];
                 if (op->kind == IR_FILL || op->kind == IR_STROKE || op->kind == IR_PATH_CONT || op->kind == IR_DISK_CLIP)
                     ir_owed_pay(rc, &owed);
-                if (rc->later_waits && op->kind != IR_TEXT_BLOCK && op->kind != IR_SET_FRGB && op->kind != IR_SET_SRGB &&
-                    op->kind != IR_SET_LW && op->kind != IR_SET_FONT && op->kind != IR_SET_TL) text_later_settle(rc);
+                if (rc->later_waits && op->kind != IR_TEXT_BLOCK && op->kind != IR_STROKE && op->kind != IR_FILL &&
+                    op->kind != IR_PATH_CONT && op->kind != IR_PATH_APPEND && op->kind != IR_SET_FRGB && op->kind != IR_SET_SRGB &&
+                    op->kind != IR_SET_LW && op->kind != IR_SET_FONT && op->kind != IR_SET_TL) later_settle(rc);
                 switch (op->kind) {
                 case IR_DOT_RUN: {
                     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) materialize_lt_if_active(rc, true);
@@ -9340,7 +9363,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 }
             }
             rc->later_goes_on = false;
-            text_later_settle(rc);
+            later_settle(rc);
             /* Merge per-slice zero-length round-cap dot mask AFTER any preceding IR_SET_SRGB/LW! */
             if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
                 if (rc->stroke_len > 0) flush_stroke_batch(rc);
@@ -10097,7 +10120,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     rc.lt = pgb_clip_lt_create(w, h, bg_rgba, rc.nthreads);
     rc.lt_run_need = LT_RUN_NEED;
     rc.surf_is_uniform = true;
-    if (rc.nthreads > 1) rc.later = pgb_text_later_new(&surf, rc.nthreads);
+    if (rc.nthreads > 1) rc.later = pgb_later_new(&surf, rc.nthreads);
 
     pgb_obj *contents = pgb_dict_get(pr.page_dict, "Contents");
     bool c_owned = false;
@@ -10241,7 +10264,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
         surf.clip = saved_page_clip;
     }
 
-    pgb_text_later_free(rc.later);
+    pgb_later_free(rc.later);
     free_ir_pool(&rc);
     pgb_clip_lt_free(rc.lt);
     free(rc.dot_mask);

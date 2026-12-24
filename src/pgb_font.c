@@ -1349,165 +1349,333 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
     return apart;
 }
 
-/* Lines of text that follow one another, kept to be drawn among all the cores. The page goes in strips and each one
- * takes its lines in the order they came, so it ends up as if they had been drawn one by one */
-typedef struct text_job {
-    ttf_cache_slot *slot;
+/* What follows one another on a page (lines of text, strokes, fills), kept to be drawn among all the cores. The page
+ * goes in strips and each one takes what reaches it in the order it came, so it ends up as if drawn one by one */
+typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE } later_kind;
+
+enum { LATER_STRIP = 16, LATER_SPIN = 2000, LATER_JOBS = 4096, LATER_FEW = 512, LATER_PIECE = 2, LATER_PTS = 4096, LATER_DASH = 4 };
+
+typedef struct later_job {
+    later_kind kind;
+    ttf_cache_slot *slot;                 /* text: its font, and its glyphs in items */
     size_t items, n_items;
     double scale, th, trise;
-    pgb_mat t2d;
+    size_t pts, subs;                     /* the rest: where its outline is among those of the queue */
+    pgb_pt *own_pts;                      /* text: its outline, once it is made */
+    pgb_subpath *own_subs;
+    size_t n_pts, n_subs;
+    bool simple, even_odd;
+    pgb_mat m;
+    double width, miter, dash[LATER_DASH], phase;
+    int cap, join, n_dash;
     float r, g, b, alpha;
     pgb_blend_mode bm;
     const uint8_t *smask;
-    pgb_path path;
-    int strip0, strip1; /* [strip0, strip1): those it reaches */
-    atomic_int to_come; /* how many of them have yet to get to it */
-} text_job;
+    float work;                           /* what it takes to draw, one glyph being 1 */
+    int strip0, strip1;                   /* [strip0, strip1): those it reaches */
+    int to_come;                          /* how many of them have yet to get to it */
+} later_job;
 
-struct pgb_text_later {
+struct pgb_later {
     pgb_surface *surf;
     int nthreads;
-    text_job *jobs;
+    later_job *jobs;
     size_t n, cap;
     glyph_run_item *items;
     size_t n_items, cap_items;
+    pgb_pt *pts;
+    size_t n_pts, cap_pts;
+    pgb_subpath *subs;
+    size_t n_subs, cap_subs;
+    double work;
     /* While they are drawn: the jobs of strip s are list[first[s]..first[s + 1]), and at[s] the next one */
     uint32_t *first, *at, *list;
     int n_strips;
+    /* Those that no other before them holds up: at most one for each strip */
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint32_t *ready;
+    int waiting;
+    size_t left;
+    atomic_int n_ready; /* less than 0 when nothing is left */
 };
 
-enum { TEXT_STRIP = 32, TEXT_JOBS = 4096, TEXT_FEW = 512, TEXT_PIECE = 2 };
+static inline void later_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
 
-static _Thread_local pgb_text_later *g_text_later = NULL;
+#define LATER_CHAIN 0.4 /* most of the work that may go one after another for it to be worth sharing out */
 
-void pgb_font_set_later(pgb_text_later *l) { g_text_later = l; }
+static _Thread_local pgb_later *g_later = NULL;
 
-pgb_text_later *pgb_text_later_new(pgb_surface *surf, int nthreads) {
-    pgb_text_later *l = (pgb_text_later *)calloc(1, sizeof(*l));
-    if (l) { l->surf = surf; l->nthreads = nthreads; }
+void pgb_font_set_later(pgb_later *l) { g_later = l; }
+
+pgb_later *pgb_later_new(pgb_surface *surf, int nthreads) {
+    pgb_later *l = (pgb_later *)calloc(1, sizeof(*l));
+    if (l) {
+        l->surf = surf;
+        l->nthreads = nthreads;
+        l->n_strips = (surf->h + LATER_STRIP - 1) / LATER_STRIP;
+        pthread_mutex_init(&l->mu, NULL);
+        pthread_cond_init(&l->cv, NULL);
+    }
     return l;
 }
 
-void pgb_text_later_free(pgb_text_later *l) {
+void pgb_later_free(pgb_later *l) {
     if (!l) return;
     free(l->jobs);
     free(l->items);
+    free(l->pts);
+    free(l->subs);
+    pthread_mutex_destroy(&l->mu);
+    pthread_cond_destroy(&l->cv);
     free(l);
 }
 
-static void text_job_draw(const pgb_text_later *l, text_job *j) {
-    if (j->path.subs_len > 0)
-        pgb_raster_fill(l->surf, &j->path, pgb_mat_ident(), false, j->r, j->g, j->b, j->alpha, j->bm, j->smask, 1);
-    pgb_path_free(&j->path);
+static void later_draw(const pgb_later *l, later_job *j, int nthreads) {
+    if (j->n_subs == 0) return;
+    pgb_path path;
+    pgb_path_init(&path);
+    path.pts = j->kind == LATER_TEXT ? j->own_pts : l->pts + j->pts;
+    path.subs = j->kind == LATER_TEXT ? j->own_subs : l->subs + j->subs;
+    path.pts_len = path.pts_cap = j->n_pts;
+    path.subs_len = path.subs_cap = j->n_subs;
+    path.simple = j->simple;
+    if (j->kind == LATER_TEXT) path.px_tol = GLYPH_PX_TOL;
+    if (j->kind == LATER_STROKE)
+        pgb_raster_stroke(l->surf, &path, j->m, j->width, j->cap, j->join, j->miter, j->n_dash ? j->dash : NULL, j->n_dash, j->phase,
+                          j->r, j->g, j->b, j->alpha, j->bm, j->smask, nthreads);
+    else
+        pgb_raster_fill(l->surf, &path, j->kind == LATER_TEXT ? pgb_mat_ident() : j->m, j->even_odd, j->r, j->g, j->b, j->alpha, j->bm, j->smask,
+                        nthreads);
+    if (j->kind == LATER_TEXT) {
+        pgb_path_free(&path);
+        j->own_pts = NULL;
+        j->own_subs = NULL;
+    }
 }
 
-static void text_job_outline(const pgb_text_later *l, text_job *j) {
-    pgb_path_init(&j->path);
-    j->path.px_tol = GLYPH_PX_TOL;
-    const bool apart = ttf_run_path(j->slot, &j->slot->tf, l->items + j->items, j->n_items, j->scale, j->th, j->trise, j->t2d, true, &j->path, NULL, NULL);
-    j->path.simple = apart;
-    pgb_path_ensure_flat(&j->path);
+static void later_reach(const pgb_later *l, later_job *j, double y0, double y1) {
+    if (!isfinite(y0) || !isfinite(y1)) { j->strip0 = 0; j->strip1 = l->n_strips; return; }
+    j->strip0 = (int)pgb_clampd(floor((y0 - 2.0) / LATER_STRIP), 0.0, l->n_strips);
+    j->strip1 = (int)pgb_clampd(ceil((y1 + 2.0) / LATER_STRIP), 0.0, l->n_strips);
 }
 
-static void text_outline_task(int idx, int wid, void *v) {
+static void later_outline(const pgb_later *l, later_job *j) {
+    if (j->kind != LATER_TEXT) return;
+    pgb_path path;
+    pgb_path_init(&path);
+    path.px_tol = GLYPH_PX_TOL;
+    const bool apart = ttf_run_path(j->slot, &j->slot->tf, l->items + j->items, j->n_items, j->scale, j->th, j->trise, j->m, true, &path, NULL, NULL);
+    pgb_path_ensure_flat(&path);
+    j->simple = apart;
+    j->own_pts = path.pts;
+    j->own_subs = path.subs;
+    j->n_pts = path.pts_len;
+    j->n_subs = path.subs_len;
+    double y0 = 1e30, y1 = -1e30;
+    bool known = true;
+    for (size_t s = 0; s < path.subs_len; s++) {
+        const pgb_pt *q = path.pts + path.subs[s].start;
+        for (uint32_t k = 0; k < path.subs[s].count; k++) {
+            known = known && isfinite(q[k].y);
+            y0 = PGB_MIN(y0, q[k].y);
+            y1 = PGB_MAX(y1, q[k].y);
+        }
+    }
+    later_reach(l, j, known ? y0 : NAN, y1);
+}
+
+static void later_outline_task(int idx, int wid, void *v) {
     (void)wid;
-    pgb_text_later *l = (pgb_text_later *)v;
-    const size_t to = PGB_MIN(((size_t)idx + 1u) * TEXT_PIECE, l->n);
-    for (size_t i = (size_t)idx * TEXT_PIECE; i < to; i++) {
-        text_job *j = &l->jobs[i];
-        text_job_outline(l, j);
-        float y0 = 1e30f, y1 = -1e30f;
-        bool known = true;
-        for (size_t s = 0; s < j->path.subs_len; s++) {
-            const pgb_pt *q = j->path.pts + j->path.subs[s].start;
-            for (uint32_t k = 0; k < j->path.subs[s].count; k++) {
-                known = known && isfinite(q[k].y);
-                y0 = PGB_MIN(y0, q[k].y);
-                y1 = PGB_MAX(y1, q[k].y);
+    pgb_later *l = (pgb_later *)v;
+    const size_t to = PGB_MIN(((size_t)idx + 1u) * LATER_PIECE, l->n);
+    for (size_t i = (size_t)idx * LATER_PIECE; i < to; i++) later_outline(l, &l->jobs[i]);
+}
+
+/* A strip has got to its next one, that is ready if it was the last to get there */
+static void later_step(pgb_later *l, int strip) {
+    if (l->at[strip] == l->first[strip + 1]) return;
+    const uint32_t i = l->list[l->at[strip]];
+    if (--l->jobs[i].to_come == 0) l->ready[atomic_fetch_add_explicit(&l->n_ready, 1, memory_order_relaxed)] = i;
+}
+
+static void later_work_task(int idx, int wid, void *v) {
+    (void)idx; (void)wid;
+    pgb_later *l = (pgb_later *)v;
+    pthread_mutex_lock(&l->mu);
+    while (l->left > 0) {
+        int n = atomic_load_explicit(&l->n_ready, memory_order_relaxed);
+        if (n == 0) { /* another will be ready soon: not worth going to sleep at once */
+            pthread_mutex_unlock(&l->mu);
+            for (int k = 0; k < LATER_SPIN && atomic_load_explicit(&l->n_ready, memory_order_relaxed) == 0; k++) later_pause();
+            pthread_mutex_lock(&l->mu);
+            if (l->left > 0 && atomic_load_explicit(&l->n_ready, memory_order_relaxed) == 0) {
+                l->waiting++;
+                pthread_cond_wait(&l->cv, &l->mu);
+                l->waiting--;
             }
+            continue;
         }
-        j->strip0 = 0;
-        j->strip1 = l->n_strips;
-        if (known) {
-            j->strip0 = PGB_MIN(PGB_MAX(pgb_ifloorf(y0) - 1, 0) / TEXT_STRIP, l->n_strips);
-            j->strip1 = PGB_MIN(PGB_MAX(pgb_iceilf(y1) + 1 + TEXT_STRIP - 1, 0) / TEXT_STRIP, l->n_strips);
+        int k = 0; /* the first that came: the most wait for it */
+        for (int q = 1; q < n; q++) if (l->ready[q] < l->ready[k]) k = q;
+        later_job *j = &l->jobs[l->ready[k]];
+        l->ready[k] = l->ready[n - 1];
+        atomic_store_explicit(&l->n_ready, n - 1, memory_order_relaxed);
+        pthread_mutex_unlock(&l->mu);
+        later_draw(l, j, 1);
+        pthread_mutex_lock(&l->mu);
+        for (int t = j->strip0; t < j->strip1; t++) { l->at[t]++; later_step(l, t); }
+        if (--l->left == 0) atomic_store_explicit(&l->n_ready, -1, memory_order_relaxed);
+        if (l->waiting > 0) {
+            if (l->left == 0) pthread_cond_broadcast(&l->cv);
+            else if (atomic_load_explicit(&l->n_ready, memory_order_relaxed) > 1) pthread_cond_signal(&l->cv);
         }
-        if (j->strip1 <= j->strip0) { j->strip0 = j->strip1 = 0; pgb_path_free(&j->path); pgb_path_init(&j->path); } /* off the page */
-        atomic_store_explicit(&j->to_come, j->strip1 - j->strip0, memory_order_relaxed);
     }
+    pthread_mutex_unlock(&l->mu);
 }
 
-/* One that reaches several strips is drawn by the last to get to it, which then goes on with the others too */
-static void text_strip_task(int idx, int wid, void *v) {
-    (void)wid;
-    pgb_text_later *l = (pgb_text_later *)v;
-    int s = idx;
-    for (;;) {
-        if (l->at[s] == l->first[s + 1]) return;
-        text_job *j = &l->jobs[l->list[l->at[s]]];
-        if (atomic_fetch_sub_explicit(&j->to_come, 1, memory_order_acq_rel) != 1) return;
-        const int from = j->strip0, to = j->strip1;
-        text_job_draw(l, j);
-        for (int t = from; t < to; t++) l->at[t]++;
-        for (int t = from; t < to; t++) if (t != s) text_strip_task(t, 0, v);
-    }
-}
-
-void pgb_text_later_settle(pgb_text_later *l) {
-    if (!l || l->n == 0) return;
-    pgb_text_later *const was = g_text_later;
-    g_text_later = NULL;
-    l->n_strips = (l->surf->h + TEXT_STRIP - 1) / TEXT_STRIP;
+/* The jobs of each strip. False if there is no room, or if too much of the work goes one after another all the same */
+static bool later_deal(pgb_later *l) {
     const size_t ns = (size_t)l->n_strips;
-    l->first = l->n_items >= TEXT_FEW && l->n > 1 ? (uint32_t *)calloc(2u * ns + 2u, sizeof(uint32_t)) : NULL;
-    if (!l->first) {
-        for (size_t i = 0; i < l->n; i++) { text_job_outline(l, &l->jobs[i]); text_job_draw(l, &l->jobs[i]); }
+    double most = 0.0; /* the longest chain */
+    double *done = (double *)calloc(ns + 1u, sizeof(double));
+    l->left = 0;
+    l->first = (uint32_t *)calloc(3u * ns + 2u, sizeof(uint32_t));
+    if (!done || !l->first) { free(done); return false; }
+    l->at = l->first + ns + 1u;
+    l->ready = l->at + ns + 1u;
+    for (size_t i = 0; i < l->n; i++) {
+        later_job *j = &l->jobs[i];
+        j->to_come = j->strip1 - j->strip0;
+        l->left += j->to_come > 0;
+        double end = 0.0; /* when it would be done with cores to spare: it waits for all that came before in its strips */
+        for (int t = j->strip0; t < j->strip1; t++) end = PGB_MAX(end, done[t]);
+        end += j->work;
+        for (int t = j->strip0; t < j->strip1; t++) { l->first[t + 1]++; done[t] = end; }
+        most = PGB_MAX(most, end);
+    }
+    for (size_t t = 0; t < ns; t++) l->first[t + 1u] += l->first[t];
+    free(done);
+    if (most > LATER_CHAIN * l->work) return false;
+    l->list = (uint32_t *)malloc(((size_t)l->first[ns] + 1u) * sizeof(uint32_t));
+    if (!l->list) return false;
+    memcpy(l->at, l->first, ns * sizeof(uint32_t));
+    for (size_t i = 0; i < l->n; i++) for (int t = l->jobs[i].strip0; t < l->jobs[i].strip1; t++) l->list[l->at[t]++] = (uint32_t)i;
+    memcpy(l->at, l->first, ns * sizeof(uint32_t));
+    atomic_store_explicit(&l->n_ready, 0, memory_order_relaxed);
+    l->waiting = 0;
+    for (int t = 0; t < l->n_strips; t++) later_step(l, t);
+    return true;
+}
+
+void pgb_later_settle(pgb_later *l) {
+    if (!l || l->n == 0) return;
+    pgb_later *const was = g_later;
+    g_later = NULL;
+    if (l->work < LATER_FEW || l->n < 2) {
+        for (size_t i = 0; i < l->n; i++) { later_outline(l, &l->jobs[i]); later_draw(l, &l->jobs[i], l->nthreads); }
     } else {
-        pgb_parallel_for((int)((l->n + TEXT_PIECE - 1u) / TEXT_PIECE), l->nthreads, text_outline_task, l);
-        l->at = l->first + ns + 1u;
-        for (size_t i = 0; i < l->n; i++) for (int t = l->jobs[i].strip0; t < l->jobs[i].strip1; t++) l->first[t + 1]++;
-        for (size_t t = 0; t < ns; t++) l->first[t + 1u] += l->first[t];
-        l->list = (uint32_t *)malloc(((size_t)l->first[ns] + 1u) * sizeof(uint32_t));
-        if (l->list) {
-            memcpy(l->at, l->first, ns * sizeof(uint32_t));
-            for (size_t i = 0; i < l->n; i++) for (int t = l->jobs[i].strip0; t < l->jobs[i].strip1; t++) l->list[l->at[t]++] = (uint32_t)i;
-            memcpy(l->at, l->first, ns * sizeof(uint32_t));
-            pgb_parallel_for(l->n_strips, l->nthreads, text_strip_task, l);
+        if (l->n_items > 0) pgb_parallel_for((int)((l->n + LATER_PIECE - 1u) / LATER_PIECE), l->nthreads, later_outline_task, l);
+        if (later_deal(l)) {
+            pgb_parallel_for(l->nthreads, l->nthreads, later_work_task, l);
+            for (size_t i = 0; i < l->n; i++) { free(l->jobs[i].own_pts); free(l->jobs[i].own_subs); } /* off the page */
         } else {
-            for (size_t i = 0; i < l->n; i++) text_job_draw(l, &l->jobs[i]);
+            for (size_t i = 0; i < l->n; i++) later_draw(l, &l->jobs[i], l->nthreads);
         }
         free(l->list);
         free(l->first);
     }
-    l->first = l->at = l->list = NULL;
-    l->n = l->n_items = 0;
-    g_text_later = was;
+    l->first = l->at = l->list = l->ready = NULL;
+    l->n = l->n_items = l->n_pts = l->n_subs = 0;
+    l->work = 0.0;
+    g_later = was;
 }
 
-static inline void text_settle(void) { if (g_text_later && g_text_later->n > 0) pgb_text_later_settle(g_text_later); }
-
-static bool text_job_add(pgb_text_later *l, const text_job *j, const glyph_run_item *items) {
-    if (l->n == TEXT_JOBS) pgb_text_later_settle(l);
-    if (l->n == l->cap) {
-        const size_t cap = l->cap ? l->cap * 2u : 64u;
-        text_job *n = (text_job *)realloc(l->jobs, cap * sizeof(*n));
-        if (!n) return false;
-        l->jobs = n;
-        l->cap = cap;
-    }
-    if (l->n_items + j->n_items > l->cap_items) {
-        const size_t cap = PGB_MAX(l->cap_items * 2u, l->n_items + j->n_items + 256u);
-        glyph_run_item *n = (glyph_run_item *)realloc(l->items, cap * sizeof(*n));
-        if (!n) return false;
-        l->items = n;
-        l->cap_items = cap;
-    }
-    l->jobs[l->n] = *j;
-    l->jobs[l->n++].items = l->n_items;
-    memcpy(l->items + l->n_items, items, j->n_items * sizeof(*items));
-    l->n_items += j->n_items;
+/* Room for `more` of them after the `n` there are */
+static bool later_room(void **a, size_t *cap, size_t n, size_t more, size_t size) {
+    if (n + more <= *cap) return true;
+    const size_t c = PGB_MAX(*cap * 2u, n + more + 64u);
+    void *p = realloc(*a, c * size);
+    if (!p) return false;
+    *a = p;
+    *cap = c;
     return true;
 }
+
+static bool later_add_text(pgb_later *l, const later_job *j, const glyph_run_item *items) {
+    if (l->n == LATER_JOBS) pgb_later_settle(l);
+    if (!later_room((void **)&l->jobs, &l->cap, l->n, 1, sizeof(*l->jobs)) ||
+        !later_room((void **)&l->items, &l->cap_items, l->n_items, j->n_items, sizeof(*items))) return false;
+    memcpy(l->items + l->n_items, items, j->n_items * sizeof(*items));
+    l->jobs[l->n] = *j;
+    l->jobs[l->n++].items = l->n_items;
+    l->n_items += j->n_items;
+    l->work += j->work;
+    return true;
+}
+
+static bool later_add_path(pgb_later *l, later_job *j, const pgb_surface *surf, const pgb_path *path, double reach) {
+    if (surf != l->surf || path->subs_len == 0 || path->subs_len > LATER_PTS || path->pts_len > LATER_PTS || path->has_deferred_cubics ||
+        path->n_bends > 0 || path->px_tol != 0.0) return false;
+    double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+    bool known = isfinite(reach);
+    for (size_t i = 0; i < path->pts_len; i++) {
+        double x, y;
+        pgb_mat_apply(j->m, path->pts[i].x, path->pts[i].y, &x, &y);
+        known = known && isfinite(x) && isfinite(y);
+        x0 = PGB_MIN(x0, x); x1 = PGB_MAX(x1, x);
+        y0 = PGB_MIN(y0, y); y1 = PGB_MAX(y1, y);
+    }
+    if (l->n == LATER_JOBS) pgb_later_settle(l);
+    if (!known || !later_room((void **)&l->jobs, &l->cap, l->n, 1, sizeof(*l->jobs)) ||
+        !later_room((void **)&l->pts, &l->cap_pts, l->n_pts, path->pts_len, sizeof(pgb_pt)) ||
+        !later_room((void **)&l->subs, &l->cap_subs, l->n_subs, path->subs_len, sizeof(pgb_subpath))) return false;
+    later_reach(l, j, y0 - reach, y1 + reach);
+    const double w = pgb_clampd(x1 - x0, 0.0, surf->w), h = pgb_clampd(y1 - y0, 0.0, surf->h);
+    j->work = (float)(1.0 + (double)path->pts_len * (j->kind == LATER_STROKE ? 0.4 : 0.15) + w * h / 20000.0);
+    j->pts = l->n_pts;
+    j->subs = l->n_subs;
+    j->n_pts = path->pts_len;
+    j->n_subs = path->subs_len;
+    j->simple = path->simple;
+    memcpy(l->pts + l->n_pts, path->pts, path->pts_len * sizeof(pgb_pt));
+    memcpy(l->subs + l->n_subs, path->subs, path->subs_len * sizeof(pgb_subpath));
+    l->n_pts += path->pts_len;
+    l->n_subs += path->subs_len;
+    l->jobs[l->n++] = *j;
+    l->work += j->work;
+    return true;
+}
+
+bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, const pgb_path *path, pgb_mat m, bool even_odd,
+                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask) {
+    later_job j;
+    memset(&j, 0, sizeof(j));
+    j.kind = LATER_FILL; j.m = m; j.even_odd = even_odd;
+    j.r = r; j.g = g; j.b = b; j.alpha = alpha; j.bm = bm; j.smask = smask;
+    return later_add_path(l, &j, surf, path, 0.0);
+}
+
+bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width, int cap, int join, double miter,
+                      const double *dash, int n_dash, double phase, float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask) {
+    if (n_dash > LATER_DASH) return false;
+    later_job j;
+    memset(&j, 0, sizeof(j));
+    j.kind = LATER_STROKE; j.m = ctm; j.width = width; j.cap = cap; j.join = join; j.miter = miter; j.n_dash = n_dash; j.phase = phase;
+    for (int i = 0; i < n_dash; i++) j.dash[i] = dash[i];
+    j.r = r; j.g = g; j.b = b; j.alpha = alpha; j.bm = bm; j.smask = smask;
+    const double most = !isfinite(miter) || miter <= 0.0 ? 10.0 : miter;
+    const double reach = 0.5 * fabs(width) * fmax(join == 0 ? most : 1.0, 1.5) * hypot(hypot(ctm.a, ctm.b), hypot(ctm.c, ctm.d)) + 3.0;
+    return later_add_path(l, &j, surf, path, reach);
+}
+
+static inline void text_settle(void) { if (g_later && g_later->n > 0) pgb_later_settle(g_later); }
 
 static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_data, size_t ttf_len,
                                        const glyph_run_item *items, size_t n_glyphs,
@@ -1575,14 +1743,15 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
         return true;
     }
 
-    if (g_text_later && slot && render_mode == 0 && surf && surf == g_text_later->surf && n_glyphs > 0) {
+    if (g_later && slot && render_mode == 0 && surf && surf == g_later->surf && n_glyphs > 0) {
         ttf_run_path(slot, tf, items, n_glyphs, scale, th, trise, t2d, false, NULL, out_adv_x, out_adv_y);
         for (size_t i = 0; i < n_glyphs; i++) ttf_glyph_simple_sign(slot, tf, items[i].gid); /* kept in the slot, which is of this thread */
-        text_job j;
+        later_job j;
         memset(&j, 0, sizeof(j));
-        j.slot = slot; j.n_items = n_glyphs; j.scale = scale; j.th = th; j.trise = trise; j.t2d = t2d;
+        j.kind = LATER_TEXT; j.work = (float)n_glyphs;
+        j.slot = slot; j.n_items = n_glyphs; j.scale = scale; j.th = th; j.trise = trise; j.m = t2d;
         j.r = r; j.g = g; j.b = b; j.alpha = alpha; j.bm = bm; j.smask = smask;
-        if (text_job_add(g_text_later, &j, items)) return true;
+        if (later_add_text(g_later, &j, items)) return true;
         text_settle();
     }
 
