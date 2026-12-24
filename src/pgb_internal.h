@@ -988,7 +988,7 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
 const uint8_t *pgb_parse_double_slow(const uint8_t *p, const uint8_t *end, double *out);
 
 /* Decimal numbers of up to 15 digits, which are nearly all: small, and always inlined in the loops that read them */
-#if PGB_AVX2 || PGB_ARM64
+#if (PGB_AVX2 || PGB_ARM64) && !PGB_NO_VNUM
 static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out) {
     static const double k_pow10_neg[16] = {
         1e-0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15

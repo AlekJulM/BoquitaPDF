@@ -7729,6 +7729,10 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 const uint8_t *np = pgb_fast_parse_double(p, end, &val);
                 if (PGB_UNLIKELY(np == p)) break;
                 if (n_nums < 64) nums[n_nums++] = val;
+#if PGB_NO_BLANK
+                p = np;
+                (void)bl; (void)bl_at;
+#else
                 /* Where the number ends is had sooner from the blanks than from its digits, and the next one can be
                  * under way before this one is done. The compiler is not to see that both are the same */
                 size_t from = (size_t)(p - bl_at);
@@ -7737,6 +7741,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 const uint8_t *word_end = p + (ends ? __builtin_ctzll(ends) : 0);
                 PGB_OPAQUE(word_end);
                 p = PGB_LIKELY(word_end == np) ? word_end : np;
+#endif
                 while (p < end && *p <= ' ') p++;
                 if (p >= end) break;
                 uint8_t nc = *p;
