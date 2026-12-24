@@ -1594,6 +1594,12 @@ struct pgb_fill_plan {
     band_scan_ctx c; /* no rows if there is nothing to draw */
     rast_edge *edges;
     overlap_box *boxes;
+    /* A small polygon, which is quicker to draw than to make ready: only what it is */
+    bool quick;
+    pgb_mat ctm;
+    pgb_pt pts[32];
+    pgb_subpath sub;
+    bool simple;
 };
 
 /* Exact continuous-X per-pixel winding scanline rasterizer (SUB_Y = 2) for dense self-overlapping
@@ -2617,7 +2623,7 @@ bool pgb_path_piece_apart(const pgb_path *p, size_t prev, size_t mid, float ux, 
 static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_intersect,
                              int W, int H, const pgb_path *path, pgb_mat ctm,
                              bool even_odd, float r, float g, float b, float alpha,
-                             pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_fill_plan *plan) {
+                             pgb_blend_mode bm, const uint8_t *smask, int nthreads, int row0, int row1, pgb_fill_plan *plan) {
     if (path->subs_len == 0) {
         if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H); /* an empty clip lets nothing through */
         return;
@@ -2645,12 +2651,16 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         if (!isfinite(minx) || !isfinite(miny) || !isfinite(maxx) || !isfinite(maxy)) return;
         if (maxx <= 0.0f || minx >= (float)W || maxy <= 0.0f || miny >= (float)H) return;
 
-        /* Fast-path A0: exact axis-aligned solid rectangle (e.g. page background `0 0 W H re f`!) */
-        if (n == 4 &&
+        const int in0 = PGB_MAX(miny > 0.0f ? pgb_ifloorf(miny) : 0, row0), in1 = PGB_MIN(maxy < (float)H ? pgb_iceilf(maxy) : H, row1);
+        if (in0 >= in1) return;
+        const bool rect = n == 4 &&
             ((fabsf(tx[0] - tx[1]) < 1e-4f && fabsf(ty[1] - ty[2]) < 1e-4f &&
               fabsf(tx[2] - tx[3]) < 1e-4f && fabsf(ty[3] - ty[0]) < 1e-4f) ||
              (fabsf(ty[0] - ty[1]) < 1e-4f && fabsf(tx[1] - tx[2]) < 1e-4f &&
-              fabsf(ty[2] - ty[3]) < 1e-4f && fabsf(tx[3] - tx[0]) < 1e-4f))) {
+              fabsf(ty[2] - ty[3]) < 1e-4f && fabsf(tx[3] - tx[0]) < 1e-4f));
+
+        /* Fast-path A0: exact axis-aligned solid rectangle (e.g. page background `0 0 W H re f`!) */
+        if (rect && !plan) {
             float rx0 = minx < 0.0f ? 0.0f : minx;
             float rx1 = maxx > (float)W ? (float)W : maxx;
             float ry0 = miny < 0.0f ? 0.0f : miny;
@@ -2685,7 +2695,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                     pgb_parallel_for_all_cpus(nb, rect_fill_band_task, &rctx);
                     return;
                 }
-                for (int y = iy0; y < iy1; y++) {
+                for (int y = PGB_MAX(iy0, row0); y < PGB_MIN(iy1, row1); y++) {
                     float cy0 = (float)y > ry0 ? (float)y : ry0;
                     float cy1 = (float)(y + 1) < ry1 ? (float)(y + 1) : ry1;
                     float cov_y = cy1 - cy0;
@@ -2746,9 +2756,26 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
 
         const bool simple = path->simple || !poly_meets_itself(tx, ty, n);
 
+        const bool in_pixel = simple && (maxx - minx) <= 1.0f && (maxy - miny) <= 1.0f &&
+                              floorf(minx) == floorf(maxx - 1e-6f) && floorf(miny) == floorf(maxy - 1e-6f);
+        const int bx0 = (minx > 0.0f) ? pgb_ifloorf(minx) : 0;
+        const int bx1 = (maxx < (float)W) ? pgb_iceilf(maxx) : W;
+        const int bw = bx1 - bx0;
+        const bool narrow = simple && bw > 0 && bw <= 48;
+        if (plan && (rect || in_pixel || narrow)) {
+            plan->quick = true;
+            plan->c = (band_scan_ctx){ .surf = surf, .W = W, .H = H, .y_min = in0, .y_max = in1, .even_odd = even_odd,
+                                       .r = r, .g = g, .b = b, .alpha = alpha, .bm = bm, .smask = smask };
+            plan->ctm = ctm;
+            memcpy(plan->pts, pts, n * sizeof(*pts));
+            plan->sub = path->subs[0];
+            plan->sub.start = 0;
+            plan->simple = simple;
+            return;
+        }
+
         /* Sub-pixel polygon strictly inside a single integer pixel: exact Shoelace area in ~5 ns! */
-        if (simple && (maxx - minx) <= 1.0f && (maxy - miny) <= 1.0f &&
-            floorf(minx) == floorf(maxx - 1e-6f) && floorf(miny) == floorf(maxy - 1e-6f)) {
+        if (in_pixel) {
             float area2 = 0.0f;
             for (size_t i = 0; i < n; i++) {
                 size_t j = (i + 1 == n) ? 0 : i + 1;
@@ -2758,7 +2785,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             if (poly_area <= 1e-7f) return;
             float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy);
             int ix = pgb_ifloorf(cx), iy = pgb_ifloorf(cy);
-            if ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) {
+            if ((unsigned)ix < (unsigned)W && iy >= row0 && iy < row1) {
                 float cov = poly_area > 1.0f ? 1.0f : poly_area;
                 float eff = cov * alpha;
                 uint8_t *dp = surf->rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
@@ -2784,14 +2811,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         }
 
         /* Stack-local exact analytical scanline for small polygons up to 48 px wide! */
-        int bx0 = (minx > 0.0f) ? pgb_ifloorf(minx) : 0;
-        int bx1 = (maxx < (float)W) ? pgb_iceilf(maxx) : W;
-        int by0 = (miny > 0.0f) ? pgb_ifloorf(miny) : 0;
-        int by1 = (maxy < (float)H) ? pgb_iceilf(maxy) : H;
-        int bw = bx1 - bx0;
-        if (simple && bw > 0 && bw <= 48 && by0 < by1) {
+        if (narrow) {
             float cov_loc[52], area_loc[52];
-            for (int y = by0; y < by1; y++) {
+            for (int y = in0; y < in1; y++) {
                 memset(cov_loc, 0, (size_t)(bw + 2) * sizeof(float));
                 memset(area_loc, 0, (size_t)(bw + 2) * sizeof(float));
                 float fy0 = (float)y, fy1 = (float)(y + 1);
@@ -3121,15 +3143,14 @@ void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                      bool even_odd, float r, float g, float b, float alpha,
                      pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
     raster_fill_impl(surf, NULL, false, surf->w, surf->h, path, ctm, even_odd,
-                     r, g, b, alpha, bm, smask, nthreads, NULL);
+                     r, g, b, alpha, bm, smask, nthreads, 0, surf->h, NULL);
 }
 
 pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, bool even_odd,
                                     float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask) {
     if (path->pts_len + path->subs_len >= 32768u) return NULL;                                 /* may be drawn the exact way */
-    if (path->subs_len == 1 && path->subs[0].count >= 3 && path->subs[0].count <= 32) return NULL; /* has its own quick way */
     pgb_fill_plan *const f = (pgb_fill_plan *)calloc(1, sizeof(*f));
-    if (f) raster_fill_impl(surf, NULL, false, surf->w, surf->h, path, ctm, even_odd, r, g, b, alpha, bm, smask, 1, f);
+    if (f) raster_fill_impl(surf, NULL, false, surf->w, surf->h, path, ctm, even_odd, r, g, b, alpha, bm, smask, 1, 0, surf->h, f);
     return f;
 }
 
@@ -3138,7 +3159,23 @@ void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
     y0 = PGB_MAX(y0, c->y_min);
     y1 = PGB_MIN(y1, c->y_max);
     if (y0 >= y1) return;
+    if (f->quick) {
+        pgb_path path;
+        pgb_path_init(&path);
+        path.pts = (pgb_pt *)f->pts;
+        path.subs = (pgb_subpath *)&f->sub;
+        path.pts_len = path.pts_cap = f->sub.count;
+        path.subs_len = path.subs_cap = 1;
+        path.simple = f->simple;
+        raster_fill_impl(c->surf, NULL, false, c->W, c->H, &path, f->ctm, c->even_odd, c->r, c->g, c->b, c->alpha, c->bm, c->smask, 1, y0, y1, NULL);
+        return;
+    }
     for (int b = (y0 - c->y_min) / c->band_h; c->y_min + b * c->band_h < y1; b++) band_scan_rows(c, b, y0, y1);
+}
+
+void pgb_raster_fill_span(const pgb_fill_plan *f, int *y0, int *y1) {
+    *y0 = f->c.y_min;
+    *y1 = f->c.y_max;
 }
 
 void pgb_raster_fill_plan_free(pgb_fill_plan *f) {
@@ -3153,7 +3190,7 @@ void pgb_raster_fill_plan_free(pgb_fill_plan *f) {
 void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
                           int w, int h, uint8_t *mask, bool intersect) {
     raster_fill_impl(NULL, mask, intersect, w, h, path, ctm, even_odd,
-                     0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL, 1, NULL);
+                     0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL, 1, 0, h, NULL);
 }
 
 /* ============================================================================

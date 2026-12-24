@@ -1628,27 +1628,38 @@ static void later_plan_task(int idx, int wid, void *v) {
     }
 }
 
-typedef struct later_rows { const pgb_later *l; size_t from, to; } later_rows;
+typedef struct later_rows {
+    const pgb_later *l;
+    size_t from, to;
+    const int32_t (*span)[2]; /* the rows of each job, together: every strip goes through all of them */
+} later_rows;
 
 static void later_rows_task(int idx, int wid, void *v) {
     (void)wid;
     const later_rows *const r = (const later_rows *)v;
+    const int y0 = idx * LATER_ROWS, y1 = y0 + LATER_ROWS;
     for (size_t i = r->from; i < r->to; i++) {
-        const later_job *const j = &r->l->jobs[i];
-        if (j->plan) pgb_raster_fill_rows(j->plan, idx * LATER_ROWS, (idx + 1) * LATER_ROWS);
+        if (r->span[i][0] < y1 && r->span[i][1] > y0) pgb_raster_fill_rows(r->l->jobs[i].plan, y0, y1);
     }
 }
 
 /* Jobs that lie one on another: they are made ready all at once, and then each strip of the page goes through them */
 static void later_draw_piled(pgb_later *l) {
     pgb_parallel_for((int)((l->n + LATER_PIECE - 1u) / LATER_PIECE), l->nthreads, later_plan_task, l);
+    int32_t (*const span)[2] = (int32_t (*)[2])calloc(l->n, sizeof(*span));
+    for (size_t i = 0; i < l->n; i++) {
+        int y0 = 0, y1 = 0;
+        if (l->jobs[i].plan) pgb_raster_fill_span(l->jobs[i].plan, &y0, &y1);
+        if (span) { span[i][0] = y0; span[i][1] = y0 < y1 ? y1 : y0; }
+    }
     for (size_t i = 0; i < l->n;) {
-        if (l->jobs[i].n_subs > 0 && !l->jobs[i].plan) { later_draw(l, &l->jobs[i++], l->nthreads); continue; }
-        later_rows r = { l, i, i };
+        if (l->jobs[i].n_subs > 0 && (!l->jobs[i].plan || !span)) { later_draw(l, &l->jobs[i++], l->nthreads); continue; }
+        later_rows r = { l, i, i, (const int32_t (*)[2])span };
         while (r.to < l->n && (l->jobs[r.to].n_subs == 0 || l->jobs[r.to].plan)) r.to++;
         pgb_parallel_for((l->surf->h + LATER_ROWS - 1) / LATER_ROWS, l->nthreads, later_rows_task, &r);
         i = r.to;
     }
+    free(span);
     for (size_t i = 0; i < l->n; i++) {
         later_job *const j = &l->jobs[i];
         pgb_raster_fill_plan_free(j->plan);
@@ -1665,7 +1676,10 @@ void pgb_later_settle(pgb_later *l) {
         for (size_t i = 0; i < l->n; i++) { later_outline(l, &l->jobs[i]); later_draw(l, &l->jobs[i], l->nthreads); }
     } else {
         if (l->n_items > 0) pgb_parallel_for((int)((l->n + LATER_PIECE - 1u) / LATER_PIECE), l->nthreads, later_outline_task, l);
-        if (later_deal(l)) {
+        size_t strokes = 0;
+        for (size_t i = 0; i < l->n; i++) strokes += l->jobs[i].kind == LATER_STROKE;
+        /* In strips nobody waits for anybody, but strokes cannot be drawn so: the queue is for when there are many */
+        if (strokes * 16 > l->n && later_deal(l)) {
             pgb_parallel_for(l->nthreads, l->nthreads, later_work_task, l);
             for (size_t i = 0; i < l->n; i++) { free(l->jobs[i].own_pts); free(l->jobs[i].own_subs); } /* off the page */
         } else {

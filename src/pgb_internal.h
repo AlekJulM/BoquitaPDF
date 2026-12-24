@@ -864,6 +864,7 @@ typedef struct pgb_fill_plan pgb_fill_plan;
 pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, bool even_odd,
                                     float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask);
 void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1);
+void pgb_raster_fill_span(const pgb_fill_plan *f, int *y0, int *y1); /* the rows it has, none if y0 >= y1 */
 void pgb_raster_fill_plan_free(pgb_fill_plan *f);
 
 void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
