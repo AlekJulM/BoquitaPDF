@@ -74,7 +74,7 @@ jobs:
 
       - name: Verify the quick number reader against the slow one
         run: |
-          cc -O2 -Isrc -Iinclude tests/numbers.c build/libboquitapdf.a -lm -lpthread -o /tmp/numbers
+          cc -O2 -Isrc -Iinclude tests/numbers.c build/libboquitapdf.a -lm -lpthread $([ "$(uname)" != Darwin ] || echo -lz) -o /tmp/numbers
           /tmp/numbers
 
       - name: Verify that the same picture written in two ways comes out the same
