@@ -1,4 +1,5 @@
 #include "pgb_internal.h"
+#include <sched.h>
 #include <unistd.h>
 #if PGB_APPLE
 #include <pthread/qos.h>
@@ -2222,7 +2223,14 @@ typedef struct pgb_wave_ctx {
     pgb_chunk_res *results;
     double secs[32];
     double t_start[32]; /* when each chunk was taken */
+    /* Or, if `lazy`, whoever first needs a boundary finds it: they all start without waiting for one another. That
+     * asks for a boundary near every guess; if one is missing, `missed` */
+    bool lazy, to_the_end; /* to_the_end: the last chunk has no boundary after it */
+    atomic_int state[33]; /* of each boundary: BOUND_* */
+    atomic_bool missed;
 } pgb_wave_ctx;
+
+enum { BOUND_GUESS, BOUND_SOUGHT, BOUND_KNOWN };
 
 static inline double thread_cpu_s(void) {
     struct timespec t;
@@ -2244,11 +2252,31 @@ static void find_boundary_task(int idx, int wid, void *v) {
     }
 }
 
+static uint64_t boundary_of(pgb_wave_ctx *w, int i) {
+    if (!w->lazy) return w->boundaries[i];
+    int was = BOUND_GUESS;
+    if (atomic_compare_exchange_strong_explicit(&w->state[i], &was, BOUND_SOUGHT, memory_order_acquire, memory_order_acquire)) {
+        find_boundary_task(i - 1, 0, w);
+        atomic_store_explicit(&w->state[i], BOUND_KNOWN, memory_order_release);
+    } else {
+        for (int k = 0; atomic_load_explicit(&w->state[i], memory_order_acquire) != BOUND_KNOWN; k++) if (k > 256) sched_yield();
+    }
+    return w->boundaries[i];
+}
+
 static void decode_chunk_task(int idx, int wid, void *v) {
     (void)wid;
     pgb_wave_ctx *w = (pgb_wave_ctx *)v;
-    uint64_t sb = w->boundaries[idx];
-    uint64_t eb = w->boundaries[idx + 1];
+    uint64_t sb = boundary_of(w, idx);
+    uint64_t eb = boundary_of(w, idx + 1);
+    if (w->lazy) {
+        const bool to_the_end = idx + 1 == w->n_chunks && w->to_the_end;
+        if (sb == UINT64_MAX || eb <= sb || (eb == UINT64_MAX && !to_the_end)) {
+            atomic_store_explicit(&w->missed, true, memory_order_relaxed);
+            w->results[idx].ok = false;
+            return;
+        }
+    }
     if (sb == UINT64_MAX) {
         w->results[idx].ok = false;
         return;
@@ -2668,6 +2696,7 @@ typedef struct inflate_waves {
     bool tail; /* the end of the stream, for one core */
     bool more; /* there is input after what was read */
     bool use_tp;
+    bool eager; /* boundaries are found before anything else: some were missing */
     pgb_wave_ctx ctx;
 
     int tp_cooldown;
@@ -2715,10 +2744,11 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, pgb_chunk_res *results
             if (w->has_prefetched) {
                 bool pf_ok = io_prefetch_wait(&w->pf);
                 w->has_prefetched = false;
-                if (pf_ok && w->pf_base == wave_byte_base && w->pf_len >= need_read) {
+                const size_t past = wave_byte_base - w->pf_base; /* what was read starts at a guess, not after it */
+                if (pf_ok && w->pf_base <= wave_byte_base && past < w->pf_len && w->pf_len - past >= need_read) {
                     w->cur_buf ^= 1;
-                    local_raw = w->wave_in_buf[w->cur_buf];
-                    local_len = w->pf_len;
+                    local_raw = w->wave_in_buf[w->cur_buf] + past;
+                    local_len = w->pf_len - past;
                     covers_eof = w->pf_eof;
                     used_pf = true;
                 }
@@ -2771,10 +2801,14 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, pgb_chunk_res *results
         memcpy(w->pred_win, w->window, 32768);
         w->use_tp = (w->tp_cooldown == 0);
         if (w->tp_cooldown > 0) w->tp_cooldown--;
-        w->ctx = (pgb_wave_ctx){ local_raw, local_len, boundaries, n_chunks, w->window, true, w->use_tp, w->pred_win, results, {0}, {0} };
+        w->ctx = (pgb_wave_ctx){ .raw = local_raw, .raw_len = local_len, .boundaries = boundaries, .n_chunks = n_chunks, .chunk0_win = w->window,
+                                 .chunk0_has_win = true, .use_two_probe = w->use_tp, .pred_win = w->pred_win, .results = results,
+                                 .lazy = !w->eager, .to_the_end = last_wave };
+        atomic_store_explicit(&w->ctx.state[0], BOUND_KNOWN, memory_order_relaxed);
+        if (last_wave) atomic_store_explicit(&w->ctx.state[n_chunks], BOUND_KNOWN, memory_order_relaxed);
 
         /* Phase 1: Find real DEFLATE block boundaries in parallel */
-        if (n_find > 0) {
+        if (n_find > 0 && w->eager) {
             pgb_parallel_for(n_find, nt, find_boundary_task, &w->ctx);
         }
 
@@ -2803,7 +2837,7 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, pgb_chunk_res *results
             valid_chunks = 1;
             last_wave = true;
         }
-        memcpy(boundaries, clean_b, sizeof(clean_b));
+        if (w->eager) memcpy(boundaries, clean_b, sizeof(clean_b)); /* if not, they are still guesses, and all different */
         w->ctx.n_chunks = valid_chunks;
 
         /* Kick off async pread() of the NEXT wave right now while all CPU cores decode THIS wave! */
@@ -2811,7 +2845,7 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, pgb_chunk_res *results
             uint64_t next_global_bit = (uint64_t)wave_byte_base * 8u + boundaries[valid_chunks];
             size_t next_base = (size_t)(next_global_bit >> 3);
             if (next_base < raw_len) {
-                size_t next_need = w->cut.span + 640 * 1024;
+                size_t next_need = w->cut.span + (w->eager ? 640 : 640 + 512) * 1024;
                 bool next_eof = false;
                 if (next_base + next_need >= raw_len) {
                     next_need = raw_len - next_base;
@@ -2844,7 +2878,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                                         pgb_inflate_par_cb par_cb,
                                         pgb_inflate_wave_cb wave_cb, void *ctx) {
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
-    int max_wave = nt;
+    int max_wave = nt > 1 ? nt + nt / 2 : nt; /* more chunks than cores: there is less to wait for at the end of a wave */
     if (max_wave > 16) max_wave = 16;
 
     /* Waves start in equal chunks, and cut_again moves the cuts from then on */
@@ -2853,9 +2887,9 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     if (raw_len >= 200 * 1024 * 1024) max_cbytes = 768 * 1024;
     else if (raw_len >= 32 * 1024 * 1024) max_cbytes = 640 * 1024;
     else max_cbytes = 512 * 1024;
-    size_t max_wave_in = (nt >= 6 && raw_len >= 128 * 1024 * 1024) ? (5 * 1024 * 1024)
-                       : ((wave_cb && nt >= 6 && raw_len >= 64 * 1024 * 1024) ? (4 * 1024 * 1024)
-                                                                              : (3 * 1024 * 1024));
+    size_t max_wave_in = (nt >= 6 && raw_len >= 128 * 1024 * 1024) ? (7680 * 1024)
+                       : ((wave_cb && nt >= 6 && raw_len >= 64 * 1024 * 1024) ? (6 * 1024 * 1024)
+                                                                              : (4608 * 1024));
     if (max_cbytes * (size_t)max_wave > max_wave_in) max_cbytes = max_wave_in / (size_t)max_wave;
     if (cbytes > max_cbytes) cbytes = max_cbytes;
     if (cbytes < WAVE_MIN_CHUNK) cbytes = WAVE_MIN_CHUNK;
@@ -2916,6 +2950,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         if (opened) pgb_async_wait(&ahead);
         else        pgb_parallel_for(valid_chunks, nt, decode_chunk_task, &w->ctx);
         opened = false;
+        if (atomic_load_explicit(&w->ctx.missed, memory_order_relaxed)) { w->eager = true; continue; }
         if (valid_chunks == max_wave && max_wave > 1) cut_again(&w->cut, &w->ctx);
 
         /* Fast check: did every chunk align cleanly? (99.9%+ of waves!) */

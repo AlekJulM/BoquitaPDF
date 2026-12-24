@@ -1,4 +1,5 @@
 #include "pgb_internal.h"
+#include <unistd.h>
 #include <stdarg.h>
 
 /* ============================================================================
@@ -9406,6 +9407,57 @@ static int content_wave_cb(const uint8_t *const *bufs, const size_t *lens, int n
     return 0;
 }
 
+/* A content of middling size: enough to share out, not so much that it has to go through in waves */
+static bool content_is_middling(pgb_doc *doc, const pgb_obj *stm) {
+    int pred = 1;
+    return stm && stm->type == PGB_OBJ_STREAM && doc->fd >= 0 && !(doc->crypt && doc->crypt->active) &&
+           stm->u.stm.data_len >= 256u * 1024u && stm->u.stm.data_len < 8u * 1024u * 1024u &&
+           pgb_stream_is_flate(doc, stm, &pred, NULL, NULL, NULL) && pred <= 1;
+}
+
+/* One of the next contents of the page, inflated while those before it are painted */
+typedef struct content_ahead {
+    pgb_async job;
+    int fd;
+    size_t off, len;
+    uint8_t *text;
+    ptrdiff_t text_len; /* < 0: damaged, or too long to hold for later */
+} content_ahead;
+
+static void content_ahead_task(int idx, int wid, void *v) {
+    (void)idx; (void)wid;
+    enum { MOST = 64 * 1024 * 1024 };
+    content_ahead *a = (content_ahead *)v;
+    a->text_len = -1;
+    uint8_t *raw = (uint8_t *)malloc(a->len);
+    const size_t cap = PGB_MIN(a->len * 32u, (size_t)MOST); /* what is not used never gets to be memory */
+    a->text = (uint8_t *)malloc(cap);
+    if (raw && a->text && pread(a->fd, raw, a->len, (off_t)a->off) == (ssize_t)a->len)
+        a->text_len = pgb_inflate_zlib_into(raw, a->len, a->text, cap);
+    free(raw);
+}
+
+static void content_ahead_start(content_ahead *a, render_ctx *rc, const pgb_obj *stm) {
+    if (rc->nthreads <= 1 || !content_is_middling(rc->doc, stm) || stm->u.stm.data_len > 1536u * 1024u) return;
+    a->fd = rc->doc->fd;
+    a->off = stm->u.stm.data_off;
+    a->len = stm->u.stm.data_len;
+    a->job = (pgb_async){ .fn = content_ahead_task, .ctx = a, .count = 1, .max_threads = rc->nthreads };
+    pgb_async_go(&a->job);
+}
+
+/* The text, if it could be had. Then it is to be freed */
+static uint8_t *content_ahead_take(content_ahead *a, size_t *len) {
+    if (a->len == 0) return NULL;
+    pgb_async_wait(&a->job);
+    uint8_t *text = a->text;
+    const ptrdiff_t n = a->text_len;
+    memset(a, 0, sizeof(*a));
+    if (n > 0) { *len = (size_t)n; return text; }
+    free(text);
+    return NULL;
+}
+
 static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
     if (!stm || stm->type != PGB_OBJ_STREAM) return;
     int pred = 1;
@@ -9426,9 +9478,15 @@ static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
             const uint8_t *raw = rc->doc->map + stm->u.stm.data_off;
             pgb_inflate_zlib_parallel_stream_wave(raw, stm->u.stm.data_len, rc->nthreads, content_wave_cb, rc);
         }
-    } else if (!is_enc && pgb_stream_is_flate(rc->doc, stm, &pred, NULL, NULL, NULL) && pred <= 1 && stm->u.stm.data_len >= 256 * 1024 && rc->doc->fd >= 0) {
-        pgb_inflate_zlib_pipelined_fd(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
-                                      content_stream_cb, rc);
+    } else if (content_is_middling(rc->doc, stm)) {
+        if (rc->nthreads > 1) {
+            rc->at_start = true;
+            pgb_inflate_zlib_parallel_stream_fd_wave(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
+                                                     rc->nthreads, content_wave_cb, rc);
+        } else {
+            pgb_inflate_zlib_pipelined_fd(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
+                                          content_stream_cb, rc);
+        }
     } else {
         uint8_t *dec = NULL; size_t dlen = 0;
         if (pgb_decode_stream(rc->doc, stm, rc->nthreads, &dec, &dlen) == 0) {
@@ -10008,12 +10066,32 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
             run_content_stream_obj(&rc, contents);
         } else if (contents->type == PGB_OBJ_ARRAY) {
             /* A stream may only end between two tokens (Table 30), so each one is closed on its own */
-            for (size_t i = 0; i < contents->u.arr.len; i++) {
-                bool s_owned = false;
-                pgb_obj *stm = pgb_resolve(doc, contents->u.arr.items[i], &s_owned);
-                if (stm) run_content_stream_obj(&rc, stm);
+            enum { AHEAD = 2 };
+            content_ahead ahead[AHEAD + 1]; /* that of content i, in i % (AHEAD + 1) */
+            memset(ahead, 0, sizeof(ahead));
+            const size_t n = contents->u.arr.len;
+            size_t asked = 0;
+            for (size_t i = 0; i < n; i++) {
+                for (; asked < n && asked <= i + AHEAD; asked++) {
+                    bool owned = false;
+                    pgb_obj *next = n > 1 ? pgb_resolve(doc, contents->u.arr.items[asked], &owned) : NULL;
+                    if (next) content_ahead_start(&ahead[asked % (AHEAD + 1)], &rc, next);
+                    if (owned) pgb_obj_free(next);
+                }
+                size_t len = 0;
+                uint8_t *text = content_ahead_take(&ahead[i % (AHEAD + 1)], &len);
+                if (text) {
+                    const uint8_t *p = text;
+                    rc.at_start = true;
+                    content_wave_cb(&p, &len, 1, NULL, &rc);
+                    free(text);
+                } else {
+                    bool s_owned = false;
+                    pgb_obj *stm = pgb_resolve(doc, contents->u.arr.items[i], &s_owned);
+                    if (stm) run_content_stream_obj(&rc, stm);
+                    if (s_owned) pgb_obj_free(stm);
+                }
                 exec_content_bytes(&rc, (const uint8_t *)"\n", 1, true);
-                if (s_owned) pgb_obj_free(stm);
             }
         }
         /* Flush any remaining tail tokens, lifetime clip engine, & deferred strokes! */

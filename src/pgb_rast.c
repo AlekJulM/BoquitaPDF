@@ -2390,10 +2390,32 @@ static bool subs_apart(convex_set *c, uint32_t i, uint32_t j) {
     return convex_apart(c->q + c->p->subs[i].start + i, c->n[i], c->q + c->p->subs[j].start + j, c->n[j]);
 }
 
+/* Groups of outlines to look at, in pieces that go one to each core */
+typedef struct groups_look {
+    const pgb_path *p;
+    const uint32_t *list, *end; /* group g ends at end[g] in `list` */
+    int8_t *signs;
+    size_t most_pts, most_subs;
+    struct { size_t from, to; overlap_list over; bool failed; } piece[32];
+} groups_look;
+
+static void groups_look_task(int idx, int wid, void *v) {
+    (void)wid;
+    groups_look *c = (groups_look *)v;
+    const size_t from_g = c->piece[idx].from, to_g = c->piece[idx].to;
+    outline_work work;
+    if (!outline_work_init(&work, c->most_pts, c->most_subs)) { c->piece[idx].failed = true; return; }
+    for (size_t g = from_g, from = g ? c->end[g - 1u] : 0u; g < to_g; from = c->end[g++]) {
+        if (c->end[g] == from) continue;
+        outlines_sign(c->p, c->list + from, c->end[g] - from, &work, c->signs + from, &c->piece[idx].over);
+    }
+    free(work.mem);
+}
+
 /* Tells apart the outlines that may overlap: those are marked in `mark`, one value each, with SUB_MAY_OVERLAP. For the
  * others adding signed areas is right, all with the sign of *sign, and for those marked too, out of the boxes in
  * `over`. False if it was not looked at */
-static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign, overlap_list *over) {
+static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign, overlap_list *over, int nthreads) {
     const size_t n = p->subs_len;
     if (n > 1000000u || p->pts_len >= SUB_MAY_OVERLAP) return false;
     sub_box *box = (sub_box *)malloc(n * (sizeof(sub_box) + 3u * sizeof(uint32_t) + 1u) + sizeof(uint32_t));
@@ -2436,13 +2458,22 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
         most_pts = PGB_MAX(most_pts, pts);
     }
 
-    outline_work work;
-    if (!outline_work_init(&work, most_pts, most_subs)) { free(box); return false; }
-    int first = 0;
-    for (size_t i = 0, from = 0; i < n; from = start[i++]) {
-        if (start[i] == from) continue;
-        outlines_sign(p, list + from, start[i] - from, &work, signs + from, over);
+    groups_look look = { p, list, start, signs, most_pts, most_subs, {{0}} };
+    const int pieces = nthreads > 1 && p->pts_len >= 8192u ? PGB_MIN(PGB_MIN(nthreads * 2, 32), (int)(p->pts_len / 2048u)) : 1;
+    for (int k = 0; k < pieces; k++) {
+        look.piece[k].from = n * (size_t)k / (size_t)pieces;
+        look.piece[k].to = n * ((size_t)k + 1u) / (size_t)pieces;
     }
+    pgb_parallel_for(pieces, nthreads, groups_look_task, &look);
+    bool failed = false;
+    for (int k = 0; k < pieces; k++) {
+        failed |= look.piece[k].failed;
+        over->all |= look.piece[k].over.all;
+        for (size_t i = 0; i < look.piece[k].over.n; i++) overlap_add(over, look.piece[k].over.v[i]);
+        free(look.piece[k].over.v);
+    }
+    if (failed) { free(box); return false; }
+    int first = 0;
     for (int pass = 0; pass < 2 && first == 0; pass++) {
         for (size_t k = 0; k < n && first == 0; k++) {
             if (signs[k] != NO_AREA && (pass || signs[k] * signs[k] == 1)) first = signs[k] > 0 ? 1 : -1;
@@ -2461,7 +2492,6 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
         }
         overlap_add(over, v);
     }
-    free(work.mem);
     free(box);
     *sign = first;
     return true;
@@ -3020,7 +3050,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     if (!use_exact && !path->simple) {
         bctx.box = &everywhere;
         bctx.n_box = 1;
-        if (sub_ne && path_find_overlaps(path, sub_ne, &bctx.sign, &over)) {
+        if (sub_ne && path_find_overlaps(path, sub_ne, &bctx.sign, &over, nt)) {
             double det = ctm.a * ctm.d - ctm.b * ctm.c;
             if (det > 0.0) bctx.sign = -bctx.sign; /* the side on the left of an anticlockwise outline goes down */
             bctx.n_doubt = edges_split(edges, ne, path->subs_len, sub_ne);
