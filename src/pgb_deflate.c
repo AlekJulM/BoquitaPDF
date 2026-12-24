@@ -278,7 +278,10 @@ static uint8_t g_tp_d1[32768];
 #endif
 static pthread_once_t g_fixed_once = PTHREAD_ONCE_INIT;
 
+static void kraft4_init(void);
+
 static void init_fixed_tables(void) {
+    kraft4_init();
     uint8_t ll[288], dl[32];
     for (int i = 0; i <= 143; i++) ll[i] = 8;
     for (int i = 144; i <= 255; i++) ll[i] = 9;
@@ -965,7 +968,18 @@ static bool verify_block_candidate(const uint8_t *raw, size_t raw_len, uint64_t 
     return true;
 }
 
-/* Inline ultra-fast Kraft prefilter on the 3-bit code-length header (~8 ns; rejects >99.2% of false bits!) */
+/* What four code lengths of 3 bits take of the 128 there are, 255 being too much */
+static uint8_t g_kraft4[4096];
+
+static void kraft4_init(void) {
+    for (int v = 0; v < 4096; v++) {
+        int sum = 0;
+        for (int i = 0; i < 12; i += 3) if ((v >> i) & 7) sum += 128 >> ((v >> i) & 7);
+        g_kraft4[v] = (uint8_t)PGB_MIN(sum, 255);
+    }
+}
+
+/* Whether the 3-bit code lengths after bit b make a code: rejects more than 99 % of the bits that start no block */
 static inline bool fast_cl_kraft_ok(const uint8_t *raw, size_t raw_len, uint64_t b) {
     size_t bo = (size_t)(b >> 3);
     int sh = (int)(b & 7u);
@@ -976,30 +990,16 @@ static inline bool fast_cl_kraft_ok(const uint8_t *raw, size_t raw_len, uint64_t
     if (((w0 >> 8) & 31u) > 29u) return false;   /* HDIST <= 29 */
     int nclen = (int)((w0 >> 13) & 15u) + 4;     /* 4..19 */
 
-    /* Read nclen * 3 bits starting at bit b + 17 */
-    uint64_t b1 = b + 17u;
-    size_t bo1 = (size_t)(b1 >> 3);
-    int sh1 = (int)(b1 & 7u);
-    uint64_t bits = load_le64(raw + bo1) >> sh1;
-    int avail = 64 - sh1;
-    int kraft = 0;
-    int nonzero = 0;
-    for (int i = 0; i < nclen; i++) {
-        if (avail < 3) {
-            uint64_t next_b = b1 + (uint64_t)(i * 3);
-            bits = load_le64(raw + (size_t)(next_b >> 3)) >> (int)(next_b & 7u);
-            avail = 64 - (int)(next_b & 7u);
-        }
-        int l = (int)(bits & 7u);
-        bits >>= 3;
-        avail -= 3;
-        if (l) {
-            kraft += (128 >> l);
-            nonzero++;
-            if (kraft > 128) return false;
-        }
-    }
-    return (kraft == 128) || (nonzero == 1 && kraft == 64);
+    /* The lengths, 3 bits each, are 57 bits at most from bit b + 17 on: added up four at a time, without a branch that
+     * would depend on them */
+    const uint64_t b1 = b + 17u;
+    const uint64_t v = (load_le64(raw + (size_t)(b1 >> 3)) >> (int)(b1 & 7u)) & ((1ULL << (3 * nclen)) - 1ULL);
+    const uint32_t kraft = (uint32_t)g_kraft4[v & 4095u] + g_kraft4[(v >> 12) & 4095u] + g_kraft4[(v >> 24) & 4095u] +
+                           g_kraft4[(v >> 36) & 4095u] + g_kraft4[v >> 48];
+    if (PGB_LIKELY(kraft != 128u && kraft != 64u)) return false;
+    if (kraft == 128u) return true;
+    const uint64_t some = (v | v >> 1 | v >> 2) & 01111111111111111111ULL; /* a single code, of one bit */
+    return (some & (some - 1ULL)) == 0;
 }
 
 /* SWAR 64-bit accelerated search forward from start_bit up to max_bit for a valid dynamic block start. */
