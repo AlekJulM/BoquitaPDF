@@ -768,7 +768,8 @@ pgb_obj *pgb_dict_get(const pgb_obj *dict, const char *key) {
     if (dict->type == PGB_OBJ_STREAM) dict = dict->u.stm.dict;
     if (!dict || dict->type != PGB_OBJ_DICT) return NULL;
     for (size_t i = 0; i < dict->u.dict.len; i++) {
-        if (strcmp(dict->u.dict.items[i].key, key) == 0) {
+        const char *const k = dict->u.dict.items[i].key;
+        if (k[0] == key[0] && strcmp(k, key) == 0) {
             return dict->u.dict.items[i].val;
         }
     }

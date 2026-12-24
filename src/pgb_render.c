@@ -7623,6 +7623,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     lpath.raw_overflow = true;
     lpath.straight_tol = ctx->flat_tol_u;
 
+    const uint8_t *bl_at = p; /* the blanks from here on */
+    uint64_t bl = 0;
     double nums[64];
     int n_nums = 0;
     const uint8_t *tnum_s = NULL, *tnum_e = NULL;
@@ -7727,7 +7729,14 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 const uint8_t *np = pgb_fast_parse_double(p, end, &val);
                 if (PGB_UNLIKELY(np == p)) break;
                 if (n_nums < 64) nums[n_nums++] = val;
-                p = np;
+                /* Where the number ends is had sooner from the blanks than from its digits, and the next one can be
+                 * under way before this one is done. The compiler is not to see that both are the same */
+                size_t from = (size_t)(p - bl_at);
+                uint64_t ends = from < 64 ? bl >> from : 0;
+                if (PGB_UNLIKELY(ends == 0)) { bl_at = p; ends = bl = pgb_blanks64(p, end); }
+                const uint8_t *word_end = p + (ends ? __builtin_ctzll(ends) : 0);
+                PGB_OPAQUE(word_end);
+                p = PGB_LIKELY(word_end == np) ? word_end : np;
                 while (p < end && *p <= ' ') p++;
                 if (p >= end) break;
                 uint8_t nc = *p;
@@ -8773,24 +8782,73 @@ static size_t ir_find_stmt_end(const uint8_t *data, size_t len) {
 static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *bufs,
                                        const size_t *lens, int n_bufs);
 
-/* Points the slices of a wave still owe to the current path: their place is reserved in stream order and the copy,
+/* Points and subpaths the slices of a wave still owe to the current path: their place is reserved in stream order and the copy,
  * which is most of the cost in a path of millions of points, is shared out among the cores */
 typedef struct ir_owed {
     int n;
     size_t pts;
     pgb_pt *base;
-    struct { const pgb_pt *src; size_t dst, cnt; } c[64];
+    pgb_subpath *subs;
+    struct { const pgb_pt *src; size_t dst, cnt; const pgb_subpath *subs; size_t dst_subs, cnt_subs; } c[64];
+    /* And the dots that go one after another with nothing painted between them */
+    int n_runs;
+    size_t dots;
+    uint32_t rows; /* for each task */
+    pgb_surface *surf;
+    struct { const ir_dot *d; size_t n; } runs[64];
 } ir_owed;
+
+/* The dots that fall on some rows; each pixel gets its own in stream order */
+static void ir_dots_task(int idx, int wid, void *v) {
+    (void)wid;
+    const ir_owed *o = (const ir_owed *)v;
+    const size_t W = (size_t)o->surf->w;
+    uint8_t *const rgba = o->surf->rgba;
+    const uint32_t rows = o->rows, y0 = (uint32_t)idx * rows;
+    for (int k = 0; k < o->n_runs; k++) {
+        const ir_dot *const d = o->runs[k].d;
+        for (size_t di = 0; di < o->runs[k].n; di++) {
+            if ((uint32_t)d[di].iy - y0 >= rows) continue;
+            uint32_t sa = d[di].sa;
+            uint32_t inv = 255u - sa;
+            uint8_t *dp = rgba + ((size_t)d[di].iy * W + (size_t)d[di].ix) * 4u;
+            uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(d[di].sr + ((t0 + (t0 >> 8)) >> 8));
+            uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(d[di].sg + ((t1 + (t1 >> 8)) >> 8));
+            uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(d[di].sb + ((t2 + (t2 >> 8)) >> 8));
+            uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
+        }
+    }
+}
+
+static void ir_dots_pay(render_ctx *rc, ir_owed *o) {
+    if (o->n_runs == 0) return;
+    o->surf = rc->surf;
+    /* A task looks at all the dots to find its own: worth it with a good many dots, and in few tasks */
+    const int bands = o->dots >= 16384u ? PGB_MAX(1, PGB_MIN(rc->nthreads, 8)) : 1;
+    o->rows = (uint32_t)((o->surf->h + bands - 1) / bands);
+    if (bands > 1) pgb_parallel_for(bands, rc->nthreads, ir_dots_task, o);
+    else ir_dots_task(0, 0, o);
+    o->n_runs = 0;
+    o->dots = 0;
+}
 
 static void ir_owed_task(int idx, int wid, void *v) {
     (void)wid;
     const ir_owed *o = (const ir_owed *)v;
     memcpy(o->base + o->c[idx].dst, o->c[idx].src, o->c[idx].cnt * sizeof(pgb_pt));
+    const pgb_subpath *const from = o->c[idx].subs;
+    pgb_subpath *const to = o->subs + o->c[idx].dst_subs;
+    for (size_t i = 0; i < o->c[idx].cnt_subs; i++) {
+        to[i] = from[i];
+        to[i].start += (uint32_t)o->c[idx].dst;
+    }
 }
 
 static void ir_owed_pay(render_ctx *rc, ir_owed *o) {
+    ir_dots_pay(rc, o);
     if (o->n == 0) return;
     o->base = rc->path.pts;
+    o->subs = rc->path.subs;
     pgb_parallel_for(o->n, o->pts >= 32768u ? rc->nthreads : 1, ir_owed_task, o);
     o->n = 0;
     o->pts = 0;
@@ -9167,8 +9225,24 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     size_t retained_pool_bytes = 0;
     const size_t k_max_pool_bytes = 6u * 1024u * 1024u;
     ir_owed owed;
-    owed.n = 0;
-    owed.pts = 0;
+    owed.n = owed.n_runs = 0;
+    owed.pts = owed.dots = 0;
+    /* Room at once for all that these slices may add to the current path: growing copies what is there */
+    size_t more_pts = 0, more_subs = 0, most_pts = 0, most_subs = 0;
+    for (int k = 0; k < n_slices; k++) {
+        const ir_slice *const sl = &wctx.slices[k];
+        for (size_t i = 0; sl->ok && i < sl->ops_len; i++) {
+            const ir_op *const op = &sl->ops[i];
+            if (op->kind == IR_FILL || op->kind == IR_STROKE) {
+                more_pts = more_subs = 0;
+            } else if (op->kind == IR_PATH_APPEND || op->kind == IR_PATH_CONT) {
+                most_pts = PGB_MAX(most_pts, more_pts += op->u.path.pt_cnt);
+                if (op->kind == IR_PATH_APPEND) most_subs = PGB_MAX(most_subs, more_subs += op->u.path.sub_cnt);
+            }
+        }
+    }
+    if (most_pts > 65536u && rc->path.pts_len + most_pts > rc->path.pts_cap) pgb_path_grow_pts(&rc->path, rc->path.pts_len + most_pts);
+    if (most_subs > 16384u) pgb_path_room_subs(&rc->path, rc->path.subs_len + most_subs);
     for (int ii = 0; ii < n_items; ii++) {
         if (!items[ii].is_slice) {
             ir_owed_pay(rc, &owed);
@@ -9190,12 +9264,14 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             slice_drop_dots(sl, W, H);
             replay_slice_rest(rc, items[ii].ptr, items[ii].len, sl->ok ? items[ii].len : sl->stop_off);
         } else {
-            uint8_t *rgba = rc->surf->rgba;
             rc->later_goes_on = true;
             for (size_t oi = 0; oi < sl->ops_len; oi++) {
                 const ir_op *op = &sl->ops[oi];
                 if (op->kind == IR_FILL || op->kind == IR_STROKE || op->kind == IR_PATH_CONT || op->kind == IR_DISK_CLIP)
                     ir_owed_pay(rc, &owed);
+                else if (op->kind != IR_DOT_RUN && op->kind != IR_PATH_APPEND && op->kind != IR_SET_FRGB &&
+                         op->kind != IR_SET_SRGB && op->kind != IR_SET_LW && op->kind != IR_SET_FONT && op->kind != IR_SET_TL)
+                    ir_dots_pay(rc, &owed);
                 if (rc->later_waits && op->kind != IR_TEXT_BLOCK && op->kind != IR_STROKE && op->kind != IR_FILL &&
                     op->kind != IR_PATH_CONT && op->kind != IR_PATH_APPEND && op->kind != IR_SET_FRGB && op->kind != IR_SET_SRGB &&
                     op->kind != IR_SET_LW && op->kind != IR_SET_FONT && op->kind != IR_SET_TL) later_settle(rc);
@@ -9204,17 +9280,10 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) materialize_lt_if_active(rc, true);
                     if (PGB_UNLIKELY(rc->stroke_len > 0 || rc->dot_active)) flush_stroke_batch(rc);
                     if (PGB_UNLIKELY(rc->bg_pending)) ensure_bg_cleared(rc);
-                    const ir_dot *d = sl->dots + op->u.run.start;
-                    uint32_t cnt = op->u.run.cnt;
-                    for (uint32_t di = 0; di < cnt; di++) {
-                        uint32_t sa = d[di].sa;
-                        uint32_t inv = 255u - sa;
-                        uint8_t *dp = rgba + ((size_t)d[di].iy * (size_t)W + (size_t)d[di].ix) * 4u;
-                        uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(d[di].sr + ((t0 + (t0 >> 8)) >> 8));
-                        uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(d[di].sg + ((t1 + (t1 >> 8)) >> 8));
-                        uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(d[di].sb + ((t2 + (t2 >> 8)) >> 8));
-                        uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
-                    }
+                    if (owed.n_runs == (int)(sizeof(owed.runs) / sizeof(owed.runs[0]))) ir_dots_pay(rc, &owed);
+                    owed.runs[owed.n_runs].d = sl->dots + op->u.run.start;
+                    owed.runs[owed.n_runs++].n = op->u.run.cnt;
+                    owed.dots += op->u.run.cnt;
                     rc->surf_is_uniform = false;
                     break;
                 }
@@ -9298,21 +9367,18 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                     if (owed.n == (int)(sizeof(owed.c) / sizeof(owed.c[0]))) ir_owed_pay(rc, &owed);
                     owed.c[owed.n].src = src_p;
                     owed.c[owed.n].dst = dst_pbase;
-                    owed.c[owed.n++].cnt = pcnt;
+                    owed.c[owed.n].cnt = pcnt;
+                    owed.c[owed.n].subs = sl->subs + op->u.path.sub_start;
+                    owed.c[owed.n].dst_subs = rc->path.subs_len;
+                    owed.c[owed.n++].cnt_subs = scnt;
                     owed.pts += pcnt;
                     rc->path.pts_len += pcnt;
                     const pgb_subpath *src_s = sl->subs + op->u.path.sub_start;
-                    pgb_subpath *dst_s = rc->path.subs + rc->path.subs_len;
-                    for (uint32_t si = 0; si < scnt; si++) {
-                        dst_s[si].start = src_s[si].start + dst_pbase;
-                        dst_s[si].count = src_s[si].count;
-                        dst_s[si].closed = src_s[si].closed;
-                    }
                     rc->path.subs_len += scnt;
                     if (scnt > 0) {
-                        pgb_subpath ls = dst_s[scnt - 1];
-                        pgb_pt sp0 = src_p[ls.start - dst_pbase];
-                        pgb_pt sp1 = src_p[ls.start - dst_pbase + ls.count - 1];
+                        pgb_subpath ls = src_s[scnt - 1];
+                        pgb_pt sp0 = src_p[ls.start];
+                        pgb_pt sp1 = src_p[ls.start + ls.count - 1];
                         rc->path.start_x = sp0.x; rc->path.start_y = sp0.y;
                         rc->path.cur_x = ls.closed ? sp0.x : sp1.x;
                         rc->path.cur_y = ls.closed ? sp0.y : sp1.y;
@@ -9374,6 +9440,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             later_settle(rc);
             /* Merge per-slice zero-length round-cap dot mask AFTER any preceding IR_SET_SRGB/LW! */
             if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
+                ir_dots_pay(rc, &owed);
                 if (rc->stroke_len > 0) flush_stroke_batch(rc);
                 uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb);
                 if (rc->dot_active && (rc->dot_specks || rc->dot_r != cr || rc->dot_g != cg || rc->dot_b != cb)) {
@@ -9493,6 +9560,7 @@ typedef struct content_ahead {
     size_t off, len;
     uint8_t *text;
     ptrdiff_t text_len; /* < 0: damaged, or too long to hold for later */
+    pgb_inflate_ahead *big; /* of a big one, its first waves */
 } content_ahead;
 
 static void content_ahead_task(int idx, int wid, void *v) {
@@ -9508,8 +9576,21 @@ static void content_ahead_task(int idx, int wid, void *v) {
     free(raw);
 }
 
-static void content_ahead_start(content_ahead *a, render_ctx *rc, const pgb_obj *stm) {
+/* A content that goes through in waves, however big it is */
+static bool content_is_big(pgb_doc *doc, const pgb_obj *stm) {
+    int pred = 1;
+    return stm && stm->type == PGB_OBJ_STREAM && doc->fd >= 0 && !(doc->crypt && doc->crypt->active) &&
+           stm->u.stm.data_len >= 8u * 1024u * 1024u &&
+           pgb_stream_is_flate(doc, stm, &pred, NULL, NULL, NULL) && pred <= 1;
+}
+
+static void content_ahead_start(content_ahead *a, render_ctx *rc, const pgb_obj *stm, bool is_next, bool big_open) {
+    if (!is_next && !big_open && rc->nthreads > 1 && content_is_big(rc->doc, stm)) {
+        a->big = pgb_inflate_wave_ahead(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len, rc->nthreads);
+        return;
+    }
     if (rc->nthreads <= 1 || !content_is_middling(rc->doc, stm) || stm->u.stm.data_len > 1536u * 1024u) return;
+    if (is_next && pgb_inflate_shares_content(stm->u.stm.data_len, rc->nthreads)) return; /* sooner by all than by one */
     a->fd = rc->doc->fd;
     a->off = stm->u.stm.data_off;
     a->len = stm->u.stm.data_len;
@@ -10146,15 +10227,23 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
             const size_t n = contents->u.arr.len;
             size_t asked = 0;
             for (size_t i = 0; i < n; i++) {
+                bool big_open = false; /* one is enough: they take memory, and give work to all */
+                for (size_t k = 0; k <= AHEAD; k++) big_open |= ahead[k].big != NULL;
                 for (; asked < n && asked <= i + AHEAD; asked++) {
                     bool owned = false;
                     pgb_obj *next = n > 1 ? pgb_resolve(doc, contents->u.arr.items[asked], &owned) : NULL;
-                    if (next) content_ahead_start(&ahead[asked % (AHEAD + 1)], &rc, next);
+                    if (next) content_ahead_start(&ahead[asked % (AHEAD + 1)], &rc, next, asked == i, big_open);
+                    big_open |= ahead[asked % (AHEAD + 1)].big != NULL;
                     if (owned) pgb_obj_free(next);
                 }
                 size_t len = 0;
+                pgb_inflate_ahead *const big = ahead[i % (AHEAD + 1)].big;
+                ahead[i % (AHEAD + 1)].big = NULL;
                 uint8_t *text = content_ahead_take(&ahead[i % (AHEAD + 1)], &len);
-                if (text) {
+                if (big) {
+                    rc.at_start = true;
+                    pgb_inflate_ahead_run(big, content_wave_cb, &rc);
+                } else if (text) {
                     const uint8_t *p = text;
                     rc.at_start = true;
                     content_wave_cb(&p, &len, 1, NULL, &rc);

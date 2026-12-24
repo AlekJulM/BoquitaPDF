@@ -97,7 +97,16 @@ static void async_run(pgb_async *a) {
     tls_in_gcd--;
 }
 
-static void async_block(void *v) { async_run((pgb_async *)v); }
+/* One piece, and to the end of the queue: what others have asked for meanwhile goes first */
+static void async_block(void *v) {
+    pgb_async *const a = (pgb_async *)v;
+    const int i = atomic_fetch_add_explicit(&a->next_idx, 1, memory_order_relaxed);
+    if (i >= a->count) return;
+    tls_in_gcd++;
+    a->fn(i, 0, a->ctx);
+    tls_in_gcd--;
+    dispatch_group_async_f((dispatch_group_t)a->handle, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), a, async_block);
+}
 
 void pgb_async_go(pgb_async *a) {
     if (!a || a->gone) return;
@@ -106,9 +115,10 @@ void pgb_async_go(pgb_async *a) {
     if (nw <= 0) return;
     dispatch_group_t group = dispatch_group_create();
     if (!group) return;
-    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
-    for (int i = 0; i < nw; i++) dispatch_group_async_f(group, q, a, async_block);
     a->handle = (void *)group;
+    /* Of a lower class than pgb_parallel_for, which takes the cores from it if it needs them */
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    for (int i = 0; i < nw; i++) dispatch_group_async_f(group, q, a, async_block);
 }
 
 void pgb_async_wait(pgb_async *a) {
@@ -118,6 +128,12 @@ void pgb_async_wait(pgb_async *a) {
     dispatch_group_wait((dispatch_group_t)a->handle, DISPATCH_TIME_FOREVER);
     dispatch_release((dispatch_group_t)a->handle);
     a->handle = NULL;
+}
+
+void pgb_async_drop(pgb_async *a) {
+    a->gone = true;
+    atomic_store_explicit(&a->next_idx, a->count, memory_order_relaxed);
+    pgb_async_wait(a);
 }
 #else
 /* ============================================================================
@@ -139,6 +155,7 @@ typedef struct pgb_job {
     atomic_int next_idx;
     atomic_int active; /* workers inside right now */
     bool last;         /* of a pgb_async: only for workers with nothing else, who look again after each piece */
+    int turn;          /* its place among all that came */
     bool used;
 } pgb_job;
 
@@ -190,17 +207,20 @@ static pgb_job *job_join(int *wid) {
 
 /* A piece of a job that can wait. Pool mutex held */
 static pgb_job *job_take_last(int *idx) {
-    for (int i = 0; i < PGB_POOL_JOBS; i++) {
-        pgb_job *j = &g_pool.jobs[i];
-        if (!j->live || !j->last || atomic_load_explicit(&j->active, memory_order_relaxed) >= j->max_helpers) continue;
-        if ((*idx = atomic_fetch_add_explicit(&j->next_idx, 1, memory_order_relaxed)) >= j->count) {
-            j->live = false;
-            continue;
+    for (;;) {
+        pgb_job *j = NULL; /* the one that came first */
+        for (int i = 0; i < PGB_POOL_JOBS; i++) {
+            pgb_job *const k = &g_pool.jobs[i];
+            if (!k->live || !k->last || atomic_load_explicit(&k->active, memory_order_relaxed) >= k->max_helpers) continue;
+            if (!j || (int)((unsigned)k->turn - (unsigned)j->turn) < 0) j = k;
         }
-        atomic_fetch_add_explicit(&j->active, 1, memory_order_relaxed);
-        return j;
+        if (!j) return NULL;
+        if ((*idx = atomic_fetch_add_explicit(&j->next_idx, 1, memory_order_relaxed)) < j->count) {
+            atomic_fetch_add_explicit(&j->active, 1, memory_order_relaxed);
+            return j;
+        }
+        j->live = false;
     }
-    return NULL;
 }
 
 static void *pgb_pool_worker_main(void *arg) {
@@ -273,7 +293,7 @@ static pgb_job *job_open(int count, int nt, int max_helpers, bool last, pgb_para
         atomic_store_explicit(&j->next_idx, 0, memory_order_relaxed);
         atomic_store_explicit(&j->active, 0, memory_order_relaxed);
         j->used = j->live = true;
-        atomic_fetch_add_explicit(&g_pool.generation, 1, memory_order_release);
+        j->turn = atomic_fetch_add_explicit(&g_pool.generation, 1, memory_order_release);
         pthread_cond_broadcast(&g_pool.cv_work);
     }
     pthread_mutex_unlock(&g_pool.mu);
@@ -304,6 +324,15 @@ void pgb_async_go(pgb_async *a) {
     if (!a || a->gone) return;
     a->gone = true;
     a->handle = job_open(a->count, a->max_threads, a->count, true, a->fn, a->ctx);
+}
+
+void pgb_async_drop(pgb_async *a) {
+    if (a->handle) {
+        atomic_store_explicit(&((pgb_job *)a->handle)->next_idx, a->count, memory_order_relaxed);
+        job_finish((pgb_job *)a->handle);
+    }
+    a->gone = true;
+    a->handle = NULL;
 }
 
 void pgb_async_wait(pgb_async *a) {

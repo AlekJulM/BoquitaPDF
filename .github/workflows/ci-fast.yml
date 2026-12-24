@@ -72,6 +72,11 @@ jobs:
       - name: Verify that pages do not depend on the number of threads
         run: /tmp/venv/bin/python3 tests/threads.py /tmp/boquita-bin/boquitapdf 24
 
+      - name: Verify the quick number reader against the slow one
+        run: |
+          cc -O2 -Isrc -Iinclude tests/numbers.c build/libboquitapdf.a -lm -lpthread -o /tmp/numbers
+          /tmp/numbers
+
       - name: Verify that the same picture written in two ways comes out the same
         run: /tmp/venv/bin/python3 tests/pairs.py /tmp/boquita-bin/boquitapdf
 
@@ -322,3 +327,12 @@ jobs:
               # pdf-arena of 2026-12-23 made it much heavier: 3.6 to 5.9 s with 4 cores, and v3.1.1 needs more than 15
               assert dt < 12000.0, f"cebolla seed={cs} regressed: {dt:.1f} ms!"
           PY
+
+      - name: Speed against the last release
+        run: |
+          git worktree add --detach /tmp/boquita-last "$(git tag --sort=-v:refname | head -n 1)"
+          cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-last-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/boquita-last-bin -DBOQUITAPDF_FUENTE=/tmp/boquita-last
+          cmake --build /tmp/boquita-last-build --parallel
+          /tmp/venv/bin/python3 tests/speed.py /tmp/boquita-bin/boquitapdf /tmp/boquita-last-bin/boquitapdf --turns 15 /tmp/pdfs_full/singularidad_abismo.pdf
+          /tmp/venv/bin/python3 tests/speed.py /tmp/boquita-bin/boquitapdf /tmp/boquita-last-bin/boquitapdf --turns 5 --threads 1 /tmp/pdfs_full/singularidad_abismo.pdf
+          /tmp/venv/bin/python3 tests/speed.py /tmp/boquita-bin/boquitapdf /tmp/boquita-last-bin/boquitapdf --turns 5 /tmp/pdf-arena/out/singularidad_*.pdf

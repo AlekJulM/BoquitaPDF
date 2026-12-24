@@ -1379,7 +1379,8 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
  * goes in strips and each one takes what reaches it in the order it came, so it ends up as if drawn one by one */
 typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE } later_kind;
 
-enum { LATER_STRIP = 16, LATER_SPIN = 2000, LATER_JOBS = 4096, LATER_FEW = 512, LATER_PIECE = 2, LATER_PTS = 4096, LATER_DASH = 4 };
+enum { LATER_STRIP = 16, LATER_SPIN = 2000, LATER_JOBS = 4096, LATER_FEW = 512, LATER_PIECE = 2, LATER_PTS = 4096, LATER_DASH = 4,
+       LATER_ROWS = 32 };
 
 typedef struct later_job {
     later_kind kind;
@@ -1400,6 +1401,7 @@ typedef struct later_job {
     float work;                           /* what it takes to draw, one glyph being 1 */
     int strip0, strip1;                   /* [strip0, strip1): those it reaches */
     int to_come;                          /* how many of them have yet to get to it */
+    pgb_fill_plan *plan;                  /* if it is drawn strip by strip */
 } later_job;
 
 struct pgb_later {
@@ -1463,8 +1465,8 @@ void pgb_later_free(pgb_later *l) {
     free(l);
 }
 
-static void later_draw(const pgb_later *l, later_job *j, int nthreads) {
-    if (j->n_subs == 0) return;
+/* The outline of a job, which stays the owner */
+static pgb_path later_path(const pgb_later *l, const later_job *j) {
     pgb_path path;
     pgb_path_init(&path);
     path.pts = j->kind == LATER_TEXT ? j->own_pts : l->pts + j->pts;
@@ -1473,6 +1475,12 @@ static void later_draw(const pgb_later *l, later_job *j, int nthreads) {
     path.subs_len = path.subs_cap = j->n_subs;
     path.simple = j->simple;
     if (j->kind == LATER_TEXT) path.px_tol = GLYPH_PX_TOL;
+    return path;
+}
+
+static void later_draw(const pgb_later *l, later_job *j, int nthreads) {
+    if (j->n_subs == 0) return;
+    pgb_path path = later_path(l, j);
     if (j->kind == LATER_STROKE)
         pgb_raster_stroke(l->surf, &path, j->m, j->width, j->cap, j->join, j->miter, j->n_dash ? j->dash : NULL, j->n_dash, j->phase,
                           j->r, j->g, j->b, j->alpha, j->bm, j->smask, nthreads);
@@ -1600,6 +1608,48 @@ static bool later_deal(pgb_later *l) {
     return true;
 }
 
+static void later_plan_task(int idx, int wid, void *v) {
+    (void)wid;
+    pgb_later *l = (pgb_later *)v;
+    const size_t to = PGB_MIN(((size_t)idx + 1u) * LATER_PIECE, l->n);
+    for (size_t i = (size_t)idx * LATER_PIECE; i < to; i++) {
+        later_job *const j = &l->jobs[i];
+        if (j->kind == LATER_STROKE || j->n_subs == 0) continue;
+        const pgb_path path = later_path(l, j);
+        j->plan = pgb_raster_fill_plan(l->surf, &path, j->kind == LATER_TEXT ? pgb_mat_ident() : j->m, j->even_odd,
+                                       j->r, j->g, j->b, j->alpha, j->bm, j->smask);
+    }
+}
+
+typedef struct later_rows { const pgb_later *l; size_t from, to; } later_rows;
+
+static void later_rows_task(int idx, int wid, void *v) {
+    (void)wid;
+    const later_rows *const r = (const later_rows *)v;
+    for (size_t i = r->from; i < r->to; i++) {
+        const later_job *const j = &r->l->jobs[i];
+        if (j->plan) pgb_raster_fill_rows(j->plan, idx * LATER_ROWS, (idx + 1) * LATER_ROWS);
+    }
+}
+
+/* Jobs that lie one on another: they are made ready all at once, and then each strip of the page goes through them */
+static void later_draw_piled(pgb_later *l) {
+    pgb_parallel_for((int)((l->n + LATER_PIECE - 1u) / LATER_PIECE), l->nthreads, later_plan_task, l);
+    for (size_t i = 0; i < l->n;) {
+        if (l->jobs[i].n_subs > 0 && !l->jobs[i].plan) { later_draw(l, &l->jobs[i++], l->nthreads); continue; }
+        later_rows r = { l, i, i };
+        while (r.to < l->n && (l->jobs[r.to].n_subs == 0 || l->jobs[r.to].plan)) r.to++;
+        pgb_parallel_for((l->surf->h + LATER_ROWS - 1) / LATER_ROWS, l->nthreads, later_rows_task, &r);
+        i = r.to;
+    }
+    for (size_t i = 0; i < l->n; i++) {
+        later_job *const j = &l->jobs[i];
+        pgb_raster_fill_plan_free(j->plan);
+        free(j->own_pts);
+        free(j->own_subs);
+    }
+}
+
 void pgb_later_settle(pgb_later *l) {
     if (!l || l->n == 0) return;
     pgb_later *const was = g_later;
@@ -1612,7 +1662,7 @@ void pgb_later_settle(pgb_later *l) {
             pgb_parallel_for(l->nthreads, l->nthreads, later_work_task, l);
             for (size_t i = 0; i < l->n; i++) { free(l->jobs[i].own_pts); free(l->jobs[i].own_subs); } /* off the page */
         } else {
-            for (size_t i = 0; i < l->n; i++) later_draw(l, &l->jobs[i], l->nthreads);
+            later_draw_piled(l);
         }
         free(l->list);
         free(l->first);

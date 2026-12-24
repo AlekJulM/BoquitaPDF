@@ -697,6 +697,13 @@ void pgb_path_grow_subs(pgb_path *p) {
     if (ns) { p->subs = ns; p->subs_cap = nc; }
 }
 
+void pgb_path_room_subs(pgb_path *p, size_t need) {
+    if (need <= p->subs_cap) return;
+    const size_t nc = PGB_MAX(need, p->subs_cap + (p->subs_cap >> 1));
+    pgb_subpath *ns = (pgb_subpath *)realloc(p->subs, nc * sizeof(pgb_subpath));
+    if (ns) { p->subs = ns; p->subs_cap = nc; }
+}
+
 /* How far the control points may be from the chord, both together: the curve is within 3/8 of it. In proportion to the
  * curve, which is crisp at any scale, and no more than a small part of a pixel where the size of a pixel is known */
 static inline double curve_tol(const pgb_path *p, double span) {
@@ -931,6 +938,8 @@ typedef struct band_scan_ctx {
     const rast_edge *band_edges;
     const uint32_t *band_off;
 } band_scan_ctx;
+
+static const overlap_box k_everywhere = { -1e30f, 1e30f, -1e30f, 1e30f };
 
 /* The bands an edge reaches; they are 1 << sh rows high */
 static inline bool edge_bands(const band_scan_ctx *c, int sh, const rast_edge *e, int *b0, int *b1) {
@@ -1385,12 +1394,10 @@ static inline int next_edge(const float *a, const float *b, int lx, int n) {
     return lx;
 }
 
-static void band_scan_task(int band_idx, int wid, void *v) {
-    (void)wid;
-    const band_scan_ctx *c = (const band_scan_ctx *)v;
-    int by0 = c->y_min + band_idx * c->band_h;
-    int by1 = by0 + c->band_h;
-    if (by1 > c->y_max) by1 = c->y_max;
+/* The rows [r0, r1) of a band. Each comes out the same whatever others go with it */
+static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, int r_end) {
+    const int by0 = PGB_MAX(c->y_min + band_idx * c->band_h, r_first);
+    const int by1 = PGB_MIN(PGB_MIN(c->y_min + (band_idx + 1) * c->band_h, c->y_max), r_end);
     int bh = by1 - by0;
     if (bh <= 0) return;
 
@@ -1575,6 +1582,19 @@ static void band_scan_task(int band_idx, int wid, void *v) {
 
     if (on_heap) { free(cov); free(area); }
 }
+
+static void band_scan_task(int band_idx, int wid, void *v) {
+    (void)wid;
+    const band_scan_ctx *c = (const band_scan_ctx *)v;
+    band_scan_rows(c, band_idx, 0, c->H);
+}
+
+/* A fill made ready: all but going through its rows */
+struct pgb_fill_plan {
+    band_scan_ctx c; /* no rows if there is nothing to draw */
+    rast_edge *edges;
+    overlap_box *boxes;
+};
 
 /* Exact continuous-X per-pixel winding scanline rasterizer (SUB_Y = 2) for dense self-overlapping
  * paths (ne >= 50000, e.g. ovillo's 333k needles!). Evaluates exact ISO 32000-1 non-zero / even-odd
@@ -2597,7 +2617,7 @@ bool pgb_path_piece_apart(const pgb_path *p, size_t prev, size_t mid, float ux, 
 static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_intersect,
                              int W, int H, const pgb_path *path, pgb_mat ctm,
                              bool even_odd, float r, float g, float b, float alpha,
-                             pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+                             pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_fill_plan *plan) {
     if (path->subs_len == 0) {
         if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H); /* an empty clip lets nothing through */
         return;
@@ -3045,10 +3065,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         W, H, x_min, x_max, y_min, y_max, band_h, sub_y_cnt, even_odd,
         surf, out_mask, mask_intersect, r, g, b, alpha, bm, smask, path->simple ? 0 : ne, 0, NULL, 0, NULL, NULL
     };
-    static const overlap_box everywhere = { -1e30f, 1e30f, -1e30f, 1e30f };
     overlap_list over = { NULL, 0, 0, false };
     if (!use_exact && !path->simple) {
-        bctx.box = &everywhere;
+        bctx.box = &k_everywhere;
         bctx.n_box = 1;
         if (sub_ne && path_find_overlaps(path, sub_ne, &bctx.sign, &over, nt)) {
             double det = ctm.a * ctm.d - ctm.b * ctm.c;
@@ -3076,6 +3095,12 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     free(sub_ne);
     if (!use_exact) deal_edges(&bctx, n_bands);
     pgb_parallel_fn task_fn = use_exact ? exact_scan_band_task : band_scan_task;
+    if (plan) { /* never exact: see pgb_raster_fill_plan */
+        plan->c = bctx;
+        plan->edges = edges;
+        plan->boxes = over.v;
+        return;
+    }
     if (use_exact && n_bands > 1 && nt > 1) {
         pgb_parallel_for_all_cpus(n_bands, task_fn, &bctx);
     } else if (n_bands > 1 && nt > 1 && (ne >= 512 || (ne >= 128 && (y_max - y_min) >= 64 && bw >= 64))) {
@@ -3096,13 +3121,39 @@ void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                      bool even_odd, float r, float g, float b, float alpha,
                      pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
     raster_fill_impl(surf, NULL, false, surf->w, surf->h, path, ctm, even_odd,
-                     r, g, b, alpha, bm, smask, nthreads);
+                     r, g, b, alpha, bm, smask, nthreads, NULL);
+}
+
+pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, bool even_odd,
+                                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask) {
+    if (path->pts_len + path->subs_len >= 32768u) return NULL;                                 /* may be drawn the exact way */
+    if (path->subs_len == 1 && path->subs[0].count >= 3 && path->subs[0].count <= 32) return NULL; /* has its own quick way */
+    pgb_fill_plan *const f = (pgb_fill_plan *)calloc(1, sizeof(*f));
+    if (f) raster_fill_impl(surf, NULL, false, surf->w, surf->h, path, ctm, even_odd, r, g, b, alpha, bm, smask, 1, f);
+    return f;
+}
+
+void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
+    const band_scan_ctx *const c = &f->c;
+    y0 = PGB_MAX(y0, c->y_min);
+    y1 = PGB_MIN(y1, c->y_max);
+    if (y0 >= y1) return;
+    for (int b = (y0 - c->y_min) / c->band_h; c->y_min + b * c->band_h < y1; b++) band_scan_rows(c, b, y0, y1);
+}
+
+void pgb_raster_fill_plan_free(pgb_fill_plan *f) {
+    if (!f) return;
+    free((void *)f->c.band_edges);
+    free((void *)f->c.band_off);
+    free(f->edges);
+    free(f->boxes);
+    free(f);
 }
 
 void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
                           int w, int h, uint8_t *mask, bool intersect) {
     raster_fill_impl(NULL, mask, intersect, w, h, path, ctm, even_odd,
-                     0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL, 1);
+                     0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL, 1, NULL);
 }
 
 /* ============================================================================
@@ -3986,6 +4037,7 @@ typedef struct hair_ctx {
     float width, r, g, b, alpha;
     pgb_blend_mode bm;
     const uint8_t *smask;
+    atomic_size_t taken; /* subpaths */
 } hair_ctx;
 
 static inline void hair_add(uint32_t *at, float len) {
@@ -4044,8 +4096,15 @@ static void hair_length_task(int idx, int wid, void *v) {
     const float fw = (float)W, fh = (float)H;
     uint32_t *plane = c->len + (size_t)idx * (size_t)W * (size_t)H;
     memset(plane, 0, (size_t)W * (size_t)H * sizeof(*plane));
-    const size_t s0 = path->subs_len * (size_t)idx / (size_t)c->n_tasks, s1 = path->subs_len * (size_t)(idx + 1) / (size_t)c->n_tasks;
-    for (size_t si = s0; si < s1; si++) {
+    /* In small pieces, each to whoever is free: some parts of a path have many more segments, or longer, than others */
+    enum { PIECE = 1024 };
+    size_t si = 0, s1 = 0;
+    for (;; si++) {
+        if (si == s1) {
+            si = atomic_fetch_add_explicit(&c->taken, PIECE, memory_order_relaxed);
+            if (si >= path->subs_len) break;
+            s1 = PGB_MIN(si + PIECE, path->subs_len);
+        }
         const pgb_subpath *sp = &path->subs[si];
         if (sp->count < 2) continue;
         const pgb_pt *p = path->pts + sp->start;
@@ -4108,7 +4167,7 @@ bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, 
     while (n > 0 && area * (size_t)n > ((size_t)1 << 26)) n--;
     if (n == 0) return false;
     hair_ctx c = { surf, path, (float)ctm.a, (float)ctm.b, (float)ctm.c, (float)ctm.d, (float)ctm.e, (float)ctm.f,
-                   malloc(area * (size_t)n * sizeof(uint32_t)), surf->h, n, 0, 0, 0.0f, r, g, b, alpha, bm, smask };
+                   malloc(area * (size_t)n * sizeof(uint32_t)), surf->h, n, 0, 0, 0.0f, r, g, b, alpha, bm, smask, 0 };
     if (!c.len) return false;
     c.most = any ? UINT32_MAX : (uint32_t)fmin(HAIR_MOST / width * (double)HAIR_ONE, 4294967294.0);
     pgb_parallel_for(n, nthreads, hair_length_task, &c);

@@ -28,6 +28,9 @@
 #else
 #define PGB_ARM64 0
 #endif
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define PGB_X64 1
@@ -54,6 +57,7 @@
 #endif
 
 #define PGB_ALWAYS_INLINE inline __attribute__((always_inline))
+#define PGB_OPAQUE(v)   __asm__("" : "+r"(v)) /* the compiler knows nothing about v from here on */
 #define PGB_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define PGB_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
@@ -102,7 +106,7 @@ bool pgb_in_parallel(void); /* inside a task: what it shares out it does alone *
 
 /* Work for the cores that the caller leaves idle meanwhile. Set the first four and leave the rest at zero;
  * pgb_async_go hands it out, once at most, and pgb_async_wait does what is left of it and waits for the rest.
- * Any pgb_parallel_for goes before it. A task may hand it out for whoever set it up, but not wait for it */
+ * Any pgb_parallel_for goes before it, and so does what was handed out earlier. A task may hand it out for whoever set it up, but not wait for it */
 typedef struct pgb_async {
     pgb_parallel_fn fn;
     void *ctx;
@@ -114,6 +118,7 @@ typedef struct pgb_async {
 } pgb_async;
 void pgb_async_go(pgb_async *a);
 void pgb_async_wait(pgb_async *a);
+void pgb_async_drop(pgb_async *a); /* what nobody has started is not done */
 
 /* ========================== 2D Affine Matrix ========================== */
 /* [a b 0; c d 0; e f 1] -> x' = a*x + c*y + e, y' = b*x + d*y + f */
@@ -228,6 +233,16 @@ int pgb_inflate_zlib_parallel_stream_wave(const uint8_t *src, size_t src_len,
 int pgb_inflate_zlib_parallel_stream_fd_wave(int fd, size_t file_off, size_t src_len,
                                              int nthreads,
                                              pgb_inflate_wave_cb wave_cb, void *ctx);
+
+/* Is a content of this length inflated by several cores? */
+bool pgb_inflate_shares_content(size_t src_len, int nthreads);
+
+/* The same, started before its turn: its first waves are decoded by cores with nothing else to do. NULL if it cannot
+ * be. Then one of these two, once */
+typedef struct pgb_inflate_ahead pgb_inflate_ahead;
+pgb_inflate_ahead *pgb_inflate_wave_ahead(int fd, size_t file_off, size_t src_len, int nthreads);
+int pgb_inflate_ahead_run(pgb_inflate_ahead *a, pgb_inflate_wave_cb wave_cb, void *ctx);
+void pgb_inflate_ahead_drop(pgb_inflate_ahead *a);
 
 int pgb_inflate_zlib_parallel_stream_fd_par(int fd, size_t file_off, size_t src_len,
                                             int nthreads,
@@ -696,6 +711,7 @@ typedef struct pgb_path {
 void pgb_path_init(pgb_path *p);
 void pgb_path_free(pgb_path *p);
 void pgb_path_grow_pts(pgb_path *p, size_t need);
+void pgb_path_room_subs(pgb_path *p, size_t need);
 void pgb_path_grow_subs(pgb_path *p);
 #define PGB_STRAIGHT_PX 0.004 /* straight_tol of a path, in pixels */
 /* Exact collinearity test for straight-line cubics (e.g. Pluma.lado):
@@ -842,6 +858,14 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
 void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                      bool even_odd, float r, float g, float b, float alpha,
                      pgb_blend_mode bm, const uint8_t *smask, int nthreads);
+/* The same fill in two steps: what it takes to know what to draw, and then drawing it, some rows here and some there, as
+ * long as no row is drawn twice. NULL if it is to be drawn at once. The path is not needed for the second one */
+typedef struct pgb_fill_plan pgb_fill_plan;
+pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, bool even_odd,
+                                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask);
+void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1);
+void pgb_raster_fill_plan_free(pgb_fill_plan *f);
+
 void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
                           int w, int h, uint8_t *mask, bool intersect);
 
@@ -964,6 +988,62 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
 const uint8_t *pgb_parse_double_slow(const uint8_t *p, const uint8_t *end, double *out);
 
 /* Decimal numbers of up to 15 digits, which are nearly all: small, and always inlined in the loops that read them */
+#if PGB_AVX2 || PGB_ARM64
+static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out) {
+    static const double k_pow10_neg[16] = {
+        1e-0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15
+    };
+    static const uint8_t k_iota[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const uint8_t *start = p;
+    if (PGB_UNLIKELY(end - p < 20)) return pgb_parse_double_slow(start, end, out);
+    const bool neg = *p == '-';
+    if (PGB_UNLIKELY(neg || *p == '+')) p++;
+    /* Where the first two bytes that are no digits are, of 16: the point and the end, or the end and whatever */
+#if PGB_ARM64
+    const uint8x16_t d = vsubq_u8(vld1q_u8(p), vdupq_n_u8('0'));
+    uint64_t other = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vcgtq_u8(d, vdupq_n_u8(9))), 4)), 0) &
+                     0x1111111111111111ULL;
+    enum { PER_BYTE = 4 };
+#else
+    const __m128i d = _mm_sub_epi8(_mm_loadu_si128((const __m128i *)p), _mm_set1_epi8('0'));
+    uint32_t other = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(d, _mm_set1_epi8(10)), d));
+    enum { PER_BYTE = 1 };
+#endif
+    if (PGB_UNLIKELY(other == 0)) return pgb_parse_double_slow(start, end, out);
+    const int whole = __builtin_ctzll(other) / PER_BYTE;
+    int n = whole, frac = 0;
+    if (PGB_LIKELY(p[whole] == '.')) {
+        other &= other - 1;
+        if (PGB_UNLIKELY(other == 0)) return pgb_parse_double_slow(start, end, out);
+        n = __builtin_ctzll(other) / PER_BYTE;
+        frac = n - whole - 1;
+    }
+    if (PGB_UNLIKELY(n - (n != whole) <= 0 || (p[n] | 32) == 'e')) return pgb_parse_double_slow(start, end, out);
+    /* The digits against the right side, without the point and with zeros before; then each with the one next to it */
+#if PGB_ARM64
+    const uint8x16_t iota = vld1q_u8(k_iota);
+    uint8x16_t from = vaddq_u8(iota, vdupq_n_u8((uint8_t)(n - 16)));
+    if (n != whole) from = vaddq_u8(from, vcltq_u8(iota, vdupq_n_u8((uint8_t)(16 - frac))));
+    const uint8x16_t t1 = vqtbl1q_u8(d, from);
+    const uint16x8_t t2 = vpaddlq_u8(vmulq_u8(t1, vreinterpretq_u8_u16(vdupq_n_u16(0x010A))));
+    const uint32x4_t t4 = vpaddlq_u16(vmulq_u16(t2, vreinterpretq_u16_u32(vdupq_n_u32(0x00010064))));
+    const uint64x2_t t8 = vpaddlq_u32(vmulq_u32(t4, vreinterpretq_u32_u64(vdupq_n_u64(0x0000000100002710ULL))));
+    const uint64_t digits = vgetq_lane_u64(t8, 0) * 100000000u + vgetq_lane_u64(t8, 1);
+#else
+    const __m128i iota = _mm_loadu_si128((const __m128i *)k_iota);
+    __m128i t = _mm_add_epi8(iota, _mm_set1_epi8((char)(n - 16)));
+    if (n != whole) t = _mm_add_epi8(t, _mm_cmpgt_epi8(_mm_set1_epi8((char)(16 - frac)), iota));
+    t = _mm_maddubs_epi16(_mm_shuffle_epi8(d, t), _mm_set1_epi16(0x010A));
+    t = _mm_madd_epi16(t, _mm_set1_epi32(0x00010064));
+    t = _mm_madd_epi16(_mm_packus_epi32(t, t), _mm_set1_epi32(0x00012710));
+    const uint64_t halves = (uint64_t)_mm_cvtsi128_si64(t);
+    const uint64_t digits = (halves & 0xFFFFFFFFu) * 100000000u + (halves >> 32);
+#endif
+    const double v = (double)(int64_t)digits * k_pow10_neg[frac];
+    *out = neg ? -v : v;
+    return p + n;
+}
+#else
 static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out) {
     static const double k_pow10_neg[16] = {
         1e-0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15
@@ -988,6 +1068,37 @@ static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, 
     if (fdig) v *= k_pow10_neg[fdig];
     *out = neg ? -v : v;
     return p;
+}
+#endif
+
+/* Which of the 64 bytes at p are white space or controls (up to ' '): bit i for p[i]. Past the end all are */
+static inline uint64_t pgb_blanks64(const uint8_t *p, const uint8_t *end) {
+    uint8_t last[64];
+    if (PGB_UNLIKELY(end - p < 64)) {
+        memset(last, ' ', sizeof(last));
+        memcpy(last, p, (size_t)(end - p));
+        p = last;
+    }
+#if defined(__SSE2__)
+    const __m128i most = _mm_set1_epi8(' ');
+    uint64_t m = 0;
+    for (int i = 0; i < 4; i++) {
+        const __m128i x = _mm_loadu_si128((const __m128i *)(p + 16 * i));
+        m |= (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(x, most), x)) << (16 * i);
+    }
+    return m;
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    static const uint8_t k_bits[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint8x16_t bits = vld1q_u8(k_bits), most = vdupq_n_u8(' ');
+    const uint8x16_t a = vandq_u8(vcleq_u8(vld1q_u8(p), most), bits), b = vandq_u8(vcleq_u8(vld1q_u8(p + 16), most), bits);
+    const uint8x16_t c = vandq_u8(vcleq_u8(vld1q_u8(p + 32), most), bits), d = vandq_u8(vcleq_u8(vld1q_u8(p + 48), most), bits);
+    const uint8x16_t all = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
+    return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(all, all)), 0);
+#else
+    uint64_t m = 0;
+    for (int i = 0; i < 64; i++) m |= (uint64_t)(p[i] <= ' ') << i;
+    return m;
+#endif
 }
 
 /* Compiled functions and colour spaces (pgb_color.c) */
