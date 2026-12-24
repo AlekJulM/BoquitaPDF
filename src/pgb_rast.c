@@ -4527,80 +4527,6 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
     }
 }
 
-/* Exact adjugate ellipse for zero-length round-cap dot under arbitrary (including anisotropic) CTM:
- * ||adj(A)(z - c)||^2 <= (r * |det(A)|)^2 (ISO 32000-1 §8.4.3.3). */
-static void draw_round_dot_ellipse(pgb_surface *surf, double ux, double uy, double radius_u,
-                                   pgb_mat ctm, float r, float g, float b, float alpha,
-                                   pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
-    if (!isfinite(ux) || !isfinite(uy) || !isfinite(radius_u) || radius_u <= 0.0) return;
-    double det = ctm.a * ctm.d - ctm.b * ctm.c;
-    double det_abs = fabs(det);
-    if (!isfinite(det_abs) || det_abs < 1e-18) return;
-
-    double cx, cy;
-    pgb_mat_apply(ctm, ux, uy, &cx, &cy);
-    if (!isfinite(cx) || !isfinite(cy)) return;
-    double rx = radius_u * hypot(ctm.a, ctm.c);
-    double ry = radius_u * hypot(ctm.b, ctm.d);
-    if (!isfinite(rx) || !isfinite(ry)) return;
-
-    int W = surf->w, H = surf->h;
-    if (cx + rx < 0.0 || cx - rx > (double)W || cy + ry < 0.0 || cy - ry > (double)H) return;
-
-    /* Large round dot: rasterize as exact 64-gon in user space transformed by CTM */
-    if (rx > 48.0 || ry > 48.0) {
-        pgb_path dp;
-        pgb_path_init(&dp);
-        const int N = 64;
-        for (int k = 0; k < N; k++) {
-            double ang = (2.0 * M_PI * (double)k) / (double)N;
-            double px = ux + radius_u * cos(ang);
-            double py = uy + radius_u * sin(ang);
-            if (k == 0) pgb_path_moveto(&dp, px, py);
-            else        pgb_path_lineto(&dp, px, py);
-        }
-        pgb_path_close(&dp);
-        pgb_raster_fill(surf, &dp, ctm, false, r, g, b, alpha, bm, smask, nthreads);
-        pgb_path_free(&dp);
-        return;
-    }
-
-    int ix0 = pgb_ifloor(cx - rx); if (ix0 < 0) ix0 = 0;
-    int ix1 = pgb_iceil(cx + rx);  if (ix1 > W) ix1 = W;
-    int iy0 = pgb_ifloor(cy - ry); if (iy0 < 0) iy0 = 0;
-    int iy1 = pgb_iceil(cy + ry);  if (iy1 > H) iy1 = H;
-    if (ix0 >= ix1 || iy0 >= iy1) return;
-
-    double r_det = radius_u * det_abs;
-    double r2_det2 = r_det * r_det;
-    double aa = ctm.a, bb = ctm.b, cc = ctm.c, dd = ctm.d;
-
-    for (int py = iy0; py < iy1; py++) {
-        uint8_t *drow = surf->rgba + (size_t)py * (size_t)W * 4u;
-        const uint8_t *crow = surf->clip ? (surf->clip + (size_t)py * (size_t)W) : NULL;
-        const uint8_t *srow = smask ? (smask + (size_t)py * (size_t)W) : NULL;
-        for (int px = ix0; px < ix1; px++) {
-            int hits = 0;
-            for (int sy = 0; sy < 4; sy++) {
-                double dy = (double)py + ((double)sy + 0.5) * 0.25 - cy;
-                double ex_y = -cc * dy;
-                double ey_y =  aa * dy;
-                for (int sx = 0; sx < 4; sx++) {
-                    double dx = (double)px + ((double)sx + 0.5) * 0.25 - cx;
-                    double ex = dd * dx + ex_y;
-                    double ey = -bb * dx + ey_y;
-                    if (ex * ex + ey * ey <= r2_det2) hits++;
-                }
-            }
-            if (hits == 0) continue;
-            float eff = alpha * ((float)hits * (1.0f / 16.0f));
-            if (crow) eff *= crow[px] * (1.0f / 255.0f);
-            if (srow) eff *= srow[px] * (1.0f / 255.0f);
-            blend_unpremul_cov(drow + px * 4, r, g, b, eff, bm);
-        }
-    }
-}
-
 /* Emit intermediate vertices of a circular arc around (cx, cy) of radius rad sweeping da radians. */
 static int stroke_arc_steps(double rad, double angle, double tol_u, int fallback) {
     int steps = fallback;
@@ -4637,6 +4563,22 @@ static void stroke_emit_round_dot_path(pgb_path *out, double cx, double cy, doub
         else        pgb_path_lineto(out, px, py);
     }
     pgb_path_close(out);
+}
+
+/* A dot by itself: a circle in user space, whatever the CTM makes of it */
+static void draw_round_dot(pgb_surface *surf, double ux, double uy, double radius_u, double tol_u,
+                           pgb_mat ctm, float r, float g, float b, float alpha,
+                           pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    double cx, cy;
+    pgb_mat_apply(ctm, ux, uy, &cx, &cy);
+    const double rx = radius_u * hypot(ctm.a, ctm.c), ry = radius_u * hypot(ctm.b, ctm.d);
+    if (!isfinite(cx) || !isfinite(cy) || !(rx > 0.0) || !(ry > 0.0) || !isfinite(rx) || !isfinite(ry)) return;
+    if (cx + rx < 0.0 || cx - rx > surf->w || cy + ry < 0.0 || cy - ry > surf->h) return;
+    pgb_path dot;
+    pgb_path_init(&dot);
+    stroke_emit_round_dot_path(&dot, ux, uy, radius_u, tol_u);
+    pgb_raster_fill(surf, &dot, ctm, false, r, g, b, alpha, bm, smask, nthreads);
+    pgb_path_free(&dot);
 }
 
 /* The end of a stroke at P, going outwards along (dx, dy): from its right side to its left one, both left out */
@@ -4786,6 +4728,23 @@ static void stroke_on_page(const pgb_surface *surf, pgb_mat ctm, double ux0, dou
     *t1 = f1 * len;
 }
 
+static inline bool stroke_too_near(pgb_mat m, double dx, double dy, double px) {
+    const double x = m.a * dx + m.c * dy, y = m.b * dx + m.d * dy;
+    return x * x + y * y < px * px;
+}
+
+/* How many vertices of a subpath are at least `px` pixels away from the last one that counted */
+static size_t stroke_vertices_left(const pgb_path *path, const pgb_subpath *sp, pgb_mat m, double px) {
+    const pgb_pt *p = path->pts + sp->start;
+    size_t n = sp->count > 0 ? 1 : 0, last = 0;
+    for (size_t i = 1; i < sp->count; i++) {
+        if (stroke_too_near(m, (double)p[i].x - p[last].x, (double)p[i].y - p[last].y, px)) continue;
+        last = i;
+        n++;
+    }
+    return n;
+}
+
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                        double line_width, int line_cap, int line_join,
                        double miter_limit,
@@ -4891,7 +4850,19 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     for (size_t i = 0; i < path->subs_len && n_seg < 2; i++) n_seg += path->subs[i].count > 1 ? path->subs[i].count - (path->subs[i].closed ? 0u : 1u) : 0;
     bool use_outline = !isotropic || n_seg > 1 || (has_dash && wpx >= 0.75);
     /* Guard huge path counts (e.g. hairline maps) from building massive outline paths */
-    if (use_outline && path->pts_len > MAX_STROKE_PTS) use_outline = false;
+    double thin = 0.0; /* vertices this near the one before, in pixels, add nothing */
+    if (use_outline && path->pts_len > MAX_STROKE_PTS) {
+        if (!has_dash) {
+            size_t left = 0;
+            thin = 0.05;
+            for (size_t i = 0; i < path->subs_len; i++) left += stroke_vertices_left(path, &path->subs[i], ctm, thin);
+            if (left > MAX_STROKE_PTS * 8u) use_outline = false;
+        } else {
+            use_outline = false;
+        }
+    }
+    /* Under this, in user space, two points are one, and a dash is over */
+    const double same = fmin(1e-9, 1e-9 / scale), tiny = has_dash ? fmin(1e-12, 1e-12 * total_p) : 1e-12;
 
     pgb_path outline;
     bool outline_inited = false;
@@ -4917,13 +4888,17 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         for (size_t i = 0; i < sp->count; i++) {
             double px = pts[i].x, py = pts[i].y;
             if (!isfinite(px) || !isfinite(py)) continue;
-            if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > 1e-9) {
+            if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > same) {
+                if (nv > 0 && thin > 0.0 && stroke_too_near(ctm, px - vx[nv - 1], py - vy[nv - 1], thin)) {
+                    if (i + 1 < sp->count) continue;
+                    if (nv > 1) nv--; /* the end is where it is */
+                }
                 vx[nv] = px;
                 vy[nv] = py;
                 nv++;
             }
         }
-        if (sp->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= 1e-9) {
+        if (sp->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= same) {
             nv--;
         }
 
@@ -4935,7 +4910,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                     double ph = fmod(dash_phase, total_p);
                     if (ph < 0.0) ph += total_p;
                     int di = 0;
-                    while (di < d_cnt - 1 && ph >= d_arr[di]) { ph -= d_arr[di]; di++; }
+                    while (di < d_cnt - 1 && (ph > d_arr[di] || (ph == d_arr[di] && ph > 0.0))) { ph -= d_arr[di]; di++; }
                     dot_on = ((di & 1) == 0);
                 }
                 if (dot_on) {
@@ -4943,7 +4918,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                         if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
                         stroke_emit_round_dot_path(&outline, vx[0], vy[0], half_w, tol_u);
                     } else {
-                        draw_round_dot_ellipse(surf, vx[0], vy[0], half_w, ctm,
+                        draw_round_dot(surf, vx[0], vy[0], half_w, tol_u, ctm,
                                                r, g, b, eff_alpha, bm, smask, nthreads);
                     }
                 }
@@ -5029,7 +5004,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                 double ph = fmod(dash_phase, total_p);
                 if (ph < 0.0) ph += total_p;
                 int di = 0;
-                while (di < d_cnt - 1 && ph >= d_arr[di]) { ph -= d_arr[di]; di++; }
+                while (di < d_cnt - 1 && (ph > d_arr[di] || (ph == d_arr[di] && ph > 0.0))) { ph -= d_arr[di]; di++; }
                 double rem = d_arr[di] - ph;
                 bool on = ((di & 1) == 0);
 
@@ -5041,26 +5016,40 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                     double ux0 = vx[i], uy0 = vy[i];
                     double ux1 = vx[j], uy1 = vy[j];
                     double slen = hypot(ux1 - ux0, uy1 - uy0);
-                    if (slen < 1e-12) continue;
+                    if (!(slen > 0.0)) continue;
                     double t = 0.0, seen0, seen1;
                     stroke_on_page(surf, ctm, ux0, uy0, ux1, uy1, slen, reach, &seen0, &seen1);
-                    while (t < slen - 1e-12) {
+                    while (t < slen - fmin(1e-12, 1e-12 * slen)) {
                         /* Between two dashes and off the page: go on some whole periods */
                         if (!on && (t < seen0 || t > seen1)) {
                             const double off = floor(((t < seen0 && seen0 < seen1 ? seen0 : slen) - t) / total_p) - 1.0;
                             if (off >= 16.0) t += off * total_p;
                         }
-                        if (rem <= 1e-12) {
-                            /* Zero-length on-dash with round cap draws a round dot */
-                            if (on && d_arr[di] <= 1e-12 && line_cap == 1) {
-                                double f0 = t / slen;
-                                double px = ux0 + (ux1 - ux0) * f0;
-                                double py = uy0 + (uy1 - uy0) * f0;
+                        if (rem <= tiny) {
+                            /* A dash of no length is all caps: a dot, or a square along the line */
+                            const bool dot = on && d_arr[di] <= tiny;
+                            const double f0 = t / slen, px = ux0 + (ux1 - ux0) * f0, py = uy0 + (uy1 - uy0) * f0;
+                            if (dot && line_cap == 2) {
+                                const double hx = (ux1 - ux0) / slen * half_w, hy = (uy1 - uy0) / slen * half_w;
+                                if (use_outline) {
+                                    if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
+                                    pgb_path_moveto(&outline, px - hx + hy, py - hy - hx);
+                                    pgb_path_lineto(&outline, px + hx + hy, py + hy - hx);
+                                    pgb_path_lineto(&outline, px + hx - hy, py + hy + hx);
+                                    pgb_path_lineto(&outline, px - hx - hy, py - hy + hx);
+                                    pgb_path_close(&outline);
+                                } else {
+                                    double x0, y0, x1, y1;
+                                    pgb_mat_apply(ctm, px - hx, py - hy, &x0, &y0);
+                                    pgb_mat_apply(ctm, px + hx, py + hy, &x1, &y1);
+                                    draw_segment_analytic(surf, x0, y0, x1, y1, wpx, 0, r, g, b, eff_alpha, bm, smask);
+                                }
+                            } else if (dot && line_cap == 1) {
                                 if (use_outline) {
                                     if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
                                     stroke_emit_round_dot_path(&outline, px, py, half_w, tol_u);
                                 } else {
-                                    draw_round_dot_ellipse(surf, px, py, half_w, ctm,
+                                    draw_round_dot(surf, px, py, half_w, tol_u, ctm,
                                                            r, g, b, eff_alpha, bm, smask, nthreads);
                                 }
                             }
@@ -5071,7 +5060,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                         }
                         double step = rem < (slen - t) ? rem : (slen - t);
                         if (t + step == t) break; /* too far away for a dash to have a place */
-                        if (on && step > 1e-12) {
+                        if (on && step > tiny) {
                             double f0 = t / slen, f1 = (t + step) / slen;
                             double ax = ux0 + (ux1 - ux0) * f0, ay = uy0 + (uy1 - uy0) * f0;
                             double bx = ux0 + (ux1 - ux0) * f1, by = uy0 + (uy1 - uy0) * f1;
@@ -5097,7 +5086,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                         }
                         t += step;
                         rem -= step;
-                        if (rem <= 1e-12) {
+                        if (rem <= tiny) {
                             if (on && use_outline && cur_n >= 2) {
                                 if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
                                 stroke_emit_polyline_outline(&outline, path, cur_dx, cur_dy, cur_n, false,
@@ -5206,6 +5195,11 @@ static const char *glyph_strokes(char ch) {
     case '/': return "0057";
     default:  return "";
     }
+}
+
+void pgb_raster_segment(pgb_surface *surf, double x0, double y0, double x1, double y1, double width,
+                        float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask) {
+    draw_segment_analytic(surf, x0, y0, x1, y1, width, 0, r, g, b, alpha, bm, smask);
 }
 
 void pgb_raster_text(pgb_surface *surf, const uint8_t *str, size_t len,

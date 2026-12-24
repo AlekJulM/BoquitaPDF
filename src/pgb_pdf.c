@@ -3912,6 +3912,15 @@ static void collect_pages(pgb_doc *doc, int num, int depth, page_walk *w) {
     pgb_obj_free(o);
 }
 
+/* The dictionary at `*pos`, if there is one. `again` counts the bytes that are read a second time after it, because a
+ * broken one may have swallowed the objects that follow: a file made of those would never end */
+static pgb_obj *repair_dict_at(const uint8_t *buf, size_t len, size_t *pos, const size_t *again) {
+    size_t at = *pos;
+    skip_ws_comments(buf, len, &at);
+    if (at + 2 > len || buf[at] != '<' || buf[at + 1] != '<' || *again / 16u > len + 65536u) return NULL;
+    return pgb_parse_obj_at(buf, len, pos);
+}
+
 bool pgb_repair_document(pgb_doc *doc) {
     if (doc->repaired) return false;
     reset_document_tables(doc);
@@ -3923,7 +3932,7 @@ bool pgb_repair_document(pgb_doc *doc) {
     int *stms = NULL, n_stms = 0, cap_stms = 0;
 
     /* Pass 1: every `N G obj` and `trailer` outside stream data, in file order (last one wins) */
-    size_t pos = 0;
+    size_t pos = 0, again = 0;
     while (pos < len) {
         uint8_t ch = buf[pos];
         bool boundary = (pos == 0 || !((buf[pos - 1] >= '0' && buf[pos - 1] <= '9') || buf[pos - 1] == '.' || buf[pos - 1] == '-'));
@@ -3934,7 +3943,7 @@ bool pgb_repair_document(pgb_doc *doc) {
                 xref_ensure(doc, num + 1);
                 if (num < doc->xref_cap) doc->xref[num] = (pgb_xref_entry){ 1, (uint64_t)pos, (uint32_t)gen };
                 size_t after = body;
-                pgb_obj *o = pgb_parse_obj_at(buf, len, &after);
+                pgb_obj *o = repair_dict_at(buf, len, &after, &again);
                 if (o && o->type == PGB_OBJ_DICT) {
                     size_t sp = after;
                     skip_ws_comments(buf, len, &sp);
@@ -3953,6 +3962,7 @@ bool pgb_repair_document(pgb_doc *doc) {
                         const uint8_t *es = (const uint8_t *)memmem(buf + sp, len - sp, "endstream", 9);
                         after = es ? (size_t)(es - buf) + 9 : sp + 6;
                     } else {
+                        again += after - body;
                         after = body; /* a broken dictionary may have swallowed the next object */
                     }
                 } else {
@@ -3967,7 +3977,8 @@ bool pgb_repair_document(pgb_doc *doc) {
         }
         if (ch == 't' && pos + 7 <= len && memcmp(buf + pos, "trailer", 7) == 0) {
             size_t after = pos + 7;
-            pgb_obj *o = pgb_parse_obj_at(buf, len, &after);
+            pgb_obj *o = repair_dict_at(buf, len, &after, &again);
+            again += after - (pos + 7);
             if (o && o->type == PGB_OBJ_DICT) adopt_trailer_dict(doc, o, &tc);
             pgb_obj_free(o);
             pos += 7;
@@ -4110,9 +4121,11 @@ bool pgb_ocg_is_hidden(const pgb_doc *doc, int ocg_num) {
     return false;
 }
 
+#define VE_WORK 200000u /* an expression that contains itself would take for ever */
+
 /* ISO 32000-1 §8.11.2.2 Visibility Expression (/VE) recursive evaluator (returns true if VISIBLE) */
 static bool pgb_ocmd_eval_ve(pgb_doc *doc, const pgb_obj *ve, int depth) {
-    if (!doc || !ve || depth > 32) return true;
+    if (!doc || !ve || depth > 32 || ++doc->ve_work > VE_WORK) return true;
     bool owned = false;
     const pgb_obj *arr = ve;
     if (ve->type == PGB_OBJ_REF) {
@@ -4157,6 +4170,7 @@ static bool pgb_ocmd_eval_ve(pgb_doc *doc, const pgb_obj *ve, int depth) {
         for (size_t i = 1; i < arr->u.arr.len; i++) {
             const pgb_obj *elem = arr->u.arr.items[i];
             if (!elem) continue;
+            if (++doc->ve_work > VE_WORK) break;
             bool val = true;
             if (elem->type == PGB_OBJ_REF) {
                 pgb_obj *sub = pgb_load_obj(doc, elem->u.ref.num);

@@ -197,11 +197,45 @@ typedef struct pat_sub_tmp {
     int n, cap;
     bool closed;
     bool is_rect;
+    bool cut;           /* some of its points did not fit */
     double rx0, ry0, rx1, ry1;
 } pat_sub_tmp;
 
+/* Whether two parts of a path share some place: what is inside then depends on both */
+static bool pat_subs_touch(const pat_sub_tmp *subs, int n) {
+    double box[64][4];
+    for (int i = 0; i < n; i++) {
+        const pat_sub_tmp *s = &subs[i];
+        double *b = box[i];
+        b[0] = b[1] = 1e300;
+        b[2] = b[3] = -1e300;
+        if (s->is_rect) { b[0] = s->rx0; b[1] = s->ry0; b[2] = s->rx1; b[3] = s->ry1; }
+        for (int k = 0; k < s->n; k++) {
+            b[0] = fmin(b[0], s->xs[k]); b[2] = fmax(b[2], s->xs[k]);
+            b[1] = fmin(b[1], s->ys[k]); b[3] = fmax(b[3], s->ys[k]);
+        }
+        for (int j = 0; j < i; j++) {
+            if (box[j][0] < b[2] && b[0] < box[j][2] && box[j][1] < b[3] && b[1] < box[j][3]) return true;
+        }
+    }
+    return false;
+}
+
+/* Whether what the cell paints reaches past one step: it then shows in the next copies too */
+static bool pat_goes_past_step(const pat_node *pn) {
+    const double ex = 1e-6 * pn->xstep, ey = 1e-6 * pn->ystep;
+    if (pn->bbox[2] - pn->bbox[0] <= pn->xstep + ex && pn->bbox[3] - pn->bbox[1] <= pn->ystep + ey) return false;
+    for (int i = 0; i < pn->n_cmds; i++) {
+        const pat_cmd *c = &pn->cmds[i];
+        const double hw = c->kind == PAT_CMD_STROKE_RECT || c->kind == PAT_CMD_STROKE_POLY ? 0.5 * c->lw : 0.0;
+        if (fmin(c->x1 + hw, pn->bbox[2]) > pn->bbox[0] + pn->xstep + ex ||
+            fmin(c->y1 + hw, pn->bbox[3]) > pn->bbox[1] + pn->ystep + ey) return true;
+    }
+    return false;
+}
+
 static void pat_sub_push(pat_sub_tmp *s, double x, double y) {
-    if (s->n >= 4096) return;
+    if (s->n >= 4096) { s->cut = true; return; }
     if (s->n >= s->cap) {
         int ncap = s->cap ? s->cap * 2 : 16;
         double *nx = (double *)realloc(s->xs, (size_t)ncap * sizeof(double));
@@ -451,6 +485,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
 
         if (olen == 1 && os[0] == 'q') {
             if (sp + 1 < 16) { st_stk[sp + 1] = st_stk[sp]; sp++; }
+            else dag->unsupported = true;
         } else if (olen == 1 && os[0] == 'Q') {
             if (sp > 0) sp--;
         } else if (olen == 2 && memcmp(os, "cm", 2) == 0 && n_nums >= 6) {
@@ -533,7 +568,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
         } else if (olen == 2 && memcmp(os, "re", 2) == 0 && n_nums >= 4) {
             if (cur_sub.n > 0) {
                 if (n_subs < 64) subs[n_subs++] = cur_sub;
-                else pat_sub_free(&cur_sub);
+                else { pat_sub_free(&cur_sub); dag->unsupported = true; }
                 memset(&cur_sub, 0, sizeof(cur_sub));
             }
             double rx = num_stk[n_nums-4], ry = num_stk[n_nums-3];
@@ -555,18 +590,21 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
                     for (int k = 0; k < 4; k++) pat_sub_push(&rs, cx[k], cy[k]);
                 }
                 subs[n_subs++] = rs;
+            } else {
+                dag->unsupported = true;
             }
             cur_ux = rx; cur_uy = ry; has_cur = true;
         } else if (olen == 1 && os[0] == 'm' && n_nums >= 2) {
             if (cur_sub.n > 0) {
                 if (n_subs < 64) subs[n_subs++] = cur_sub;
-                else pat_sub_free(&cur_sub);
+                else { pat_sub_free(&cur_sub); dag->unsupported = true; }
                 memset(&cur_sub, 0, sizeof(cur_sub));
             }
             cur_ux = num_stk[n_nums-2]; cur_uy = num_stk[n_nums-1]; has_cur = true;
             double x, y; pgb_mat_apply(g->ctm, cur_ux, cur_uy, &x, &y);
             pat_sub_push(&cur_sub, x, y);
         } else if (olen == 1 && os[0] == 'l' && n_nums >= 2) {
+            if (cur_sub.n == 0) dag->unsupported = true; /* goes on from a part already closed */
             cur_ux = num_stk[n_nums-2]; cur_uy = num_stk[n_nums-1]; has_cur = true;
             double x, y; pgb_mat_apply(g->ctm, cur_ux, cur_uy, &x, &y);
             pat_sub_push(&cur_sub, x, y);
@@ -588,6 +626,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
                 ok = true;
             }
             if (ok && has_cur) {
+                if (cur_sub.n == 0) dag->unsupported = true;
                 /* A cell may be seen from as near as one likes: within 1/50000 of its size */
                 double qx[4], qy[4];
                 const double ctrl[8] = { x0, y0, x1, y1, x2, y2, x3, y3 };
@@ -609,7 +648,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
             if (cur_sub.n > 0) {
                 cur_sub.closed = true;
                 if (n_subs < 64) subs[n_subs++] = cur_sub;
-                else pat_sub_free(&cur_sub);
+                else { pat_sub_free(&cur_sub); dag->unsupported = true; }
                 memset(&cur_sub, 0, sizeof(cur_sub));
             }
         } else if (olen == 1 && os[0] == 'n') {
@@ -624,7 +663,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
             if (cur_sub.n > 0) {
                 if (close_it) cur_sub.closed = true;
                 if (n_subs < 64) subs[n_subs++] = cur_sub;
-                else pat_sub_free(&cur_sub);
+                else { pat_sub_free(&cur_sub); dag->unsupported = true; }
                 memset(&cur_sub, 0, sizeof(cur_sub));
             }
             bool do_fill = (os[0] == 'f' || os[0] == 'F' || os[0] == 'B' || os[0] == 'b');
@@ -637,7 +676,9 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
             float sr = uncolored ? dag->uncol_r : g->sr;
             float sg = uncolored ? dag->uncol_g : g->sg;
             float sb = uncolored ? dag->uncol_b : g->sb;
+            if (do_fill && n_subs > 1 && pat_subs_touch(subs, n_subs)) dag->unsupported = true;
             for (int k = 0; k < n_subs; k++) {
+                if (subs[k].cut) dag->unsupported = true;
                 if (do_fill) {
                     pat_emit_sub_cmd(&dag->pats[my_idx], &subs[k], false, eo,
                                      !uncolored && g->fill_is_pat, g->fill_pat_idx,
@@ -662,6 +703,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
     pat_sub_free(&cur_sub);
     for (int k = 0; k < n_subs; k++) pat_sub_free(&subs[k]);
 
+    if (pat_goes_past_step(&dag->pats[my_idx])) dag->unsupported = true;
     dag->pats[my_idx].valid = true;
     free(stream);
     if (pd_owned) pgb_obj_free(pat_dict);

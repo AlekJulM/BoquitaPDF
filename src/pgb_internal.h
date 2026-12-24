@@ -395,6 +395,8 @@ struct pgb_doc {
     int pat_general[64];
     unsigned pat_general_len;
     int nested_cells;
+    uint64_t nested_area; /* pixels of the patterns within patterns */
+    size_t ve_work;       /* spent on the visibility expressions of this page */
     int forms_open[40];           /* forms being drawn, one inside another */
     int n_forms_open;
     int window_groups;            /* groups drawn only in the part that is seen, on this page */
@@ -869,6 +871,9 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                        pgb_blend_mode bm, const uint8_t *smask, int nthreads);
 
 /* Fast direct drawing for text strings (built-in Helvetica stroke/area glyph renderer). */
+/* A straight line with square ends, in pixels */
+void pgb_raster_segment(pgb_surface *surf, double x0, double y0, double x1, double y1, double width,
+                        float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask);
 void pgb_raster_text(pgb_surface *surf, const uint8_t *str, size_t len,
                      pgb_mat text_to_dev, double font_size,
                      float r, float g, float b, float alpha,

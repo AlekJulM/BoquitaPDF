@@ -142,6 +142,86 @@ for far in (100, 1 << 20, 1 << 30, (1 << 32) - 20):
         [b"<</Type/Font/Subtype/Type1/BaseFont/A/FirstChar 65/LastChar 66/Widths[600 600]/FontDescriptor 6 0 R>>",
          b"<</Type/FontDescriptor/FontName/A/Flags 32/FontBBox[0 0 9 9]/ItalicAngle 0/Ascent 9/Descent 0/CapHeight 9/StemV 9/FontFile3 7 0 R>>",
          stream(cff([1, far, far + 10, 4], b"\x0e" * 3), b"/Subtype/Type1C")])
+# What contains itself, or what each part of makes read again the rest of the file
+CASES["layer-in-itself"] = pdf(b"/OC /L BDC 9 9 200 200 re f EMC " * 50, b"/Properties<</L 5 0 R>>",
+    [b"<</Type/OCMD/VE 6 0 R>>", b"[/And" + b" 6 0 R" * 8 + b"]"])
+CASES["layer-or-not"] = pdf(b"/OC /L BDC 9 9 200 200 re f EMC", b"/Properties<</L 5 0 R>>",
+    [b"<</Type/OCMD/VE 6 0 R>>", b"[/Or" + b" 7 0 R" * 9 + b"]", b"[/Not 6 0 R]"])
+page = pdf(b"9 9 200 200 re f").split(b"xref\n")[0]
+for name, piece in (("trailer-string", b"trailer("), ("trailer-dictionary", b"trailer<</A("), ("object-string", b"7 0 obj("),
+                    ("object-dictionary", b"7 0 obj<</A("), ("object-hex", b"7 0 obj<</A<"), ("object-array", b"7 0 obj<</A["),
+                    ("object-nested", b"7 0 obj<</A")):
+    CASES["repair-" + name] = page + piece * 200000
+CASES["pattern-in-itself"] = pdf(b"/Pattern cs /P scn 0 0 500 500 re f", b"/Pattern<</P 5 0 R>>/Font<</F 6 0 R>>",
+    [stream(b"/Pattern cs /P scn BT /F 30 Tf 5 5 Td (ABC) Tj ET 0 0 20 20 re f",
+            b"/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 60 60]/XStep 60/YStep 60"
+            b"/Resources<</Pattern<</P 5 0 R>>/Font<</F 6 0 R>>>>"), b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"])
+CASES["pattern-ring"] = pdf(b"/Pattern cs /P0 scn 0 0 500 500 re f", b"/Pattern<</P0 5 0 R>>",
+    [stream(b" ".join(b"/Pattern cs /P%d scn %d 0 9 60 re f 0 1 m 5 5 l 9 1 l S" % (k, 9 * k) for k in range(6)) + b" [2] 0 d",
+            b"/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 60 60]/XStep 60/YStep 60/Resources<</Pattern<<" +
+            b"".join(b"/P%d %d 0 R" % (k, 5 + k) for k in range(6)) + b">>>>") for _ in range(6)])
+for dash, matrix_, line in ((b"[7.5e-13]", b"1e10 0 0 1e10 0 0", b"0 0 m 5e-8 5e-8 l"), (b"[0 1e-30]", b"1 0 0 1 0 0", b"0 0 m 500 500 l"),
+                            (b"[1e-20 0]", b"1e18 0 0 1e18 0 0", b"0 0 m 5e-16 5e-16 l"), (b"[0 0 0 1e-9]", b"1e8 0 0 1e8 0 0", b"0 0 m 5e-6 5e-6 l")):
+    for cap in range(3):
+        CASES["dash-tiny-%s-%d" % (dash.decode().strip("[]").replace(" ", "-"), cap)] = pdf(
+            b"q " + matrix_ + b" cm %d J 1e-9 w " % cap + dash + b" 0 d " + line + b" S Q")
+for deep in (200, 300, 200000):
+    CASES["function-braces-%d" % deep] = pdf(b"/S sh", b"/Shading<</S<</ShadingType 1/ColorSpace/DeviceGray/Domain[0 500 0 500]/Function 5 0 R>>>>",
+        [stream(b"{pop " + b"dup 9 gt {" * deep + b"1 add" + b"} if " * deep + b" 500 div}", b"/FunctionType 4/Domain[0 500 0 500]/Range[0 1]")])
+
+
+def truetype(glyphs):
+    """A TrueType font whose A is the glyph 1."""
+    glyf, loca = b"", [0]
+    for g in glyphs:
+        glyf += g + b"\0" * (-len(g) % 4)
+        loca.append(len(glyf))
+    n = len(glyphs)
+    tables = {b"cmap": struct.pack(">HHHHIHHH", 0, 1, 1, 0, 12, 6, 262, 0) + bytes(1 if c == 65 else 0 for c in range(256)),
+              b"glyf": glyf, b"head": struct.pack(">IIIIHHQQhhhhHHhhh", 0x10000, 0, 0, 0x5F0F3CF5, 0, 1000, 0, 0, 0, 0, 1000, 1000, 0, 8, 2, 1, 0),
+              b"hhea": struct.pack(">IhhhHhhhhhhhhhhhH", 0x10000, 800, -200, 0, 600, 0, 0, 600, 1, 0, 0, 0, 0, 0, 0, 0, 1),
+              b"hmtx": struct.pack(">Hh", 600, 0) + b"\0\0" * (n - 1), b"loca": b"".join(struct.pack(">I", v) for v in loca),
+              b"maxp": struct.pack(">IH", 0x10000, n) + b"\0" * 26}
+    head, body, at = struct.pack(">IHHHH", 0x10000, len(tables), 64, 2, 32), b"", 12 + 16 * len(tables)
+    for tag, data in sorted(tables.items()):
+        head += tag + struct.pack(">III", 0, at + len(body), len(data))
+        body += data + b"\0" * (-len(data) % 4)
+    return head + body
+
+
+def composite(*parts):
+    return struct.pack(">hhhhh", -1, 0, 0, 500, 500) + b"".join(
+        struct.pack(">HHbb", 0x22 if i + 1 < len(parts) else 2, g, 1, 1) for i, g in enumerate(parts))
+
+
+def with_font(data, key): return pdf(b"BT /F 80 Tf 9 100 Td (AAAA) Tj /F .8 Tf (AAAA) Tj ET", b"/Font<</F 5 0 R>>",
+    [b"<</Type/Font/Subtype/%s/BaseFont/A/FirstChar 65/LastChar 65/Widths[600]/FontDescriptor 6 0 R>>" % (b"TrueType" if key == b"FontFile2" else b"Type1"),
+     b"<</Type/FontDescriptor/FontName/A/Flags 32/FontBBox[0 0 9 9]/ItalicAngle 0/Ascent 9/Descent 0/CapHeight 9/StemV 9/%s 7 0 R>>" % key,
+     stream(data, b"/Subtype/Type1C" if key == b"FontFile3" else b"")])
+
+
+box = struct.pack(">hhhhh", 1, 0, 0, 500, 500) + struct.pack(">HH", 3, 0) + b"\1" * 4 + struct.pack(">hhhhhhhh", 0, 500, 0, -500, 0, 0, 500, 0)
+CASES["glyph-in-itself"] = with_font(truetype([b"", composite(*[1] * 60)]), b"FontFile2")
+CASES["glyph-tower"] = with_font(truetype([b""] + [composite(*[k + 2] * 60) for k in range(7)] + [box]), b"FontFile2")
+
+
+def subroutines(levels, calls):
+    """A CFF font whose A calls subroutines that call others."""
+    def index(items):
+        off = [1]
+        for i in items: off.append(off[-1] + len(i))
+        return struct.pack(">HB", len(items), 4) + b"".join(struct.pack(">I", o) for o in off) + b"".join(items)
+    call = lambda k: bytes([139 + k - 107]) + b"\x1d"
+    subrs = [call(k + 1) * calls + b"\x0b" for k in range(levels)] + [b"\x8c\x8c\x05" * 20 + b"\x0b"]
+    letters = index([b"\x0e", b"\x8b\x8b\x15" + call(0) * calls + b"\x0e"])
+    head = b"\1\0\4\1" + index([b"A"])
+    top = lambda a, b: index([b"\x1d" + struct.pack(">i", a) + b"\x0f" + b"\x1d" + struct.pack(">i", b) + b"\x11"])
+    rest = b"\0\0" + index(subrs)
+    at = len(head + top(0, 0) + rest)
+    return head + top(at, at + 3) + rest + b"\0\0\x22" + letters
+
+
+CASES["subroutine-tower"] = with_font(subroutines(9, 100), b"FontFile3")
 for i in range(pages): CASES["extreme-%d-%d" % (seed, i)] = extreme()
 
 tmp = tempfile.mkdtemp()

@@ -72,6 +72,9 @@ jobs:
       - name: Verify that pages do not depend on the number of threads
         run: /tmp/venv/bin/python3 tests/threads.py /tmp/boquita-bin/boquitapdf 24
 
+      - name: Verify that the same picture written in two ways comes out the same
+        run: /tmp/venv/bin/python3 tests/pairs.py /tmp/boquita-bin/boquitapdf
+
       - name: Verify Estabilidad (hostile + 150 fuzz under ASan + UBSan)
         run: |
           mkdir -p /tmp/pdf-arena/lectores/bin-asan

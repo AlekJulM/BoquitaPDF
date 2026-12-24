@@ -229,7 +229,7 @@ static ps_tok *lex_ps(const uint8_t *code, size_t len, int *out_n) {
     int cap = (int)(len / 4 + 64);
     ps_tok *toks = (ps_tok *)malloc((size_t)cap * sizeof(ps_tok));
     if (!toks) return NULL;
-    int n = 0;
+    int n = 0, open = 0;
     const uint8_t *p = code, *end = code + len;
     while (p < end) {
         uint8_t c = *p;
@@ -241,6 +241,8 @@ static ps_tok *lex_ps(const uint8_t *code, size_t len, int *out_n) {
             if (!nt) { free(toks); return NULL; }
             toks = nt;
         }
+        if (c == '{' && ++open > 256) { free(toks); return NULL; } /* what follows goes down one call per brace */
+        if (c == '}') open--;
         if (c == '{') { toks[n++] = (ps_tok){ p, 1, 2, 0.0, PS_NOP }; p++; continue; }
         if (c == '}') { toks[n++] = (ps_tok){ p, 1, 3, 0.0, PS_NOP }; p++; continue; }
         const uint8_t *s = p;

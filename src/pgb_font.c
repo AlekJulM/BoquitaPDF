@@ -511,6 +511,15 @@ typedef struct sub_glyph {
 static bool sub_font_glyph(std14_id sid, const char *name, uint32_t uni, int code, sub_glyph *out);
 static void sub_glyph_append(pgb_path *dst, const sub_glyph *gl, std14_id sid, double pdf_w, pgb_mat g2t, pgb_mat t2d);
 
+/* A word under a pixel high: a band with the ink that Helvetica has on average */
+static void tiny_word(pgb_surface *surf, pgb_mat t2d, double u0, double u1, double v, double dev_h,
+                      float r, float g, float b, float a, pgb_blend_mode bm, const uint8_t *smask) {
+    double x0, y0, x1, y1;
+    pgb_mat_apply(t2d, u0, v, &x0, &y0);
+    pgb_mat_apply(t2d, u1, v, &x1, &y1);
+    if (hypot(x1 - x0, y1 - y0) >= 1e-5) pgb_raster_segment(surf, x0, y0, x1, y1, 0.28 * dev_h, r, g, b, a, bm, smask);
+}
+
 static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
                               const uint8_t *str, size_t len,
                               double font_size, double tc, double tw, double tz, double trise,
@@ -554,7 +563,8 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
 
     /* Ultra-fast microscopic label path (e.g. abismo < 1.2 px labels when not clipping!) */
     if (!need_clip && tj.n == 0 && render_mode == 0 && dev_h < 1.2 && dev_h > 1e-6 && surf) {
-        double pen_x = 0.0;
+        double pen_x = 0.0, ink0 = 0.0, ink1 = 0.0;
+        bool ink = false;
         for (size_t i = 0; i < len; i++) {
             double w = std14_glyph_width(sid, str[i]);
             if (has_warr) {
@@ -566,12 +576,21 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
                 }
             }
             double tx = (w * 0.001 * font_size + tc + (str[i] == 0x20 ? tw : 0.0)) * th;
+            /* Each word is a band from its first letter to its last; the spaces are empty */
+            if (str[i] == 0x20 || str[i] == 0xA0) {
+                if (ink) tiny_word(surf, t2d, ink0, ink1, trise + 0.35 * font_size, dev_h, fr, fg, fb, fa, bm, smask);
+                ink = false;
+            } else {
+                if (!ink) ink0 = pen_x;
+                ink = true;
+                ink1 = pen_x + w * 0.001 * font_size * th;
+            }
             pen_x += tx;
         }
+        if (ink) tiny_word(surf, t2d, ink0, ink1, trise + 0.35 * font_size, dev_h, fr, fg, fb, fa, bm, smask);
         if (wo) pgb_obj_free(warr);
         if (out_adv_x) *out_adv_x = pen_x;
         if (out_adv_y) *out_adv_y = 0.0;
-        pgb_raster_text(surf, str, len, t2d, font_size, fr, fg, fb, fa, bm, smask);
         return true;
     }
 
@@ -1057,9 +1076,11 @@ static double ttf_left_shift(const ttf_font *tf, uint16_t gid, int depth) {
     return at + 2u <= tf->hmtx_len ? (double)(rd_i16be(tf->data + tf->hmtx_off + at) - rd_i16be(g + 2)) : 0.0;
 }
 
-static bool ttf_build_glyph_path(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path, int depth) {
+#define GLYPH_WORK (1 << 20) /* points and parts, or bytes of a charstring, that one glyph may take */
+
+static bool ttf_glyph_part(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path, int depth, int *left) {
     const uint8_t *g, *gend;
-    if (depth > 8 || !ttf_glyph_data(tf, gid, &g, &gend)) return false;
+    if (depth > 8 || (*left -= 32) < 0 || !ttf_glyph_data(tf, gid, &g, &gend)) return false;
     int16_t ncontours = rd_i16be(g);
     const uint8_t *p = g + 10;
     if (depth == 0) {
@@ -1074,7 +1095,7 @@ static bool ttf_build_glyph_path(const ttf_font *tf, uint16_t gid, pgb_mat m, pg
         if (!end_pts) return false;
         for (int i = 0; i < ncontours; i++) { end_pts[i] = rd_u16be(p); p += 2; }
         int npts = (int)end_pts[ncontours - 1] + 1;
-        if (npts <= 0 || npts > 65536) { free(end_pts); return false; }
+        if (npts <= 0 || npts > 65536 || (*left -= npts) < 0) { free(end_pts); return false; }
         uint16_t ilen = rd_u16be(p); p += 2;
         if (p + ilen > gend) { free(end_pts); return false; }
         p += ilen;
@@ -1220,12 +1241,17 @@ static bool ttf_build_glyph_path(const ttf_font *tf, uint16_t gid, pgb_mat m, pg
                 cm.c = (double)rd_i16be(p + 4) / 16384.0;
                 cm.d = (double)rd_i16be(p + 6) / 16384.0; p += 8;
             }
-            if (ttf_build_glyph_path(tf, sub_gid, pgb_mat_mul(cm, m), path, depth + 1)) any = true;
+            if (ttf_glyph_part(tf, sub_gid, pgb_mat_mul(cm, m), path, depth + 1, left)) any = true;
             if (!(fl & 0x0020u)) break;
         }
         return any;
     }
     return false;
+}
+
+static bool ttf_build_glyph_path(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path) {
+    int left = GLYPH_WORK;
+    return ttf_glyph_part(tf, gid, m, path, 0, &left);
 }
 
 static double ttf_advance_width(const ttf_font *tf, uint16_t gid) {
@@ -1254,7 +1280,7 @@ static double ttf_glyph_em_area_cached(ttf_cache_slot *slot, const ttf_font *tf,
     pgb_path p;
     pgb_path_init(&p);
     double area = 0.0;
-    if (ttf_build_glyph_path(tf, gid, sm, &p, 0)) {
+    if (ttf_build_glyph_path(tf, gid, sm, &p)) {
         pgb_path_ensure_flat(&p);
         for (size_t si = 0; si < p.subs_len; si++) {
             const pgb_subpath *sp = &p.subs[si];
@@ -1290,7 +1316,7 @@ static int ttf_glyph_simple_sign(ttf_cache_slot *slot, const ttf_font *tf, uint1
         pgb_path_init(&p);
         p.px_tol = GLYPH_PX_TOL * 20.0;
         int sign = 0;
-        if (ttf_build_glyph_path(tf, gid, m, &p, 0)) {
+        if (ttf_build_glyph_path(tf, gid, m, &p)) {
             pgb_path_ensure_flat(&p);
             sign = pgb_path_simple_sign(&p);
         }
@@ -1328,7 +1354,7 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
             pgb_mat g2t = { scale * th, 0.0, 0.0, scale,
                             pen_x + items[i].off_x, pen_y + items[i].off_y + trise };
             pgb_mat g2d = pgb_mat_mul(g2t, t2d);
-            ttf_build_glyph_path(tf, items[i].gid, g2d, dev_path, 0);
+            ttf_build_glyph_path(tf, items[i].gid, g2d, dev_path);
             if (apart && dev_path->subs_len > first_sub) {
                 int sign = ttf_glyph_simple_sign(slot, tf, items[i].gid);
                 if (line_sign == 0) line_sign = sign;
@@ -1931,6 +1957,7 @@ typedef struct cs2_ctx {
     const cff_index *cs_ix;
     int32_t charset_off;
     int seac_depth;
+    size_t work;        /* bytes run so far, subroutines included */
 } cs2_ctx;
 
 static int cff_subr_bias(uint16_t cnt) {
@@ -2051,7 +2078,7 @@ static int cs2_take_width(cs2_ctx *c, bool extra_arg) {
 }
 
 static void cs2_exec(cs2_ctx *c, const uint8_t *p, size_t len, int depth) {
-    if (depth > 10) return;
+    if (depth > 10 || (c->work += len + 1u) > GLYPH_WORK) return;
     const uint8_t *end = p + len;
     while (p < end && !c->done) {
         uint8_t b0 = *p++;
@@ -2804,7 +2831,7 @@ static bool sys_font_glyph(uint32_t uni, int style, sub_glyph *out) {
             } else {
                 double s = 1000.0 / f->tf.units_per_em;
                 e->width = ttf_advance_width(&f->tf, gid) * s;
-                ttf_build_glyph_path(&f->tf, gid, (pgb_mat){ s, 0, 0, s, 0, 0 }, p, 0);
+                ttf_build_glyph_path(&f->tf, gid, (pgb_mat){ s, 0, 0, s, 0, 0 }, p);
                 pgb_path_ensure_flat(p);
             }
             e->path = p;
@@ -2926,6 +2953,7 @@ typedef struct t1_cs_ctx {
     int n_flex;
     int seac_depth;
     bool done;
+    size_t work;            /* bytes run so far, subroutines included */
 } t1_cs_ctx;
 
 static const t1_glyph *t1_find_glyph(const t1_glyph *glyphs, size_t n, const char *name) {
@@ -2995,7 +3023,7 @@ static void t1_seac_part(t1_cs_ctx *c, int code, double ox, double oy) {
 }
 
 static void t1_cs_exec(t1_cs_ctx *c, const uint8_t *enc, size_t enc_len, int depth) {
-    if (depth > 10 || enc_len == 0 || enc_len > 65536) return;
+    if (depth > 10 || enc_len == 0 || enc_len > 65536 || (c->work += enc_len) > GLYPH_WORK) return;
     uint8_t dec_stk[2048];
     uint8_t *dec = (enc_len <= sizeof(dec_stk)) ? dec_stk : (uint8_t *)malloc(enc_len);
     if (!dec) return;

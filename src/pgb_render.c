@@ -2011,7 +2011,7 @@ static bool image_matte(pgb_doc *doc, const pgb_obj *mask, const pgb_cs *cs, int
     return ok;
 }
 
-static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, bool stroke, uint8_t *mask);
+static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, int num, bool stroke, uint8_t *mask);
 static pgb_obj *find_pattern(render_ctx *rc, bool stroke, int *num, bool *own);
 
 /* Takes what was painted on `obj` as the shape for the current fill pattern */
@@ -2022,7 +2022,7 @@ static void paint_alpha_with_pattern(render_ctx *rc, const pgb_surface *obj) {
     bool own = false;
     pgb_obj *po = mask ? find_pattern(rc, false, &num, &own) : NULL;
     for (size_t i = 0; po && i < n; i++) mask[i] = obj->rgba[i * 4u + 3u];
-    if (po) paint_pattern_mask(rc, po, false, mask);
+    if (po) paint_pattern_mask(rc, po, num, false, mask);
     if (own) pgb_obj_free(po);
     free(mask);
 }
@@ -2951,7 +2951,6 @@ static void axial_sh_band_task(int tile_idx, int wid, void *v) {
     int W = c->surf->w;
     bool n_is_1 = (fabs(c->f2.N - 1.0) < 1e-9);
     pgb_mat m = c->inv_ctm;
-    double fdom_span = c->f2.d1 - c->f2.d0;
 
     for (int y = ty0; y < ty1; y++) {
         uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
@@ -2965,7 +2964,7 @@ static void axial_sh_band_task(int tile_idx, int wid, void *v) {
             if (u < 0.0) { if (!c->ext0) continue; u = 0.0; }
             else if (u > 1.0) { if (!c->ext1) continue; u = 1.0; }
             double t = c->dom0 + u * (c->dom1 - c->dom0);
-            double fn_t = (fdom_span > 1e-12) ? pgb_clampd((t - c->f2.d0) / fdom_span, 0.0, 1.0) : 0.0;
+            double fn_t = pgb_clampd(t, c->f2.d0, c->f2.d1);
             float r, gr, b;
             if (c->lut) {
                 const float *lc = c->lut->c[(int)(u * c->lut->n + 0.5)];
@@ -3245,7 +3244,7 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
             shading_lut *lut = NULL;
             memset(&f2, 0, sizeof(f2));
             if (!load_func_t2(rc->doc, pgb_dict_get(sh, "Function"), &f2) || !shading_is_plain(rc, sh, &f2) ||
-                dom[0] != 0.0 || dom[1] != 1.0) {
+                dom[0] != 0.0 || dom[1] != 1.0 || f2.d0 > 0.0 || f2.d1 < 1.0) {
                 double span = fmax(fabs(coords[5] - coords[2]), hypot(coords[3] - coords[0], coords[4] - coords[1]));
                 lut = shading_lut_build(rc, sh, dom[0], dom[1], span * pgb_mat_scale(sh_ctm), 0.0, 1.0);
                 if (!lut) return -1;
@@ -4843,9 +4842,16 @@ static void tile_sample_task(int band, int wid, void *v) {
 
 /* Tiling pattern whose cell needs the whole interpreter (text, images, shadings, clips...). Paints onto the
  * empty surface `obj`, at least wherever `mask` is not zero. */
-static void render_tiling_general(render_ctx *rc, const pgb_obj *po, pgb_mat base, const uint8_t *mask,
+static void render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pgb_mat base, const uint8_t *mask,
                                   float r, float g, float b, pgb_surface *obj) {
-    if (rc->depth > 12 || (rc->depth > 2 && ++rc->doc->nested_cells > 4000)) return;
+    /* The patterns being drawn, each within the one before: one that comes back to itself has no picture */
+    static _Thread_local int open[16], n_open;
+    if (rc->depth > 12 || n_open >= 16) return;
+    for (int i = 0; num > 0 && i < n_open; i++) if (open[i] == num) return;
+    if (rc->depth > 2) {
+        rc->doc->nested_area += (uint64_t)obj->w * (uint64_t)obj->h;
+        if (++rc->doc->nested_cells > 4000 || rc->doc->nested_area > ((uint64_t)1 << 30)) return;
+    }
     tile_cell t;
     memset(&t, 0, sizeof(t));
     pgb_mat unused;
@@ -4873,6 +4879,7 @@ static void render_tiling_general(render_ctx *rc, const pgb_obj *po, pgb_mat bas
     pgb_obj *res = form_resources(rc->doc, po, &own);
     t.res = res ? res : rc->resources;
 
+    open[n_open++] = num;
     double u0 = 1e300, v0 = 1e300, u1 = -1e300, v1 = -1e300;
     for (int i = 0; i < 4; i++) {
         double u, v;
@@ -4919,6 +4926,7 @@ static void render_tiling_general(render_ctx *rc, const pgb_obj *po, pgb_mat bas
         free(clip);
         pgb_surface_free(&tex);
     }
+    n_open--;
     free(t.code);
     if (own) pgb_obj_free(res);
 }
@@ -4940,7 +4948,7 @@ static bool shading_background(render_ctx *rc, const pgb_obj *sh, float rgb[3]) 
 }
 
 /* Paints the current fill or stroke pattern through `mask` (coverage, already combined with the clip) */
-static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, bool stroke, uint8_t *mask) {
+static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, int num, bool stroke, uint8_t *mask) {
     gs_state *g = &rc->stk[rc->sp];
     pgb_mat base = stroke ? g->stroke_pat_base : g->fill_pat_base;
     float alpha = stroke ? g->CA : g->ca;
@@ -4984,7 +4992,7 @@ static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, bool stroke, u
                 g->bm = saved.bm;
                 g->smask = saved.smask;
             } else {
-                render_tiling_general(rc, po, base, mask, stroke ? g->sr : g->fr, stroke ? g->sg : g->fg,
+                render_tiling_general(rc, po, num, base, mask, stroke ? g->sr : g->fr, stroke ? g->sg : g->fg,
                                       stroke ? g->sb : g->fb, &obj);
             }
             for (size_t i = 0; i < npx; i++) {
@@ -5075,7 +5083,7 @@ static void paint_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_ma
             if (rc->surf->clip) memcpy(mask, rc->surf->clip, npx);
             pgb_raster_clip_mask(path, path_mat, eo, rc->surf->w, rc->surf->h, mask, rc->surf->clip != NULL);
         }
-        if (ok) paint_pattern_mask(rc, po, stroke, mask);
+        if (ok) paint_pattern_mask(rc, po, num, stroke, mask);
         free(mask);
     }
     if (own) pgb_obj_free(po);
@@ -10102,6 +10110,8 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     memset(&rc, 0, sizeof(rc));
     gs_stack_init(&rc);
     doc->nested_cells = 0;
+    doc->nested_area = 0;
+    doc->ve_work = 0;
     doc->window_groups = 0;
     doc->n_forms_open = 0;
     doc->inline_work = 0;
