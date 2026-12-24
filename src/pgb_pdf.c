@@ -1086,7 +1086,9 @@ static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int
 }
 
 pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos) {
-    return parse_obj_depth(buf, len, pos, 0, NULL, 0, 0, false);
+    pgb_obj *o = parse_obj_depth(buf, len, pos, 0, NULL, 0, 0, false);
+    if (*pos > len) *pos = len; /* cut short in the middle of a delimiter */
+    return o;
 }
 
 /* ============================================================================
@@ -1095,7 +1097,7 @@ pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos) {
 static void xref_ensure(pgb_doc *doc, int min_size) {
     if (min_size <= doc->xref_cap) return;
     int nc = doc->xref_cap ? doc->xref_cap * 2 : 1024;
-    while (nc < min_size) nc *= 2;
+    while (nc < min_size) nc = nc > INT_MAX / 2 ? INT_MAX : nc * 2;
     pgb_xref_entry *nx = (pgb_xref_entry *)realloc(doc->xref, (size_t)nc * sizeof(pgb_xref_entry));
     if (!nx) return;
     memset(nx + doc->xref_cap, 0, (size_t)(nc - doc->xref_cap) * sizeof(pgb_xref_entry));

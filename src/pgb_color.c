@@ -136,7 +136,7 @@ static bool fn_load_sampled(pgb_doc *doc, const pgb_obj *o, pgb_fn *f) {
     double sz[FN_MAX_IN], bps_d = 8;
     if (read_nums(doc, o, "Size", sz, f->n_in) < f->n_in || !f->has_rng) return false;
     pgb_obj_as_num(pgb_dict_val(doc, o, "BitsPerSample"), &bps_d);
-    int bps = (int)bps_d;
+    int bps = pgb_itrunc(bps_d);
     if (bps < 1 || bps > 32) return false;
     uint64_t total = (uint64_t)f->n_out;
     for (int i = 0; i < f->n_in; i++) {
@@ -422,7 +422,7 @@ void pgb_cs_to_rgb(const pgb_cs *cs, const double *c, float rgb[3]) {
         break;
     }
     case PGB_CS_INDEXED: {
-        int i = c[0] > 0.0 ? (int)(c[0] + 0.5) : 0;
+        int i = c[0] > 0.0 ? pgb_itrunc(c[0] + 0.5) : 0;
         if (i > cs->hival) i = cs->hival;
         memcpy(rgb, cs->palette + i * 3, 3u * sizeof(float));
         break;

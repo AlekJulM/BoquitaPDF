@@ -39,10 +39,10 @@ static inline void raster_tri_band_rev(const mesh_vtx *a, const mesh_vtx *b, con
 
     if (maxx < 0.0f || minx >= (float)W || maxy < (float)by0 || miny >= (float)by1) return;
 
-    int ix0 = (int)floorf(minx); if (ix0 < 0) ix0 = 0;
-    int ix1 = (int)floorf(maxx); if (ix1 >= W) ix1 = W - 1;
-    int iy0 = (int)floorf(miny); if (iy0 < by0) iy0 = by0;
-    int iy1 = (int)floorf(maxy); if (iy1 >= by1) iy1 = by1 - 1;
+    int ix0 = pgb_ifloorf(minx); if (ix0 < 0) ix0 = 0;
+    int ix1 = pgb_ifloorf(maxx); if (ix1 >= W) ix1 = W - 1;
+    int iy0 = pgb_ifloorf(miny); if (iy0 < by0) iy0 = by0;
+    int iy1 = pgb_ifloorf(maxy); if (iy1 >= by1) iy1 = by1 - 1;
     if (ix0 > ix1 || iy0 > iy1) return;
 
     /* Fast path: single-pixel bounding box (>80% of dense mesh triangles!).
@@ -265,8 +265,8 @@ static void mesh_decode_strip_task(int sidx, int wid, void *v) {
         }
     }
 
-    int by0 = (int)floorf(miny); if (by0 < 0) by0 = 0;
-    int by1 = (int)ceilf(maxy) + 1; if (by1 > H) by1 = H;
+    int by0 = pgb_ifloorf(miny); if (by0 < 0) by0 = 0;
+    int by1 = pgb_iceilf(maxy) + 1; if (by1 > H) by1 = H;
     if (by0 >= by1) {
         c->strips[sidx].y0 = 0; c->strips[sidx].y1 = 0;
         return;
@@ -490,7 +490,8 @@ static void mesh_flush_batch(mesh_stream_state *st, const uint8_t *rows_ptr, int
 static int mesh_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_offset, void *v) {
     (void)byte_offset;
     mesh_stream_state *st = (mesh_stream_state *)v;
-    const size_t batch_rows = 1024;
+    size_t batch_rows = ((size_t)64 << 20) / st->row_bytes;
+    batch_rows = batch_rows > 1024 ? 1024 : batch_rows < 2 ? 2 : batch_rows;
     const size_t batch_bytes = batch_rows * st->row_bytes;
 
     size_t pos = 0;
@@ -498,8 +499,13 @@ static int mesh_chunk_cb(const uint8_t *data, size_t len, uint64_t byte_offset, 
         size_t take = len - pos;
         if (st->row_buf_len + take > batch_bytes) take = batch_bytes - st->row_buf_len;
         if (st->row_buf_len + take > st->row_buf_cap) {
-            st->row_buf_cap = batch_bytes + st->row_bytes;
-            st->row_buf = (uint8_t *)realloc(st->row_buf, st->row_buf_cap);
+            /* Grows with the data that arrives, not with the row length the file declares */
+            size_t cap = (st->row_buf_len + take) * 2u;
+            if (cap > batch_bytes) cap = batch_bytes;
+            uint8_t *grown = (uint8_t *)realloc(st->row_buf, cap);
+            if (!grown) return -1;
+            st->row_buf = grown;
+            st->row_buf_cap = cap;
         }
         memcpy(st->row_buf + st->row_buf_len, data + pos, take);
         st->row_buf_len += take;
@@ -570,7 +576,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "BitsPerCoordinate"), &bpc_coord);
         pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "BitsPerComponent"), &bpc_comp);
         pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "VerticesPerRow"), &vpr);
-        if (sh_type != 5 || vpr < 2 || bpc_comp != 8 || (bpc_coord != 8 && bpc_coord != 16 && bpc_coord != 32)) {
+        if (sh_type != 5 || vpr < 2 || vpr > 1000000 || bpc_comp != 8 || (bpc_coord != 8 && bpc_coord != 16 && bpc_coord != 32)) {
             return -1;
         }
 
@@ -591,6 +597,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         st.H = dst->h;
         st.nthreads = nthreads;
         st.prev_row = (uint8_t *)malloc(st.row_bytes);
+        if (!st.prev_row) { free(mesh_rgba); return -1; }
         st.out_rgba = (uint32_t *)mesh_rgba;
 
         int pred = 1;
@@ -757,10 +764,10 @@ static void raster_tri_fwd(const sh_vtx *a, const sh_vtx *b, const sh_vtx *c,
     float maxy = fmaxf(ay, fmaxf(by, cy));
     if (maxx < 0.0f || minx >= (float)W || maxy < 0.0f || miny >= (float)H) return;
 
-    int ix0 = (minx > 0.0f) ? (int)floorf(minx) : 0;
-    int ix1 = (maxx < (float)W) ? (int)floorf(maxx) : (W - 1);
-    int iy0 = (miny > 0.0f) ? (int)floorf(miny) : 0;
-    int iy1 = (maxy < (float)H) ? (int)floorf(maxy) : (H - 1);
+    int ix0 = (minx > 0.0f) ? pgb_ifloorf(minx) : 0;
+    int ix1 = (maxx < (float)W) ? pgb_ifloorf(maxx) : (W - 1);
+    int iy0 = (miny > 0.0f) ? pgb_ifloorf(miny) : 0;
+    int iy1 = (maxy < (float)H) ? pgb_ifloorf(maxy) : (H - 1);
     if (ix0 > ix1 || iy0 > iy1) return;
 
     float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);

@@ -87,6 +87,14 @@ static int fax_run(fax_bits *b, int color) {
     }
 }
 
+/* Notes a change of colour at `x`. Of three in a row at the same place two cancel out, so that a line of
+ * `cols` columns has at most 2 * (cols + 1) changes however many empty runs it codes. */
+static inline int fax_change(int *cur, int n, int x) {
+    if (n >= 2 && cur[n - 1] == x && cur[n - 2] == x) return n - 1;
+    cur[n] = x;
+    return n + 1;
+}
+
 /* Decodes one line into `cur` from `ref`; both end in at least three entries equal to `cols`. */
 static bool fax_line(fax_bits *b, bool two_d, int cols, const int *ref, int *cur) {
     int n = 0, a0 = 0, color = 0, bi = 0;
@@ -96,7 +104,7 @@ static bool fax_line(fax_bits *b, bool two_d, int cols, const int *ref, int *cur
             int run = fax_run(b, color);
             if (run < 0) { ok = false; break; }
             a0 = a0 + run > cols ? cols : a0 + run;
-            cur[n++] = a0;
+            n = fax_change(cur, n, a0);
             color ^= 1;
             continue;
         }
@@ -117,9 +125,9 @@ static bool fax_line(fax_bits *b, bool two_d, int cols, const int *ref, int *cur
             int r2 = r1 < 0 ? -1 : fax_run(b, color ^ 1);
             if (r2 < 0) { ok = false; break; }
             a0 = a0 + r1 > cols ? cols : a0 + r1;
-            cur[n++] = a0;
+            n = fax_change(cur, n, a0);
             a0 = a0 + r2 > cols ? cols : a0 + r2;
-            cur[n++] = a0;
+            n = fax_change(cur, n, a0);
             start = false;
             continue;
         }
@@ -131,7 +139,8 @@ static bool fax_line(fax_bits *b, bool two_d, int cols, const int *ref, int *cur
         else { ok = false; break; }
         if (a1 < a0) a1 = a0;
         if (a1 > cols) a1 = cols;
-        cur[n++] = a0 = a1;
+        a0 = a1;
+        n = fax_change(cur, n, a0);
         color ^= 1;
         start = false;
     }
@@ -153,9 +162,9 @@ int pgb_ccitt_lines(const uint8_t *src, size_t len, const pgb_ccitt_params *p,
                     uint8_t *out, size_t stride, int rows, size_t *consumed) {
     pthread_once(&g_runs_once, ccitt_build);
     int cols = p->columns;
-    int *lines = (int *)malloc(((size_t)cols + 8u) * 2u * sizeof(int));
+    int *lines = (int *)malloc(((size_t)cols + 4u) * 4u * sizeof(int));
     if (!lines) return 0;
-    int *ref = lines, *cur = lines + cols + 8;
+    int *ref = lines, *cur = lines + 2 * cols + 8;
     ref[0] = ref[1] = ref[2] = ref[3] = cols;
     fax_bits b = { src, 0, (uint64_t)len * 8u };
     int r = 0;

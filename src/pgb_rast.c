@@ -299,7 +299,7 @@ static inline void over_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb,
 
 static inline void blend_unpremul_cov(uint8_t *dst, float r, float g, float b, float alpha,
                                       pgb_blend_mode bm) {
-    if (alpha <= 1e-6f) return;
+    if (!(alpha > 1e-6f)) return;
     if (alpha > 1.0f) alpha = 1.0f;
     uint8_t sa = (uint8_t)(alpha * 255.0f + 0.5f);
     if (sa == 0) return;
@@ -479,6 +479,11 @@ static inline void sample_box(const uint8_t *rgba, int w, const box_span *u, con
     for (int k = 0; k < 4; k++) out[k] = (uint32_t)(all[k] * inv + 0.5f);
 }
 
+/* 16.16 fixed point, held within +-`most`: a start and as many steps as a page has pixels add up without overflow */
+static inline int64_t fixed16(double v, double most) {
+    return (int64_t)llround((v > -most ? (v < most ? v : most) : -most) * 65536.0);
+}
+
 static void comp_surf_task(int tile_idx, int wid, void *v) {
     (void)wid;
     comp_surf_ctx *c = (comp_surf_ctx *)v;
@@ -502,7 +507,7 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
     /* An upright image that gets smaller: no need to guess from a few points */
     const bool upright = fabs(m.b) < 1e-6 * fabs(m.a) && fabs(m.c) < 1e-6 * fabs(m.d), turned = !upright && fabs(m.a) < 1e-6 * fabs(m.b) && fabs(m.d) < 1e-6 * fabs(m.c);
     const bool boxes = image && (upright ? fmax(fabs(m.a), fabs(m.d)) > 1.05 : turned && fmax(fabs(m.b), fabs(m.c)) > 1.05);
-    int nss = shrink <= 1.05 ? 1 : shrink >= 3.0 ? 4 : (int)ceil(shrink);
+    int nss = shrink <= 1.05 ? 1 : shrink >= 3.0 ? 4 : pgb_iceil(shrink);
 
     /* Fast path: 1:1 identity mapping (used heavily in malla SMask/Hue composite!) */
     bool is_ident = (fabs(m.a - 1.0) < 1e-6 && fabs(m.d - 1.0) < 1e-6 &&
@@ -551,10 +556,10 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
         double bx = m.c * py + m.e + m.a * ((double)c->x0 + 0.5) - 0.5;
         double by = m.d * py + m.f + m.b * ((double)c->x0 + 0.5) - 0.5;
         /* Fixed-point 16.16 bilinear sampling (zero floor() calls, 3x faster on fractal/infinito!) */
-        int64_t fx_cur = (int64_t)llround(bx * 65536.0);
-        int64_t fy_cur = (int64_t)llround(by * 65536.0);
-        int64_t fdx = (int64_t)llround(m.a * 65536.0);
-        int64_t fdy = (int64_t)llround(m.b * 65536.0);
+        int64_t fx_cur = fixed16(bx, 0x1p44);
+        int64_t fy_cur = fixed16(by, 0x1p44);
+        int64_t fdx = fixed16(m.a, 0x1p28);
+        int64_t fdy = fixed16(m.b, 0x1p28);
         uint32_t alpha_u8 = (uint32_t)(alpha * 255.0f + 0.5f);
         bool no_masks = (!crow && !mrow && alpha_u8 == 255u);
 
@@ -563,8 +568,8 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
         int64_t ss_x[16], ss_y[16];
         for (int k = 0; k < nss * nss; k++) {
             double ox = ((double)(k % nss) + 0.5) / nss - 0.5, oy = ((double)(k / nss) + 0.5) / nss - 0.5;
-            ss_x[k] = (int64_t)llround((m.a * ox + m.c * oy) * 65536.0);
-            ss_y[k] = (int64_t)llround((m.b * ox + m.d * oy) * 65536.0);
+            ss_x[k] = fixed16(m.a * ox + m.c * oy, 0x1p28);
+            ss_y[k] = fixed16(m.b * ox + m.d * oy, 0x1p28);
         }
 
         /* One sample per pixel, and right on it: nothing to interpolate */
@@ -659,8 +664,8 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
         if (dy > maxy) maxy = dy;
     }
     if (!(minx < dst->w && miny < dst->h && maxx > 0.0 && maxy > 0.0)) return;
-    int x0 = minx > 1.0 ? (int)floor(minx) - 1 : 0, x1 = maxx < dst->w - 1 ? (int)ceil(maxx) + 1 : dst->w;
-    int y0 = miny > 1.0 ? (int)floor(miny) - 1 : 0, y1 = maxy < dst->h - 1 ? (int)ceil(maxy) + 1 : dst->h;
+    int x0 = minx > 1.0 ? pgb_ifloor(minx) - 1 : 0, x1 = maxx < dst->w - 1 ? pgb_iceil(maxx) + 1 : dst->w;
+    int y0 = miny > 1.0 ? pgb_ifloor(miny) - 1 : 0, y1 = maxy < dst->h - 1 ? pgb_iceil(maxy) + 1 : dst->h;
     if (x0 >= x1 || y0 >= y1) return;
 
     comp_surf_ctx ctx = { dst, src, dst_to_src, (float)alpha, bm, smask, x0, x1, y0, y1 };
@@ -929,7 +934,7 @@ typedef struct band_scan_ctx {
 
 /* The bands an edge reaches; they are 1 << sh rows high */
 static inline bool edge_bands(const band_scan_ctx *c, int sh, const rast_edge *e, int *b0, int *b1) {
-    const int r0 = e->y0 > 0.0f ? (int)e->y0 : 0, r1 = e->y1 < (float)c->H ? (int)ceilf(e->y1) : c->H;
+    const int r0 = e->y0 > 0.0f ? (int)e->y0 : 0, r1 = e->y1 < (float)c->H ? pgb_iceilf(e->y1) : c->H;
     *b0 = (PGB_MAX(r0, c->y_min) - c->y_min) >> sh;
     *b1 = (PGB_MIN(r1, c->y_max) - 1 - c->y_min) >> sh;
     return r0 < c->y_max && r1 > c->y_min;
@@ -975,8 +980,8 @@ static PGB_ALWAYS_INLINE void row_add_edge(float *crow_b, float *arow_b, int x0_
     }
     if (xl >= (float)x1_b) return;
 
-    int ix0 = (xl > -1e8f && xl < 1e8f) ? (int)floorf(xl) : (xl < 0.0f ? x0_b - 1 : x1_b);
-    int ix1 = (xr > -1e8f && xr < 1e8f) ? (int)floorf(xr) : (xr < 0.0f ? x0_b - 1 : x1_b);
+    int ix0 = (xl > -1e8f && xl < 1e8f) ? pgb_ifloorf(xl) : (xl < 0.0f ? x0_b - 1 : x1_b);
+    int ix1 = (xr > -1e8f && xr < 1e8f) ? pgb_ifloorf(xr) : (xr < 0.0f ? x0_b - 1 : x1_b);
     if (ix0 == ix1) {
         int lx = ix0 - x0_b;
         if ((unsigned)lx < (unsigned)bw) {
@@ -1296,7 +1301,7 @@ static void band_resolve_overlaps(const rast_edge *edges, size_t ne, int by0, in
     void *mem = NULL;
 #define EDGE_ROWS(e, r0, r1) \
     if ((e)->y1 <= (float)by0 || (e)->y0 >= (float)by1 || ((e)->x0 >= (float)x1_b && (e)->x1 >= (float)x1_b)) continue; \
-    int r0 = ((e)->y0 > 0.0f) ? (int)floorf((e)->y0) : 0, r1 = ((e)->y1 < fH) ? (int)ceilf((e)->y1) : H; \
+    int r0 = ((e)->y0 > 0.0f) ? pgb_ifloorf((e)->y0) : 0, r1 = ((e)->y1 < fH) ? pgb_iceilf((e)->y1) : H; \
     if (r0 < by0) r0 = by0; \
     if (r1 > by1) r1 = by1
     for (size_t i = 0; i < ne; i++) {
@@ -1448,8 +1453,8 @@ static void band_scan_task(int band_idx, int wid, void *v) {
         for (size_t ei = e0; ei < e1; ei++) {
             const rast_edge *e = &edges[ei];
             float ey0 = e->y0, ey1 = e->y1;
-            int e_iy0 = (ey0 > 0.0f) ? (int)floorf(ey0) : 0;
-            int e_iy1 = (ey1 < fH) ? (int)ceilf(ey1) : c->H;
+            int e_iy0 = (ey0 > 0.0f) ? pgb_ifloorf(ey0) : 0;
+            int e_iy1 = (ey1 < fH) ? pgb_iceilf(ey1) : c->H;
             if (e_iy1 <= by0 || e_iy0 >= by1) continue;
             int r0 = e_iy0 > by0 ? e_iy0 : by0;
             int r1 = e_iy1 < by1 ? e_iy1 : by1;
@@ -1696,7 +1701,7 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
         uint32_t ps = g_row_off[pr], pe = g_row_off[pr + 1];
         for (uint32_t k = ps; k < pe; k++) {
             const rast_edge *e = &edges[g_row_idx[k]];
-            int e_iy1 = (e->y1 < fH) ? (int)ceilf(e->y1) : c->H;
+            int e_iy1 = (e->y1 < fH) ? pgb_iceilf(e->y1) : c->H;
             if (e_iy1 <= by0) continue;
             if (PGB_UNLIKELY(!aet_reserve(&aet, aet.len + 1u))) goto done;
             aet_push(&aet, e, fx0);
@@ -2131,6 +2136,11 @@ static void join_roots(uint32_t *up, uint32_t i, uint32_t j) {
     if (a != b) up[PGB_MAX(a, b)] = PGB_MIN(a, b);
 }
 
+static inline int place_among(float p, float base, float k, int places) {
+    const float at = (p - base) * k;
+    return at > 0.0f ? (at < (float)places ? (int)at : places - 1) : 0;
+}
+
 /* For each outline of subs[0..n_subs), into signs[]: 1 or -1, the winding inside, if neither it nor any it touches,
  * holds or is held by meets itself or another, and each turns against the one around it. If not, or if there is too
  * much to look at, MIXED times that; `over` gets where the winding may be another then: if two outlines meet, only
@@ -2221,10 +2231,12 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
     const bool by_x = wx * (hy - ly) < wy * (hx - lx);
     const float *p0 = by_x ? x0 : y0, *p1 = by_x ? x1 : y1;
     const float base = by_x ? lx : ly, len = by_x ? hx - lx : hy - ly, k = len > 0.0f ? (float)(PLACES - 1) / len : 0.0f;
+    /* Coordinates past what a float holds, or a box of no size to speak of, have no place of their own */
+#define PLACE_OF(p) place_among((p), base, k, PLACES)
     uint16_t at[PLACES + 1] = {0}, end[PLACES];
-    for (size_t i = 0; i < nr; i++) at[(int)((p0[i] - base) * k) + 1]++;
+    for (size_t i = 0; i < nr; i++) at[PLACE_OF(p0[i]) + 1]++;
     for (int l = 0; l < PLACES; l++) { at[l + 1] = (uint16_t)(at[l + 1] + at[l]); end[l] = at[l + 1]; }
-    for (size_t i = 0; i < nr; i++) order[at[(int)((p0[i] - base) * k)]++] = (uint16_t)i;
+    for (size_t i = 0; i < nr; i++) order[at[PLACE_OF(p0[i])]++] = (uint16_t)i;
     for (size_t o = 0; o < nr; o++) {
         const size_t i = order[o];
         ox0[o] = x0[i]; ox1[o] = x1[i]; oy0[o] = y0[i]; oy1[o] = y1[i];
@@ -2234,7 +2246,7 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
     memset(known, 0, sizeof(known));
     int budget = 4096 + 16 * (int)pts_len;
     for (size_t o = 0; o < nr; o++) {
-        const size_t i = order[o], last = end[(int)((p1[i] - base) * k)];
+        const size_t i = order[o], last = end[PLACE_OF(p1[i])];
         const float bx0 = x0[i], bx1 = x1[i], by0 = y0[i], by1 = y1[i];
         for (size_t u = o + 1; u < last; u += 32) {
             const size_t n = PGB_MIN(last - u, (size_t)32);
@@ -2593,8 +2605,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             float rx1 = maxx > (float)W ? (float)W : maxx;
             float ry0 = miny < 0.0f ? 0.0f : miny;
             float ry1 = maxy > (float)H ? (float)H : maxy;
-            int iy0 = (int)floorf(ry0), iy1 = (int)ceilf(ry1);
-            int ix0 = (int)floorf(rx0), ix1 = (int)ceilf(rx1);
+            int iy0 = pgb_ifloorf(ry0), iy1 = pgb_iceilf(ry1);
+            int ix0 = pgb_ifloorf(rx0), ix1 = pgb_iceilf(rx1);
             if (iy0 < 0) iy0 = 0;
             if (iy1 > H) iy1 = H;
             if (ix0 < 0) ix0 = 0;
@@ -2609,8 +2621,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                 uint8_t px_opaque[4] = { (uint8_t)base_sr, (uint8_t)base_sg, (uint8_t)base_sb, 255 };
                 uint32_t px_u32;
                 memcpy(&px_u32, px_opaque, 4);
-                int in_x0 = (int)ceilf(rx0); if (in_x0 < ix0) in_x0 = ix0;
-                int in_x1 = (int)floorf(rx1); if (in_x1 > ix1) in_x1 = ix1;
+                int in_x0 = pgb_iceilf(rx0); if (in_x0 < ix0) in_x0 = ix0;
+                int in_x1 = pgb_ifloorf(rx1); if (in_x1 > ix1) in_x1 = ix1;
                 if (in_x0 > in_x1) in_x0 = in_x1 = ix0;
                 size_t area_px = (size_t)(ix1 - ix0) * (size_t)(iy1 - iy0);
                 if (fast_norm && area_px >= 500000u && nthreads > 1) {
@@ -2632,8 +2644,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                     const uint8_t *crow = surf->clip ? (surf->clip + (size_t)y * (size_t)W) : NULL;
                     const uint8_t *srow = smask ? (smask + (size_t)y * (size_t)W) : NULL;
                     if (fast_norm && cov_y >= 0.9999f) {
-                        int in_x0 = (int)ceilf(rx0); if (in_x0 < ix0) in_x0 = ix0;
-                        int in_x1 = (int)floorf(rx1); if (in_x1 > ix1) in_x1 = ix1;
+                        int in_x0 = pgb_iceilf(rx0); if (in_x0 < ix0) in_x0 = ix0;
+                        int in_x1 = pgb_ifloorf(rx1); if (in_x1 > ix1) in_x1 = ix1;
                         if (in_x0 > in_x1) in_x0 = in_x1 = ix0;
                         for (int x = ix0; x < in_x0; x++) {
                             float cx0 = (float)x > rx0 ? (float)x : rx0;
@@ -2695,7 +2707,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             float poly_area = 0.5f * fabsf(area2);
             if (poly_area <= 1e-7f) return;
             float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy);
-            int ix = (int)floorf(cx), iy = (int)floorf(cy);
+            int ix = pgb_ifloorf(cx), iy = pgb_ifloorf(cy);
             if ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) {
                 float cov = poly_area > 1.0f ? 1.0f : poly_area;
                 float eff = cov * alpha;
@@ -2722,10 +2734,10 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         }
 
         /* Stack-local exact analytical scanline for small polygons up to 48 px wide! */
-        int bx0 = (minx > 0.0f) ? (int)floorf(minx) : 0;
-        int bx1 = (maxx < (float)W) ? (int)ceilf(maxx) : W;
-        int by0 = (miny > 0.0f) ? (int)floorf(miny) : 0;
-        int by1 = (maxy < (float)H) ? (int)ceilf(maxy) : H;
+        int bx0 = (minx > 0.0f) ? pgb_ifloorf(minx) : 0;
+        int bx1 = (maxx < (float)W) ? pgb_iceilf(maxx) : W;
+        int by0 = (miny > 0.0f) ? pgb_ifloorf(miny) : 0;
+        int by1 = (maxy < (float)H) ? pgb_iceilf(maxy) : H;
         int bw = bx1 - bx0;
         if (simple && bw > 0 && bw <= 48 && by0 < by1) {
             float cov_loc[52], area_loc[52];
@@ -2752,7 +2764,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                     float xr = sx0 < sx1 ? sx1 : sx0;
                     if (xr <= (float)bx0) { cov_loc[0] += dy * sdir; continue; }
                     if (xl >= (float)bx1) continue;
-                    int ix0 = (int)floorf(xl), ix1 = (int)floorf(xr);
+                    int ix0 = pgb_ifloorf(xl), ix1 = pgb_ifloorf(xr);
                     if (ix0 == ix1) {
                         int lx = ix0 - bx0;
                         if (lx >= 0 && lx < bw) {
@@ -2865,14 +2877,14 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                     if (py_d < ny_d) { x0 = (float)px_d; y0 = (float)py_d; x1 = (float)nx_d; y1 = (float)ny_d; dir = 1; }
                     else             { x0 = (float)nx_d; y0 = (float)ny_d; x1 = (float)px_d; y1 = (float)py_d; dir = -1; }
                     if (isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && y1 > 0.0f && y0 < fH) {
-                        int r0 = (y0 > 0.0f) ? (int)floorf(y0) : 0;
-                        int r1 = (y1 < fH) ? (int)ceilf(y1) : H;
+                        int r0 = (y0 > 0.0f) ? pgb_ifloorf(y0) : 0;
+                        int r1 = (y1 < fH) ? pgb_iceilf(y1) : H;
                         if (r0 < y_min) y_min = r0;
                         if (r1 > y_max) y_max = r1;
                         float exmin = x0 < x1 ? x0 : x1;
                         float exmax = x0 > x1 ? x0 : x1;
-                        int c0 = (exmin <= 0.0f) ? 0 : ((exmin >= fW) ? W : (int)floorf(exmin));
-                        int c1 = (exmax <= 0.0f) ? 0 : ((exmax >= fW) ? W : (int)ceilf(exmax));
+                        int c0 = (exmin <= 0.0f) ? 0 : ((exmin >= fW) ? W : pgb_ifloorf(exmin));
+                        int c1 = (exmax <= 0.0f) ? 0 : ((exmax >= fW) ? W : pgb_iceilf(exmax));
                         if (c0 < x_min) x_min = c0;
                         if (c1 > x_max) x_max = c1;
                         edges[ne++] = (rast_edge){ x0, y0, x1, y1, dir };
@@ -2886,7 +2898,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     if (ylo <= yhi) {
         const float fW = (float)W;
         y_min = PGB_MIN(y_min, ylo > 0.0f ? (int)ylo : 0);
-        y_max = PGB_MAX(y_max, yhi < (float)H ? (int)ceilf(yhi) : H);
+        y_max = PGB_MAX(y_max, yhi < (float)H ? pgb_iceilf(yhi) : H);
         x_min = PGB_MIN(x_min, xlo <= 0.0f ? 0 : xlo >= fW ? W : (int)xlo);
         x_max = PGB_MAX(x_max, xhi <= 0.0f ? 0 : xhi >= fW ? W : (int)xhi + 1);
     }
@@ -2970,8 +2982,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         if (g_row_off && g_row_max_y1 && g_row_idx) {
             float fH = (float)H;
             for (size_t ei = 0; ei < ne; ei++) {
-                int e_iy0 = (edges[ei].y0 > 0.0f) ? (int)floorf(edges[ei].y0) : 0;
-                int e_iy1 = (edges[ei].y1 < fH) ? (int)ceilf(edges[ei].y1) : H;
+                int e_iy0 = (edges[ei].y0 > 0.0f) ? pgb_ifloorf(edges[ei].y0) : 0;
+                int e_iy1 = (edges[ei].y1 < fH) ? pgb_iceilf(edges[ei].y1) : H;
                 int r = e_iy0 - y_min;
                 if (r < 0) r = 0;
                 else if (r >= y_span) r = y_span - 1;
@@ -2983,7 +2995,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             if (cur) {
                 memcpy(cur, g_row_off, (size_t)y_span * sizeof(uint32_t));
                 for (size_t ei = 0; ei < ne; ei++) {
-                    int e_iy0 = (edges[ei].y0 > 0.0f) ? (int)floorf(edges[ei].y0) : 0;
+                    int e_iy0 = (edges[ei].y0 > 0.0f) ? pgb_ifloorf(edges[ei].y0) : 0;
                     int r = e_iy0 - y_min;
                     if (r < 0) r = 0;
                     else if (r >= y_span) r = y_span - 1;
@@ -3120,9 +3132,9 @@ static void draw_capsule_rows(pgb_surface *surf, int by0, int by1, double x0, do
     const uint32_t ia = pgb_f2u8(alpha);
     const double inv_x = fabs(ux) > 1e-9 ? 1.0 / ux : 0.0, inv_y = fabs(uy) > 1e-9 ? 1.0 / uy : 0.0;
     const double half_x = 0.5 * len * fabs(inv_x), half_y = r * fabs(inv_y);
-    const int bx0 = PGB_MAX((int)(fmin(x0, x1) - r), 0), bx1 = PGB_MIN((int)ceil(fmax(x0, x1) + r), W);
+    const int bx0 = PGB_MAX(pgb_ifloor(fmin(x0, x1) - r), 0), bx1 = PGB_MIN(pgb_iceil(fmax(x0, x1) + r), W);
     if (bx0 >= bx1) return;
-    const int iy0 = lo > (double)by0 ? (int)lo : by0, iy1 = hi < (double)by1 ? (int)ceil(hi) : by1;
+    const int iy0 = lo > (double)by0 ? pgb_ifloor(lo) : by0, iy1 = hi < (double)by1 ? pgb_iceil(hi) : by1;
     float cov_stk[256], *cov = cov_stk;
     const double most = fmin(len + 2.0 * r, (double)W) + 4.0;
     if (most > 256.0 && !(cov = (float *)malloc((size_t)most * sizeof(float)))) return;
@@ -3160,7 +3172,7 @@ static void draw_capsule_rows(pgb_surface *surf, int by0, int by1, double x0, do
             if (a[k] < b[k]) { xa = fmin(xa, a[k]); xb = fmax(xb, b[k]); }
         }
         if (!(xa < xb)) continue;
-        const int ix0 = (int)xa, n = PGB_MIN((int)ceil(xb), W) - ix0;
+        const int ix0 = (int)xa, n = PGB_MIN(pgb_iceil(xb), W) - ix0;
         if (n <= 0 || (double)n > most) continue;
         memset(cov, 0, (size_t)n * sizeof(float));
         for (int k = 0; k < cuts; k++) {
@@ -3209,10 +3221,10 @@ static void draw_segment_analytic(pgb_surface *surf,
         if (line_cap != 1) return;
         double rad = 0.5 * wpx;
         double rad2 = rad * rad;
-        int ix0 = (int)floor(x0 - rad); if (ix0 < 0) ix0 = 0;
-        int ix1 = (int)ceil(x0 + rad);  if (ix1 > W) ix1 = W;
-        int iy0 = (int)floor(y0 - rad); if (iy0 < 0) iy0 = 0;
-        int iy1 = (int)ceil(y0 + rad);  if (iy1 > H) iy1 = H;
+        int ix0 = pgb_ifloor(x0 - rad); if (ix0 < 0) ix0 = 0;
+        int ix1 = pgb_iceil(x0 + rad);  if (ix1 > W) ix1 = W;
+        int iy0 = pgb_ifloor(y0 - rad); if (iy0 < 0) iy0 = 0;
+        int iy1 = pgb_iceil(y0 + rad);  if (iy1 > H) iy1 = H;
         if (ix0 >= ix1 || iy0 >= iy1) return;
         for (int py = iy0; py < iy1; py++) {
             uint8_t *drow = surf->rgba + (size_t)py * (size_t)W * 4u;
@@ -3247,10 +3259,10 @@ static void draw_segment_analytic(pgb_surface *surf,
     double fx0 = fmin(x0, x1) - pad, fx1 = fmax(x0, x1) + pad;
     double fy0 = fmin(y0, y1) - pad, fy1 = fmax(y0, y1) + pad;
     if (fx1 <= 0.0 || fx0 >= (double)W || fy1 <= 0.0 || fy0 >= (double)H) return;
-    int ix0 = (fx0 > 0.0) ? (int)floor(fx0) : 0;
-    int ix1 = (fx1 < (double)W) ? (int)ceil(fx1) : W;
-    int iy0 = (fy0 > 0.0) ? (int)floor(fy0) : 0;
-    int iy1 = (fy1 < (double)H) ? (int)ceil(fy1) : H;
+    int ix0 = (fx0 > 0.0) ? pgb_ifloor(fx0) : 0;
+    int ix1 = (fx1 < (double)W) ? pgb_iceil(fx1) : W;
+    int iy0 = (fy0 > 0.0) ? pgb_ifloor(fy0) : 0;
+    int iy1 = (fy1 < (double)H) ? pgb_iceil(fy1) : H;
     if (ix0 >= ix1 || iy0 >= iy1) return;
 
     /* Fast path for thin sub-pixel segments (wpx < 1.0, e.g., abismo grids & small borders!) */
@@ -3283,7 +3295,7 @@ static void draw_segment_analytic(pgb_surface *surf,
         double cx = cx0 + 0.5 * sx, cy = cy0 + 0.5 * sy;
         int nsteps = (int)steps;
         for (int i = 0; i < nsteps; i++, cx += sx, cy += sy) {
-            int ix = (int)floor(cx), iy = (int)floor(cy);
+            int ix = pgb_ifloor(cx), iy = pgb_ifloor(cy);
             if ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) {
                 float eff = (float)(seg_cov * alpha);
                 if (surf->clip) eff *= surf->clip[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
@@ -3326,8 +3338,8 @@ static void draw_segment_analytic(pgb_surface *surf,
             double xa = (c_val - bound) * inv_nx + x0;
             double xb = (c_val + bound) * inv_nx + x0;
             if (xa > xb) { double t = xa; xa = xb; xb = t; }
-            int nxa = (int)floor(xa); if (nxa > rx0) rx0 = nxa;
-            int nxb = (int)ceil(xb);  if (nxb < rx1) rx1 = nxb;
+            int nxa = pgb_ifloor(xa); if (nxa > rx0) rx0 = nxa;
+            int nxb = pgb_iceil(xb);  if (nxb < rx1) rx1 = nxb;
         }
         if (rx0 >= rx1) continue;
 
@@ -3480,7 +3492,7 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
             int i0, i1;
             band_samples(cy, sy, (int)steps, by0, by1, &i0, &i1);
             for (int i = i0; i < i1; i++) {
-                int ix = (int)floor(cx + i * sx), iy = (int)floor(cy + i * sy);
+                int ix = pgb_ifloor(cx + i * sx), iy = pgb_ifloor(cy + i * sy);
                 if ((unsigned)ix < (unsigned)W && iy >= by0 && iy < by1) {
                     uint8_t *dp = rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
                     dp[0] = (uint8_t)(sr + ((dp[0] * inv + 127u) / 255u));
@@ -3503,10 +3515,10 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
         double bx0_f = fmin(x0, x1) - pad, bx1_f = fmax(x0, x1) + pad;
         double by0_f = fmin(y0, y1) - pad, by1_f = fmax(y0, y1) + pad;
         if (bx1_f <= 0.0 || bx0_f >= (double)W || by1_f <= (double)by0 || by0_f >= (double)by1) continue;
-        int ix0 = (bx0_f > 0.0) ? (int)floor(bx0_f) : 0;
-        int ix1 = (bx1_f < (double)W) ? (int)ceil(bx1_f) : W;
-        int iy0 = (by0_f > (double)by0) ? (int)floor(by0_f) : by0;
-        int iy1 = (by1_f < (double)by1) ? (int)ceil(by1_f) : by1;
+        int ix0 = (bx0_f > 0.0) ? pgb_ifloor(bx0_f) : 0;
+        int ix1 = (bx1_f < (double)W) ? pgb_iceil(bx1_f) : W;
+        int iy0 = (by0_f > (double)by0) ? pgb_ifloor(by0_f) : by0;
+        int iy1 = (by1_f < (double)by1) ? pgb_iceil(by1_f) : by1;
         if (ix0 >= ix1 || iy0 >= iy1) continue;
 
         double ux = dx / len, uy = dy / len;
@@ -3531,8 +3543,8 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
                 double xa = (c_val - bound) * inv_nx + x0;
                 double xb = (c_val + bound) * inv_nx + x0;
                 if (xa > xb) { double t = xa; xa = xb; xb = t; }
-                int nxa = (int)floor(xa); if (nxa > rx0) rx0 = nxa;
-                int nxb = (int)ceil(xb);  if (nxb < rx1) rx1 = nxb;
+                int nxa = pgb_ifloor(xa); if (nxa > rx0) rx0 = nxa;
+                int nxb = pgb_iceil(xb);  if (nxb < rx1) rx1 = nxb;
             }
             if (rx0 >= rx1) continue;
             uint8_t *drow = rgba + (size_t)y * (size_t)W * 4u;
@@ -3562,8 +3574,8 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
                     double av = uy * py;
                     if (av < -cap_ext + r_half || av > len + cap_ext - r_half) lo_x = hi_x;
                 }
-                in_l = (int)ceil(lo_x);
-                in_r = (int)floor(hi_x) + 1;
+                in_l = pgb_iceil(lo_x);
+                in_r = pgb_ifloor(hi_x) + 1;
                 if (in_l < rx0) in_l = rx0;
                 if (in_r > rx1) in_r = rx1;
                 if (in_l > in_r) in_l = in_r = rx0;
@@ -3722,10 +3734,10 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
         double bx0_f = fmin(x0, x1) - pad, bx1_f = fmax(x0, x1) + pad;
         double by0_f = fmin(y0, y1) - pad, by1_f = fmax(y0, y1) + pad;
         if (bx1_f <= 0.0 || bx0_f >= (double)W || by1_f <= (double)by0 || by0_f >= (double)by1) continue;
-        int ix0 = (bx0_f > 0.0) ? (int)floor(bx0_f) : 0;
-        int ix1 = (bx1_f < (double)W) ? (int)ceil(bx1_f) : W;
-        int iy0 = (by0_f > (double)by0) ? (int)floor(by0_f) : by0;
-        int iy1 = (by1_f < (double)by1) ? (int)ceil(by1_f) : by1;
+        int ix0 = (bx0_f > 0.0) ? pgb_ifloor(bx0_f) : 0;
+        int ix1 = (bx1_f < (double)W) ? pgb_iceil(bx1_f) : W;
+        int iy0 = (by0_f > (double)by0) ? pgb_ifloor(by0_f) : by0;
+        int iy1 = (by1_f < (double)by1) ? pgb_iceil(by1_f) : by1;
         if (ix0 >= ix1 || iy0 >= iy1) continue;
 
         double ux = dx / len, uy = dy / len;
@@ -3747,8 +3759,8 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
                 double xa = (c_val - bound) * inv_nx + x0;
                 double xb = (c_val + bound) * inv_nx + x0;
                 if (xa > xb) { double t = xa; xa = xb; xb = t; }
-                int nxa = (int)floor(xa); if (nxa > rx0) rx0 = nxa;
-                int nxb = (int)ceil(xb);  if (nxb < rx1) rx1 = nxb;
+                int nxa = pgb_ifloor(xa); if (nxa > rx0) rx0 = nxa;
+                int nxb = pgb_iceil(xb);  if (nxb < rx1) rx1 = nxb;
             }
             if (rx0 >= rx1) continue;
 
@@ -3781,8 +3793,8 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
                     double av = uy * py;
                     if (av < -cap_ext + r_half || av > len + cap_ext - r_half) lo_x = hi_x;
                 }
-                in_l = (int)ceil(lo_x);
-                in_r = (int)floor(hi_x) + 1;
+                in_l = pgb_iceil(lo_x);
+                in_r = pgb_ifloor(hi_x) + 1;
                 if (in_l < rx0) in_l = rx0;
                 if (in_r > rx1) in_r = rx1;
                 if (in_l > in_r) in_l = in_r = rx0;
@@ -3907,8 +3919,8 @@ void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size
             }
         }
     }
-    int y_min = (fmin_y > 0.0f) ? (int)floorf(fmin_y) : 0;
-    int y_max = (fmax_y < (float)H) ? (int)ceilf(fmax_y) : H;
+    int y_min = (fmin_y > 0.0f) ? pgb_ifloorf(fmin_y) : 0;
+    int y_max = (fmax_y < (float)H) ? pgb_iceilf(fmax_y) : H;
     if (y_min >= y_max) return;
     int span = y_max - y_min;
     int nbands = nthreads > 1 ? nthreads : 1;
@@ -4200,8 +4212,8 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
         if (dy > maxy) maxy = dy;
     }
     if (!(minx < surf->w && miny < surf->h && maxx > 0.0 && maxy > 0.0)) return;
-    int ix0 = minx > 0.0 ? (int)floor(minx) : 0, ix1 = maxx < surf->w ? (int)ceil(maxx) : surf->w;
-    int iy0 = miny > 0.0 ? (int)floor(miny) : 0, iy1 = maxy < surf->h ? (int)ceil(maxy) : surf->h;
+    int ix0 = minx > 0.0 ? pgb_ifloor(minx) : 0, ix1 = maxx < surf->w ? pgb_iceil(maxx) : surf->w;
+    int iy0 = miny > 0.0 ? pgb_ifloor(miny) : 0, iy1 = maxy < surf->h ? pgb_iceil(maxy) : surf->h;
     if (ix0 >= ix1 || iy0 >= iy1) return;
 
     /* Map device unit pixel (x, y) linearly to stroke (s, r) coordinates */
@@ -4261,8 +4273,8 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
                 double x_a = (s_lo_lim - s_row) * inv_ds_dx - 0.5;
                 double x_b = (s_hi_lim - s_row) * inv_ds_dx - 0.5;
                 if (x_a > x_b) { double t = x_a; x_a = x_b; x_b = t; }
-                int c0 = (int)floor(x_a);
-                int c1 = (int)ceil(x_b) + 1;
+                int c0 = pgb_ifloor(x_a);
+                int c1 = pgb_iceil(x_b) + 1;
                 if (c0 > rx0) rx0 = c0;
                 if (c1 < rx1) rx1 = c1;
             }
@@ -4330,8 +4342,8 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
             double x_a = (-r_lim - r_row) * inv_dr_dx - 0.5;
             double x_b = ( r_lim - r_row) * inv_dr_dx - 0.5;
             if (x_a > x_b) { double t = x_a; x_a = x_b; x_b = t; }
-            int c0 = (int)floor(x_a);
-            int c1 = (int)ceil(x_b) + 1;
+            int c0 = pgb_ifloor(x_a);
+            int c1 = pgb_iceil(x_b) + 1;
             if (c0 > rx0) rx0 = c0;
             if (c1 < rx1) rx1 = c1;
         } else {
@@ -4343,8 +4355,8 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
             double x_a = (s_lo_lim - s_row) * inv_ds_dx - 0.5;
             double x_b = (s_hi_lim - s_row) * inv_ds_dx - 0.5;
             if (x_a > x_b) { double t = x_a; x_a = x_b; x_b = t; }
-            int c0 = (int)floor(x_a);
-            int c1 = (int)ceil(x_b) + 1;
+            int c0 = pgb_ifloor(x_a);
+            int c1 = pgb_iceil(x_b) + 1;
             if (c0 > rx0) rx0 = c0;
             if (c1 < rx1) rx1 = c1;
         } else {
@@ -4523,10 +4535,10 @@ static void draw_round_dot_ellipse(pgb_surface *surf, double ux, double uy, doub
         return;
     }
 
-    int ix0 = (int)floor(cx - rx); if (ix0 < 0) ix0 = 0;
-    int ix1 = (int)ceil(cx + rx);  if (ix1 > W) ix1 = W;
-    int iy0 = (int)floor(cy - ry); if (iy0 < 0) iy0 = 0;
-    int iy1 = (int)ceil(cy + ry);  if (iy1 > H) iy1 = H;
+    int ix0 = pgb_ifloor(cx - rx); if (ix0 < 0) ix0 = 0;
+    int ix1 = pgb_iceil(cx + rx);  if (ix1 > W) ix1 = W;
+    int iy0 = pgb_ifloor(cy - ry); if (iy0 < 0) iy0 = 0;
+    int iy1 = pgb_iceil(cy + ry);  if (iy1 > H) iy1 = H;
     if (ix0 >= ix1 || iy0 >= iy1) return;
 
     double r_det = radius_u * det_abs;
@@ -4560,19 +4572,23 @@ static void draw_round_dot_ellipse(pgb_surface *surf, double ux, double uy, doub
 }
 
 /* Emit intermediate vertices of a circular arc around (cx, cy) of radius rad sweeping da radians. */
-static void stroke_emit_arc_sweep(pgb_path *out, double cx, double cy, double rad,
-                                  double a0, double da, double tol_u) {
-    double ada = fabs(da);
-    if (ada < 1e-7 || rad <= 1e-12) return;
-    int steps = 8;
+static int stroke_arc_steps(double rad, double angle, double tol_u, int fallback) {
+    int steps = fallback;
     if (tol_u > 0.0 && tol_u < rad) {
         double cval = 1.0 - tol_u / rad;
         if (cval < -1.0) cval = -1.0;
         double max_step = 2.0 * acos(cval);
-        if (max_step > 1e-4) steps = (int)ceil(ada / max_step);
+        if (max_step > 1e-4) steps = pgb_iceil(angle / max_step);
     }
+    return steps > 256 ? 256 : steps;
+}
+
+static void stroke_emit_arc_sweep(pgb_path *out, double cx, double cy, double rad,
+                                  double a0, double da, double tol_u) {
+    double ada = fabs(da);
+    if (ada < 1e-7 || rad <= 1e-12) return;
+    int steps = stroke_arc_steps(rad, ada, tol_u, 8);
     if (steps < 2) steps = 2;
-    if (steps > 256) steps = 256;
     for (int k = 1; k < steps; k++) {
         double ang = a0 + da * ((double)k / (double)steps);
         pgb_path_lineto(out, cx + rad * cos(ang), cy + rad * sin(ang));
@@ -4581,15 +4597,8 @@ static void stroke_emit_arc_sweep(pgb_path *out, double cx, double cy, double ra
 
 /* Emit CCW filled circle for zero-length round dot into unified outline path. */
 static void stroke_emit_round_dot_path(pgb_path *out, double cx, double cy, double rad, double tol_u) {
-    int steps = 16;
-    if (tol_u > 0.0 && tol_u < rad) {
-        double cval = 1.0 - tol_u / rad;
-        if (cval < -1.0) cval = -1.0;
-        double max_step = 2.0 * acos(cval);
-        if (max_step > 1e-4) steps = (int)ceil((2.0 * M_PI) / max_step);
-    }
+    int steps = stroke_arc_steps(rad, 2.0 * M_PI, tol_u, 16);
     if (steps < 12) steps = 12;
-    if (steps > 256) steps = 256;
     for (int k = 0; k < steps; k++) {
         double ang = (2.0 * M_PI * (double)k) / (double)steps;
         double px = cx + rad * cos(ang);
@@ -4723,6 +4732,28 @@ static void stroke_emit_polyline_outline(pgb_path *out, const pgb_path *of, cons
         pgb_path_close(out);
     }
     if (mem != stk) free(mem);
+}
+
+/* The part [t0, t1] of a segment of length `len` in user space from which a pen reaching `reach` pixels touches the
+ * page; empty (t0 > t1) if none does. */
+static void stroke_on_page(const pgb_surface *surf, pgb_mat ctm, double ux0, double uy0, double ux1, double uy1,
+                           double len, double reach, double *t0, double *t1) {
+    double p[2], q[2], f0 = 0.0, f1 = 1.0;
+    pgb_mat_apply(ctm, ux0, uy0, &p[0], &p[1]);
+    pgb_mat_apply(ctm, ux1, uy1, &q[0], &q[1]);
+    const double size[2] = { surf->w, surf->h };
+    for (int k = 0; k < 2; k++) {
+        const double d = q[k] - p[k], lo = -reach - p[k], hi = size[k] + reach - p[k];
+        if (d == 0.0) {
+            if (lo > 0.0 || hi < 0.0) f1 = -1.0;
+            continue;
+        }
+        const double fa = (d > 0.0 ? lo : hi) / d, fb = (d > 0.0 ? hi : lo) / d;
+        if (fa > f0) f0 = fa;
+        if (fb < f1) f1 = fb;
+    }
+    *t0 = f0 * len;
+    *t1 = f1 * len;
 }
 
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
@@ -4915,11 +4946,18 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
             }
         } else {
             /* Compute total subpath length to pick between O(1) moment integration and explicit dash subdivision */
-            double sub_len = 0.0;
+            double sub_len = 0.0, seen_len = 0.0; /* all of it, and what can touch the page */
+            const double reach = (hypot(ctm.a, ctm.b) + hypot(ctm.c, ctm.d)) * half_w * fmax(miter_limit, 1.5) + 2.0;
             for (size_t i = 0; i < nseg; i++) {
                 size_t j = (i + 1 == nv) ? 0 : (i + 1);
-                sub_len += hypot(vx[j] - vx[i], vy[j] - vy[i]);
+                double l = hypot(vx[j] - vx[i], vy[j] - vy[i]), t0, t1;
+                sub_len += l;
+                stroke_on_page(surf, ctm, vx[i], vy[i], vx[j], vy[j], l, reach, &t0, &t1);
+                if (t1 > t0) seen_len += t1 - t0;
             }
+            const double seen_periods = seen_len / total_p;
+            const double seen_points = seen_periods * (d_cnt / 2) *
+                                       (line_cap == 1 ? 2.0 * stroke_arc_steps(half_w, M_PI, tol_u, 8) : 4.0);
             bool sub_use_moments = use_dash_moments &&
                 ((nv == 2 && !sp->closed) || total_p * scale <= 4.0 || (sub_len / dm.T) > 1024.0 || !use_outline);
 
@@ -4933,15 +4971,23 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                                                 r, g, b, eff_alpha, bm, smask);
                     cur_phase = fmod(cur_phase + hypot(vx[j] - vx[i], vy[j] - vy[i]), dm.T);
                 }
-            } else if ((sub_len / total_p) > 16384.0 && ctm_inv_ok) {
-                /* Extreme dash count with round/square cap: use moment/duty fast-path instead of O(len/T) loop */
+            } else if (!(seen_periods <= 16384.0 && seen_points <= 4e6)) {
+                /* Extreme dash count with round/square cap: paint what they cover on average */
                 double eff_on = on_p;
                 if (line_cap == 1 || line_cap == 2) {
                     eff_on += (double)(d_cnt / 2) * line_width;
                     if (eff_on > total_p) eff_on = total_p;
                 }
                 float d_alpha = eff_alpha * (float)(eff_on / total_p);
-                for (size_t i = 0; i < nseg; i++) {
+                if (use_outline) {
+                    pgb_path whole;
+                    pgb_path_init(&whole);
+                    stroke_emit_polyline_outline(&whole, path, vx, vy, nv, sp->closed,
+                                                 half_w, line_cap, line_join, miter_limit, tol_u);
+                    pgb_raster_fill(surf, &whole, ctm, false, r, g, b, d_alpha, bm, smask, nthreads);
+                    pgb_path_free(&whole);
+                }
+                for (size_t i = 0; i < nseg && !use_outline; i++) {
                     size_t j = (i + 1 == nv) ? 0 : (i + 1);
                     double x0, y0, x1, y1;
                     pgb_mat_apply(ctm, vx[i], vy[i], &x0, &y0);
@@ -4966,8 +5012,14 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                     double ux1 = vx[j], uy1 = vy[j];
                     double slen = hypot(ux1 - ux0, uy1 - uy0);
                     if (slen < 1e-12) continue;
-                    double t = 0.0;
+                    double t = 0.0, seen0, seen1;
+                    stroke_on_page(surf, ctm, ux0, uy0, ux1, uy1, slen, reach, &seen0, &seen1);
                     while (t < slen - 1e-12) {
+                        /* Between two dashes and off the page: go on some whole periods */
+                        if (!on && (t < seen0 || t > seen1)) {
+                            const double off = floor(((t < seen0 && seen0 < seen1 ? seen0 : slen) - t) / total_p) - 1.0;
+                            if (off >= 16.0) t += off * total_p;
+                        }
                         if (rem <= 1e-12) {
                             /* Zero-length on-dash with round cap draws a round dot */
                             if (on && d_arr[di] <= 1e-12 && line_cap == 1) {
@@ -4988,6 +5040,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                             continue;
                         }
                         double step = rem < (slen - t) ? rem : (slen - t);
+                        if (t + step == t) break; /* too far away for a dash to have a place */
                         if (on && step > 1e-12) {
                             double f0 = t / slen, f1 = (t + step) / slen;
                             double ax = ux0 + (ux1 - ux0) * f0, ay = uy0 + (uy1 - uy0) * f0;

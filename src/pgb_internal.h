@@ -12,6 +12,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -56,6 +57,25 @@
 #define PGB_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define PGB_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
+/* Coordinate to pixel. A file can place things billions of points away, past what an int holds: those stop at
+ * a pixel far outside any page. */
+#define PGB_FAR_PIXEL 1000000000
+static inline int pgb_itrunc(double v) {
+    return v > -1e9 ? (v < 1e9 ? (int)v : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
+}
+static inline int pgb_ifloor(double v) {
+    return v > -1e9 ? (v < 1e9 ? (int)floor(v) : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
+}
+static inline int pgb_iceil(double v) {
+    return v > -1e9 ? (v < 1e9 ? (int)ceil(v) : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
+}
+static inline int pgb_ifloorf(float v) {
+    return v > -1e9f ? (v < 1e9f ? (int)floorf(v) : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
+}
+static inline int pgb_iceilf(float v) {
+    return v > -1e9f ? (v < 1e9f ? (int)ceilf(v) : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
+}
+
 static inline double pgb_clampd(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
@@ -63,7 +83,7 @@ static inline float pgb_clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 static inline uint8_t pgb_f2u8(double v) {
-    if (v <= 0.0) return 0;
+    if (!(v > 0.0)) return 0; /* nor what is not a number */
     if (v >= 1.0) return 255;
     return (uint8_t)(v * 255.0 + 0.5);
 }

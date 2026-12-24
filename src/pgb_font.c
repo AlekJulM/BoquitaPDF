@@ -1338,7 +1338,7 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
             double gx, gy;
             pgb_mat_apply(t2d, pen_x + items[i].off_x + 0.5 * font_size * th,
                                pen_y + items[i].off_y + trise + 0.35 * font_size, &gx, &gy);
-            int ix = (int)floor(gx), iy = (int)floor(gy);
+            int ix = pgb_ifloor(gx), iy = pgb_ifloor(gy);
             if ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) {
                 double em_a = ttf_glyph_em_area_cached(slot, tf, items[i].gid);
                 double cov = em_a * em_px_area;
@@ -1438,6 +1438,7 @@ typedef struct cff_index {
     uint8_t off_size;
     const uint8_t *offs;
     const uint8_t *base;
+    uint32_t last;  /* offset of the end of the last item: no item may go past it */
     size_t end_off;
 } cff_index;
 
@@ -1466,6 +1467,7 @@ static bool cff_parse_index(const uint8_t *data, size_t len, size_t off, cff_ind
     ix->off_size = osz;
     ix->offs = data + offs_pos;
     ix->base = data + base_pos;
+    ix->last = last_off;
     ix->end_off = base_pos + last_off;
     return true;
 }
@@ -1474,7 +1476,7 @@ static bool cff_index_item(const cff_index *ix, uint16_t idx, const uint8_t **pt
     if (idx >= ix->count) return false;
     uint32_t o0 = cff_rd_off(ix->offs + (size_t)idx * ix->off_size, ix->off_size);
     uint32_t o1 = cff_rd_off(ix->offs + (size_t)(idx + 1u) * ix->off_size, ix->off_size);
-    if (o0 < 1u || o1 < o0) return false;
+    if (o0 < 1u || o1 < o0 || o1 > ix->last) return false;
     *ptr = ix->base + o0;
     *sz = (size_t)(o1 - o0);
     return true;

@@ -433,7 +433,9 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
         }
         if ((*p >= '0' && *p <= '9') || *p == '-' || *p == '+' || *p == '.') {
             double v = 0;
-            p = pgb_fast_parse_double(p, end, &v);
+            const uint8_t *np = pgb_fast_parse_double(p, end, &v);
+            if (np == p) { p++; continue; } /* a sign or a point alone */
+            p = np;
             if (n_nums < 16) num_stk[n_nums++] = v;
             continue;
         }
@@ -593,7 +595,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
                 double bend = fmax(hypot(qx[0] - 2.0 * qx[1] + qx[2], qy[0] - 2.0 * qy[1] + qy[2]),
                                    hypot(qx[1] - 2.0 * qx[2] + qx[3], qy[1] - 2.0 * qy[2] + qy[3]));
                 double want = sqrt(0.75 * bend / (2e-5 * fmin(xstep, ystep) + 1e-300));
-                const int n_part = !(want > 8.0) || cur_sub.n > 2048 ? 8 : want < 128.0 ? (int)ceil(want) : 128;
+                const int n_part = !(want > 8.0) || cur_sub.n > 2048 ? 8 : want < 128.0 ? pgb_iceil(want) : 128;
                 for (int k = 1; k <= n_part; k++) {
                     double t = (double)k / n_part, mt = 1.0 - t;
                     double bx = mt*mt*mt*x0 + 3.0*mt*mt*t*x1 + 3.0*mt*t*t*x2 + t*t*t*x3;

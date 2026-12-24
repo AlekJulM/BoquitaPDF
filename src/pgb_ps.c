@@ -662,13 +662,20 @@ static void mark_live_nodes(const ssa_node *nodes, int idx, uint8_t *live) {
     if (n->b >= 0) mark_live_nodes(nodes, n->b, live);
 }
 
-static void ssa_mark_deps(const ssa_node *nodes, int idx, uint32_t *input_mask) {
-    if (idx < 0) return;
+static void ssa_mark_deps_in(const ssa_node *nodes, int idx, uint32_t *input_mask, uint8_t *seen) {
+    if (idx < 0 || seen[idx]) return;
+    seen[idx] = 1;
     const ssa_node *n = &nodes[idx];
     if (n->op == SSA_INPUT) { if (n->a >= 0 && n->a < 16) *input_mask |= (1u << n->a); return; }
     if (n->op == SSA_CONST) return;
-    if (n->a >= 0) ssa_mark_deps(nodes, n->a, input_mask);
-    if (n->b >= 0) ssa_mark_deps(nodes, n->b, input_mask);
+    ssa_mark_deps_in(nodes, n->a, input_mask, seen);
+    ssa_mark_deps_in(nodes, n->b, input_mask, seen);
+}
+
+/* Adds to `input_mask` the inputs that node `idx` depends on. Nodes are shared, so each is visited once. */
+static void ssa_mark_deps(const ssa_node *nodes, int idx, uint32_t *input_mask) {
+    uint8_t seen[SSA_BUILDER_MAX] = {0};
+    ssa_mark_deps_in(nodes, idx, input_mask, seen);
 }
 
 /* ============================================================================
@@ -3947,8 +3954,9 @@ typedef struct sin_prod_guard {
 } sin_prod_guard;
 #endif
 
-static bool extract_affine_slot(const ps_rerolled_loop *L, int idx, int sx, int sy,
-                                double *out_k, double *out_off, int *out_var) {
+static bool affine_slot_in(const ps_rerolled_loop *L, int idx, int sx, int sy,
+                           double *out_k, double *out_off, int *out_var, int *budget) {
+    if (--*budget < 0) return false;
     if (idx < 0 || idx >= L->n_nodes) return false;
     const ssa_node *n = &L->nodes[idx];
     if (n->op == SSA_INPUT) {
@@ -3958,23 +3966,23 @@ static bool extract_affine_slot(const ps_rerolled_loop *L, int idx, int sx, int 
     }
     if (n->op == SSA_NEG) {
         double k, o; int v;
-        if (!extract_affine_slot(L, n->a, sx, sy, &k, &o, &v)) return false;
+        if (!affine_slot_in(L, n->a, sx, sy, &k, &o, &v, budget)) return false;
         *out_k = -k; *out_off = -o; *out_var = v; return true;
     }
     if (n->op == SSA_ADD || n->op == SSA_SUB) {
         const ssa_node *na = &L->nodes[n->a], *nb = &L->nodes[n->b];
         double k, o; int v;
-        if (nb->op == SSA_CONST && extract_affine_slot(L, n->a, sx, sy, &k, &o, &v)) {
+        if (nb->op == SSA_CONST && affine_slot_in(L, n->a, sx, sy, &k, &o, &v, budget)) {
             *out_k = k; *out_off = (n->op == SSA_ADD) ? (o + nb->val) : (o - nb->val); *out_var = v; return true;
         }
-        if (na->op == SSA_CONST && extract_affine_slot(L, n->b, sx, sy, &k, &o, &v)) {
+        if (na->op == SSA_CONST && affine_slot_in(L, n->b, sx, sy, &k, &o, &v, budget)) {
             *out_k = (n->op == SSA_ADD) ? k : -k;
             *out_off = (n->op == SSA_ADD) ? (na->val + o) : (na->val - o);
             *out_var = v; return true;
         }
         double k2, o2; int v2;
-        if (extract_affine_slot(L, n->a, sx, sy, &k, &o, &v) &&
-            extract_affine_slot(L, n->b, sx, sy, &k2, &o2, &v2) && v == v2) {
+        if (affine_slot_in(L, n->a, sx, sy, &k, &o, &v, budget) &&
+            affine_slot_in(L, n->b, sx, sy, &k2, &o2, &v2, budget) && v == v2) {
             *out_k = (n->op == SSA_ADD) ? (k + k2) : (k - k2);
             *out_off = (n->op == SSA_ADD) ? (o + o2) : (o - o2);
             *out_var = v; return true;
@@ -3984,15 +3992,23 @@ static bool extract_affine_slot(const ps_rerolled_loop *L, int idx, int sx, int 
     if (n->op == SSA_MUL) {
         const ssa_node *na = &L->nodes[n->a], *nb = &L->nodes[n->b];
         double k, o; int v;
-        if (nb->op == SSA_CONST && extract_affine_slot(L, n->a, sx, sy, &k, &o, &v)) {
+        if (nb->op == SSA_CONST && affine_slot_in(L, n->a, sx, sy, &k, &o, &v, budget)) {
             *out_k = k * nb->val; *out_off = o * nb->val; *out_var = v; return true;
         }
-        if (na->op == SSA_CONST && extract_affine_slot(L, n->b, sx, sy, &k, &o, &v)) {
+        if (na->op == SSA_CONST && affine_slot_in(L, n->b, sx, sy, &k, &o, &v, budget)) {
             *out_k = na->val * k; *out_off = na->val * o; *out_var = v; return true;
         }
         return false;
     }
     return false;
+}
+
+/* Whether node `idx` is k * x + off (or y). Nodes are shared, so a chain of sums has exponentially many
+ * paths: the budget gives up on those, and the caller falls back to the general evaluator. */
+static bool extract_affine_slot(const ps_rerolled_loop *L, int idx, int sx, int sy,
+                                double *out_k, double *out_off, int *out_var) {
+    int budget = 512;
+    return affine_slot_in(L, idx, sx, sy, out_k, out_off, out_var, &budget);
 }
 
 static sin_prod_guard try_extract_sin_prod_guard(const ps_rerolled_loop *sub, int sx, int sy) {

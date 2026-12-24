@@ -769,10 +769,10 @@ static inline void dot_4x4_clip_bounds(int W, int H, bool has_rect_clip,
                                        int *ogx0, int *ogx1, int *ogy0, int *ogy1) {
     int cgx0 = 0, cgx1 = W * 4 - 1, cgy0 = 0, cgy1 = H * 4 - 1;
     if (has_rect_clip) {
-        int rx0i = (int)ceilf(rx0 * 4.0f - 0.5f);
-        int rx1i = (int)floorf(rx1 * 4.0f - 0.5f);
-        int ry0i = (int)ceilf(ry0 * 4.0f - 0.5f);
-        int ry1i = (int)floorf(ry1 * 4.0f - 0.5f);
+        int rx0i = pgb_iceilf(rx0 * 4.0f - 0.5f);
+        int rx1i = pgb_ifloorf(rx1 * 4.0f - 0.5f);
+        int ry0i = pgb_iceilf(ry0 * 4.0f - 0.5f);
+        int ry1i = pgb_ifloorf(ry1 * 4.0f - 0.5f);
         if (rx0i > cgx0) cgx0 = rx0i;
         if (rx1i < cgx1) cgx1 = rx1i;
         if (ry0i > cgy0) cgy0 = ry0i;
@@ -859,11 +859,11 @@ static inline void stamp_dot_4x4_ellipse(uint16_t *mask, int W, float scx, float
     if (fx1 < (double)cgx0 || fx0 > (double)cgx1) return;
     double fy0 = (double)scy - ey4, fy1 = (double)scy + ey4;
     if (fy1 < (double)cgy0 || fy0 > (double)cgy1) return;
-    int gx0 = (int)ceil(fx0), gx1 = (int)floor(fx1);
+    int gx0 = pgb_iceil(fx0), gx1 = pgb_ifloor(fx1);
     if (gx0 < cgx0) gx0 = cgx0;
     if (gx1 > cgx1) gx1 = cgx1;
     if (gx0 > gx1) return;
-    int gy0 = (int)ceil(fy0), gy1 = (int)floor(fy1);
+    int gy0 = pgb_iceil(fy0), gy1 = pgb_ifloor(fy1);
     if (gy0 < cgy0) gy0 = cgy0;
     if (gy1 > cgy1) gy1 = cgy1;
     if (gy0 > gy1) return;
@@ -2261,8 +2261,8 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     uint64_t total_px = (uint64_t)iw * (uint64_t)ih;
     double rx0 = fmin(x0, x1), rx1 = fmax(x0, x1);
     double ry0 = fmin(y0, y1), ry1 = fmax(y0, y1);
-    int ox0 = (int)floor(rx0 + 1e-6), ox1 = (int)ceil(rx1 - 1e-6);
-    int oy0 = (int)floor(ry0 + 1e-6), oy1 = (int)ceil(ry1 - 1e-6);
+    int ox0 = pgb_ifloor(rx0 + 1e-6), ox1 = pgb_iceil(rx1 - 1e-6);
+    int oy0 = pgb_ifloor(ry0 + 1e-6), oy1 = pgb_iceil(ry1 - 1e-6);
     int dw = ox1 - ox0, dh = oy1 - oy0;
 
     if (!rc->grp && bpc == 8 && cs_simple && !has_img_mask && axis_aligned && total_px >= 4000000ULL &&
@@ -2303,8 +2303,8 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         int v_lo = 0, v_hi = gi.bin_y_cnt;
         int clip_lo_px = 0, clip_hi_px = aa_swap ? rc->surf->w : rc->surf->h;
         if (rc->surf->clip && g->clip_is_rect) {
-            int clo = (int)floorf(aa_swap ? g->clip_x0 : g->clip_y0);
-            int chi = (int)ceilf(aa_swap ? g->clip_x1 : g->clip_y1);
+            int clo = pgb_ifloorf(aa_swap ? g->clip_x0 : g->clip_y0);
+            int chi = pgb_iceilf(aa_swap ? g->clip_x1 : g->clip_y1);
             if (clo > clip_lo_px) clip_lo_px = clo;
             if (chi < clip_hi_px) clip_hi_px = chi;
         }
@@ -2682,7 +2682,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     pgb_obj *ip = pgb_dict_val(rc->doc, img_obj, "Interpolate");
     double kx = hypot(ctm.a, ctm.b) / (double)iw, ky = hypot(ctm.c, ctm.d) / (double)ih;
     if (!(ip && ip->type == PGB_OBJ_BOOL && ip->u.b) && (kx > 1.5 || ky > 1.5) && kx < 1e5 && ky < 1e5) {
-        int rx = kx > 1.0 ? (int)ceil(kx) : 1, ry = ky > 1.0 ? (int)ceil(ky) : 1;
+        int rx = kx > 1.0 ? pgb_iceil(kx) : 1, ry = ky > 1.0 ? pgb_iceil(ky) : 1;
         if ((double)iw * rx * (double)ih * ry <= 3.2e7) {
             pgb_surface big = pgb_surface_create((int)iw * rx, (int)ih * ry, 0);
             if (big.rgba) {
@@ -2777,7 +2777,7 @@ static shading_lut *shading_lut_build(render_ctx *rc, const pgb_obj *sh, double 
         lut = (shading_lut *)calloc(1, sizeof(*lut) + (size_t)(n + 1) * sizeof(lut->c[0]));
         if (lut) {
             lut->n = n;
-            int i0 = (int)floor(pgb_clampd(u0, 0.0, 1.0) * n) - 1, i1 = (int)ceil(pgb_clampd(u1, 0.0, 1.0) * n) + 1;
+            int i0 = pgb_ifloor(pgb_clampd(u0, 0.0, 1.0) * n) - 1, i1 = pgb_iceil(pgb_clampd(u1, 0.0, 1.0) * n) + 1;
             for (int i = i0 < 0 ? 0 : i0; i <= n && i <= i1; i++) {
                 double t = t0 + ((double)i / n) * (t1 - t0), out[PGB_FN_MAX_OUT] = {0};
                 pgb_fn_eval(fn, &t, 1, out);
@@ -3404,8 +3404,8 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
         if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "ca"), &v)) { st->ca = (float)pgb_clampd(v, 0.0, 1.0); touched = true; }
         if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "CA"), &v)) { st->CA = (float)pgb_clampd(v, 0.0, 1.0); touched = true; }
         if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "LW"), &v)) { st->lw = v; touched = true; }
-        if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "LC"), &v)) { st->line_cap = (int)v; touched = true; }
-        if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "LJ"), &v)) { st->line_join = (int)v; touched = true; }
+        if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "LC"), &v)) { st->line_cap = pgb_itrunc(v); touched = true; }
+        if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "LJ"), &v)) { st->line_join = pgb_itrunc(v); touched = true; }
         if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "ML"), &v) && v >= 1.0) { st->miter_limit = v; touched = true; }
         extgstate_dash_and_font(rc, gs);
         bool bm_owned = false;
@@ -3591,7 +3591,7 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
 #define PGB_TURNED_OVERSAMPLE 3 /* where no pixel of the texture falls right on one of the page */
 
 static int quantize_res_bucket(double px, int max_dim, int fine) {
-    int target = (int)ceil(px * (fine > 1 ? (double)fine : 1.05));
+    int target = pgb_iceil(px * (fine > 1 ? (double)fine : 1.05));
     max_dim *= fine;
     if (target >= max_dim) return max_dim;
     /* 64, 96, 128, 192, 256... so that uses of similar size share one texture */
@@ -4090,10 +4090,10 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
      * Execute exact Theorem 6 parametric (F, A, R) compositing plane! NEVER cache /I false! */
     bool needs_far_group = is_group && (grp_knockout || (!grp_isolated && form_may_use_backdrop(doc, form_obj)));
     if (needs_far_group) {
-        int gx0 = (int)floor(bminx); if (gx0 < 0) gx0 = 0;
-        int gy0 = (int)floor(bminy); if (gy0 < 0) gy0 = 0;
-        int gx1 = (int)ceil(bmaxx);  if (gx1 > dst->w) gx1 = dst->w;
-        int gy1 = (int)ceil(bmaxy);  if (gy1 > dst->h) gy1 = dst->h;
+        int gx0 = pgb_ifloor(bminx); if (gx0 < 0) gx0 = 0;
+        int gy0 = pgb_ifloor(bminy); if (gy0 < 0) gy0 = 0;
+        int gx1 = pgb_iceil(bmaxx);  if (gx1 > dst->w) gx1 = dst->w;
+        int gy1 = pgb_iceil(bmaxy);  if (gy1 > dst->h) gy1 = dst->h;
         int gw = gx1 - gx0, gh = gy1 - gy0;
         if (gw <= 0 || gh <= 0) return 0;
 
@@ -4154,8 +4154,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     int cw, ch;
     /* A box much larger than the page would spread the texture over what is not seen: only the visible part is drawn,
      * pixel for pixel. It cannot be kept, so forms that reach each other many times go back to the texture */
-    int wx0 = (int)floor(fmax(bminx, 0.0)), wy0 = (int)floor(fmax(bminy, 0.0));
-    int wx1 = (int)ceil(fmin(bmaxx, dst->w)), wy1 = (int)ceil(fmin(bmaxy, dst->h));
+    int wx0 = pgb_ifloor(fmax(bminx, 0.0)), wy0 = pgb_ifloor(fmax(bminy, 0.0));
+    int wx1 = pgb_iceil(fmin(bmaxx, dst->w)), wy1 = pgb_iceil(fmin(bmaxy, dst->h));
     if (wx1 <= wx0 || wy1 <= wy0) return 0;
     bool window = (proj_w > 1.05 * max_dim || proj_h > 1.05 * max_dim) && doc->window_groups < 1000;
     if (window) {
@@ -4875,9 +4875,10 @@ static void render_tiling_general(render_ctx *rc, const pgb_obj *po, pgb_mat bas
     if (nx >= 1 && ny >= 1 && (nx * ny <= 24 || lx * ly * 8 > (double)npx) && nx * ny <= 4096) {
         /* Few copies: each one straight at its place, with no resampling */
         uint8_t *clip = (uint8_t *)malloc(npx);
-        for (double iy = iy0; clip && iy <= iy1; iy++) {
-            for (double ix = ix0; ix <= ix1; ix++) {
-                pgb_mat shift = { 1, 0, 0, 1, ix * t.xs, iy * t.ys };
+        /* Counted apart: adding 1 to a place far enough away leaves it as it was */
+        for (int j = 0; clip && j < (int)ny; j++) {
+            for (int i = 0; i < (int)nx; i++) {
+                pgb_mat shift = { 1, 0, 0, 1, (ix0 + i) * t.xs, (iy0 + j) * t.ys };
                 tile_cell_draw(&t, obj, pgb_mat_mul(shift, p2d), clip);
             }
         }
@@ -4892,11 +4893,10 @@ static void render_tiling_general(render_ctx *rc, const pgb_obj *po, pgb_mat bas
             pgb_mat to_tex = { tw / t.xs, 0, 0, th / t.ys, 0, 0 };
             double kx0 = floor(-t.bbox[2] / t.xs) + 1, kx1 = ceil((t.xs - t.bbox[0]) / t.xs) - 1;
             double ky0 = floor(-t.bbox[3] / t.ys) + 1, ky1 = ceil((t.ys - t.bbox[1]) / t.ys) - 1;
-            if (kx1 - kx0 > 16) kx1 = kx0 + 16;
-            if (ky1 - ky0 > 16) ky1 = ky0 + 16;
-            for (double ky = ky0; ky <= ky1; ky++) {
-                for (double kx = kx0; kx <= kx1; kx++) {
-                    pgb_mat shift = { 1, 0, 0, 1, kx * t.xs, ky * t.ys };
+            const int kx = (int)pgb_clampd(kx1 - kx0 + 1, 0.0, 17.0), ky = (int)pgb_clampd(ky1 - ky0 + 1, 0.0, 17.0);
+            for (int j = 0; j < ky; j++) {
+                for (int i = 0; i < kx; i++) {
+                    pgb_mat shift = { 1, 0, 0, 1, (kx0 + i) * t.xs, (ky0 + j) * t.ys };
                     tile_cell_draw(&t, &tex, pgb_mat_mul(shift, to_tex), clip);
                 }
             }
@@ -5907,10 +5907,10 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             if (nn >= 1) g->lw = N[nn - 1];
             break;
         case 'J':
-            if (nn >= 1) g->line_cap = (int)N[nn - 1];
+            if (nn >= 1) g->line_cap = pgb_itrunc(N[nn - 1]);
             break;
         case 'j':
-            if (nn >= 1) g->line_join = (int)N[nn - 1];
+            if (nn >= 1) g->line_join = pgb_itrunc(N[nn - 1]);
             break;
         case 'M':
             if (nn >= 1 && N[nn - 1] >= 1.0) g->miter_limit = N[nn - 1];
@@ -6119,7 +6119,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             rc->font_size = N[nn - 1];
             select_font(rc);
         } else if (memcmp(os, "Tr", 2) == 0 && nn >= 1) {
-            int rm = (int)N[nn - 1];
+            int rm = pgb_itrunc(N[nn - 1]);
             if (rm >= 0 && rm <= 7) g->text_render_mode = rm;
         } else if (memcmp(os, "Tc", 2) == 0 && nn >= 1) {
             g->tc = N[nn - 1];
@@ -6553,7 +6553,8 @@ static pgb_obj *parse_inline_image(render_ctx *rc, const uint8_t *buf, size_t pa
             else if (p < end) p++;
             break;
         }
-        if (p >= end || *p != '/') { p++; continue; }
+        if (p >= end) break;
+        if (*p != '/') { p++; continue; }
         p++;
         char key[32];
         size_t kl = 0;

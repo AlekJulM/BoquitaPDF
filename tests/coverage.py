@@ -604,5 +604,13 @@ for name, first in (("", b""), (" in a rectangle", b"30.3 40.4 500 490.7 re W n 
     for n in (2, 4):
         check("specks in pieces%s, %d threads" % (name, n), draw(b"", 600, 300, threads=n, packed=page), one, 0)
 
+# However far a dashed line goes, what is on the page is the same
+for cap in (0, 1, 2):
+    for wide, dash in ((3, b"[8 8]"), (.5, b"[8 8]"), (2, b"[0 8]"), (4, b"[9 7 0 16]")):
+        style = b"%d J %g w %s 0 d " % (cap, wide, dash)
+        near = draw(style + b"-3.75 31.3 m 123.8 31.3 l S")
+        check("dashes to far away, cap %d, %g wide, %s" % (cap, wide, dash.decode()), draw(style + b"-3.75 31.3 m 9999996.25 31.3 l S"), near, 1)
+        if (cap, dash) != (0, b"[0 8]"): check("dashes from far away, cap %d, %g wide, %s" % (cap, wide, dash.decode()), draw(style + b"-3200003.75 31.3 m 123.8 31.3 l S"), near, 1)
+
 print("%d failed" % failed)
 sys.exit(1 if failed else 0)

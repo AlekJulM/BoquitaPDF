@@ -576,12 +576,12 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
     /* Fast path: entire piece fits in a single pixel cell (row, col)! */
     double r_lo_d = fmin(cy0, cy1), r_hi_d = fmax(cy0, cy1);
     double c_lo_d = fmin(x0, x1),   c_hi_d = fmax(x0, x1);
-    int r0 = (int)floor(r_lo_d + 1e-11);
-    int r1 = (int)floor(r_hi_d - 1e-11);
+    int r0 = pgb_ifloor(r_lo_d + 1e-11);
+    int r1 = pgb_ifloor(r_hi_d - 1e-11);
     if (r0 < band_y0) r0 = band_y0;
     if (r1 >= band_y1) r1 = band_y1 - 1;
-    int col0 = (int)floor(c_lo_d + 1e-11);
-    int col1 = (int)floor(c_hi_d - 1e-11);
+    int col0 = pgb_ifloor(c_lo_d + 1e-11);
+    int col1 = pgb_ifloor(c_hi_d - 1e-11);
     if (r0 == r1 && col0 == col1) {
         double dy = cy1 - cy0;
         double x_dy = (col0 >= 0 && col0 < W) ? lt_cubic_x_dy_integral(&c, (double)col0) : 0.0;
@@ -594,7 +594,7 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
     if (c_lo_d >= (double)W) {
         double u = 0.0;
         double cur_y = cy0;
-        int cur_r = y_inc ? (int)floor(cur_y + 1e-11) : (int)floor(cur_y - 1e-11);
+        int cur_r = y_inc ? pgb_ifloor(cur_y + 1e-11) : pgb_ifloor(cur_y - 1e-11);
         while (u < 1.0 - 1e-12) {
             if (cur_r < band_y0) cur_r = band_y0;
             if (cur_r >= band_y1) cur_r = band_y1 - 1;
@@ -617,9 +617,9 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
     /* Exact monotone cubic DDA across pixel grid lines (zero tessellation!) */
     double u = 0.0;
     double cur_x = x0, cur_y = cy0;
-    int cur_r = y_inc ? (int)floor(cur_y + 1e-11) : (int)floor(cur_y - 1e-11);
-    int cur_c = x_inc ? (int)floor(cur_x + 1e-11) : (int)floor(cur_x - 1e-11);
-    if (fabs(x1 - x0) < 1e-11) cur_c = (int)floor(0.5 * (x0 + x1));
+    int cur_r = y_inc ? pgb_ifloor(cur_y + 1e-11) : pgb_ifloor(cur_y - 1e-11);
+    int cur_c = x_inc ? pgb_ifloor(cur_x + 1e-11) : pgb_ifloor(cur_x - 1e-11);
+    if (fabs(x1 - x0) < 1e-11) cur_c = pgb_ifloor(0.5 * (x0 + x1));
     int guard = 0;
     while (u < 1.0 - 1e-11 && guard++ < 4096) {
         if (cur_r < band_y0) cur_r = band_y0;
@@ -791,8 +791,8 @@ static inline void lt_push_dead(pgb_clip_lt *lt, const lt_cubic *c,
     double ymin = fmin(fmin(c->y0, c->y1), fmin(c->y2, c->y3));
     double ymax = fmax(fmax(c->y0, c->y1), fmax(c->y2, c->y3));
     if (ymax <= 0.0 || ymin >= (double)lt->h) return;
-    int r0 = (int)floor(ymin) - 1;
-    int r1 = (int)ceil(ymax) + 1;
+    int r0 = pgb_ifloor(ymin) - 1;
+    int r1 = pgb_iceil(ymax) + 1;
     if (r0 < 0) r0 = 0;
     if (r1 > lt->h) r1 = lt->h;
     if (r0 < lt->dirty_y0) lt->dirty_y0 = r0;

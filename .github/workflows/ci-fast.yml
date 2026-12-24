@@ -79,8 +79,8 @@ jobs:
           cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-asan-build \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/pdf-arena/lectores/bin-asan \
-            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g $UAR" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -g $UAR" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined,float-cast-overflow" \
             -DBOQUITAPDF_FUENTE="$PWD"
           cmake --build /tmp/boquita-asan-build --parallel
           /tmp/venv/bin/python3 /tmp/pdf-arena/hostil.py todos
@@ -105,6 +105,9 @@ jobs:
               print("  FAIL FUZZ:", p)
           assert c["aguanta"] == f["n"] and c["sanitizer"] == 0, f"fuzz failures: {c}"
           PY
+
+      - name: Verify extreme and broken pages (under ASan + UBSan)
+        run: /tmp/venv/bin/python3 tests/broken.py /tmp/pdf-arena/lectores/bin-asan/boquitapdf 300
 
       - name: Verify Interactividad (pergamino scroll / salto / zoom 4000px)
         run: |
