@@ -21,9 +21,8 @@ jobs:
           b() { CFLAGS="$2" cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/b_$1 -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/o_$1 -DBOQUITAPDF_FUENTE="$3" >/dev/null && cmake --build /tmp/b_$1 --parallel >/dev/null; }
           b base "" /tmp/base
           b new "" "$PWD"
-          b nov "-DPGB_NO_VNUM=1" "$PWD"
-          b nob "-DPGB_NO_BLANK=1" "$PWD"
-          b non "-DPGB_NO_VNUM=1 -DPGB_NO_BLANK=1" "$PWD"
+          b vec "-DPGB_VECTOR_NUMBERS=1" "$PWD"
+          b dig "-DPGB_VECTOR_NUMBERS=0" "$PWD"
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --niveles 10 --semilla 42 --out /tmp/out
           cat > /tmp/v.py <<'P'
@@ -31,7 +30,7 @@ jobs:
           V=sys.argv[2:];
           for th in ('1',None):
               R={v:[] for v in V}
-              for t in range(7 if th else 15):
+              for t in range(12 if th else 30):
                   for v in V:
                       e=dict(os.environ)
                       if th: e['PGB_THREADS']=th
@@ -41,4 +40,4 @@ jobs:
                       R[v].append((float(re.search(rb'"pagina".*?"s":([\d.]+)',out)[1])*1e3,(r.ru_utime+r.ru_stime)*1e3))
               for v in V: print('BENCH',th or 'all',v,*['best %.0f mid %.0f |'%(min(x),st.median(x)) for x in zip(*R[v])],flush=True)
           P
-          python3 /tmp/v.py /tmp/out/singularidad_abismo.pdf base new nov nob non
+          python3 /tmp/v.py /tmp/out/singularidad_abismo.pdf base new vec dig

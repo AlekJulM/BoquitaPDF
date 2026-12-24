@@ -988,7 +988,11 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
 const uint8_t *pgb_parse_double_slow(const uint8_t *p, const uint8_t *end, double *out);
 
 /* Decimal numbers of up to 15 digits, which are nearly all: small, and always inlined in the loops that read them */
-#if (PGB_AVX2 || PGB_ARM64) && !PGB_NO_VNUM
+/* With vectors where that is faster: the server ARM cores take longer to bring the result back than to go digit by digit */
+#ifndef PGB_VECTOR_NUMBERS
+#define PGB_VECTOR_NUMBERS (PGB_AVX2 || (PGB_ARM64 && PGB_APPLE))
+#endif
+#if PGB_VECTOR_NUMBERS && (PGB_AVX2 || PGB_ARM64)
 static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out) {
     static const double k_pow10_neg[16] = {
         1e-0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15
@@ -1087,13 +1091,6 @@ static inline uint64_t pgb_blanks64(const uint8_t *p, const uint8_t *end) {
         m |= (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(x, most), x)) << (16 * i);
     }
     return m;
-#elif defined(__ARM_NEON) && defined(__aarch64__)
-    static const uint8_t k_bits[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
-    const uint8x16_t bits = vld1q_u8(k_bits), most = vdupq_n_u8(' ');
-    const uint8x16_t a = vandq_u8(vcleq_u8(vld1q_u8(p), most), bits), b = vandq_u8(vcleq_u8(vld1q_u8(p + 16), most), bits);
-    const uint8x16_t c = vandq_u8(vcleq_u8(vld1q_u8(p + 32), most), bits), d = vandq_u8(vcleq_u8(vld1q_u8(p + 48), most), bits);
-    const uint8x16_t all = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
-    return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(all, all)), 0);
 #else
     uint64_t m = 0;
     for (int i = 0; i < 64; i++) m |= (uint64_t)(p[i] <= ' ') << i;

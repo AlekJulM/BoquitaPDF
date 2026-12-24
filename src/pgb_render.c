@@ -7623,8 +7623,10 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     lpath.raw_overflow = true;
     lpath.straight_tol = ctx->flat_tol_u;
 
+#if !PGB_ARM64
     const uint8_t *bl_at = p; /* the blanks from here on */
     uint64_t bl = 0;
+#endif
     double nums[64];
     int n_nums = 0;
     const uint8_t *tnum_s = NULL, *tnum_e = NULL;
@@ -7729,9 +7731,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 const uint8_t *np = pgb_fast_parse_double(p, end, &val);
                 if (PGB_UNLIKELY(np == p)) break;
                 if (n_nums < 64) nums[n_nums++] = val;
-#if PGB_NO_BLANK
+#if PGB_ARM64 /* no gain there: such a mask takes too many steps */
                 p = np;
-                (void)bl; (void)bl_at;
 #else
                 /* Where the number ends is had sooner from the blanks than from its digits, and the next one can be
                  * under way before this one is done. The compiler is not to see that both are the same */
