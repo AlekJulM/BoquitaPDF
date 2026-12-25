@@ -119,22 +119,22 @@ jobs:
               print(f"{pdf + ' p' + str(pg):<20} {d_old:8.3f} {d_now:8.3f} {d_now - d_old:+8.3f} {ms_now:7.1f}   ({bias[0]:+6.2f},{bias[1]:+6.2f},{bias[2]:+6.2f})", flush=True)
           print(f"\nFIDELITY (14 pages, seed={seed}): v3.2.1={100*np.mean(scores_old):.2f}%  v5-wip={100*np.mean(scores_now):.2f}%", flush=True)
 
-          # Validate guiones & oraculo across 5 OTHER independent seeds
-          print("\n=== 5-seed validation for guiones and oraculo ===", flush=True)
+          # Validate guiones, oraculo & fractal across 5 OTHER independent seeds
+          print("\n=== 5-seed validation for guiones, oraculo and fractal ===", flush=True)
           for s2 in (1001, 2002, 3003, 4004, 5005):
-              for mon in ("guiones", "oraculo"):
+              for mon in ("guiones", "oraculo", "fractal"):
                   subprocess.check_call([sys.executable, "/tmp/pdf-arena/generar.py", mon, "--out", out_dir, "--semilla", str(s2)], stdout=subprocess.DEVNULL)
               sd2 = generar.lado_ronda(s2)
-              subprocess.check_call([sys.executable, "/tmp/pdf-arena/medir/referencia.py", "guiones", "oraculo"], stdout=subprocess.DEVNULL)
-              for mon in ("guiones", "oraculo"):
+              subprocess.check_call([sys.executable, "/tmp/pdf-arena/medir/referencia.py", "guiones", "oraculo", "fractal"], stdout=subprocess.DEVNULL)
+              for mon in ("guiones", "oraculo", "fractal"):
                   pfile = f"{out_dir}/singularidad_{mon}.pdf"
                   ref = load_ppm(f"{out_dir}/medidas/referencias/{s2}/referencia_{mon}_p1.ppm")
                   im_old, _ = run_one(exe_old, pfile, sd2, 1, f"/tmp/o_{mon}_{s2}")
-                  im_now, _ = run_one(exe_now, pfile, sd2, 1, f"/tmp/n_{mon}_{s2}")
+                  im_now, ms_now = run_one(exe_now, pfile, sd2, 1, f"/tmp/n_{mon}_{s2}")
                   d_old, _ = mae_and_bias(im_old, ref)
                   d_now, bias = mae_and_bias(im_now, ref)
                   forma = generar.oraculo_params(s2).get("forma", "-") if mon == "oraculo" else "-"
-                  print(f"seed={s2} side={sd2} {mon:<8} ({forma:<13}): v3.2.1={d_old:6.3f}  v5-wip={d_now:6.3f}  bias=({bias[0]:+5.2f},{bias[1]:+5.2f},{bias[2]:+5.2f})", flush=True)
+                  print(f"seed={s2} side={sd2} {mon:<8} ({forma:<13}): v3.2.1={d_old:6.3f}  v5-wip={d_now:6.3f}  ms={ms_now:6.1f}  bias=({bias[0]:+5.2f},{bias[1]:+5.2f},{bias[2]:+5.2f})", flush=True)
                   if mon == "guiones":
                       assert d_now < 0.30, f"guiones regression on seed {s2}: {d_now}"
           PY

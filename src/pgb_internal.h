@@ -645,6 +645,8 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
                              double x0, double dx, double y0, double dy,
                              int w, int h, int nthreads,
                              uint8_t *out_rgba, /* premult RGBA8, alpha=255 inside domain */
+                             uint16_t *out_rgba16, /* optional premult RGBA16 (NULL if unused) */
+                             const uint8_t *clip_mask, /* optional pixel clip mask (NULL = all active) */
                              const double *clip_domain,
                              pgb_mat inv_mat, double page_scale_x, double page_scale_y);
 

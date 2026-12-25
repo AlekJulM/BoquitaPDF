@@ -612,5 +612,22 @@ for cap in (0, 1, 2):
         check("dashes to far away, cap %d, %g wide, %s" % (cap, wide, dash.decode()), draw(style + b"-3.75 31.3 m 9999996.25 31.3 l S"), near, 1)
         if (cap, dash) != (0, b"[0 8]"): check("dashes from far away, cap %d, %g wide, %s" % (cap, wide, dash.decode()), draw(style + b"-3200003.75 31.3 m 123.8 31.3 l S"), near, 1)
 
+# High-frequency and sharp-edge Type 1 function shadings integrate over the pixel area instead of aliasing
+hi_exact = shade("{ pop 1440 mul sin 1 add 2 div }")
+check("type 1 shading 4-cycles/px integrates to exact mean", hi_exact[2:-2, 2:-2], 127.5, 2)
+w977 = float(np.radians(977.0))
+k977 = np.arange(2, 62, dtype=float)
+want977 = 255.0 * (0.5 - (np.cos(w977 * k977) - np.cos(w977 * (k977 + 1.0))) / (2.0 * w977))
+hi_977 = shade("{ pop 977 mul sin 1 add 2 div }")
+check("type 1 shading non-integer Nyquist wave matches integral", hi_977[2:-2, 2:-2], want977[None, :], 2)
+diag = shade("{ sub 0 gt { 1 } { 0 } ifelse }")
+diag_vals = np.array([diag[63 - i, i] for i in range(4, 60)], dtype=float)
+check("type 1 shading diagonal edge antialiased", diag_vals, 127.5, 20)
+diag_t1 = draw(b"/S sh", res=b"/Shading<</S<</ShadingType 1/ColorSpace/DeviceGray/Domain[0 64 0 64]/Function 5 0 R>>>>",
+               extra=[b"<</FunctionType 4/Domain[0 64 0 64]/Range[0 1]/Length 31>>stream\n{ sub 0 gt { 1 } { 0 } ifelse }\nendstream"], threads=1)
+diag_t4 = draw(b"/S sh", res=b"/Shading<</S<</ShadingType 1/ColorSpace/DeviceGray/Domain[0 64 0 64]/Function 5 0 R>>>>",
+               extra=[b"<</FunctionType 4/Domain[0 64 0 64]/Range[0 1]/Length 31>>stream\n{ sub 0 gt { 1 } { 0 } ifelse }\nendstream"], threads=4)
+check("type 1 shading antialiased identical across threads", diag_t4, diag_t1, 0)
+
 print("%d failed" % failed)
 sys.exit(1 if failed else 0)

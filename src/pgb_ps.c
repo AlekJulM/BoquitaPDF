@@ -2984,13 +2984,39 @@ void pgb_ps_eval_scalar(const pgb_ps_func *fn, const double *in, double *out) {
 typedef struct ps_grid_ctx {
     const pgb_ps_func *fn;
     int w, h;
+    int bx0, by0, bx1, by1;
     int rows_per_task;
     uint8_t *out_rgba;
+    uint16_t *out_rgba16;
+    const uint8_t *clip_mask;
+    uint8_t *flat_mask;
+    int aa_n;
     double d0, d1, d2, d3;
     pgb_mat dev_to_dom;
     _Atomic uint32_t *pal; /* Shared lock-free 64 KiB count-indexed RGBA8 palette cache */
     const struct ps_cols *cols;
 } ps_grid_ctx;
+
+/* Centrosymmetric 4x4 Correlated Multi-Jittered (CMJ) quadrature on [0, 1)^2:
+ * mean = (0.5, 0.5) exact, 16 strata per axis, first 4 points are centrosymmetric quadrant probes. */
+static const double k_cmj16_x[16] = {
+     4.5 / 16.0, 13.5 / 16.0,  2.5 / 16.0, 11.5 / 16.0,
+     0.5 / 16.0,  8.5 / 16.0, 12.5 / 16.0,  1.5 / 16.0,
+     5.5 / 16.0,  9.5 / 16.0,  6.5 / 16.0, 10.5 / 16.0,
+    14.5 / 16.0,  3.5 / 16.0,  7.5 / 16.0, 15.5 / 16.0
+};
+static const double k_cmj16_y[16] = {
+     1.5 / 16.0,  7.5 / 16.0,  8.5 / 16.0, 14.5 / 16.0,
+     0.5 / 16.0,  2.5 / 16.0,  3.5 / 16.0,  4.5 / 16.0,
+     5.5 / 16.0,  6.5 / 16.0,  9.5 / 16.0, 10.5 / 16.0,
+    11.5 / 16.0, 12.5 / 16.0, 13.5 / 16.0, 15.5 / 16.0
+};
+
+static inline uint16_t ps_f2u16(double v) {
+    if (v <= 0.0) return 0u;
+    if (v >= 1.0) return 65535u;
+    return (uint16_t)(v * 65535.0 + 0.5);
+}
 
 static inline void write_rgb_px(uint8_t *p, int n_out, const double *rgb) {
     if (n_out >= 3) {
@@ -2999,6 +3025,15 @@ static inline void write_rgb_px(uint8_t *p, int n_out, const double *rgb) {
         uint8_t g = pgb_f2u8(rgb[0]); p[0] = p[1] = p[2] = g;
     }
     p[3] = 255;
+}
+
+static inline void write_rgba_both(uint8_t *p8, uint16_t *p16, int n_out,
+                                   const double *rgb, double alpha) {
+    double r = rgb[0], gr = n_out >= 3 ? rgb[1] : rgb[0], b = n_out >= 3 ? rgb[2] : rgb[0];
+    p8[0] = pgb_f2u8(r); p8[1] = pgb_f2u8(gr); p8[2] = pgb_f2u8(b); p8[3] = pgb_f2u8(alpha);
+    if (p16) {
+        p16[0] = ps_f2u16(r); p16[1] = ps_f2u16(gr); p16[2] = ps_f2u16(b); p16[3] = ps_f2u16(alpha);
+    }
 }
 
 static inline void eval_epilogue_cached(const pgb_ps_func *fn, int next_pc,
@@ -4218,8 +4253,10 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
     if (fn->epilogue_slot < 0 || fn->epilogue_pc != next_pc || L->stack_depth > 16) return false;
     pgb_mat m = g->dev_to_dom;
     double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
-    double cx[4] = { (double)tx0 + 0.5, (double)(tx1 - 1) + 0.5, (double)tx0 + 0.5, (double)(tx1 - 1) + 0.5 };
-    double cy[4] = { (double)ty0 + 0.5, (double)ty0 + 0.5, (double)(ty1 - 1) + 0.5, (double)(ty1 - 1) + 0.5 };
+    /* Certify over the full continuous pixel footprint [tx0, tx1] x [ty0, ty1] so any certified tile
+     * is mathematically constant at every subpixel inside the tile. */
+    double cx[4] = { (double)tx0, (double)tx1, (double)tx0, (double)tx1 };
+    double cy[4] = { (double)ty0, (double)ty0, (double)ty1, (double)ty1 };
     double u_lo = 1e300, u_hi = -1e300, v_lo = 1e300, v_hi = -1e300;
     for (int k = 0; k < 4; k++) {
         double u = m.a * cx[k] + m.c * cy[k] + m.e;
@@ -4549,6 +4586,20 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
         uint32_t *row32 = (uint32_t *)(g->out_rgba + ((size_t)y * (size_t)g->w + (size_t)tx0) * 4u);
         int len = tx1 - tx0;
         for (int i = 0; i < len; i++) row32[i] = packed;
+        if (g->flat_mask) {
+            memset(g->flat_mask + (size_t)y * (size_t)g->w + (size_t)tx0, 1, (size_t)len);
+        }
+    }
+    return true;
+}
+
+static bool tile_all_clipped_out(const ps_grid_ctx *g, int tx0, int ty0, int tx1, int ty1) {
+    if (!g->clip_mask) return false;
+    for (int y = ty0; y < ty1; y++) {
+        const uint8_t *cr = g->clip_mask + (size_t)y * (size_t)g->w;
+        for (int x = tx0; x < tx1; x++) {
+            if (cr[x]) return false;
+        }
     }
     return true;
 }
@@ -4684,6 +4735,7 @@ static void render_tile_adaptive(const ps_grid_ctx *g, const ps_rerolled_loop *L
                                  int tx0, int ty0, int tx1, int ty1) {
     int tw = tx1 - tx0, th = ty1 - ty0;
     if (tw <= 0 || th <= 0) return;
+    if (tile_all_clipped_out(g, tx0, ty0, tx1, ty1)) return;
     int min_tile = S_next ? 2 : 4;
     if (tw >= min_tile && th >= min_tile) {
         if (eval_tile_interval_cert(g, L, S_next, lpc, next_pc, lit, seq_it, tx0, ty0, tx1, ty1))
@@ -6158,7 +6210,50 @@ static void ps_cols_flush(const ps_grid_ctx *g, double *mem, const uint32_t *at,
             const double v = c->out_slot[k] < 0 ? c->out_k[k] : ((const double *)SLOT(c->out_slot[k]))[i];
             rgb[k] = pgb_clampd(v, fn->range[2 * k], fn->range[2 * k + 1]);
         }
-        write_rgb_px(g->out_rgba + (size_t)at[i] * 4u, fn->n_out, rgb);
+        size_t off = (size_t)at[i] * 4u;
+        write_rgba_both(g->out_rgba + off, g->out_rgba16 ? g->out_rgba16 + off : NULL, fn->n_out, rgb, 1.0);
+    }
+}
+
+/* Area-integrated strip: n_px pixels, each with aa_n subsamples packed contiguously in mem */
+static void ps_cols_flush_aa(const ps_grid_ctx *g, double *mem, const uint32_t *at_px,
+                             const uint8_t *valid, int n_px, int aa_n) {
+    const pgb_ps_func *fn = g->fn;
+    const struct ps_cols *c = g->cols;
+    const int n_sub = n_px * aa_n;
+    const int len = (n_sub + COLS_STEP - 1) / COLS_STEP * COLS_STEP;
+    for (int k = 0; k < 2; k++) {
+        if (c->in_slot[k] < 0) continue;
+        double *in = SLOT(c->in_slot[k]);
+        for (int i = n_sub; i < len; i++) in[i] = in[0];
+    }
+    ps_cols_run(c, mem, len);
+    const double inv_n = 1.0 / (double)aa_n;
+    const double *out_p[4] = { NULL, NULL, NULL, NULL };
+    for (int k = 0; k < c->n_out && k < 4; k++) {
+        out_p[k] = c->out_slot[k] < 0 ? NULL : (const double *)SLOT(c->out_slot[k]);
+    }
+    for (int p = 0; p < n_px; p++) {
+        double acc[4] = { 0.0, 0.0, 0.0, 0.0 };
+        int cnt = 0;
+        const int base = p * aa_n;
+        for (int s = 0; s < aa_n; s++) {
+            if (!valid[base + s]) continue;
+            cnt++;
+            for (int k = 0; k < c->n_out && k < 4; k++) {
+                const double v = out_p[k] ? out_p[k][base + s] : c->out_k[k];
+                acc[k] += pgb_clampd(v, fn->range[2 * k], fn->range[2 * k + 1]);
+            }
+        }
+        size_t off = (size_t)at_px[p] * 4u;
+        if (cnt == 0) {
+            memset(g->out_rgba + off, 0, 4);
+            if (g->out_rgba16) memset(g->out_rgba16 + off, 0, 8);
+        } else {
+            for (int k = 0; k < c->n_out && k < 4; k++) acc[k] *= inv_n;
+            write_rgba_both(g->out_rgba + off, g->out_rgba16 ? g->out_rgba16 + off : NULL,
+                            fn->n_out, acc, (double)cnt * inv_n);
+        }
     }
 }
 
@@ -6171,61 +6266,549 @@ static void ps_cols_task(int idx, int wid, void *v) {
     if (!room) return;
     double *mem = (double *)(((uintptr_t)room + 63u) & ~(uintptr_t)63u);
     double *in[2] = { c->in_slot[0] < 0 ? NULL : (double *)SLOT(c->in_slot[0]), c->in_slot[1] < 0 ? NULL : (double *)SLOT(c->in_slot[1]) };
-    uint32_t at[COLS_STRIP];
-    int n = 0;
     const pgb_mat m = g->dev_to_dom;
-    const int y0 = idx * g->rows_per_task, y1 = y0 + g->rows_per_task < g->h ? y0 + g->rows_per_task : g->h;
-    for (int y = y0; y < y1; y++) {
-        const double py = (double)y + 0.5, bx = m.c * py + m.e + m.a * 0.5, by = m.d * py + m.f + m.b * 0.5;
-        for (int x = 0; x < g->w; x++) {
-            const double u = bx + m.a * (double)x, w = by + m.b * (double)x;
-            const uint32_t px = (uint32_t)y * (uint32_t)g->w + (uint32_t)x;
-            if (!(u >= g->d0 && u <= g->d1 && w >= g->d2 && w <= g->d3)) {
-                memset(g->out_rgba + (size_t)px * 4u, 0, 4);
-                continue;
+    const int y0 = g->by0 + idx * g->rows_per_task;
+    const int y1 = y0 + g->rows_per_task < g->by1 ? y0 + g->rows_per_task : g->by1;
+    const int aa_n = g->aa_n;
+
+    if (aa_n <= 1) {
+        uint32_t at[COLS_STRIP];
+        int n = 0;
+        for (int y = y0; y < y1; y++) {
+            const double py = (double)y + 0.5, bx = m.c * py + m.e + m.a * 0.5, by = m.d * py + m.f + m.b * 0.5;
+            const uint8_t *crow = g->clip_mask ? g->clip_mask + (size_t)y * (size_t)g->w : NULL;
+            for (int x = g->bx0; x < g->bx1; x++) {
+                if (crow && !crow[x]) continue;
+                const double u = bx + m.a * (double)x, w = by + m.b * (double)x;
+                const uint32_t px = (uint32_t)y * (uint32_t)g->w + (uint32_t)x;
+                if (!(u >= g->d0 && u <= g->d1 && w >= g->d2 && w <= g->d3)) {
+                    memset(g->out_rgba + (size_t)px * 4u, 0, 4);
+                    if (g->out_rgba16) memset(g->out_rgba16 + (size_t)px * 4u, 0, 8);
+                    continue;
+                }
+                if (in[0]) in[0][n] = pgb_clampd(u, fn->domain[0], fn->domain[1]);
+                if (in[1]) in[1][n] = pgb_clampd(w, fn->domain[2], fn->domain[3]);
+                at[n++] = px;
+                if (n == c->strip) { ps_cols_flush(g, mem, at, n); n = 0; }
             }
-            if (in[0]) in[0][n] = pgb_clampd(u, fn->domain[0], fn->domain[1]);
-            if (in[1]) in[1][n] = pgb_clampd(w, fn->domain[2], fn->domain[3]);
-            at[n++] = px;
-            if (n == c->strip) { ps_cols_flush(g, mem, at, n); n = 0; }
         }
+        if (n > 0) ps_cols_flush(g, mem, at, n);
+    } else {
+        double ox[64], oy[64];
+        if (aa_n == 64) {
+            for (int j = 0; j < 8; j++) {
+                for (int i = 0; i < 8; i++) {
+                    ox[j * 8 + i] = ((double)(i * 8 + j) + 0.5) * (1.0 / 64.0);
+                    oy[j * 8 + i] = ((double)(j * 8 + i) + 0.5) * (1.0 / 64.0);
+                }
+            }
+        } else {
+            for (int s = 0; s < aa_n; s++) { ox[s] = k_cmj16_x[s]; oy[s] = k_cmj16_y[s]; }
+        }
+        double du[64], dv[64];
+        for (int s = 0; s < aa_n; s++) {
+            du[s] = m.a * ox[s] + m.c * oy[s];
+            dv[s] = m.b * ox[s] + m.d * oy[s];
+        }
+        const int max_px = PGB_MAX(c->strip / aa_n, 1);
+        uint32_t at_px[COLS_STRIP];
+        uint8_t valid[COLS_STRIP];
+        int n_px = 0;
+        for (int y = y0; y < y1; y++) {
+            const double by0 = m.c * (double)y + m.e, by1 = m.d * (double)y + m.f;
+            const uint8_t *crow = g->clip_mask ? g->clip_mask + (size_t)y * (size_t)g->w : NULL;
+            for (int x = g->bx0; x < g->bx1; x++) {
+                if (crow && !crow[x]) continue;
+                const uint32_t px = (uint32_t)y * (uint32_t)g->w + (uint32_t)x;
+                const double u0 = by0 + m.a * (double)x, v0 = by1 + m.b * (double)x;
+                const int base = n_px * aa_n;
+                int any = 0;
+                for (int s = 0; s < aa_n; s++) {
+                    const double u = u0 + du[s], w = v0 + dv[s];
+                    const bool ok = (u >= g->d0 && u <= g->d1 && w >= g->d2 && w <= g->d3);
+                    valid[base + s] = ok ? 1u : 0u;
+                    any |= ok;
+                    if (in[0]) in[0][base + s] = pgb_clampd(u, fn->domain[0], fn->domain[1]);
+                    if (in[1]) in[1][base + s] = pgb_clampd(w, fn->domain[2], fn->domain[3]);
+                }
+                if (!any) {
+                    memset(g->out_rgba + (size_t)px * 4u, 0, 4);
+                    if (g->out_rgba16) memset(g->out_rgba16 + (size_t)px * 4u, 0, 8);
+                    continue;
+                }
+                at_px[n_px++] = px;
+                if (n_px == max_px) { ps_cols_flush_aa(g, mem, at_px, valid, n_px, aa_n); n_px = 0; }
+            }
+        }
+        if (n_px > 0) ps_cols_flush_aa(g, mem, at_px, valid, n_px, aa_n);
     }
-    if (n > 0) ps_cols_flush(g, mem, at, n);
 #undef SLOT
     free(room);
+}
+
+typedef struct ps_cols_aa_ctx {
+    const ps_grid_ctx *g;
+    const uint32_t *coords;
+    size_t n_coords;
+} ps_cols_aa_ctx;
+
+static void ps_cols_edge_aa_task(int chunk_idx, int wid, void *v) {
+    (void)wid;
+    const ps_cols_aa_ctx *a = (const ps_cols_aa_ctx *)v;
+    const ps_grid_ctx *g = a->g;
+    const pgb_ps_func *fn = g->fn;
+    const struct ps_cols *c = g->cols;
+    size_t i0 = (size_t)chunk_idx * 64u;
+    size_t i1 = i0 + 64u;
+    if (i1 > a->n_coords) i1 = a->n_coords;
+    double *room = (double *)malloc(((size_t)c->slots * (size_t)c->pitch + 8u) * sizeof(double));
+    if (!room) return;
+    double *mem = (double *)(((uintptr_t)room + 63u) & ~(uintptr_t)63u);
+    double *in[2] = { c->in_slot[0] < 0 ? NULL : (double *)(mem + (size_t)c->in_slot[0] * c->pitch),
+                      c->in_slot[1] < 0 ? NULL : (double *)(mem + (size_t)c->in_slot[1] * c->pitch) };
+    const pgb_mat m = g->dev_to_dom;
+    double du[16], dv[16];
+    for (int s = 0; s < 16; s++) {
+        du[s] = m.a * k_cmj16_x[s] + m.c * k_cmj16_y[s];
+        dv[s] = m.b * k_cmj16_x[s] + m.d * k_cmj16_y[s];
+    }
+    const int max_px = PGB_MAX(c->strip / 16, 1);
+    uint32_t at_px[COLS_STRIP];
+    uint8_t valid[COLS_STRIP];
+    int n_px = 0;
+    for (size_t i = i0; i < i1; i++) {
+        const uint32_t coord = a->coords[i];
+        const int x = (int)(coord & 0xFFFFu), y = (int)(coord >> 16);
+        const uint32_t px = (uint32_t)y * (uint32_t)g->w + (uint32_t)x;
+        const double u0 = m.a * (double)x + m.c * (double)y + m.e;
+        const double v0 = m.b * (double)x + m.d * (double)y + m.f;
+        const int base = n_px * 16;
+        int any = 0;
+        for (int s = 0; s < 16; s++) {
+            const double u = u0 + du[s], w2 = v0 + dv[s];
+            const bool ok = (u >= g->d0 && u <= g->d1 && w2 >= g->d2 && w2 <= g->d3);
+            valid[base + s] = ok ? 1u : 0u;
+            any |= ok;
+            if (in[0]) in[0][base + s] = pgb_clampd(u, fn->domain[0], fn->domain[1]);
+            if (in[1]) in[1][base + s] = pgb_clampd(w2, fn->domain[2], fn->domain[3]);
+        }
+        if (!any) {
+            memset(g->out_rgba + (size_t)px * 4u, 0, 4);
+            if (g->out_rgba16) memset(g->out_rgba16 + (size_t)px * 4u, 0, 8);
+            continue;
+        }
+        at_px[n_px++] = px;
+        if (n_px == max_px) { ps_cols_flush_aa(g, mem, at_px, valid, n_px, 16); n_px = 0; }
+    }
+    if (n_px > 0) ps_cols_flush_aa(g, mem, at_px, valid, n_px, 16);
+    free(room);
+}
+
+/* Adaptive boundary/filament supersampling for iterative Type 1 shadings (Pass 2) */
+typedef struct ps_aa_ctx {
+    const ps_grid_ctx *g;
+    const ps_rerolled_loop *L;
+    const ps_seq_loop *S_next;
+    int lpc, next_pc;
+    int64_t lit, seq_it;
+    const uint32_t *coords;
+    size_t n_coords;
+    int max_aa; /* 4 or 16 */
+} ps_aa_ctx;
+
+static inline void eval_loop_batch4(const ps_grid_ctx *g, const ps_rerolled_loop *L,
+                                    const ps_seq_loop *S_next, int lpc, int next_pc,
+                                    int64_t lit, int64_t seq_it,
+                                    const double us[4], const double vs[4],
+                                    uint8_t out4[4][4]) {
+    const pgb_ps_func *fn = g->fn;
+    const double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
+    bool all_in = true;
+    for (int k = 0; k < 4; k++) {
+        if (!(us[k] >= d0 && us[k] <= d1 && vs[k] >= d2 && vs[k] <= d3)) { all_in = false; break; }
+    }
+#if PGB_AVX2
+    if (all_in && L && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->stack_depth <= 16 && L->n_nodes <= 64) {
+        double s4[16][4];
+        for (int k = 0; k < 4; k++) {
+            s4[0][k] = pgb_clampd(us[k], fn->domain[0], fn->domain[1]);
+            s4[1][k] = pgb_clampd(vs[k], fn->domain[2], fn->domain[3]);
+            for (int p = 0; p < lpc; p++) s4[2 + p][k] = fn->code[p].val;
+        }
+        exec_avx2_cycle_fast(L, s4, lit);
+        if (S_next) exec_seq_avx2_fast(fn, S_next, s4, seq_it);
+        for (int k = 0; k < 4; k++) {
+            double stk[128];
+            for (int s = 0; s < L->stack_depth; s++) stk[s] = s4[s][k];
+            eval_epilogue_cached(fn, next_pc, stk, L->stack_depth, g->pal, out4[k]);
+        }
+        return;
+    }
+#elif PGB_ARM64
+    if (all_in && L && L->jit2_fn && (!S_next || S_next->jit2_fn) && fn->n_in == 2 &&
+        L->stack_depth == 2 + lpc && L->stack_depth <= 16) {
+        for (int pair = 0; pair < 4; pair += 2) {
+            double s2[32];
+            s2[0] = pgb_clampd(us[pair],     fn->domain[0], fn->domain[1]);
+            s2[1] = pgb_clampd(us[pair + 1], fn->domain[0], fn->domain[1]);
+            s2[2] = pgb_clampd(vs[pair],     fn->domain[2], fn->domain[3]);
+            s2[3] = pgb_clampd(vs[pair + 1], fn->domain[2], fn->domain[3]);
+            for (int p = 0; p < lpc; p++) {
+                s2[(2 + p) * 2 + 0] = fn->code[p].val;
+                s2[(2 + p) * 2 + 1] = fn->code[p].val;
+            }
+            exec_jit2_cycle_fast(L, s2, lit);
+            if (S_next) exec_seq_jit2_fast(fn, S_next, s2, seq_it);
+            double stk0[128], stk1[128];
+            for (int s = 0; s < L->stack_depth; s++) { stk0[s] = s2[s * 2]; stk1[s] = s2[s * 2 + 1]; }
+            eval_epilogue_cached(fn, next_pc, stk0, L->stack_depth, g->pal, out4[pair]);
+            eval_epilogue_cached(fn, next_pc, stk1, L->stack_depth, g->pal, out4[pair + 1]);
+        }
+        return;
+    }
+#endif
+    for (int k = 0; k < 4; k++) {
+        if (us[k] >= d0 && us[k] <= d1 && vs[k] >= d2 && vs[k] <= d3) {
+            double in[2] = { us[k], vs[k] }, rgb[4] = { 0 };
+            pgb_ps_eval_scalar(fn, in, rgb);
+            write_rgb_px(out4[k], fn->n_out, rgb);
+        } else {
+            memset(out4[k], 0, 4);
+        }
+    }
+}
+
+static void ps_grid_aa_task(int chunk_idx, int wid, void *v) {
+    (void)wid;
+    const ps_aa_ctx *a = (const ps_aa_ctx *)v;
+    const ps_grid_ctx *g = a->g;
+    const pgb_mat m = g->dev_to_dom;
+    size_t i0 = (size_t)chunk_idx * 32u;
+    size_t i1 = i0 + 32u;
+    if (i1 > a->n_coords) i1 = a->n_coords;
+
+    double du[16], dv[16];
+    for (int s = 0; s < 16; s++) {
+        du[s] = m.a * k_cmj16_x[s] + m.c * k_cmj16_y[s];
+        dv[s] = m.b * k_cmj16_x[s] + m.d * k_cmj16_y[s];
+    }
+
+    for (size_t i = i0; i < i1; i++) {
+        const uint32_t coord = a->coords[i];
+        const int x = (int)(coord & 0xFFFFu), y = (int)(coord >> 16);
+        const size_t px = (size_t)y * (size_t)g->w + (size_t)x;
+        uint8_t *dst8 = g->out_rgba + px * 4u;
+        const uint8_t p0[4] = { dst8[0], dst8[1], dst8[2], dst8[3] };
+        const double u0 = m.a * (double)x + m.c * (double)y + m.e;
+        const double v0 = m.b * (double)x + m.d * (double)y + m.f;
+
+        double us[4], vs[4];
+        uint8_t s4[4][4];
+        for (int k = 0; k < 4; k++) { us[k] = u0 + du[k]; vs[k] = v0 + dv[k]; }
+        eval_loop_batch4(g, a->L, a->S_next, a->lpc, a->next_pc, a->lit, a->seq_it, us, vs, s4);
+
+        uint32_t sum[4] = { 0, 0, 0, 0 };
+        bool agree = (a->max_aa <= 4);
+        bool all_close = true;
+        for (int k = 0; k < 4; k++) {
+            for (int c = 0; c < 4; c++) sum[c] += s4[k][c];
+            if (s4[k][3] != p0[3] ||
+                abs((int)s4[k][0] - (int)p0[0]) > 2 ||
+                abs((int)s4[k][1] - (int)p0[1]) > 2 ||
+                abs((int)s4[k][2] - (int)p0[2]) > 2) {
+                all_close = false;
+            }
+        }
+        int n_used = 4;
+        if (!agree && !all_close) {
+            for (int b = 4; b < 16; b += 4) {
+                for (int k = 0; k < 4; k++) { us[k] = u0 + du[b + k]; vs[k] = v0 + dv[b + k]; }
+                eval_loop_batch4(g, a->L, a->S_next, a->lpc, a->next_pc, a->lit, a->seq_it, us, vs, s4);
+                for (int k = 0; k < 4; k++) {
+                    for (int c = 0; c < 4; c++) sum[c] += s4[k][c];
+                }
+            }
+            n_used = 16;
+        }
+        const uint32_t half = (uint32_t)(n_used >> 1);
+        for (int c = 0; c < 4; c++) dst8[c] = (uint8_t)((sum[c] + half) / (uint32_t)n_used);
+        if (g->out_rgba16) {
+            uint16_t *dst16 = g->out_rgba16 + px * 4u;
+            for (int c = 0; c < 4; c++) dst16[c] = (uint16_t)((sum[c] * 257u + half) / (uint32_t)n_used);
+        }
+    }
+}
+
+/* Probe intra-pixel variation across active region to detect above-Nyquist oscillations or sharp edges */
+static void ps_probe_variation(const ps_grid_ctx *g, double *out_mean, double *out_max) {
+    *out_mean = 0.0;
+    *out_max = 0.0;
+    const int bw = g->bx1 - g->bx0, bh = g->by1 - g->by0;
+    if (bw <= 0 || bh <= 0) return;
+    const int gx = bw < 8 ? bw : 8, gy = bh < 8 ? bh : 8;
+    const pgb_mat m = g->dev_to_dom;
+    const pgb_ps_func *fn = g->fn;
+    double sum = 0.0, mx = 0.0;
+    int valid = 0;
+    for (int j = 0; j < gy; j++) {
+        int y = g->by0 + (int)(((int64_t)(2 * j + 1) * bh) / (2 * gy));
+        for (int i = 0; i < gx; i++) {
+            int x = g->bx0 + (int)(((int64_t)(2 * i + 1) * bw) / (2 * gx));
+            if (g->clip_mask && !g->clip_mask[(size_t)y * (size_t)g->w + (size_t)x]) continue;
+            double lo[3] = { 1e9, 1e9, 1e9 }, hi[3] = { -1e9, -1e9, -1e9 };
+            int in_cnt = 0;
+            for (int s = 0; s < 4; s++) {
+                double px = (double)x + k_cmj16_x[s], py = (double)y + k_cmj16_y[s];
+                double u = m.a * px + m.c * py + m.e, v = m.b * px + m.d * py + m.f;
+                if (!(u >= g->d0 && u <= g->d1 && v >= g->d2 && v <= g->d3)) continue;
+                double in[2] = { u, v }, rgb[4] = { 0 };
+                pgb_ps_eval_scalar(fn, in, rgb);
+                int nc = fn->n_out >= 3 ? 3 : 1;
+                for (int c = 0; c < nc; c++) {
+                    if (rgb[c] < lo[c]) lo[c] = rgb[c];
+                    if (rgb[c] > hi[c]) hi[c] = rgb[c];
+                }
+                in_cnt++;
+            }
+            if (in_cnt >= 2) {
+                int nc = fn->n_out >= 3 ? 3 : 1;
+                double sp = 0.0;
+                for (int c = 0; c < nc; c++) {
+                    double d = hi[c] - lo[c];
+                    if (d > sp) sp = d;
+                }
+                sum += sp;
+                if (sp > mx) mx = sp;
+                valid++;
+            }
+        }
+    }
+    if (valid > 0) {
+        *out_mean = sum / (double)valid;
+        *out_max = mx;
+    }
 }
 
 void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
                              double x0, double dx, double y0, double dy,
                              int w, int h, int nthreads,
                              uint8_t *out_rgba,
+                             uint16_t *out_rgba16,
+                             const uint8_t *clip_mask,
                              const double *clip_domain,
                              pgb_mat dev_to_dom, double page_scale_x, double page_scale_y) {
     (void)x0; (void)dx; (void)y0; (void)dy; (void)page_scale_x; (void)page_scale_y;
+    if (w <= 0 || h <= 0) return;
+
+    int bx0 = 0, by0 = 0, bx1 = w, by1 = h;
+    uint64_t active_px = (uint64_t)w * (uint64_t)h;
+    if (clip_mask) {
+        bx0 = w; by0 = h; bx1 = 0; by1 = 0;
+        active_px = 0;
+        for (int y = 0; y < h; y++) {
+            const uint8_t *cr = clip_mask + (size_t)y * (size_t)w;
+            int rx0 = -1, rx1 = -1;
+            for (int x = 0; x < w; x++) {
+                if (cr[x]) {
+                    if (rx0 < 0) rx0 = x;
+                    rx1 = x + 1;
+                    active_px++;
+                }
+            }
+            if (rx0 >= 0) {
+                if (rx0 < bx0) bx0 = rx0;
+                if (rx1 > bx1) bx1 = rx1;
+                if (y < by0) by0 = y;
+                by1 = y + 1;
+            }
+        }
+        if (active_px == 0) return;
+    }
+
     ps_grid_ctx ctx;
-    ctx.fn = fn; ctx.w = w; ctx.h = h; ctx.out_rgba = out_rgba;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fn = fn; ctx.w = w; ctx.h = h;
+    ctx.bx0 = bx0; ctx.by0 = by0; ctx.bx1 = bx1; ctx.by1 = by1;
+    ctx.out_rgba = out_rgba;
+    ctx.out_rgba16 = out_rgba16;
+    ctx.clip_mask = clip_mask;
+    ctx.aa_n = 1;
     ctx.d0 = clip_domain ? clip_domain[0] : fn->domain[0];
     ctx.d1 = clip_domain ? clip_domain[1] : fn->domain[1];
     ctx.d2 = clip_domain ? clip_domain[2] : fn->domain[2];
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
+
     /* The kernels for the loops found, unless a good part of the program is out of them */
     const bool kept = fn->main_loop_pc >= 0;
     struct ps_cols *cols = kept || (uint64_t)w * (uint64_t)h >= UINT32_MAX ? NULL : ps_cols_build(fn);
     if (cols) {
         ctx.cols = cols;
         ctx.pal = NULL;
-        const int rows = PGB_MAX(cols->strip / PGB_MAX(w, 1), 1); /* whole strips, if they can be */
+        const uint64_t ops_per_px = (uint64_t)(cols->n > 0 ? cols->n : 1);
+        if (fn->n_in == 2 && (cols->in_slot[0] >= 0 || cols->in_slot[1] >= 0) &&
+            active_px <= 4194304ULL && active_px * ops_per_px <= 60000000ULL) {
+            double mean_sp = 0.0, max_sp = 0.0;
+            ps_probe_variation(&ctx, &mean_sp, &max_sp);
+            if (mean_sp > 0.03) {
+                if (cols->strip >= 64 && active_px * ops_per_px * 64ULL <= 200000000ULL) ctx.aa_n = 64;
+                else if (cols->strip >= 16 && active_px * ops_per_px * 16ULL <= 400000000ULL) ctx.aa_n = 16;
+                else if (cols->strip >= 4 && active_px * ops_per_px * 4ULL <= 400000000ULL) ctx.aa_n = 4;
+            } else if (max_sp > 0.15) {
+                if (cols->strip >= 16 && active_px * ops_per_px * 16ULL <= 100000000ULL) ctx.aa_n = 16;
+                else if (cols->strip >= 4 && active_px * ops_per_px * 4ULL <= 100000000ULL) ctx.aa_n = 4;
+            }
+        }
+        const int bh = by1 - by0, bw = bx1 - bx0;
+        const int px_per_strip = PGB_MAX(cols->strip / ctx.aa_n, 1);
+        const int rows = PGB_MAX(px_per_strip / PGB_MAX(bw, 1), 1);
         ctx.rows_per_task = rows;
-        pgb_parallel_for((h + rows - 1) / rows, nthreads, ps_cols_task, &ctx);
+        pgb_parallel_for((bh + rows - 1) / rows, nthreads, ps_cols_task, &ctx);
+        /* Edge refinement for sharp boundaries in smooth non-loop Type 1 shadings */
+        if (ctx.aa_n == 1 && fn->n_in == 2 && (cols->in_slot[0] >= 0 || cols->in_slot[1] >= 0) &&
+            cols->strip >= 16 && active_px <= 1048576ULL && active_px * ops_per_px <= 20000000ULL &&
+            w <= 65535 && h <= 65535) {
+            uint32_t *coords = NULL;
+            size_t n_aa = 0, cap_aa = 0;
+            for (int y = by0; y < by1; y++) {
+                for (int x = bx0; x < bx1; x++) {
+                    const size_t px = (size_t)y * (size_t)w + (size_t)x;
+                    if (clip_mask && !clip_mask[px]) continue;
+                    const uint8_t *p = out_rgba + px * 4u;
+                    bool edge = false;
+                    const int dx4[4] = { -1, 1, 0, 0 }, dy4[4] = { 0, 0, -1, 1 };
+                    for (int k = 0; k < 4; k++) {
+                        int nx = x + dx4[k], ny = y + dy4[k];
+                        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                        const uint8_t *q = out_rgba + ((size_t)ny * (size_t)w + (size_t)nx) * 4u;
+                        if (q[3] != p[3] ||
+                            abs((int)q[0] - (int)p[0]) > 6 ||
+                            abs((int)q[1] - (int)p[1]) > 6 ||
+                            abs((int)q[2] - (int)p[2]) > 6) {
+                            edge = true;
+                            break;
+                        }
+                    }
+                    if (edge) {
+                        if (n_aa == cap_aa) {
+                            size_t ncap = cap_aa ? cap_aa * 2u : 256u;
+                            uint32_t *nc = (uint32_t *)realloc(coords, ncap * sizeof(uint32_t));
+                            if (!nc) { free(coords); coords = NULL; n_aa = 0; break; }
+                            coords = nc; cap_aa = ncap;
+                        }
+                        coords[n_aa++] = ((uint32_t)y << 16) | (uint32_t)x;
+                    }
+                }
+                if (n_aa == 0 && cap_aa > 0) break;
+            }
+            if (n_aa > 0 && n_aa * ops_per_px * 16ULL <= 50000000ULL) {
+                ps_cols_aa_ctx caa = { &ctx, coords, n_aa };
+                pgb_parallel_for((int)((n_aa + 63u) / 64u), nthreads, ps_cols_edge_aa_task, &caa);
+            }
+            free(coords);
+        }
         ps_cols_free(cols);
         return;
     }
+
     ctx.cols = NULL;
     ctx.pal = (fn->epilogue_slot >= 0) ? (_Atomic uint32_t *)calloc(PS_PALETTE_MAX, sizeof(_Atomic uint32_t)) : NULL;
+    const bool do_aa = (fn->n_in == 2 && fn->main_loop_pc >= 0 &&
+                        (uint64_t)w * (uint64_t)h <= 4194304ULL && w <= 65535 && h <= 65535);
+    if (do_aa) ctx.flat_mask = (uint8_t *)calloc((size_t)w * (size_t)h, 1);
     int rows_per_task = (fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0) ? 8 : 4;
     ctx.rows_per_task = rows_per_task;
     int ntasks = (h + rows_per_task - 1) / rows_per_task;
     pgb_parallel_for(ntasks, nthreads, ps_grid_row_task, &ctx);
+
+    if (out_rgba16) {
+        size_t npx = (size_t)w * (size_t)h * 4u;
+        for (size_t i = 0; i < npx; i++) out_rgba16[i] = (uint16_t)((uint32_t)out_rgba[i] * 257u);
+    }
+
+    if (do_aa && ctx.flat_mask) {
+        const size_t npx = (size_t)w * (size_t)h;
+        uint8_t *need = (uint8_t *)calloc(npx, 1);
+        if (need) {
+            size_t n_aa = 0;
+            for (int y = by0; y < by1; y++) {
+                for (int x = bx0; x < bx1; x++) {
+                    const size_t px = (size_t)y * (size_t)w + (size_t)x;
+                    if (ctx.flat_mask[px] || (clip_mask && !clip_mask[px])) continue;
+                    const uint8_t *p = out_rgba + px * 4u;
+                    bool edge = false;
+                    const int dx4[4] = { -1, 1, 0, 0 }, dy4[4] = { 0, 0, -1, 1 };
+                    for (int k = 0; k < 4; k++) {
+                        int nx = x + dx4[k], ny = y + dy4[k];
+                        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                        const uint8_t *q = out_rgba + ((size_t)ny * (size_t)w + (size_t)nx) * 4u;
+                        if (q[3] != p[3] ||
+                            abs((int)q[0] - (int)p[0]) > 6 ||
+                            abs((int)q[1] - (int)p[1]) > 6 ||
+                            abs((int)q[2] - (int)p[2]) > 6) {
+                            edge = true;
+                            break;
+                        }
+                    }
+                    if (edge) need[px] = 1;
+                }
+            }
+            /* Dilate edge set by 1 pixel into adjacent non-certified pixels to capture subpixel filaments */
+            for (int y = by0; y < by1; y++) {
+                for (int x = bx0; x < bx1; x++) {
+                    const size_t px = (size_t)y * (size_t)w + (size_t)x;
+                    if (need[px] == 1) { n_aa++; continue; }
+                    if (ctx.flat_mask[px] || (clip_mask && !clip_mask[px])) continue;
+                    bool adj = false;
+                    for (int dy2 = -1; dy2 <= 1 && !adj; dy2++) {
+                        int ny = y + dy2;
+                        if (ny < 0 || ny >= h) continue;
+                        for (int dx2 = -1; dx2 <= 1; dx2++) {
+                            int nx = x + dx2;
+                            if (nx < 0 || nx >= w) continue;
+                            if (need[(size_t)ny * (size_t)w + (size_t)nx] == 1) { adj = true; break; }
+                        }
+                    }
+                    if (adj) { need[px] = 2; n_aa++; }
+                }
+            }
+            if (n_aa > 0) {
+                uint32_t *coords = (uint32_t *)malloc(n_aa * sizeof(uint32_t));
+                if (coords) {
+                    size_t ci = 0;
+                    for (int y = by0; y < by1; y++) {
+                        for (int x = bx0; x < bx1; x++) {
+                            if (need[(size_t)y * (size_t)w + (size_t)x]) {
+                                coords[ci++] = ((uint32_t)y << 16) | (uint32_t)x;
+                            }
+                        }
+                    }
+                    int lpc = fn->main_loop_pc;
+                    const ps_rerolled_loop *L = &fn->loops[fn->code[lpc].loop_idx];
+                    int64_t lit = fn->code[lpc].j1;
+                    const ps_seq_loop *S_next = NULL;
+                    int64_t seq_it = 0;
+                    int next_pc = lpc + 1;
+                    if (lpc + 1 < fn->code_len && fn->code[lpc + 1].op == PS_REPEAT_SEQ) {
+                        const ps_seq_loop *cand = &fn->seqs[fn->code[lpc + 1].loop_idx];
+                        if (cand->stack_depth == L->stack_depth) {
+                            S_next = cand;
+                            seq_it = fn->code[lpc + 1].j1;
+                            next_pc = lpc + 2;
+                        }
+                    }
+                    ps_aa_ctx actx = {
+                        &ctx, L, S_next, lpc, next_pc, lit, seq_it,
+                        coords, ci, (ci > npx / 3u) ? 4 : 16
+                    };
+                    int aa_chunks = (int)((ci + 31u) / 32u);
+                    pgb_parallel_for(aa_chunks, nthreads, ps_grid_aa_task, &actx);
+                    free(coords);
+                }
+            }
+            free(need);
+        }
+    }
+    free(ctx.flat_mask);
     free(ctx.pal);
 }

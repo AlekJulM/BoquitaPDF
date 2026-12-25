@@ -3213,14 +3213,21 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                             bool direct = (g->bm == PGB_BM_NORMAL && g->ca >= 0.999 &&
                                            !rc->surf->clip && !g->smask);
                             if (direct) {
-                                pgb_surface_begin_u8_write(rc->surf);
+                                uint16_t *dst16 = (covers && rc->surf->rgba16 && rc->surf->hi_state == 1)
+                                                      ? rc->surf->rgba16 : NULL;
+                                if (!dst16) pgb_surface_begin_u8_write(rc->surf);
                                 pgb_ps_eval_grid_2d_rgb(ps, 0, 0, 0, 0, rc->surf->w, rc->surf->h,
-                                                        rc->nthreads, rc->surf->rgba, dom,
+                                                        rc->nthreads, rc->surf->rgba, dst16, NULL, dom,
                                                         dev_to_dom, 1.0, 1.0);
                             } else {
                                 pgb_surface tmp = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
+                                if (rc->surf->rgba16 && rc->surf->hi_state == 1 &&
+                                    (uint64_t)tmp.w * (uint64_t)tmp.h <= 4194304ULL) {
+                                    tmp.rgba16 = (uint16_t *)calloc((size_t)tmp.w * (size_t)tmp.h * 4u, sizeof(uint16_t));
+                                    if (tmp.rgba16) tmp.hi_state = 1;
+                                }
                                 pgb_ps_eval_grid_2d_rgb(ps, 0, 0, 0, 0, tmp.w, tmp.h,
-                                                        rc->nthreads, tmp.rgba, dom,
+                                                        rc->nthreads, tmp.rgba, tmp.rgba16, rc->surf->clip, dom,
                                                         dev_to_dom, 1.0, 1.0);
                                 pgb_composite_surface(rc->surf, &tmp, pgb_mat_ident(),
                                                       g->ca, g->bm, g->smask, rc->nthreads);
