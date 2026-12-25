@@ -83,6 +83,9 @@ jobs:
       - name: Rules of the standard that few files use
         run: /tmp/venv/bin/python3 tests/rules.py /tmp/boquita-bin/boquitapdf
 
+      - name: Text smaller than two pixels
+        run: /tmp/venv/bin/python3 tests/tiny_text.py /tmp/boquita-bin/boquitapdf
+
       - name: Verify Estabilidad (hostile + 150 fuzz under ASan + UBSan)
         run: |
           mkdir -p /tmp/pdf-arena/lectores/bin-asan
