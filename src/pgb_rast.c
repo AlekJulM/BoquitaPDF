@@ -1606,6 +1606,7 @@ struct pgb_fill_plan {
     band_scan_ctx c; /* no rows if there is nothing to draw */
     rast_edge *edges;
     overlap_box *boxes;
+    bool apart; /* too big for the room: it has its own memory */
     /* A small polygon, which is quicker to draw than to make ready: only what it is */
     bool quick;
     pgb_mat ctm;
@@ -3292,11 +3293,85 @@ void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                      r, g, b, alpha, bm, smask, nthreads, 0, surf->h, NULL, NULL);
 }
 
+typedef struct plan_block {
+    struct plan_block *next;
+    size_t used, cap;
+    _Alignas(16) uint8_t at[];
+} plan_block;
+
+/* 16-byte aligned, not cleared */
+static uint8_t *plan_room_take(pgb_plan_room *room, size_t size) {
+    enum { BLOCK = 256 * 1024 };
+    size = (size + 15u) & ~(size_t)15u;
+    plan_block *b = room->last;
+    while (b && b->cap - b->used < size && b->next) b = b->next; /* those after the last one are empty */
+    if (!b || b->cap - b->used < size) {
+        const size_t cap = PGB_MAX(size, (size_t)BLOCK);
+        plan_block *const n = (plan_block *)malloc(sizeof(plan_block) + cap);
+        if (!n) return NULL;
+        n->next = NULL;
+        n->used = 0;
+        n->cap = cap;
+        if (b) b->next = n; else room->first = n;
+        b = n;
+    }
+    room->last = b;
+    uint8_t *const p = b->at + b->used;
+    b->used += size;
+    return p;
+}
+
+void pgb_plan_room_empty(pgb_plan_room *room) {
+    enum { KEPT = 16 }; /* blocks */
+    int n = 0;
+    for (plan_block **q = &room->first; *q;) {
+        plan_block *const b = *q;
+        if (++n > KEPT) { *q = b->next; free(b); continue; }
+        b->used = 0;
+        q = &b->next;
+    }
+    room->last = room->first;
+}
+
+void pgb_plan_room_free(pgb_plan_room *room) {
+    for (plan_block *b = room->first, *next; b; b = next) { next = b->next; free(b); }
+    room->first = room->last = NULL;
+}
+
+static void plan_release(pgb_fill_plan *f) {
+    free((void *)f->c.band_edges);
+    free((void *)f->c.band_off);
+    free(f->edges);
+    free(f->boxes);
+}
+
 pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, bool even_odd,
-                                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask) {
+                                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_plan_room *room) {
     if (path->pts_len + path->subs_len >= 32768u) return NULL;                                 /* may be drawn the exact way */
-    pgb_fill_plan *const f = (pgb_fill_plan *)calloc(1, sizeof(*f));
-    if (f) raster_fill_impl(surf, NULL, false, surf->w, surf->h, path, ctm, even_odd, r, g, b, alpha, bm, smask, 1, 0, surf->h, f, NULL);
+    pgb_fill_plan made = {0};
+    raster_fill_impl(surf, NULL, false, surf->w, surf->h, path, ctm, even_odd, r, g, b, alpha, bm, smask, 1, 0, surf->h, &made, NULL);
+    /* There may be thousands, drawn by other threads: together in few blocks, nobody has to give back what others took */
+    enum { SMALL = 32 * 1024 };
+    const size_t own = made.quick ? sizeof(made) : offsetof(pgb_fill_plan, quick) + sizeof(made.quick);
+    const size_t n_boxes = made.boxes && made.c.box == made.boxes ? made.c.n_box : 0;
+    const size_t at_edges = (own + 15u) & ~(size_t)15u, at_boxes = at_edges + (made.edges ? made.c.ne : 0) * sizeof(rast_edge);
+    const size_t size = at_boxes + n_boxes * sizeof(overlap_box);
+    made.apart = made.c.band_off != NULL || size > SMALL;
+    uint8_t *const at = plan_room_take(room, made.apart ? own : size);
+    if (!at) { plan_release(&made); return NULL; }
+    pgb_fill_plan *const f = (pgb_fill_plan *)at;
+    if (!made.apart) {
+        rast_edge *const edges = made.edges;
+        overlap_box *const boxes = made.boxes;
+        if (edges) memcpy(at + at_edges, edges, made.c.ne * sizeof(rast_edge));
+        if (n_boxes) made.c.box = memcpy(at + at_boxes, boxes, n_boxes * sizeof(overlap_box));
+        made.c.edges = (const rast_edge *)(at + at_edges);
+        made.edges = NULL;
+        made.boxes = NULL;
+        free(edges);
+        free(boxes);
+    }
+    memcpy(at, &made, own);
     return f;
 }
 
@@ -3325,12 +3400,7 @@ void pgb_raster_fill_span(const pgb_fill_plan *f, int *y0, int *y1) {
 }
 
 void pgb_raster_fill_plan_free(pgb_fill_plan *f) {
-    if (!f) return;
-    free((void *)f->c.band_edges);
-    free((void *)f->c.band_off);
-    free(f->edges);
-    free(f->boxes);
-    free(f);
+    if (f && f->apart) plan_release(f);
 }
 
 void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,

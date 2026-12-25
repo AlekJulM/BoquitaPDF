@@ -1412,7 +1412,7 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
 typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE } later_kind;
 
 enum { LATER_STRIP = 16, LATER_SPIN = 2000, LATER_JOBS = 4096, LATER_FEW = 512, LATER_PIECE = 2, LATER_LINES = 8, LATER_PTS = 4096, LATER_DASH = 4,
-       LATER_ROWS = 32 };
+       LATER_ROWS = 32, LATER_BATCH = 1024, LATER_BEHIND = 16 };
 
 typedef struct later_job {
     later_kind kind;
@@ -1424,6 +1424,7 @@ typedef struct later_job {
     pgb_subpath *own_subs;
     size_t n_pts, n_subs;
     bool simple, even_odd;
+    bool nothing;                         /* it turns out to have no outline */
     pgb_mat m;
     double width, miter, dash[LATER_DASH], phase;
     int cap, join, n_dash;
@@ -1458,6 +1459,14 @@ struct pgb_later {
     int waiting;
     size_t left;
     atomic_int n_ready; /* less than 0 when nothing is left */
+    struct later_room { pgb_plan_room plans; atomic_bool taken; } *rooms; /* as many as threads */
+    /* A queue that is drawn by the other cores while this one is filled: it has the arrays that this one had */
+    pgb_later *behind;
+    bool is_out;               /* it is being drawn */
+    pgb_async planning, painting;
+    atomic_int to_plan, to_paint; /* pieces, strips */
+    int32_t (*span)[2];
+    bool is_painted;
 };
 
 static inline void later_pause(void) {
@@ -1480,14 +1489,22 @@ pgb_later *pgb_later_new(pgb_surface *surf, int nthreads) {
         l->surf = surf;
         l->nthreads = nthreads;
         l->n_strips = (surf->h + LATER_STRIP - 1) / LATER_STRIP;
+        l->rooms = (struct later_room *)calloc((size_t)PGB_MAX(nthreads, 1), sizeof(*l->rooms));
+        if (!l->rooms) { free(l); return NULL; }
         pthread_mutex_init(&l->mu, NULL);
         pthread_cond_init(&l->cv, NULL);
     }
     return l;
 }
 
+static void later_wait(pgb_later *l);
+
 void pgb_later_free(pgb_later *l) {
     if (!l) return;
+    later_wait(l);
+    pgb_later_free(l->behind);
+    for (int i = 0; i < l->nthreads; i++) pgb_plan_room_free(&l->rooms[i].plans);
+    free(l->rooms);
     free(l->jobs);
     free(l->items);
     free(l->pts);
@@ -1532,14 +1549,18 @@ static void later_reach(const pgb_later *l, later_job *j, double y0, double y1) 
     j->strip1 = (int)pgb_clampd(ceil((y1 + 2.0) / LATER_STRIP), 0.0, l->n_strips);
 }
 
-/* `room` is a path to make it in, that may come with memory from the one before */
-static void later_outline(const pgb_later *l, later_job *j, pgb_path *room) {
-    if (j->kind != LATER_TEXT) return;
+/* The outline of a text. `room` may come with memory from the one before */
+static void later_text_path(const pgb_later *l, const later_job *j, pgb_path *room) {
     pgb_path_reset(room);
     room->raw_overflow = true; /* only the points are wanted */
     room->px_tol = GLYPH_PX_TOL;
-    const bool apart = ttf_run_path(j->slot, &j->slot->tf, l->items + j->items, j->n_items, j->scale, j->th, j->trise, j->m, true, true, room, NULL, NULL);
-    j->simple = apart;
+    room->simple = ttf_run_path(j->slot, &j->slot->tf, l->items + j->items, j->n_items, j->scale, j->th, j->trise, j->m, true, true, room, NULL, NULL);
+}
+
+static void later_outline(const pgb_later *l, later_job *j, pgb_path *room) {
+    if (j->kind != LATER_TEXT) return;
+    later_text_path(l, j, room);
+    j->simple = room->simple;
     j->n_pts = j->n_subs = 0;
     j->own_pts = room->subs_len > 0 ? (pgb_pt *)malloc(room->pts_len * sizeof(pgb_pt)) : NULL;
     j->own_subs = j->own_pts ? (pgb_subpath *)malloc(room->subs_len * sizeof(pgb_subpath)) : NULL;
@@ -1651,17 +1672,32 @@ static bool later_deal(pgb_later *l) {
     return true;
 }
 
-static void later_plan_task(int idx, int wid, void *v) {
-    (void)wid;
-    pgb_later *l = (pgb_later *)v;
-    const size_t to = PGB_MIN(((size_t)idx + 1u) * LATER_PIECE, l->n);
-    for (size_t i = (size_t)idx * LATER_PIECE; i < to; i++) {
+static void later_plan(const pgb_later *l, size_t from, size_t to, pgb_plan_room *plans) {
+    pgb_path room;
+    pgb_path_init(&room);
+    for (size_t i = from; i < to; i++) {
         later_job *const j = &l->jobs[i];
-        if (j->kind == LATER_STROKE || j->n_subs == 0) continue;
-        const pgb_path path = later_path(l, j);
+        if (j->kind == LATER_STROKE) continue;
+        /* The outline of a text is only for its plan, and it is still in the caches: it does not stay */
+        pgb_path path = later_path(l, j);
+        if (j->kind == LATER_TEXT && !j->own_pts) {
+            later_text_path(l, j, &room);
+            path.pts = room.pts;
+            path.subs = room.subs;
+            path.pts_len = path.pts_cap = room.pts_len;
+            path.subs_len = path.subs_cap = room.subs_len;
+            path.simple = room.simple;
+        }
+        if (path.subs_len == 0) { j->nothing = true; continue; }
         j->plan = pgb_raster_fill_plan(l->surf, &path, j->kind == LATER_TEXT ? pgb_mat_ident() : j->m, j->even_odd,
-                                       j->r, j->g, j->b, j->alpha, j->bm, j->smask);
+                                       j->r, j->g, j->b, j->alpha, j->bm, j->smask, plans);
     }
+    pgb_path_free(&room);
+}
+
+static void later_plan_task(int idx, int wid, void *v) {
+    const pgb_later *const l = (const pgb_later *)v;
+    later_plan(l, (size_t)idx * LATER_PIECE, PGB_MIN(((size_t)idx + 1u) * LATER_PIECE, l->n), &l->rooms[wid].plans);
 }
 
 typedef struct later_rows {
@@ -1679,50 +1715,144 @@ static void later_rows_task(int idx, int wid, void *v) {
     }
 }
 
-/* Jobs that lie one on another: they are made ready all at once, and then each strip of the page goes through them */
-static void later_draw_piled(pgb_later *l) {
-    pgb_parallel_for((int)((l->n + LATER_PIECE - 1u) / LATER_PIECE), l->nthreads, later_plan_task, l);
-    int32_t (*const span)[2] = (int32_t (*)[2])calloc(l->n, sizeof(*span));
+/* The rows of each job. Says if all are ready to be drawn by strips */
+static bool later_spans(pgb_later *l) {
+    l->span = (int32_t (*)[2])calloc(l->n, sizeof(*l->span));
+    bool all = l->span != NULL;
     for (size_t i = 0; i < l->n; i++) {
         int y0 = 0, y1 = 0;
         if (l->jobs[i].plan) pgb_raster_fill_span(l->jobs[i].plan, &y0, &y1);
-        if (span) { span[i][0] = y0; span[i][1] = y0 < y1 ? y1 : y0; }
+        else                 all = all && l->jobs[i].nothing;
+        if (l->span) { l->span[i][0] = y0; l->span[i][1] = y0 < y1 ? y1 : y0; }
     }
-    for (size_t i = 0; i < l->n;) {
-        if (l->jobs[i].n_subs > 0 && (!l->jobs[i].plan || !span)) { later_draw(l, &l->jobs[i++], l->nthreads); continue; }
-        later_rows r = { l, i, i, (const int32_t (*)[2])span };
-        while (r.to < l->n && (l->jobs[r.to].n_subs == 0 || l->jobs[r.to].plan)) r.to++;
-        pgb_parallel_for((l->surf->h + LATER_ROWS - 1) / LATER_ROWS, l->nthreads, later_rows_task, &r);
-        i = r.to;
-    }
-    free(span);
+    return all;
+}
+
+static void later_piled_free(pgb_later *l) {
     for (size_t i = 0; i < l->n; i++) {
         later_job *const j = &l->jobs[i];
         pgb_raster_fill_plan_free(j->plan);
         free(j->own_pts);
         free(j->own_subs);
     }
+    for (int i = 0; i < l->nthreads; i++) pgb_plan_room_empty(&l->rooms[i].plans);
+    free(l->span);
+    l->span = NULL;
+}
+
+/* Jobs that lie one on another: they are made ready all at once, and then each strip of the page goes through them */
+static void later_draw_piled(pgb_later *l, bool ready) {
+    if (!ready) {
+        pgb_parallel_for((int)((l->n + LATER_PIECE - 1u) / LATER_PIECE), l->nthreads, later_plan_task, l);
+        (void)later_spans(l);
+    }
+    int32_t (*const span)[2] = l->span;
+    for (size_t i = 0; i < l->n;) {
+        if (!l->jobs[i].nothing && (!l->jobs[i].plan || !span)) {
+            pgb_path room;
+            pgb_path_init(&room);
+            if (!l->jobs[i].own_pts) later_outline(l, &l->jobs[i], &room);
+            pgb_path_free(&room);
+            later_draw(l, &l->jobs[i++], l->nthreads);
+            continue;
+        }
+        later_rows r = { l, i, i, (const int32_t (*)[2])span };
+        while (r.to < l->n && (l->jobs[r.to].nothing || l->jobs[r.to].plan)) r.to++;
+        pgb_parallel_for((l->surf->h + LATER_ROWS - 1) / LATER_ROWS, l->nthreads, later_rows_task, &r);
+        i = r.to;
+    }
+    later_piled_free(l);
+}
+
+static void behind_paint_task(int idx, int wid, void *v) {
+    const pgb_later *const l = (const pgb_later *)v;
+    later_rows r = { l, 0, l->n, (const int32_t (*)[2])l->span };
+    later_rows_task(idx, wid, &r);
+    atomic_fetch_sub_explicit(&((pgb_later *)v)->to_paint, 1, memory_order_release);
+}
+
+/* Whoever is done with the last piece has the painting begin */
+static void behind_plan_task(int idx, int wid, void *v) {
+    (void)wid; /* the same one for all in what is left for later: there are as many rooms as may be at it */
+    pgb_later *const l = (pgb_later *)v;
+    int k = 0;
+    while (atomic_exchange_explicit(&l->rooms[k].taken, true, memory_order_acquire)) k = (k + 1) % l->nthreads;
+    later_plan(l, (size_t)idx * LATER_BEHIND, PGB_MIN(((size_t)idx + 1u) * LATER_BEHIND, l->n), &l->rooms[k].plans);
+    atomic_store_explicit(&l->rooms[k].taken, false, memory_order_release);
+    if (atomic_fetch_sub_explicit(&l->to_plan, 1, memory_order_acq_rel) != 1) return;
+    l->is_painted = later_spans(l);
+    if (l->is_painted) pgb_async_go(&l->painting);
+}
+
+/* The queue behind is on the page when this returns */
+static void later_wait(pgb_later *l) {
+    if (!l->is_out) return;
+    pgb_later *const b = l->behind;
+    pgb_async_wait(&b->planning);
+    if (b->is_painted) {
+        pgb_async_wait(&b->painting);
+        later_piled_free(b);
+    } else {
+        later_draw_piled(b, true);
+    }
+    b->n = b->n_items = b->n_pts = b->n_subs = 0;
+    b->work = 0.0;
+    l->is_out = false;
+}
+
+/* Has the other cores draw what is in the queue while it is filled again. Only fills: strokes go another way */
+static bool later_hand_out(pgb_later *l) {
+    if (l->is_out || l->nthreads < 2 || l->work < LATER_FEW) return false;
+    for (size_t i = 0; i < l->n; i++) if (l->jobs[i].kind == LATER_STROKE) return false;
+    if (!l->behind && !(l->behind = pgb_later_new(l->surf, l->nthreads))) return false;
+    pgb_later *const b = l->behind;
+#define LATER_SWAP(type, f) do { type const was = l->f; l->f = b->f; b->f = was; } while (0)
+    LATER_SWAP(later_job *, jobs);       LATER_SWAP(size_t, n);       LATER_SWAP(size_t, cap);
+    LATER_SWAP(glyph_run_item *, items); LATER_SWAP(size_t, n_items); LATER_SWAP(size_t, cap_items);
+    LATER_SWAP(pgb_pt *, pts);           LATER_SWAP(size_t, n_pts);   LATER_SWAP(size_t, cap_pts);
+    LATER_SWAP(pgb_subpath *, subs);     LATER_SWAP(size_t, n_subs);  LATER_SWAP(size_t, cap_subs);
+    LATER_SWAP(double, work);
+#undef LATER_SWAP
+    const int pieces = (int)((b->n + LATER_BEHIND - 1u) / LATER_BEHIND), strips = (b->surf->h + LATER_ROWS - 1) / LATER_ROWS;
+    b->is_painted = false;
+    atomic_store_explicit(&b->to_plan, pieces, memory_order_relaxed);
+    atomic_store_explicit(&b->to_paint, strips, memory_order_relaxed);
+    b->planning = (pgb_async){ .fn = behind_plan_task, .ctx = b, .count = pieces, .max_threads = b->nthreads };
+    b->painting = (pgb_async){ .fn = behind_paint_task, .ctx = b, .count = strips, .max_threads = b->nthreads };
+    l->is_out = true;
+    pgb_async_go(&b->planning);
+    return true;
+}
+
+/* Room for one more in the queue */
+static void later_next(pgb_later *l) {
+    if (l->n < LATER_BATCH || (l->n % LATER_BATCH != 0 && l->n < LATER_JOBS)) return;
+    if (l->is_out && (l->n == LATER_JOBS || atomic_load_explicit(&l->behind->to_paint, memory_order_acquire) == 0)) later_wait(l);
+    if (!later_hand_out(l) && l->n >= LATER_JOBS) pgb_later_settle(l);
 }
 
 void pgb_later_settle(pgb_later *l) {
-    if (!l || l->n == 0) return;
+    if (!l || (l->n == 0 && !l->is_out)) return;
     pgb_later *const was = g_later;
     g_later = NULL;
+    later_wait(l);
+    if (l->n == 0) { g_later = was; return; }
     if (l->work < LATER_FEW || l->n < 2) {
         pgb_path room;
         pgb_path_init(&room);
         for (size_t i = 0; i < l->n; i++) { later_outline(l, &l->jobs[i], &room); later_draw(l, &l->jobs[i], l->nthreads); }
         pgb_path_free(&room);
     } else {
-        if (l->n_items > 0) pgb_parallel_for((int)((l->n + LATER_LINES - 1u) / LATER_LINES), l->nthreads, later_outline_task, l);
         size_t strokes = 0;
         for (size_t i = 0; i < l->n; i++) strokes += l->jobs[i].kind == LATER_STROKE;
         /* In strips nobody waits for anybody, but strokes cannot be drawn so: the queue is for when there are many */
-        if (strokes * 16 > l->n && later_deal(l)) {
+        const bool many = strokes * 16 > l->n;
+        if (many && l->n_items > 0) pgb_parallel_for((int)((l->n + LATER_LINES - 1u) / LATER_LINES), l->nthreads, later_outline_task, l);
+        if (many && later_deal(l)) {
             pgb_parallel_for(l->nthreads, l->nthreads, later_work_task, l);
             for (size_t i = 0; i < l->n; i++) { free(l->jobs[i].own_pts); free(l->jobs[i].own_subs); } /* off the page */
         } else {
-            later_draw_piled(l);
+            later_draw_piled(l, false);
         }
         free(l->list);
         free(l->first);
@@ -1745,7 +1875,7 @@ static bool later_room(void **a, size_t *cap, size_t n, size_t more, size_t size
 }
 
 static bool later_add_text(pgb_later *l, const later_job *j, const glyph_run_item *items) {
-    if (l->n == LATER_JOBS) pgb_later_settle(l);
+    later_next(l);
     if (!later_room((void **)&l->jobs, &l->cap, l->n, 1, sizeof(*l->jobs)) ||
         !later_room((void **)&l->items, &l->cap_items, l->n_items, j->n_items, sizeof(*items))) return false;
     memcpy(l->items + l->n_items, items, j->n_items * sizeof(*items));
@@ -1768,7 +1898,7 @@ static bool later_add_path(pgb_later *l, later_job *j, const pgb_surface *surf, 
         x0 = PGB_MIN(x0, x); x1 = PGB_MAX(x1, x);
         y0 = PGB_MIN(y0, y); y1 = PGB_MAX(y1, y);
     }
-    if (l->n == LATER_JOBS) pgb_later_settle(l);
+    later_next(l);
     if (!known || !later_room((void **)&l->jobs, &l->cap, l->n, 1, sizeof(*l->jobs)) ||
         !later_room((void **)&l->pts, &l->cap_pts, l->n_pts, path->pts_len, sizeof(pgb_pt)) ||
         !later_room((void **)&l->subs, &l->cap_subs, l->n_subs, path->subs_len, sizeof(pgb_subpath))) return false;
@@ -1811,7 +1941,7 @@ bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, const pgb_path *pat
     return later_add_path(l, &j, surf, path, reach);
 }
 
-static inline void text_settle(void) { if (g_later && g_later->n > 0) pgb_later_settle(g_later); }
+static inline void text_settle(void) { if (g_later) pgb_later_settle(g_later); }
 
 static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_data, size_t ttf_len,
                                        const glyph_run_item *items, size_t n_glyphs,

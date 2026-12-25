@@ -903,8 +903,12 @@ void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
 /* The same fill in two steps: what it takes to know what to draw, and then drawing it, some rows here and some there, as
  * long as no row is drawn twice. NULL if it is to be drawn at once. The path is not needed for the second one */
 typedef struct pgb_fill_plan pgb_fill_plan;
+/* Where one thread leaves the plans it makes, one after another. Emptied all at once, it keeps its memory for the next ones */
+typedef struct pgb_plan_room { struct plan_block *first, *last; } pgb_plan_room;
+void pgb_plan_room_empty(pgb_plan_room *room);
+void pgb_plan_room_free(pgb_plan_room *room);
 pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, bool even_odd,
-                                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask);
+                                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_plan_room *room);
 void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1);
 void pgb_raster_fill_span(const pgb_fill_plan *f, int *y0, int *y1); /* the rows it has, none if y0 >= y1 */
 void pgb_raster_fill_plan_free(pgb_fill_plan *f);
