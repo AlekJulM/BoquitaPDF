@@ -61,6 +61,14 @@ def shapes(r):
             out.append(ink + ' rg ' + ink + ' RG ' + path + ' ' + r.choice(['f', 'f', 'f', 'f*', 'B', 'b*', 's']))
         else:
             out.append(ink + ' rg %.2f %.2f %.2f %.2f re f' % (x, y, r.uniform(.05, 1), r.uniform(.05, 1)))
+    # Multi-subpath stroke (triggers parallel outline builder)
+    ms = ['0.2 0.4 0.7 RG 2.2 w 1 J 1 j']
+    for k in range(120):
+        bx, by = 20.0 + (k % 12) * 45.0, 20.0 + (k // 12) * 52.0
+        ms.append('%.1f %.1f m %.1f %.1f l %.1f %.1f l %.1f %.1f l' % (
+            bx, by, bx + 25.0, by + 10.0, bx + 15.0, by + 35.0, bx - 5.0, by + 20.0))
+    ms.append('S')
+    out.extend(ms)
     return '\n'.join(out + ['Q'] * depth).encode()
 
 

@@ -1362,12 +1362,15 @@ static int cmp_strip_edge(const void *a, const void *b) {
 }
 static void sort_strip(strip_edge *a, size_t n, bool nearly) {
     if (n > 24 && !nearly) { qsort(a, n, sizeof(*a), cmp_strip_edge); return; }
+    size_t moves = 0;
+    const size_t limit = n > 24 ? n * 8u : SIZE_MAX;
     for (size_t i = 1; i < n; i++) {
         if (cmp_strip_edge(&a[i - 1], &a[i]) <= 0) continue;
         strip_edge v = a[i];
         size_t j = i;
-        do { a[j] = a[j - 1]; j--; } while (j > 0 && cmp_strip_edge(&a[j - 1], &v) > 0);
+        do { a[j] = a[j - 1]; j--; moves++; } while (j > 0 && cmp_strip_edge(&a[j - 1], &v) > 0);
         a[j] = v;
+        if (PGB_UNLIKELY(moves > limit)) { qsort(a, n, sizeof(*a), cmp_strip_edge); return; }
     }
 }
 
@@ -5803,6 +5806,66 @@ static size_t stroke_vertices_left(const pgb_path *path, const pgb_subpath *sp, 
     return n;
 }
 
+typedef struct stroke_outline_ctx {
+    const pgb_path *path;
+    pgb_path *parts;
+    const size_t *s_lo;
+    const size_t *s_hi;
+    pgb_mat ctm;
+    double same, thin, half_w, tol_u;
+    int line_cap, line_join;
+    double miter_limit;
+} stroke_outline_ctx;
+
+static void stroke_outline_chunk_task(int bi, int wid, void *v) {
+    (void)wid;
+    const stroke_outline_ctx *c = (const stroke_outline_ctx *)v;
+    const pgb_path *path = c->path;
+    pgb_path *out = &c->parts[bi];
+    const size_t lo = c->s_lo[bi], hi = c->s_hi[bi];
+    double vx_stk[64], vy_stk[64];
+    for (size_t si = lo; si < hi; si++) {
+        const pgb_subpath *sp = &path->subs[si];
+        if (sp->count == 0) continue;
+        const pgb_pt *pts = path->pts + sp->start;
+        size_t cap_v = sp->count;
+        double *vx = (cap_v <= 64) ? vx_stk : (double *)malloc(cap_v * sizeof(double));
+        double *vy = (cap_v <= 64) ? vy_stk : (double *)malloc(cap_v * sizeof(double));
+        if (!vx || !vy) {
+            if (vx != vx_stk) free(vx);
+            if (vy != vy_stk) free(vy);
+            continue;
+        }
+        size_t nv = 0;
+        for (size_t i = 0; i < sp->count; i++) {
+            double px = pts[i].x, py = pts[i].y;
+            if (!isfinite(px) || !isfinite(py)) continue;
+            if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > c->same) {
+                if (nv > 0 && c->thin > 0.0 && stroke_too_near(c->ctm, px - vx[nv - 1], py - vy[nv - 1], c->thin)) {
+                    if (i + 1 < sp->count) continue;
+                    if (nv > 1) nv--;
+                }
+                vx[nv] = px;
+                vy[nv] = py;
+                nv++;
+            }
+        }
+        if (sp->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= c->same) {
+            nv--;
+        }
+        if (nv == 1) {
+            if ((sp->count >= 2 || sp->closed) && c->line_cap == 1) {
+                stroke_emit_round_dot_path(out, vx[0], vy[0], c->half_w, c->tol_u);
+            }
+        } else if (nv >= 2) {
+            stroke_emit_polyline_outline(out, path, vx, vy, nv, sp->closed,
+                                         c->half_w, c->line_cap, c->line_join, c->miter_limit, c->tol_u);
+        }
+        if (vx != vx_stk) free(vx);
+        if (vy != vy_stk) free(vy);
+    }
+}
+
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                        double line_width, int line_cap, int line_join,
                        double miter_limit,
@@ -5930,6 +5993,72 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     size_t m_ht_cap = 0;
     double half_w = 0.5 * line_width;
     double tol_u = 0.01 / scale; /* of an arc from its chords: under 3 levels in 255 */
+
+    if (!has_dash && use_outline && path->subs_len >= 64 && path->pts_len >= 1024 &&
+        nthreads > 1 && !pgb_in_parallel()) {
+        int nb = nthreads < 16 ? nthreads : 16;
+        if ((size_t)nb > path->subs_len) nb = (int)path->subs_len;
+        size_t s_lo[16], s_hi[16];
+        pgb_path parts[16];
+        int n_parts = 0;
+        size_t cur_s = 0, acc_pts = 0;
+        for (int b = 0; b < nb && cur_s < path->subs_len; b++) {
+            size_t target = (path->pts_len * (size_t)(b + 1)) / (size_t)nb;
+            size_t s0 = cur_s;
+            while (cur_s < path->subs_len && (b == nb - 1 || cur_s == s0 || acc_pts < target)) {
+                acc_pts += path->subs[cur_s++].count;
+            }
+            s_lo[n_parts] = s0;
+            s_hi[n_parts] = cur_s;
+            pgb_path_init(&parts[n_parts]);
+            n_parts++;
+        }
+        stroke_outline_ctx sctx = {
+            path, parts, s_lo, s_hi, ctm, same, thin, half_w, tol_u, line_cap, line_join, miter_limit
+        };
+        pgb_parallel_for(n_parts, nthreads, stroke_outline_chunk_task, &sctx);
+        size_t tot_pts = 0, tot_subs = 0;
+        for (int b = 0; b < n_parts; b++) {
+            tot_pts += parts[b].pts_len;
+            tot_subs += parts[b].subs_len;
+        }
+        if (tot_subs > 0) {
+            pgb_path_init(&outline);
+            outline_inited = true;
+            outline.pts = (pgb_pt *)malloc(tot_pts * sizeof(pgb_pt));
+            outline.subs = (pgb_subpath *)malloc(tot_subs * sizeof(pgb_subpath));
+            if (outline.pts && outline.subs) {
+                outline.pts_cap = tot_pts;
+                outline.subs_cap = tot_subs;
+                size_t po = 0, so = 0;
+                for (int b = 0; b < n_parts; b++) {
+                    if (parts[b].pts_len > 0) {
+                        memcpy(outline.pts + po, parts[b].pts, parts[b].pts_len * sizeof(pgb_pt));
+                    }
+                    for (size_t k = 0; k < parts[b].subs_len; k++) {
+                        pgb_subpath sp = parts[b].subs[k];
+                        sp.start += (uint32_t)po;
+                        outline.subs[so++] = sp;
+                    }
+                    po += parts[b].pts_len;
+                }
+                outline.pts_len = po;
+                outline.subs_len = so;
+            } else {
+                pgb_path_free(&outline);
+                outline_inited = false;
+            }
+        }
+        for (int b = 0; b < n_parts; b++) pgb_path_free(&parts[b]);
+        if (outline_inited) {
+            if (outline.subs_len > 0) {
+                pgb_raster_fill(surf, &outline, ctm, false, r, g, b, eff_alpha, bm, smask, nthreads);
+            }
+            pgb_path_free(&outline);
+        }
+        free(d_heap);
+        return;
+    }
 
     for (size_t si = 0; si < path->subs_len; si++) {
         const pgb_subpath *sp = &path->subs[si];

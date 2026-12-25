@@ -256,6 +256,19 @@ for _n in (25, 28, 32):
                 _pts.append(b"%.5f %.5f %s " % (_cx + _r * _m.cos(_a), _cy + _r * _m.sin(_a), b"l" if _k else b"m"))
             _subpx.append(b"".join(_pts) + b"h f\n")
 CASES["subpx-32-gon"] = pdf(b".2 .5 .8 rg\n" + b"".join(_subpx))
+# Adversarial crossing-edge polygon (O(n^2) guard in strip edge sorting)
+_cross = [b"0 0 m "]
+for _k in range(1500):
+    _x0 = 10.0 + (_k % 480)
+    _x1 = 490.0 - (_k % 480)
+    _cross.append(b"%.1f 10 l %.1f 490 l " % (_x0, _x1))
+CASES["crossing-edges-sort"] = pdf(b".3 .6 .2 rg\n" + b"".join(_cross) + b"h f*")
+# Large content stream (>200 KB) mixing hex strings and BI..EI inline images with embedded ' f ' bytes
+_wave_chunk = (b"0 0 1 rg 10 10 20 20 re f "
+               b"BT /F 10 Tf 10 40 Td <41422066204344> Tj ET "
+               b"q 8 0 0 8 30 30 cm BI /W 2 /H 2 /BPC 8 /CS /G ID f S \nEI Q\n")
+CASES["inline-img-hex-wave"] = pdf(_wave_chunk * 2000,
+    b"/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>")
 for i in range(pages): CASES["extreme-%d-%d" % (seed, i)] = extreme()
 
 tmp = tempfile.mkdtemp()
