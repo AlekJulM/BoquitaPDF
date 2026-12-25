@@ -2028,24 +2028,28 @@ static void find_boundary_task(int idx, int wid, void *v) {
     }
 }
 
-static void decode_chunk_task(int idx, int wid, void *v) {
-    (void)wid;
-    pgb_wave_ctx *w = (pgb_wave_ctx *)v;
+static void decode_chunk_with_win(int idx, pgb_wave_ctx *w, bool known, const uint8_t *win) {
     uint64_t sb = w->boundaries[idx];
     uint64_t eb = w->boundaries[idx + 1];
     if (sb == UINT64_MAX) {
         w->results[idx].ok = false;
         return;
     }
-    bool known = (idx == 0 && w->chunk0_has_win);
     bool try_tp = !known && w->use_two_probe && (!w->tp_only_c1 || idx == 1);
     w->t_start[idx] = pgb_now_s();
     double t0 = thread_cpu_s();
     decode_speculative_chunk(w->raw, w->raw_len, sb, eb, false,
-                             known, known ? w->chunk0_win : NULL,
+                             known, known ? win : NULL,
                              try_tp, w->pred_win,
                              &w->results[idx]);
     w->secs[idx] = thread_cpu_s() - t0;
+}
+
+static void decode_chunk_task(int idx, int wid, void *v) {
+    (void)wid;
+    pgb_wave_ctx *w = (pgb_wave_ctx *)v;
+    bool known = (idx == 0 && w->chunk0_has_win);
+    decode_chunk_with_win(idx, w, known, known ? w->chunk0_win : NULL);
 }
 
 /* How the next waves are cut, so that all the cores end at once. The span stays the same, since what comes next may be
@@ -2092,6 +2096,39 @@ static void cut_again(wave_cut *c, const pgb_wave_ctx *w) {
         rest -= c->size[i];
     }
     c->size[0] = rest;
+}
+
+/* When a wave has 2 chunks per core (halves mode), scale Chunk 0 (known-window fast path) to match
+ * the measured speed ratio against speculative chunks so Chunk 0 soaks up more work at zero tail cost. */
+static void cut_halves(wave_cut *c, const pgb_wave_ctx *w) {
+    enum { LEAST = 128 * 1024 };
+    const int n = w->n_chunks;
+    if (n < 2 || !w->chunk0_has_win || c->span <= (size_t)LEAST * (size_t)n) return;
+    const pgb_chunk_res *r0 = &w->results[0];
+    if (!r0->ok || r0->actual_end_bit <= r0->start_bit || w->secs[0] <= 1e-5) return;
+    const double s0 = (double)(r0->actual_end_bit - r0->start_bit) / 8.0 / w->secs[0];
+    double spec_sum = 0.0;
+    int spec_cnt = 0;
+    for (int i = 1; i < n; i++) {
+        const pgb_chunk_res *r = &w->results[i];
+        if (!r->ok || r->actual_end_bit <= r->start_bit || w->secs[i] <= 1e-5) continue;
+        if (r->pre_len == 0) continue; /* skip dynamically promoted known-window chunks */
+        spec_sum += (double)(r->actual_end_bit - r->start_bit) / 8.0 / w->secs[i];
+        spec_cnt++;
+    }
+    if (spec_cnt == 0) return;
+    double ratio = s0 / (spec_sum / (double)spec_cnt);
+    if (ratio < 1.0) ratio = 1.0;
+    if (ratio > 3.0) ratio = 3.0;
+    size_t target0 = (size_t)((double)c->span * ratio / (ratio + (double)(n - 1)));
+    size_t max0 = c->span - (size_t)LEAST * (size_t)(n - 1);
+    if (target0 > max0) target0 = max0;
+    if (target0 < (size_t)LEAST) target0 = LEAST;
+    size_t new0 = (c->size[0] + target0) / 2u;
+    size_t rest = c->span - new0;
+    size_t each = rest / (size_t)(n - 1);
+    c->size[0] = c->span - each * (size_t)(n - 1);
+    for (int i = 1; i < n; i++) c->size[i] = each;
 }
 
 static inline void build_resolve_lut(const uint8_t *win, uint8_t *lut) {
@@ -2479,8 +2516,19 @@ static bool wave_pass(inflate_wave *o, int c) {
 }
 
 static void read_chunk_task(int idx, int wid, void *v) {
+    (void)wid;
     inflate_wave *const o = (inflate_wave *)v;
-    decode_chunk_task(idx, wid, &o->ctx);
+    bool known = (idx == 0 && o->ctx.chunk0_has_win);
+    const uint8_t *win = known ? o->ctx.chunk0_win : NULL;
+    if (!known) {
+        pthread_mutex_lock(&o->mu);
+        if (idx == o->n_passed && !o->broken && !o->last_passed && o->ctx.boundaries[idx] == o->passed_to) {
+            known = true;
+            win = o->before[idx];
+        }
+        pthread_mutex_unlock(&o->mu);
+    }
+    decode_chunk_with_win(idx, &o->ctx, known, win);
     pthread_mutex_lock(&o->mu);
     o->decoded[idx] = true;
     while (!o->passing && !o->broken && !o->last_passed && o->n_passed < o->valid_chunks && o->decoded[o->n_passed]) {
@@ -2880,7 +2928,10 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         /* Phase 2: Speculatively decode all chunks of the wave in parallel into persistent buffers! */
         if (is_open) pgb_async_wait(&o->job);
         else         pgb_parallel_for(valid_chunks, nt, decode_chunk_task, &o->ctx);
-        if (valid_chunks == max_wave && max_wave > 1 && max_wave <= nt) cut_again(&w->cut, &o->ctx);
+        if (valid_chunks == max_wave && max_wave > 1) {
+            if (max_wave <= nt) cut_again(&w->cut, &o->ctx);
+            else                cut_halves(&w->cut, &o->ctx);
+        }
         if (o->is_read && !o->broken) {
             memcpy(window, o->before[o->n_passed], 32768);
             cur_bit = (uint64_t)wave_byte_base * 8u + o->passed_to;

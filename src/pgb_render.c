@@ -9149,6 +9149,7 @@ static size_t ir_find_stmt_split(const uint8_t *data, size_t start, size_t limit
     size_t scan_end = start + 2048;
     if (scan_end > limit) scan_end = limit;
     int parens = 0;
+    bool in_hex = false;
     size_t first_sub = 0;
     size_t first_nl = 0;
     for (size_t p = start; p < scan_end; p++) {
@@ -9159,7 +9160,16 @@ static size_t ir_find_stmt_split(const uint8_t *data, size_t start, size_t limit
             else if (c == ')') parens--;
             continue;
         }
+        if (in_hex) {
+            if (c == '>') in_hex = false;
+            continue;
+        }
         if (c == '(') { parens = 1; continue; }
+        if (c == '<') {
+            if (p + 1 < scan_end && data[p + 1] == '<') { p++; continue; }
+            in_hex = true;
+            continue;
+        }
         if (c == '%') {
             while (p < scan_end && data[p] != '\n' && data[p] != '\r') p++;
             continue;
@@ -9167,6 +9177,12 @@ static size_t ir_find_stmt_split(const uint8_t *data, size_t start, size_t limit
         if (c == '\n' && first_nl == 0 && p + 1 < limit) first_nl = p + 1;
         if (ir_is_ws(c) && p >= start + 1) {
             uint8_t b1 = data[p - 1];
+            /* Never split inside inline image data (BI ... ID <binary> EI) */
+            if (b1 == 'I' && p >= 2 && data[p - 2] == 'B' && (p < 3 || ir_is_ws(data[p - 3]))) {
+                if (first_sub > 0) return first_sub;
+                if (first_nl > 0) return first_nl;
+                return p > 2 ? p - 2 : start;
+            }
             if ((b1 == 'f' || b1 == 'F' || b1 == 'S' || b1 == 's') &&
                 (p < 2 || ir_is_ws(data[p - 2]))) {
                 return p + 1;
