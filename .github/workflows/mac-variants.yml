@@ -1,0 +1,54 @@
+name: Apple Silicon variants
+
+on:
+  push:
+    branches: [ v5-wip ]
+    paths: [ .github/workflows/mac-variants.yml ]
+
+jobs:
+  variants:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.perflevel0.logicalcpu hw.perflevel0.l2cachesize hw.memsize || true
+          F="-O3 -g -mcpu=apple-m1 -fno-math-errno -fno-trapping-math -DNDEBUG -std=gnu11 -Iinclude -Isrc"
+          clang $F -DPGB_HAVE_ZLIB=1 src/*.c cli/main.c -lz -lm -o /tmp/gcd_zlib &
+          clang $F src/*.c cli/main.c -lm -o /tmp/gcd &
+          clang $F -DPGB_OWN_POOL -DPGB_HAVE_ZLIB=1 src/*.c cli/main.c -lz -lm -o /tmp/pool_zlib &
+          clang $F -DPGB_OWN_POOL src/*.c cli/main.c -lm -o /tmp/pool &
+          wait
+          ls -l /tmp/gcd_zlib /tmp/gcd /tmp/pool_zlib /tmp/pool
+      - name: Make the document
+        run: |
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
+          git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/pdfs --niveles 10 --semilla 42
+      - name: Times
+        run: |
+          cat > /tmp/t.py <<'P'
+          import json, os, resource, statistics as st, subprocess
+          V = ['gcd_zlib', 'gcd', 'pool_zlib', 'pool']
+          for th in '1', '2', '3':
+              R = {v: [] for v in V}
+              for _ in range(4 if th == '1' else 11):
+                  for v in V:
+                      a = resource.getrusage(resource.RUSAGE_CHILDREN)
+                      o = subprocess.run(['/tmp/' + v, '/tmp/pdfs/singularidad_abismo.pdf', '1000', '/tmp/o_' + v, '1'], capture_output=True, text=True, env=dict(os.environ, PGB_THREADS=th)).stdout
+                      b = resource.getrusage(resource.RUSAGE_CHILDREN)
+                      R[v].append((sum(json.loads(x).get('s', 0) for x in o.splitlines() if x[0] == '{') * 1000, (b.ru_utime - a.ru_utime) * 1000,
+                                   (b.ru_stime - a.ru_stime) * 1000, b.ru_minflt - a.ru_minflt, b.ru_nivcsw - a.ru_nivcsw))
+              for v in V:
+                  print('TIMES', th, v, 'wall %.0f min %.0f user %.0f sys %.0f faults %.0f switches %.0f' % (st.median(x[0] for x in R[v]), min(x[0] for x in R[v]), *[st.median(x[i] for x in R[v]) for i in (1, 2, 3, 4)]), flush=True)
+          P
+          python3 /tmp/t.py; md5 -q /tmp/o_*_p1.ppm
+      - name: Profiles
+        run: |
+          for v in gcd_zlib pool; do for th in 3 1; do
+            PGB_THREADS=$th /tmp/$v /tmp/pdfs/singularidad_abismo.pdf 1000 /tmp/o 1 > /dev/null &
+            sudo sample $! 3 1 -mayDie -file /tmp/s.txt > /dev/null 2>&1 || true
+            wait
+            echo "PROFILE $v $th"; sed -n '/Sort by top of stack/,/Binary Images/p' /tmp/s.txt | head -36
+          done; done

@@ -45,7 +45,7 @@ int pgb_num_all_cpus(void) {
     return (int)n;
 }
 
-#if PGB_APPLE
+#if PGB_APPLE && !defined(PGB_OWN_POOL)
 static _Thread_local int tls_in_gcd = 0;
 
 typedef struct pgb_gcd_ctx {
@@ -229,6 +229,9 @@ static pgb_job *job_take_last(int *idx) {
 
 static void *pgb_pool_worker_main(void *arg) {
     (void)arg;
+#if PGB_APPLE
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); /* the fast cores */
+#endif
     tls_in_pool = 1;
     pthread_mutex_lock(&g_pool.mu);
     for (;;) {
