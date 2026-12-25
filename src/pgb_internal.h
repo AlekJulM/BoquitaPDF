@@ -449,6 +449,8 @@ struct pgb_doc {
 
     /* ObjStm LRU cache (mutex-protected) */
     pthread_mutex_t cache_mu;
+    pthread_mutex_t word_mu;
+    struct { size_t from, at; } words[2]; /* the last search for each word that ends a stream: from where, and where it is + 1 */
     pgb_objstm_cache_slot objstm_cache[PGB_OBJSTM_CACHE_SIZE];
     uint64_t cache_clock;
 

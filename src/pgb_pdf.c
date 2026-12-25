@@ -1698,6 +1698,31 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
 /* ============================================================================
  * Object loading & ObjStm LRU cache
  * ============================================================================ */
+/* Where the next `endstream` (or `endobj`) is, NULL if there is none. A file may have thousands of streams without it, and
+ * each search would go to the end of the file: the last answer holds for all that start between its start and its end. */
+static const uint8_t *next_stream_end(pgb_doc *doc, size_t from, bool endobj) {
+    const char *const word = endobj ? "endobj" : "endstream";
+    const size_t n = endobj ? 6u : 9u, len = doc->file_size;
+    if (from >= len) return NULL;
+    pthread_mutex_lock(&doc->word_mu);
+    const size_t was_from = doc->words[endobj].from, was_at = doc->words[endobj].at; /* at 0: never searched */
+    pthread_mutex_unlock(&doc->word_mu);
+    size_t at; /* + 1, and len + 1 if there is none */
+    if (was_at > 0 && from >= was_from && from < was_at) {
+        at = was_at;
+    } else {
+        const bool before = was_at > 0 && from < was_from; /* only what is before has not been looked at */
+        const size_t to = before ? PGB_MIN(was_from + n - 1u, len) : len;
+        const uint8_t *hit = (const uint8_t *)memmem(doc->map + from, to - from, word, n);
+        at = hit ? (size_t)(hit - doc->map) + 1u : before ? was_at : len + 1u;
+        pthread_mutex_lock(&doc->word_mu);
+        doc->words[endobj].from = from;
+        doc->words[endobj].at = at;
+        pthread_mutex_unlock(&doc->word_mu);
+    }
+    return at > len ? NULL : doc->map + (at - 1u);
+}
+
 static bool endstream_follows(const uint8_t *buf, size_t len, size_t pos) {
     while (pos < len && is_ws(buf[pos])) pos++;
     return pos + 9 <= len ? memcmp(buf + pos, "endstream", 9) == 0
@@ -1763,13 +1788,13 @@ static pgb_obj *load_uncompressed_obj(pgb_doc *doc, size_t off, int expected_num
             }
             if (dlen < 0) {
                 /* Scan for endstream fallback */
-                const uint8_t *es = (const uint8_t *)memmem(buf + save, len - save, "endstream", 9);
+                const uint8_t *es = next_stream_end(doc, save, false);
                 dlen = es ? (int64_t)(es - (buf + save)) : 0;
             }
             if ((uint64_t)dlen > (uint64_t)(len - save) || !endstream_follows(buf, len, save + (size_t)dlen)) {
                 /* /Length lies: trust the real `endstream` keyword instead (§7.3.8.1) */
-                const uint8_t *es = (const uint8_t *)memmem(buf + save, len - save, "endstream", 9);
-                if (!es) es = (const uint8_t *)memmem(buf + save, len - save, "endobj", 6);
+                const uint8_t *es = next_stream_end(doc, save, false);
+                if (!es) es = next_stream_end(doc, save, true);
                 if (es) {
                     size_t e = (size_t)(es - buf);
                     if (e > save && buf[e - 1] == '\n') e--;
@@ -3960,7 +3985,7 @@ bool pgb_repair_document(pgb_doc *doc) {
                         if (n_stms < cap_stms) stms[n_stms++] = num;
                     }
                     if (is_stream) {
-                        const uint8_t *es = (const uint8_t *)memmem(buf + sp, len - sp, "endstream", 9);
+                        const uint8_t *es = next_stream_end(doc, sp, false);
                         after = es ? (size_t)(es - buf) + 9 : sp + 6;
                     } else {
                         again += after - body;
@@ -4094,6 +4119,7 @@ pgb_doc *pgb_open_file(const char *path, char *err, size_t err_cap) {
     doc->fd = fd;
     doc->last_page_idx = -1;
     pthread_mutex_init(&doc->cache_mu, NULL);
+    pthread_mutex_init(&doc->word_mu, NULL);
 
     pgb_trailer_crypt tc;
     memset(&tc, 0, sizeof(tc));
@@ -4325,6 +4351,7 @@ void pgb_close(pgb_doc *doc) {
     free(doc->raw_xref);
     free(doc->xref);
     pthread_mutex_destroy(&doc->cache_mu);
+    pthread_mutex_destroy(&doc->word_mu);
     if (doc->map && doc->map != MAP_FAILED) munmap(doc->map, doc->file_size);
     if (doc->fd >= 0) close(doc->fd);
     free(doc);

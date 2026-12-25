@@ -3398,6 +3398,21 @@ static bool form_is_blank(pgb_doc *doc, const pgb_obj *form, int nthreads) {
     return blank;
 }
 
+/* The mode a /BM asks for: a name, or the first one of a list that is known (ISO 32000-1 11.6.3). NULL if it has none */
+static const char *blend_mode_name(pgb_doc *doc, const pgb_obj *bm) {
+    if (!bm) return NULL;
+    if (bm->type == PGB_OBJ_NAME) return bm->u.name;
+    if (bm->type != PGB_OBJ_ARRAY) return NULL;
+    const char *first = NULL;
+    for (size_t i = 0; i < bm->u.arr.len; i++) {
+        const pgb_obj *const m = pgb_val(doc, bm->u.arr.items[i]);
+        if (!m || m->type != PGB_OBJ_NAME) continue;
+        if (pgb_parse_blend_mode(m->u.name) != PGB_BM_NORMAL || !strcmp(m->u.name, "Normal") || !strcmp(m->u.name, "Compatible")) return m->u.name;
+        if (!first) first = m->u.name;
+    }
+    return first;
+}
+
 static void apply_extgstate(render_ctx *rc, const char *gs_name) {
     if (!rc->resources || !gs_name || !gs_name[0]) return;
     if (is_cached_neutral_gs(rc, gs_name)) return;
@@ -3421,8 +3436,8 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
         extgstate_dash_and_font(rc, gs);
         bool bm_owned = false;
         pgb_obj *bm = pgb_resolve(rc->doc, pgb_dict_get(gs, "BM"), &bm_owned);
-        const pgb_obj *mode = bm && bm->type == PGB_OBJ_ARRAY && bm->u.arr.len > 0 ? pgb_val(rc->doc, bm->u.arr.items[0]) : bm;
-        if (mode && mode->type == PGB_OBJ_NAME) { st->bm = pgb_parse_blend_mode(mode->u.name); touched = true; }
+        const char *const mode = blend_mode_name(rc->doc, bm);
+        if (mode) { st->bm = pgb_parse_blend_mode(mode); touched = true; }
         if (bm_owned) pgb_obj_free(bm);
 
         pgb_obj *sm = pgb_dict_val(rc->doc, gs, "SMask");
@@ -3711,11 +3726,8 @@ static bool extgstate_dict_has_non_normal_bm(pgb_doc *doc, const pgb_obj *res) {
             pgb_obj *gs = pgb_resolve(doc, gsd->u.dict.items[i].val, &evo);
             if (gs && gs->type == PGB_OBJ_DICT) {
                 pgb_obj *bm = pgb_dict_val(doc, gs, "BM");
-                if (bm) {
-                    const pgb_obj *mode = bm->type == PGB_OBJ_ARRAY && bm->u.arr.len > 0 ? pgb_val(doc, bm->u.arr.items[0]) : bm;
-                    const char *bn = mode->type == PGB_OBJ_NAME ? mode->u.name : NULL;
-                    if (mode->type == PGB_OBJ_REF || (bn && strcmp(bn, "Normal") != 0 && strcmp(bn, "Compatible") != 0)) uses_bm = true;
-                }
+                const char *const bn = blend_mode_name(doc, bm);
+                if ((bm && bm->type == PGB_OBJ_REF) || (bn && strcmp(bn, "Normal") != 0 && strcmp(bn, "Compatible") != 0)) uses_bm = true;
             }
             if (evo) pgb_obj_free(gs);
             if (uses_bm) break;
@@ -6185,10 +6197,12 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             rc->tm = (pgb_mat){ N[nn-6], N[nn-5], N[nn-4], N[nn-3], N[nn-2], N[nn-1] };
             rc->tlm = rc->tm;
         } else if ((memcmp(os, "Tj", 2) == 0 || memcmp(os, "TJ", 2) == 0) && rc->has_str) {
-            if (rc->oc_hidden_depth == 0) {
+            {
                 pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
                 int trm = g->text_render_mode;
-                if (trm < 4 && text_is_tiny(rc)) trm = 3; /* not drawn, but what follows starts where it ends */
+                /* not drawn, but what follows starts where it ends */
+                if (rc->oc_hidden_depth > 0) trm = trm < 4 ? 3 : 7;
+                else if (trm < 4 && text_is_tiny(rc)) trm = 3;
                 {
                     bool paints = (trm != 3 && trm != 7);
                     if (paints) {
@@ -10401,9 +10415,8 @@ static bool page_blends_with_paper(pgb_doc *doc, int page_index) {
         bool o = false, bo = false;
         pgb_obj *gs = pgb_resolve(doc, egs->u.dict.items[i].val, &o);
         pgb_obj *bm = gs && gs->type == PGB_OBJ_DICT ? pgb_resolve(doc, pgb_dict_get(gs, "BM"), &bo) : NULL;
-        const pgb_obj *name = bm && bm->type == PGB_OBJ_ARRAY && bm->u.arr.len ? bm->u.arr.items[0] : bm;
-        if (name && name->type == PGB_OBJ_NAME) {
-            const char *n = name->u.name;
+        const char *const n = blend_mode_name(doc, bm);
+        if (n) {
             found = strcmp(n, "Normal") && strcmp(n, "Compatible") && strcmp(n, "Multiply") && strcmp(n, "Darken");
         }
         if (bo) pgb_obj_free(bm);
