@@ -10976,38 +10976,160 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     return 0;
 }
 
-/* The page is an isolated group (§11.4.7): its objects blend among themselves and only the result goes over the paper.
- * It shows with the modes that give something else than the source over white, so only those pay for the extra layer. */
-static bool page_blends_with_paper(pgb_doc *doc, int page_index) {
-    pgb_page_resolved pr;
-    if (pgb_resolve_page(doc, page_index, &pr) != 0) return false;
-    const pgb_obj *res = pr.resources ? pr.resources : pgb_dict_get(pr.page_dict, "Resources");
-    bool go = false, ro = false, eo = false;
-    pgb_obj *group = pgb_resolve(doc, pgb_dict_get(pr.page_dict, "Group"), &go);
+/* ISO 32000-1 §11.4.7: every page is an isolated transparency group initialized transparent and composited over the
+ * page backdrop at the end. Direct painting over opaque paper is exact iff every reachable blend mode commutes
+ * affinely with that backdrop (Normal/Compatible always, and Multiply over pure white) and no non-isolated knockout
+ * group depends on the page backdrop. Pages without such modes pay nothing. */
+static bool resources_blend_with_paper(pgb_doc *doc, const pgb_obj *res, bool white_paper,
+                                       int *visited, int *n_vis, int depth) {
+    if (!res) return false;
+    if (depth > 24) return true;
+    bool ro = false;
     pgb_obj *r = pgb_resolve(doc, (pgb_obj *)res, &ro);
-    pgb_obj *egs = r && r->type == PGB_OBJ_DICT ? pgb_resolve(doc, pgb_dict_get(r, "ExtGState"), &eo) : NULL;
+    if (!r || r->type != PGB_OBJ_DICT) {
+        if (ro) pgb_obj_free(r);
+        return false;
+    }
+
     bool found = false;
-    for (size_t i = 0; group && egs && egs->type == PGB_OBJ_DICT && i < egs->u.dict.len && !found; i++) {
-        bool o = false, bo = false;
-        pgb_obj *gs = pgb_resolve(doc, egs->u.dict.items[i].val, &o);
-        pgb_obj *bm = gs && gs->type == PGB_OBJ_DICT ? pgb_resolve(doc, pgb_dict_get(gs, "BM"), &bo) : NULL;
-        const char *const n = blend_mode_name(doc, bm);
-        if (n) {
-            found = strcmp(n, "Normal") && strcmp(n, "Compatible") && strcmp(n, "Multiply") && strcmp(n, "Darken");
+    bool eo = false;
+    pgb_obj *egs = pgb_resolve(doc, pgb_dict_get(r, "ExtGState"), &eo);
+    if (egs && egs->type == PGB_OBJ_DICT) {
+        if (egs->u.dict.len > 256) {
+            found = true;
+        } else {
+            for (size_t i = 0; i < egs->u.dict.len && !found; i++) {
+                bool o = false, bo = false;
+                pgb_obj *gs = pgb_resolve(doc, egs->u.dict.items[i].val, &o);
+                pgb_obj *bm = gs && gs->type == PGB_OBJ_DICT ? pgb_resolve(doc, pgb_dict_get(gs, "BM"), &bo) : NULL;
+                const char *const n = blend_mode_name(doc, bm);
+                if (n) {
+                    pgb_blend_mode m = pgb_parse_blend_mode(n);
+                    if (m != PGB_BM_NORMAL && !(white_paper && m == PGB_BM_MULTIPLY)) found = true;
+                }
+                if (bo) pgb_obj_free(bm);
+                if (o) pgb_obj_free(gs);
+            }
         }
-        if (bo) pgb_obj_free(bm);
-        if (o) pgb_obj_free(gs);
     }
     if (eo) pgb_obj_free(egs);
+
+    if (!found) {
+        bool po = false;
+        pgb_obj *pats = pgb_resolve(doc, pgb_dict_get(r, "Pattern"), &po);
+        if (pats && pats->type == PGB_OBJ_DICT) {
+            if (pats->u.dict.len > 256) {
+                found = true;
+            } else {
+                for (size_t i = 0; i < pats->u.dict.len && !found; i++) {
+                    pgb_obj *pref = pats->u.dict.items[i].val;
+                    int pnum = (pref && pref->type == PGB_OBJ_REF) ? pref->u.ref.num : 0;
+                    if (pnum > 0) {
+                        bool seen = false;
+                        for (int vi = 0; vi < *n_vis; vi++) {
+                            if (visited[vi] == pnum) { seen = true; break; }
+                        }
+                        if (seen) continue;
+                        if (*n_vis >= 64) { found = true; break; }
+                        visited[(*n_vis)++] = pnum;
+                    }
+                    bool pto = false;
+                    pgb_obj *pat = pgb_resolve(doc, pref, &pto);
+                    if (pat && pat->type == PGB_OBJ_STREAM) {
+                        int64_t ptype = 0;
+                        pgb_obj_as_int(pgb_dict_val(doc, pat, "PatternType"), &ptype);
+                        if (ptype == 1) {
+                            pgb_obj *pres = pgb_dict_get(pat, "Resources");
+                            if (pres && resources_blend_with_paper(doc, pres, white_paper, visited, n_vis, depth + 1)) {
+                                found = true;
+                            }
+                        }
+                    }
+                    if (pto) pgb_obj_free(pat);
+                }
+            }
+        }
+        if (po) pgb_obj_free(pats);
+    }
+
+    if (!found) {
+        bool xo_o = false;
+        pgb_obj *xod = pgb_resolve(doc, pgb_dict_get(r, "XObject"), &xo_o);
+        if (xod && xod->type == PGB_OBJ_DICT) {
+            if (xod->u.dict.len > 256) {
+                found = true;
+            } else {
+                for (size_t i = 0; i < xod->u.dict.len && !found; i++) {
+                    pgb_obj *xref = xod->u.dict.items[i].val;
+                    int xnum = (xref && xref->type == PGB_OBJ_REF) ? xref->u.ref.num : 0;
+                    if (xnum > 0) {
+                        bool seen = false;
+                        for (int vi = 0; vi < *n_vis; vi++) {
+                            if (visited[vi] == xnum) { seen = true; break; }
+                        }
+                        if (seen) continue;
+                    }
+                    bool co = false;
+                    pgb_obj *child = pgb_resolve(doc, xref, &co);
+                    if (child && child->type == PGB_OBJ_STREAM) {
+                        pgb_obj *st = pgb_dict_val(doc, child, "Subtype");
+                        if (st && st->type == PGB_OBJ_NAME && strcmp(st->u.name, "Form") == 0) {
+                            bool iso = false, ko = false;
+                            bool cgo = false;
+                            pgb_obj *cgrp = pgb_resolve(doc, pgb_dict_get(child, "Group"), &cgo);
+                            if (cgrp && cgrp->type == PGB_OBJ_DICT) {
+                                pgb_obj *io = pgb_dict_val(doc, cgrp, "I");
+                                if (io && io->type == PGB_OBJ_BOOL) iso = io->u.b;
+                                pgb_obj *kobj = pgb_dict_val(doc, cgrp, "K");
+                                if (kobj && kobj->type == PGB_OBJ_BOOL) ko = kobj->u.b;
+                            }
+                            if (cgo) pgb_obj_free(cgrp);
+
+                            if (!iso) {
+                                if (ko) {
+                                    found = true;
+                                } else {
+                                    if (xnum > 0) {
+                                        if (*n_vis >= 64) { found = true; }
+                                        else visited[(*n_vis)++] = xnum;
+                                    }
+                                    pgb_obj *cres = !found ? pgb_dict_get(child, "Resources") : NULL;
+                                    if (cres && resources_blend_with_paper(doc, cres, white_paper, visited, n_vis, depth + 1)) {
+                                        found = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (co) pgb_obj_free(child);
+                }
+            }
+        }
+        if (xo_o) pgb_obj_free(xod);
+    }
+
     if (ro) pgb_obj_free(r);
-    if (go) pgb_obj_free(group);
+    return found;
+}
+
+static bool page_blends_with_paper(pgb_doc *doc, int page_index, uint32_t bg_rgba) {
+    pgb_page_resolved pr;
+    if (pgb_resolve_page(doc, page_index, &pr) != 0) return false;
+    bool white_paper = (bg_rgba == 0xFFFFFFFFu);
+    bool found = !white_paper && pgb_dict_get(pr.page_dict, "Annots") != NULL;
+    if (!found) {
+        const pgb_obj *res = pr.resources ? pr.resources : pgb_dict_get(pr.page_dict, "Resources");
+        int visited[64];
+        int n_vis = 0;
+        found = resources_blend_with_paper(doc, res, white_paper, visited, &n_vis, 0);
+    }
     pgb_page_resolved_free(&pr);
     return found;
 }
 
 int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
                              uint32_t bg_rgba, int nthreads, uint8_t *out_rgba) {
-    bool layer = (bg_rgba & 0xFFu) != 0 && page_blends_with_paper(doc, page_index);
+    bool layer = (bg_rgba & 0xFFu) != 0 && page_blends_with_paper(doc, page_index, bg_rgba);
     int rc = render_page_on(doc, page_index, w, h, layer ? 0u : bg_rgba, nthreads, out_rgba);
     if (!layer) return rc;
     const uint32_t paper[4] = { bg_rgba >> 24, (bg_rgba >> 16) & 0xFFu, (bg_rgba >> 8) & 0xFFu, bg_rgba & 0xFFu };

@@ -16,9 +16,9 @@ def stream(extra, data):
     return b'<<' + extra.encode() + b'/Length %d>>\nstream\n' % len(data) + data.encode() + b'\nendstream'
 
 
-def draw(name, content, res='', extra=()):
+def draw(name, content, res='', extra=(), page_extra=''):
     objects = [b'<</Type/Catalog/Pages 2 0 R>>', b'<</Type/Pages/Kids[3 0 R]/Count 1>>',
-               b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Contents 4 0 R/Resources<<' + res.encode() + b'>>>>',
+               b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Contents 4 0 R' + page_extra.encode() + b'/Resources<<' + res.encode() + b'>>>>',
                stream('', content), *extra]
     out, at = b'%PDF-1.7\n', []
     for n, o in enumerate(objects):
@@ -93,6 +93,19 @@ CASES = {
     'star-clip-winding': (('q 1 0 0 1 150 150 cm -52 -52 104 104 re W n .7 .1 .3 rg ' + STAR + ' f Q',),
                           ('.7 .1 .3 rg 98 98 104 104 re f',), 1),
     'spaces': (('BT /F .4 Tf 20 100 Td 0.4 TL ' + '(%s) Tj T* ' % (' ' * 600) * 40 + 'ET', '/Font<</F 5 0 R>>', [FONT]), ('',), 0),
+    'page-group-equiv': (
+        ('q .9 .5 .7 rg 0 0 150 300 re f /D gs .3 .8 .2 rg 0 0 300 100 re f /S gs .2 .6 .3 rg 0 100 300 100 re f '
+         '/A gs .2 .2 .2 rg 0 200 300 100 re f /K gs .55 .55 .55 rg 0 200 150 100 re f /H gs .8 .2 .4 rg 150 200 150 100 re f Q /X Do',
+         '/ExtGState<</D<</BM/Difference>>/S<</BM/Screen>>/A<</ca .5>>/K<</ca 1/BM/Darken>>/H<</BM/Hue>>>>/XObject<</X 5 0 R>>',
+         [stream('/Type/XObject/Subtype/Form/BBox[0 0 300 300]/Resources<</ExtGState<</D<</BM/Difference>>>>>>',
+                 '/D gs .7 .2 .5 rg 80 40 160 60 re f')]),
+        ('q .9 .5 .7 rg 0 0 150 300 re f /D gs .3 .8 .2 rg 0 0 300 100 re f /S gs .2 .6 .3 rg 0 100 300 100 re f '
+         '/A gs .2 .2 .2 rg 0 200 300 100 re f /K gs .55 .55 .55 rg 0 200 150 100 re f /H gs .8 .2 .4 rg 150 200 150 100 re f Q /X Do',
+         '/ExtGState<</D<</BM/Difference>>/S<</BM/Screen>>/A<</ca .5>>/K<</ca 1/BM/Darken>>/H<</BM/Hue>>>>/XObject<</X 5 0 R>>',
+         [stream('/Type/XObject/Subtype/Form/BBox[0 0 300 300]/Resources<</ExtGState<</D<</BM/Difference>>>>>>',
+                 '/D gs .7 .2 .5 rg 80 40 160 60 re f')],
+         '/Group<</S/Transparency/I true/CS/DeviceRGB>>'),
+        0),
 }
 
 bad = 0

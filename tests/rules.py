@@ -112,6 +112,16 @@ def cr(name,stmf,data,x):
     t(name,[(250,250,(0,255,0))],b'',b'',{4:S(data,x),9:b'<</Filter/Standard/V 4/R 4/Length 128/P -4/O<%s>/U<%s>/CF<</StdCF<</CFM/V2/Length 16/AuthEvent/DocOpen>>>>/StmF/%s/StrF/%s>>'%(O.hex().encode(),U.hex().encode(),stmf,stmf)},trail=b'/Encrypt 9 0 R/ID[<%s><%s>]'%(ID.hex().encode(),ID.hex().encode()))
 c=b'0 1 0 rg '+F
 cr('cr_std',b'StdCF',rc4(ok(4),c),b'');cr('cr_named',b'Identity',rc4(ok(4),c),b'/Filter[/Crypt]/DecodeParms[<</Name/StdCF>>]');cr('cr_ident',b'StdCF',c,b'/Filter/Crypt/DecodeParms<</Name/Identity>>');cr('cr_named_fl',b'Identity',rc4(ok(4),zlib.compress(c)),b'/Filter[/Crypt/FlateDecode]/DecodeParms[<</Name/StdCF>> null]')
+# Page isolated backdrop (ISO 32000-1 11.4.7): paper does not enter blends, even without /Group or inside a non-isolated Form
+t('page_bm_diff',[(100,250,(153,77,153)),(400,250,(102,204,51))],
+  b'1 .5 .8 rg 0 0 250 500 re f /D gs .4 .8 .2 rg '+F,b'/ExtGState<</D<</BM/Difference>>>>')
+t('page_bm_screen',[(250,250,(51,153,77))],b'/S gs .2 .6 .3 rg '+F,b'/ExtGState<</S<</BM/Screen>>>>')
+t('page_bm_darken',[(250,250,(96,96,96))],
+  b'/A gs .2 .2 .2 rg '+F+b' /K gs .55 .55 .55 rg '+F,b'/ExtGState<</A<</ca .5>>/K<</ca 1/BM/Darken>>>>')
+t('page_bm_hue',[(250,250,(204,51,102))],b'/H gs .8 .2 .4 rg '+F,b'/ExtGState<</H<</BM/Hue>>>>')
+t('page_bm_form',[(100,250,(153,77,153)),(400,250,(102,204,51))],
+  b'1 .5 .8 rg 0 0 250 500 re f /X Do',b'/XObject<</X 5 0 R>>',
+  {5:S(b'/D gs .4 .8 .2 rg '+F,b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<</ExtGState<</D<</BM/Difference>>>>>>')})
 
 
 def pixels(path):
