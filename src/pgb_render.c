@@ -3153,7 +3153,7 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
             if (ps_direct && fobj->type == PGB_OBJ_STREAM) {
                 {
                     double fdom[4] = { dom[0], dom[1], dom[2], dom[3] };
-                    double frng[6] = { 0, 1, 0, 1, 0, 1 };
+                    double frng[8] = { 0, 1, 0, 1, 0, 1, 0, 1 };
                     pgb_obj *fd = pgb_dict_get(fobj, "Domain");
                     if (fd && fd->type == PGB_OBJ_ARRAY && fd->u.arr.len >= 4) {
                         for (int i = 0; i < 4; i++) pgb_obj_as_num(pgb_val(rc->doc, fd->u.arr.items[i]), &fdom[i]);
@@ -6781,11 +6781,11 @@ static PGB_ALWAYS_INLINE void paint_dot(pgb_surface *surf, size_t i, uint32_t sr
 static inline bool try_fast_subpixel_fill(render_ctx *rc, const gs_state *g) {
     if (rc->grp || rc->path.has_deferred_cubics || rc->path.subs_len != 1) return false;
     uint32_t n = rc->path.subs[0].count;
-    if (n < 3 || n > 16 || g->bm != PGB_BM_NORMAL || g->smask) return false;
+    if (n < 3 || n > 32 || g->bm != PGB_BM_NORMAL || g->smask) return false;
     const pgb_pt *pts = rc->path.pts + rc->path.subs[0].start;
     float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
     float me = (float)g->ctm.e, mf = (float)g->ctm.f;
-    float tx[16], ty[16];
+    float tx[32], ty[32];
     float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
     for (uint32_t i = 0; i < n; i++) {
         float px = pts[i].x, py = pts[i].y;
@@ -9388,6 +9388,15 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                 case IR_FULL_FILL: {
                     if (PGB_LIKELY(pgb_clip_lt_is_active(rc->lt))) {
                         pgb_clip_lt_paint_full(rc->lt, g->fr, g->fg, g->fb, g->ca, g->bm);
+                    } else if (PGB_UNLIKELY(rc->surf->clip != NULL)) { /* the clip of the slice was settled halfway through it */
+                        flush_stroke_batch(rc);
+                        ensure_bg_cleared(rc);
+                        pgb_path all;
+                        pgb_path_init(&all);
+                        pgb_path_rect(&all, 0.0, 0.0, rc->surf->w, rc->surf->h);
+                        paint_fill(rc, &all, pgb_mat_ident(), false);
+                        pgb_path_free(&all);
+                        rc->surf_is_uniform = false;
                     } else {
                         if (rc->stroke_len > 0 || rc->dot_active) flush_stroke_batch(rc);
                         rc->bg_pending = false;
@@ -9499,7 +9508,7 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                         break;
                     }
                     if (rc->bg_pending) {
-                        if (path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
+                        if (!rc->surf->clip && path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
                             rc->bg_pending = false;
                         } else {
                             ensure_bg_cleared(rc);

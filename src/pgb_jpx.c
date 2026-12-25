@@ -1106,6 +1106,7 @@ int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads,
         pc = pal[2];
         size_t need = 3u + (size_t)pc;
         for (int c = 0; c < pc; c++) if (pal_len > 3u + (size_t)c) need += (size_t)pn * (size_t)(((pal[3 + c] & 127) + 8) / 8);
+        for (int c = 0; c < pc; c++) if (pal_len > 3u + (size_t)c && (pal[3 + c] & 127) >= 38) need = SIZE_MAX; /* 38 bits at most */
         if (pn < 1 || pc < 1 || pc > JPX_MAX_COMPS || need > pal_len) pc = 0;
     }
     if (pc) {

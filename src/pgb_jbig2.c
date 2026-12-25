@@ -222,6 +222,7 @@ static bool generic_region(jb_dec *j, pgb_mq *m, pgb_mq_cx *cx, int64_t w, int64
     if (!bm_new(j, out, w, h, 0)) return false;
     if (w == 0 || h == 0) return true;
     size_t stride = (size_t)w + 2 * PAD;
+    if (stride > ((size_t)1 << 32) / ((size_t)h + PAD)) { bm_free(out); return false; } /* long and thin: nearly all margin */
     uint8_t *buf = (uint8_t *)calloc(stride, (size_t)h + PAD);
     if (!buf) { bm_free(out); return false; }
     int s1 = T[tpl].n0, s2 = s1 + T[tpl].n1, total = s2 + T[tpl].n2, r1 = T[tpl].r1, r2 = T[tpl].r2;
@@ -232,6 +233,7 @@ static bool generic_region(jb_dec *j, pgb_mq *m, pgb_mq_cx *cx, int64_t w, int64
     int abit[4];
     uint32_t amask = 0;
     for (int i = 0; i < T[tpl].nat; i++) {
+        if (at[2 * i + 1] > 0) { free(buf); bm_free(out); return false; } /* below: not decoded yet (6.2.5.4) */
         if (at[2 * i] == k_nominal_at[tpl][2 * i] && at[2 * i + 1] == k_nominal_at[tpl][2 * i + 1]) continue;
         aoff[nat] = (ptrdiff_t)at[2 * i + 1] * (ptrdiff_t)stride + at[2 * i];
         abit[nat] = T[tpl].atbit[i];
@@ -353,7 +355,7 @@ static bool text_region(jb_dec *j, const jb_text *t, jb_bits *b, pgb_mq *m, jb_i
                 if (r != JB_OK) return false;
                 curs += (int64_t)v + t->ds_offset;
             }
-            if (n >= t->ninst) break;
+            if (n >= t->ninst || (m ? m->over > 4096 : b->over)) return true; /* or nothing is left to read */
             int32_t curt = 0;
             if (strips > 1) {
                 if (t->huff) curt = (int32_t)jb_get(b, t->log_strips);
@@ -765,7 +767,7 @@ static bool seg_halftone(jb_dec *j, jb_seg *s, jb_bits *b, const jb_region *rg, 
         jb_seg *r = seg_find(j, s->refs[i]);
         if (r && r->type == 16 && r->syms.n > 0) pat = r;
     }
-    if (b->over || !pat || gw > 100000 || gh > 100000 || !bm_new(j, out, rg->w, rg->h, (f >> 7) & 1)) return false;
+    if (b->over || !pat || gw > 100000 || gh > 100000 || (uint64_t)gw * gh > j->budget || !bm_new(j, out, rg->w, rg->h, (f >> 7) & 1)) return false;
     if (gw == 0 || gh == 0) return true;
     int pw = pat->syms.s[0].w, ph = pat->syms.s[0].h, bpp = log2_ceil((uint32_t)pat->syms.n);
     jb_bm skip = { 0, 0, NULL }, plane = { 0, 0, NULL }, prev = { 0, 0, NULL };
@@ -870,9 +872,10 @@ static bool seg_table(jb_seg *s, const uint8_t *d, size_t len) {
     int cap = 0;
     while (!b.over) {
         if (s->tab.n + 4 > cap) {
+            if (cap >= (1 << 20)) return false;
             cap = cap ? cap * 2 : 32;
             jb_line *n = (jb_line *)realloc(s->tab.l, (size_t)cap * sizeof(jb_line));
-            if (!n || cap > (1 << 20)) return false;
+            if (!n) return false;
             s->tab.l = n;
         }
         if (cur >= high) break;

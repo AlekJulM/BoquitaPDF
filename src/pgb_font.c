@@ -1108,8 +1108,8 @@ static bool ttf_glyph_part(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path
         p += ilen;
 
         uint8_t *flags = (uint8_t *)malloc((size_t)npts);
-        double *xs = (double *)malloc((size_t)npts * sizeof(double));
-        double *ys = (double *)malloc((size_t)npts * sizeof(double));
+        double *xs = (double *)calloc((size_t)npts, sizeof(double));
+        double *ys = (double *)calloc((size_t)npts, sizeof(double));
         if (!flags || !xs || !ys) { free(end_pts); free(flags); free(xs); free(ys); return false; }
 
         int fi = 0;
@@ -3539,11 +3539,11 @@ static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_
             double vals[6]; int nv = 0;
             while (q < t1 + eexec_off && nv < 6) {
                 while (q < t1 + eexec_off && *q <= ' ') q++;
-                char *ep = NULL;
-                double v = strtod((const char *)q, &ep);
-                if (!ep || ep == (const char *)q) break;
+                double v = 0.0;
+                const uint8_t *const ep = pgb_fast_parse_double(q, t1 + eexec_off, &v);
+                if (ep == q) break;
                 vals[nv++] = v;
-                q = (const uint8_t *)ep;
+                q = ep;
             }
             if (nv == 6) fm = (pgb_mat){ vals[0], vals[1], vals[2], vals[3], vals[4], vals[5] };
         }

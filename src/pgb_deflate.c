@@ -3699,8 +3699,9 @@ int pgb_inflate_zlib_parallel(const uint8_t *src, size_t src_len,
     c.buf = (uint8_t *)malloc(c.cap);
     if (!c.buf) return -1;
     if (pgb_inflate_zlib_parallel_stream(src, src_len, nt, collect_cb, &c) != 0) {
+        /* Damaged: what is saved of it must not depend on how it was shared out */
         free(c.buf);
-        return -1;
+        return pgb_inflate_zlib(src, src_len, out_data, out_len, 0);
     }
     *out_data = c.buf;
     *out_len = c.len;

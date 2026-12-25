@@ -242,7 +242,7 @@ static ps_tok *lex_ps(const uint8_t *code, size_t len, int *out_n) {
             toks = nt;
         }
         if (c == '{' && ++open > 256) { free(toks); return NULL; } /* what follows goes down one call per brace */
-        if (c == '}') open--;
+        if (c == '}' && --open < 0) { free(toks); return NULL; }
         if (c == '{') { toks[n++] = (ps_tok){ p, 1, 2, 0.0, PS_NOP }; p++; continue; }
         if (c == '}') { toks[n++] = (ps_tok){ p, 1, 3, 0.0, PS_NOP }; p++; continue; }
         const uint8_t *s = p;

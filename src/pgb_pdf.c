@@ -1095,6 +1095,9 @@ pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos) {
 /* ============================================================================
  * XRef table & XRef stream parsing
  * ============================================================================ */
+/* Readers go no further than 8,388,607 (Annex C); twice that costs little */
+enum { PGB_MAX_OBJ_NUM = 1 << 24 };
+
 static void xref_ensure(pgb_doc *doc, int min_size) {
     if (min_size <= doc->xref_cap) return;
     int nc = doc->xref_cap ? doc->xref_cap * 2 : 1024;
@@ -1353,6 +1356,7 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
             }
             int start = (int)dstart, cnt = (int)dcnt;
             if ((size_t)cnt > (len - pos) / 16u + 1u) return -1;
+            if (cnt > 0 && start + cnt > PGB_MAX_OBJ_NUM) return -1; /* the table goes by number */
             xref_ensure(doc, start + cnt + 1);
             if (doc->xref_cap < start + cnt + 1) return -1;
             skip_ws_comments(buf, len, &pos);
@@ -2748,7 +2752,7 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
             parse_int_ptr(p_f + 6, stm_kw, &first);
             parse_int_ptr(p_l + 7, stm_kw, &slen);
             size_t data_file_off = pos + data_rel;
-            if (n_objs <= 0 || first <= 0 || slen <= 0 || data_file_off + (size_t)slen > flen) continue;
+            if (n_objs <= 0 || first <= 0 || n_objs > first || slen <= 0 || data_file_off + (size_t)slen > flen) continue;
 
             if (data_file_off < io_off || data_file_off + (size_t)slen > io_off + io_len) {
                 size_t need = (size_t)slen;

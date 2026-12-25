@@ -80,11 +80,12 @@ static inline int pgb_iceilf(float v) {
     return v > -1e9f ? (v < 1e9f ? (int)ceilf(v) : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
 }
 
+/* What is not a number goes to `lo` */
 static inline double pgb_clampd(double v, double lo, double hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
+    return !(v >= lo) ? lo : (v > hi ? hi : v);
 }
 static inline float pgb_clampf(float v, float lo, float hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
+    return !(v >= lo) ? lo : (v > hi ? hi : v);
 }
 static inline uint8_t pgb_f2u8(double v) {
     if (!(v > 0.0)) return 0; /* nor what is not a number */
