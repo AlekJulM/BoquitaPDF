@@ -4339,7 +4339,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     } else {
         tex = pgb_surface_create(cw, ch, 0x00000000u); /* transparent isolated group backdrop */
         owned_tex = true;
-        if (is_group && !window && tex.rgba && (uint64_t)cw * (uint64_t)ch <= 4194304ULL &&
+        if ((is_group || depth >= 1) && !window && tex.rgba && (uint64_t)cw * (uint64_t)ch <= 4194304ULL &&
             group_texture_fits(doc, cw * 3, ch)) {
             tex.rgba16 = (uint16_t *)calloc((size_t)cw * (size_t)ch * 4u, sizeof(uint16_t));
             if (tex.rgba16) tex.hi_state = 1;
@@ -5191,9 +5191,83 @@ static void paint_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_ma
     if (own) pgb_obj_free(po);
 }
 
+/* Composites an 8-bit coverage box [bx0..bx1) x [by0..by1) with exact float color onto a 16-bit surface,
+ * keeping hi_state == 1 so vector fills/strokes inside nested Form XObjects never quantize the surface to 8-bit. */
+static void composite_cov_to_rgba16(pgb_surface *dst, const uint8_t *cov, int stride, int px_step, int px_off,
+                                    int bx0, int by0, int bx1, int by1,
+                                    float cr, float cg, float cb, float alpha,
+                                    pgb_blend_mode bm, const uint8_t *smask) {
+    const int dw = dst->w;
+    const uint8_t *dclip = dst->clip;
+    for (int y = by0; y < by1; y++) {
+        uint16_t *drow = dst->rgba16 + (size_t)y * (size_t)dw * 4u;
+        const uint8_t *crow = dclip ? (dclip + (size_t)y * (size_t)dw) : NULL;
+        const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)dw) : NULL;
+        const uint8_t *srow = cov + (size_t)(y - by0) * (size_t)stride + (size_t)px_off;
+        for (int x = bx0; x < bx1; x++, srow += px_step) {
+            uint8_t c8 = *srow;
+            if (c8 == 0) continue;
+            float a = (float)c8 * (1.0f / 255.0f) * alpha;
+            if (crow) a *= (float)crow[x] * (1.0f / 255.0f);
+            if (mrow) a *= (float)mrow[x] * (1.0f / 255.0f);
+            if (a <= 1e-7f) continue;
+            uint16_t *q = drow + (size_t)x * 4u;
+            if (bm == PGB_BM_NORMAL) {
+                uint32_t sa = (uint32_t)(a * 65535.0f + 0.5f);
+                if (sa > 65535u) sa = 65535u;
+                uint32_t sr = (uint32_t)(cr * a * 65535.0f + 0.5f);
+                uint32_t sg = (uint32_t)(cg * a * 65535.0f + 0.5f);
+                uint32_t sb = (uint32_t)(cb * a * 65535.0f + 0.5f);
+                if (sa >= 65535u) {
+                    q[0] = (uint16_t)(sr > 65535u ? 65535u : sr);
+                    q[1] = (uint16_t)(sg > 65535u ? 65535u : sg);
+                    q[2] = (uint16_t)(sb > 65535u ? 65535u : sb);
+                    q[3] = 65535u;
+                } else {
+                    uint32_t inv = 65535u - sa;
+                    uint32_t t0 = q[0] * inv + 32768u; uint32_t r16 = sr + ((t0 + (t0 >> 16)) >> 16);
+                    uint32_t t1 = q[1] * inv + 32768u; uint32_t g16 = sg + ((t1 + (t1 >> 16)) >> 16);
+                    uint32_t t2 = q[2] * inv + 32768u; uint32_t b16 = sb + ((t2 + (t2 >> 16)) >> 16);
+                    uint32_t t3 = q[3] * inv + 32768u; uint32_t a16 = sa + ((t3 + (t3 >> 16)) >> 16);
+                    q[0] = (uint16_t)(r16 > 65535u ? 65535u : r16);
+                    q[1] = (uint16_t)(g16 > 65535u ? 65535u : g16);
+                    q[2] = (uint16_t)(b16 > 65535u ? 65535u : b16);
+                    q[3] = (uint16_t)(a16 > 65535u ? 65535u : a16);
+                }
+            } else {
+                const float inv = 1.0f / 65535.0f;
+                float d0 = q[0] * inv, d1 = q[1] * inv, d2 = q[2] * inv, da = q[3] * inv;
+                float s0 = cr * a, s1 = cg * a, s2 = cb * a;
+                float o0, o1, o2, oa;
+                if (da <= 1e-7f) {
+                    o0 = s0; o1 = s1; o2 = s2; oa = a;
+                } else {
+                    float cbr = pgb_clampf(d0 / da, 0.0f, 1.0f);
+                    float cbg = pgb_clampf(d1 / da, 0.0f, 1.0f);
+                    float cbb = pgb_clampf(d2 / da, 0.0f, 1.0f);
+                    float br = 0.0f, bg = 0.0f, bb = 0.0f;
+                    pgb_blend_rgb_f(bm, cbr, cbg, cbb, cr, cg, cb, &br, &bg, &bb);
+                    float ab_as = da * a, c1 = (1.0f - a) * da, c2 = (1.0f - da) * a;
+                    o0 = c1 * cbr + c2 * cr + ab_as * br;
+                    o1 = c1 * cbg + c2 * cg + ab_as * bg;
+                    o2 = c1 * cbb + c2 * cb + ab_as * bb;
+                    oa = da + a - ab_as;
+                }
+                q[0] = (uint16_t)(pgb_clampf(o0, 0.0f, 1.0f) * 65535.0f + 0.5f);
+                q[1] = (uint16_t)(pgb_clampf(o1, 0.0f, 1.0f) * 65535.0f + 0.5f);
+                q[2] = (uint16_t)(pgb_clampf(o2, 0.0f, 1.0f) * 65535.0f + 0.5f);
+                q[3] = (uint16_t)(pgb_clampf(oa, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            }
+        }
+    }
+}
+
+static bool stroke_box(const render_ctx *rc, const pgb_path *path, pgb_mat m, int box[4]);
+
 static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, bool eo) {
-    if (!rc->grp) pgb_surface_begin_u8_write(rc->surf);
     gs_state *g = &rc->stk[rc->sp];
+    const bool keep_hi = (!rc->grp && !g->fill_is_pat && rc->surf->rgba16 && rc->surf->hi_state == 1);
+    if (!rc->grp && !keep_hi) pgb_surface_begin_u8_write(rc->surf);
     outline_key key;
     if (rc->clip_ref && rc->surf->clip == rc->clip_ref->data && rc->clip_ref->n_cut > 0 &&
         outline_key_of(path, path_mat, eo, &key) && mask_has_cut(rc->clip_ref, key)) {
@@ -5219,7 +5293,7 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
         }
         pgb_path_free(&box);
     }
-    if (rc->later && !rc->grp && !g->fill_is_pat && !rc->clip_pending &&
+    if (rc->later && !rc->grp && !keep_hi && !g->fill_is_pat && !rc->clip_pending &&
         pgb_later_fill(rc->later, rc->surf, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask)) {
         rc->later_waits = true;
         return;
@@ -5236,6 +5310,34 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
             group_commit_object(rc->grp, &obj, true, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
             pgb_surface_free(&obj);
         }
+    } else if (keep_hi) {
+        double bx0 = 1e30, by0 = 1e30, bx1 = -1e30, by1 = -1e30;
+        for (size_t i = 0; i < path->pts_len; i++) {
+            double x, y;
+            pgb_mat_apply(path_mat, path->pts[i].x, path->pts[i].y, &x, &y);
+            if (x < bx0) bx0 = x;
+            if (x > bx1) bx1 = x;
+            if (y < by0) by0 = y;
+            if (y > by1) by1 = y;
+        }
+        int ix0 = (int)pgb_clampd(floor(bx0) - 1.0, 0.0, rc->surf->w);
+        int iy0 = (int)pgb_clampd(floor(by0) - 1.0, 0.0, rc->surf->h);
+        int ix1 = (int)pgb_clampd(ceil(bx1) + 1.0, 0.0, rc->surf->w);
+        int iy1 = (int)pgb_clampd(ceil(by1) + 1.0, 0.0, rc->surf->h);
+        if (ix1 > ix0 && iy1 > iy0) {
+            int bw = ix1 - ix0, bh = iy1 - iy0;
+            uint8_t *mask = (uint8_t *)calloc((size_t)bw * (size_t)bh, 1);
+            if (mask) {
+                pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ix0, -(double)iy0 };
+                pgb_raster_clip_mask(path, pgb_mat_mul(path_mat, shift), eo, bw, bh, mask, false);
+                composite_cov_to_rgba16(rc->surf, mask, bw, 1, 0, ix0, iy0, ix1, iy1,
+                                        g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
+                free(mask);
+            } else {
+                pgb_surface_begin_u8_write(rc->surf);
+                pgb_raster_fill(rc->surf, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
+            }
+        }
     } else {
         pgb_raster_fill(rc->surf, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
     }
@@ -5243,8 +5345,9 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
 
 /* `path` goes through `path_mat`; line width and dashes are always in the user space of the CTM */
 static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat) {
-    if (!rc->grp) pgb_surface_begin_u8_write(rc->surf);
     gs_state *g = &rc->stk[rc->sp];
+    const bool keep_hi = (!rc->grp && !g->stroke_is_pat && rc->surf->rgba16 && rc->surf->hi_state == 1);
+    if (!rc->grp && !keep_hi) pgb_surface_begin_u8_write(rc->surf);
     pgb_path user;
     pgb_path_init(&user);
     pgb_mat inv;
@@ -5264,7 +5367,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
         pgb_path_ensure_flat(&user);
         path = &user;
     }
-    if (rc->later && !rc->grp && !g->stroke_is_pat && !rc->clip_pending && path->subs_len < 4096 && /* those may be hairlines */
+    if (rc->later && !rc->grp && !keep_hi && !g->stroke_is_pat && !rc->clip_pending && path->subs_len < 4096 && /* those may be hairlines */
         pgb_later_stroke(rc->later, rc->surf, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit, gs_dash(g), g->dash_len,
                          g->dash_phase, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask)) {
         rc->later_waits = true;
@@ -5274,6 +5377,30 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
     later_settle(rc);
     if (g->stroke_is_pat) {
         paint_path_with_pattern(rc, path, g->ctm, false, true);
+    } else if (keep_hi) {
+        int box[4];
+        if (stroke_box(rc, path, g->ctm, box)) {
+            int bw = box[2] - box[0], bh = box[3] - box[1];
+            pgb_surface obj = pgb_surface_create(bw, bh, 0);
+            if (obj.rgba) {
+                pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)box[0], -(double)box[1] };
+                pgb_mat sm = pgb_mat_mul(g->ctm, shift);
+                if (!(g->dash_len == 0 && stroke_is_even(g) &&
+                      pgb_raster_hairlines(&obj, path, sm, g->lw * g->ctm_scale, 1.0f, 1.0f, 1.0f, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads, &rc->hair_room))) {
+                    pgb_raster_stroke(&obj, path, sm, g->lw, g->line_cap, g->line_join, g->miter_limit,
+                                      gs_dash(g), g->dash_len, g->dash_phase, 1.0f, 1.0f, 1.0f,
+                                      1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
+                }
+                composite_cov_to_rgba16(rc->surf, obj.rgba, bw * 4, 4, 3, box[0], box[1], box[2], box[3],
+                                        g->sr, g->sg, g->sb, g->CA, g->bm, g->smask);
+                pgb_surface_free(&obj);
+            } else {
+                pgb_surface_begin_u8_write(rc->surf);
+                pgb_raster_stroke(rc->surf, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit,
+                                  gs_dash(g), g->dash_len, g->dash_phase, g->sr, g->sg, g->sb,
+                                  g->CA, g->bm, g->smask, rc->nthreads);
+            }
+        }
     } else {
         pgb_surface obj = { 0, 0, NULL, NULL, false, NULL, NULL, 0 }, *dst = rc->surf;
         if (rc->grp) {

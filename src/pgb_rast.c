@@ -785,6 +785,74 @@ static inline void blend_premul_f(float d[4], const float s[4], pgb_blend_mode b
     d[3] = da + sa - ab_as;
 }
 
+static inline uint32_t mul16_div65535(uint32_t a, uint32_t b) {
+    uint32_t t = a * b + 32768u;
+    return (t + (t >> 16)) >> 16;
+}
+
+static inline void over_premul16(uint16_t *d, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa) {
+    if (sa == 0u) return;
+    if (sa >= 65535u) {
+        d[0] = (uint16_t)sr; d[1] = (uint16_t)sg; d[2] = (uint16_t)sb; d[3] = 65535u;
+        return;
+    }
+    uint32_t inv = 65535u - sa;
+    uint32_t r = sr + mul16_div65535(d[0], inv);
+    uint32_t g = sg + mul16_div65535(d[1], inv);
+    uint32_t b = sb + mul16_div65535(d[2], inv);
+    uint32_t a = sa + mul16_div65535(d[3], inv);
+    d[0] = (uint16_t)(r > 65535u ? 65535u : r);
+    d[1] = (uint16_t)(g > 65535u ? 65535u : g);
+    d[2] = (uint16_t)(b > 65535u ? 65535u : b);
+    d[3] = (uint16_t)(a > 65535u ? 65535u : a);
+}
+
+/* Integer 12-bit-weight bilinear sample into 16.24 premultiplied accumulator (zero float ops). */
+static inline bool sample_bilinear_u16_acc(const uint16_t *s16, const uint8_t *s8, int sw, int sh,
+                                           bool clamp, int64_t fx, int64_t fy, uint64_t acc[4]) {
+    if (clamp) {
+        int64_t mx = (int64_t)(sw - 1) << 16, my = (int64_t)(sh - 1) << 16;
+        fx = fx < 0 ? 0 : fx > mx ? mx : fx;
+        fy = fy < 0 ? 0 : fy > my ? my : fy;
+    }
+    int x = (int)(fx >> 16), y = (int)(fy >> 16);
+    if (x < -1 || y < -1 || x >= sw || y >= sh) return false;
+    uint32_t wx = (uint32_t)(((fx & 0xFFFF) + 8) >> 4);
+    uint32_t wy = (uint32_t)(((fy & 0xFFFF) + 8) >> 4);
+    uint32_t iwx = 4096u - wx, iwy = 4096u - wy;
+    uint64_t w00 = (uint64_t)iwx * iwy, w10 = (uint64_t)wx * iwy;
+    uint64_t w01 = (uint64_t)iwx * wy,  w11 = (uint64_t)wx * wy;
+    if (s16) {
+        static const uint16_t z16[4] = { 0, 0, 0, 0 };
+        const uint16_t *r0 = y >= 0 ? s16 + (size_t)y * (size_t)sw * 4u : NULL;
+        const uint16_t *r1 = y + 1 < sh ? s16 + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
+        const uint16_t *p00 = r0 && x >= 0 ? r0 + (size_t)x * 4u : z16;
+        const uint16_t *p10 = r0 && x + 1 < sw ? r0 + (size_t)(x + 1) * 4u : z16;
+        const uint16_t *p01 = r1 && x >= 0 ? r1 + (size_t)x * 4u : z16;
+        const uint16_t *p11 = r1 && x + 1 < sw ? r1 + (size_t)(x + 1) * 4u : z16;
+        if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) return false;
+        acc[0] += p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+        acc[1] += p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+        acc[2] += p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+        acc[3] += p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+        return true;
+    } else {
+        static const uint8_t z8[4] = { 0, 0, 0, 0 };
+        const uint8_t *r0 = y >= 0 ? s8 + (size_t)y * (size_t)sw * 4u : NULL;
+        const uint8_t *r1 = y + 1 < sh ? s8 + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
+        const uint8_t *p00 = r0 && x >= 0 ? r0 + (size_t)x * 4u : z8;
+        const uint8_t *p10 = r0 && x + 1 < sw ? r0 + (size_t)(x + 1) * 4u : z8;
+        const uint8_t *p01 = r1 && x >= 0 ? r1 + (size_t)x * 4u : z8;
+        const uint8_t *p11 = r1 && x + 1 < sw ? r1 + (size_t)(x + 1) * 4u : z8;
+        if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) return false;
+        acc[0] += (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) * 257ULL;
+        acc[1] += (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) * 257ULL;
+        acc[2] += (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) * 257ULL;
+        acc[3] += (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11) * 257ULL;
+        return true;
+    }
+}
+
 static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
     (void)wid;
     comp_surf_ctx *c = (comp_surf_ctx *)v;
@@ -814,6 +882,8 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
     const bool boxes = image && !src_hi && (upright ? fmax(fabs(m.a), fabs(m.d)) > 1.05 : turned && fmax(fabs(m.b), fabs(m.c)) > 1.05);
     int nss = shrink <= 1.05 ? 1 : shrink >= 3.0 ? 4 : pgb_iceil(shrink);
     const float inv_nss2 = 1.0f / (float)(nss * nss);
+    const uint32_t alpha_u16 = (uint32_t)(alpha * 65535.0f + 0.5f);
+    const bool fast_over_i16 = (bm == PGB_BM_NORMAL && !boxes);
 
     bool is_ident = (fabs(m.a - 1.0) < 1e-6 && fabs(m.d - 1.0) < 1e-6 &&
                      fabs(m.b) < 1e-6 && fabs(m.c) < 1e-6 &&
@@ -838,6 +908,24 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
         if (is_ident) {
             const uint16_t *s16row = s16 ? (s16 + (size_t)y * (size_t)sw * 4u) : NULL;
             const uint8_t *s8row = s8 + (size_t)y * (size_t)sw * 4u;
+            const uint8_t *map = c->src->drawn ? c->src->drawn + (size_t)y * (((size_t)sw + PGB_DRAWN_PX - 1u) / PGB_DRAWN_PX) : NULL;
+            if (fast_over_i16 && dst_hi && alpha_u16 == 65535u && !crow && !mrow) {
+                for (int x = c->x0; x < c->x1;) {
+                    if (map) while (x < c->x1 && !map[x / PGB_DRAWN_PX]) x = (x / PGB_DRAWN_PX + 1) * PGB_DRAWN_PX;
+                    if (x >= c->x1) break;
+                    int to = map ? PGB_MIN((x / PGB_DRAWN_PX + 1) * PGB_DRAWN_PX, c->x1) : c->x1;
+                    for (; x < to; x++) {
+                        if (s16row) {
+                            const uint16_t *q = s16row + (size_t)x * 4u;
+                            if (q[3] != 0u) over_premul16(d16row + (size_t)x * 4u, q[0], q[1], q[2], q[3]);
+                        } else {
+                            const uint8_t *q = s8row + (size_t)x * 4u;
+                            if (q[3] != 0u) over_premul16(d16row + (size_t)x * 4u, q[0] * 257u, q[1] * 257u, q[2] * 257u, q[3] * 257u);
+                        }
+                    }
+                }
+                continue;
+            }
             for (int x = c->x0; x < c->x1; x++) {
                 float sp[4];
                 if (s16row) {
@@ -879,6 +967,84 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
         double by = m.d * py + m.f + m.b * ((double)c->x0 + 0.5) - 0.5;
         int64_t fx_cur = fixed16(bx, 0x1p44);
         int64_t fy_cur = fixed16(by, 0x1p44);
+
+        /* Fast integer 16-bit bilinear + Porter-Duff Over path (normal blend mode) */
+        if (fast_over_i16) {
+            const int n2 = nss * nss;
+            const uint64_t denom = (uint64_t)n2 << 24;
+            const uint64_t half = denom >> 1;
+            const bool no_masks = (!crow && !mrow && alpha_u16 == 65535u);
+            for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
+                if (image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
+                uint64_t acc[4] = { 0, 0, 0, 0 };
+                if (nss == 1) {
+                    if (!sample_bilinear_u16_acc(s16, s8, sw, sh, image, fx_cur, fy_cur, acc)) continue;
+                } else {
+                    bool any = false;
+                    for (int k = 0; k < n2; k++) {
+                        any |= sample_bilinear_u16_acc(s16, s8, sw, sh, image, fx_cur + ss_x[k], fy_cur + ss_y[k], acc);
+                    }
+                    if (!any) continue;
+                }
+                uint32_t sr, sg, sb, sa;
+                if (nss == 1) {
+                    sr = (uint32_t)((acc[0] + (1ULL << 23)) >> 24);
+                    sg = (uint32_t)((acc[1] + (1ULL << 23)) >> 24);
+                    sb = (uint32_t)((acc[2] + (1ULL << 23)) >> 24);
+                    sa = (uint32_t)((acc[3] + (1ULL << 23)) >> 24);
+                } else if (n2 == 4) {
+                    sr = (uint32_t)((acc[0] + (1ULL << 25)) >> 26);
+                    sg = (uint32_t)((acc[1] + (1ULL << 25)) >> 26);
+                    sb = (uint32_t)((acc[2] + (1ULL << 25)) >> 26);
+                    sa = (uint32_t)((acc[3] + (1ULL << 25)) >> 26);
+                } else if (n2 == 16) {
+                    sr = (uint32_t)((acc[0] + (1ULL << 27)) >> 28);
+                    sg = (uint32_t)((acc[1] + (1ULL << 27)) >> 28);
+                    sb = (uint32_t)((acc[2] + (1ULL << 27)) >> 28);
+                    sa = (uint32_t)((acc[3] + (1ULL << 27)) >> 28);
+                } else {
+                    sr = (uint32_t)((acc[0] + half) / denom);
+                    sg = (uint32_t)((acc[1] + half) / denom);
+                    sb = (uint32_t)((acc[2] + half) / denom);
+                    sa = (uint32_t)((acc[3] + half) / denom);
+                }
+                if (sa == 0u) continue;
+                if (!no_masks) {
+                    uint32_t sc = alpha_u16;
+                    if (crow) sc = mul16_div65535(sc, (uint32_t)crow[x] * 257u);
+                    if (mrow) sc = mul16_div65535(sc, (uint32_t)mrow[x] * 257u);
+                    if (sc == 0u) continue;
+                    sr = mul16_div65535(sr, sc);
+                    sg = mul16_div65535(sg, sc);
+                    sb = mul16_div65535(sb, sc);
+                    sa = mul16_div65535(sa, sc);
+                    if (sa == 0u) continue;
+                }
+                if (dst_hi) {
+                    over_premul16(d16row + (size_t)x * 4u, sr, sg, sb, sa);
+                } else {
+                    uint8_t *q = d8row + (size_t)x * 4u;
+                    if (sa >= 65535u) {
+                        q[0] = (uint8_t)((sr + 128u) / 257u);
+                        q[1] = (uint8_t)((sg + 128u) / 257u);
+                        q[2] = (uint8_t)((sb + 128u) / 257u);
+                        q[3] = 255u;
+                    } else {
+                        uint32_t inv = 65535u - sa;
+                        uint32_t r16 = sr + mul16_div65535((uint32_t)q[0] * 257u, inv);
+                        uint32_t g16 = sg + mul16_div65535((uint32_t)q[1] * 257u, inv);
+                        uint32_t b16 = sb + mul16_div65535((uint32_t)q[2] * 257u, inv);
+                        uint32_t a16 = sa + mul16_div65535((uint32_t)q[3] * 257u, inv);
+                        q[0] = (uint8_t)(((r16 > 65535u ? 65535u : r16) + 128u) / 257u);
+                        q[1] = (uint8_t)(((g16 > 65535u ? 65535u : g16) + 128u) / 257u);
+                        q[2] = (uint8_t)(((b16 > 65535u ? 65535u : b16) + 128u) / 257u);
+                        q[3] = (uint8_t)(((a16 > 65535u ? 65535u : a16) + 128u) / 257u);
+                    }
+                }
+            }
+            continue;
+        }
+
         const box_span row_span = boxes ? (turned ? box_span_at(m.c * py + m.e, fabs(m.c) * 0.5, sw) : box_span_at(m.d * py + m.f, fabs(m.d) * 0.5, sh))
                                         : (box_span){ 0, 0, 0.0f, 0.0f, 0.0f };
         if (row_span.to < row_span.from) continue;
