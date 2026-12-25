@@ -263,22 +263,25 @@ jobs:
               st_old, b_old = render_boquita(exe_old, pdf, "o_" + name)
               changed = (st_now != st_old) or not close(b_now, b_old)
               in_j = name in judged
-              if not in_j:
-                  return (name, in_j, st_now, "unjudged", changed, -1.0)
+              must_judge = in_j or changed or name == "perf_transparency_groups"
+              if not must_judge:
+                  return (name, in_j, st_now, "unjudged", changed, -1.0, False)
               if st_now != "ok" or b_now is None:
-                  return (name, in_j, st_now, st_now if st_now != "ok" else "error", changed, 1.0)
+                  return (name, in_j, st_now, st_now if st_now != "ok" else "error", changed, 1.0, st_old == "ok")
               bm = render_mutool(pdf, "m_" + name)
               dm = distintos(b_now, bm)
               if dm <= 0.01:
-                  return (name, in_j, st_now, "bien", changed, dm)
+                  return (name, in_j, st_now, "bien", changed, dm, False)
               bp = render_poppler(pdf, "p_" + name)
               dp = distintos(b_now, bp)
               if dp <= 0.01:
-                  return (name, in_j, st_now, "bien", changed, dp)
+                  return (name, in_j, st_now, "bien", changed, dp, False)
               if bm is not None and bp is not None and not close(bm, bp):
-                  return (name, in_j, st_now, "disputa", changed, min(dm, dp))
+                  return (name, in_j, st_now, "disputa", changed, min(dm, dp), False)
               cls = "blanco" if (b_now.std() < 1 and ((bm is not None and bm.std() >= 1) or (bp is not None and bp.std() >= 1))) else "mal"
-              return (name, in_j, st_now, cls, changed, min(dm, dp))
+              old_ok = (st_old == "ok" and b_old is not None and (distintos(b_old, bm) <= 0.01 or distintos(b_old, bp) <= 0.01))
+              regressed = old_ok or (name == "perf_transparency_groups")
+              return (name, in_j, st_now, cls, changed, min(dm, dp), regressed)
 
           with ThreadPoolExecutor(4) as pool:
               res = list(pool.map(check, pdfs))
@@ -286,6 +289,8 @@ jobs:
           tot_all = len(res)
           crashes = [r for r in res if r[2] in ("cierre", "cuelgue")]
           j_rows = [r for r in res if r[1]]
+          u_checked = [r for r in res if not r[1] and r[3] != "unjudged"]
+          u_reg = [r for r in u_checked if r[6]]
           bien = [r for r in j_rows if r[3] == "bien"]
           mal = [r for r in j_rows if r[3] not in ("bien", "disputa")]
           disp = [r for r in j_rows if r[3] == "disputa"]
@@ -297,6 +302,9 @@ jobs:
           for r in disp:
               print(f"  DISP: {r[0]:<40} diff={r[5]:.4f} changed_vs_321={r[4]}")
           print(f"Changed vs v3.2.1 (in judged): {len(changed_j)} {[r[0] for r in changed_j[:30]]}")
+          print(f"UNJUDGED checked ({len(u_checked)}): regressed={len(u_reg)}")
+          for r in u_checked:
+              print(f"  UNJ:  {r[0]:<40} class={r[3]} diff={r[5]:.4f} changed_vs_321={r[4]} regressed={r[6]}")
           if crashes:
               exe_asan = os.path.abspath("build-asan/boquitapdf")
               exe_a06 = "/tmp/a06d-build/boquitapdf"
@@ -308,4 +316,9 @@ jobs:
                   rb = subprocess.run([exe_a06, pdf_path, "800", f"/tmp/a06_{r[0]}", "1"], capture_output=True, text=True, timeout=30)
                   print("a06d936 rc=", rb.returncode, flush=True)
           assert len(crashes) == 0, f"crashes/hangs on real PDFs: {crashes}"
+          assert len(u_reg) == 0, f"unjudged real-PDF visual regressions: {u_reg}"
           PY
+
+      - name: Verify page-order independence across all pdf.js multi-page PDFs (paginas.py)
+        run: |
+          /tmp/venv/bin/python3 tests/paginas.py "$PWD/build/boquitapdf" --self-test /tmp/pdfjs/test/pdfs/*.pdf

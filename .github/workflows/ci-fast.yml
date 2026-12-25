@@ -96,6 +96,11 @@ jobs:
       - name: Clips one inside another
         run: /tmp/venv/bin/python3 tests/nested_clips.py /tmp/boquita-bin/boquitapdf
 
+      - name: Verify page-order independence and mixed page trees (self-test)
+        id: paginas
+        continue-on-error: true
+        run: /tmp/venv/bin/python3 tests/paginas.py /tmp/boquita-bin/boquitapdf --self-test
+
       - name: Verify Estabilidad (hostile + 150 fuzz under ASan + UBSan)
         id: stab
         continue-on-error: true
@@ -210,6 +215,15 @@ jobs:
           )
           subprocess.check_call([sys.executable, "-c", code])
           PY
+
+      - name: Verify page-order independence on multi-page monsters
+        id: paginas_mon
+        continue-on-error: true
+        run: |
+          /tmp/venv/bin/python3 tests/paginas.py /tmp/boquita-bin/boquitapdf \
+            /tmp/pdf-arena/out/singularidad_pergamino.pdf \
+            /tmp/pdf-arena/out/singularidad_babel.pdf \
+            /tmp/pdf-arena/out/singularidad_infinito.pdf
 
       - name: Verify accuracy, witnesses & back-to-back v3.1.1 vs v5-wip (seeded + unseeded)
         run: |
@@ -360,7 +374,7 @@ jobs:
           /tmp/venv/bin/python3 tests/speed.py /tmp/boquita-bin/boquitapdf /tmp/boquita-last-bin/boquitapdf --turns 5 /tmp/pdf-arena/out/singularidad_*.pdf
 
       - name: Gate all axes
-        if: always() && (steps.conf.outcome == 'failure' || steps.ord.outcome == 'failure' || steps.stab.outcome == 'failure' || steps.broken.outcome == 'failure' || steps.inter.outcome == 'failure')
+        if: always() && (steps.conf.outcome == 'failure' || steps.ord.outcome == 'failure' || steps.paginas.outcome == 'failure' || steps.paginas_mon.outcome == 'failure' || steps.stab.outcome == 'failure' || steps.broken.outcome == 'failure' || steps.inter.outcome == 'failure')
         run: |
-          echo "Axis failure: conf=${{ steps.conf.outcome }} ord=${{ steps.ord.outcome }} stab=${{ steps.stab.outcome }} broken=${{ steps.broken.outcome }} inter=${{ steps.inter.outcome }}"
+          echo "Axis failure: conf=${{ steps.conf.outcome }} ord=${{ steps.ord.outcome }} paginas=${{ steps.paginas.outcome }} paginas_mon=${{ steps.paginas_mon.outcome }} stab=${{ steps.stab.outcome }} broken=${{ steps.broken.outcome }} inter=${{ steps.inter.outcome }}"
           exit 1
