@@ -1,4 +1,5 @@
 #include "pgb_internal.h"
+#include "pgb_words.h"
 #include <unistd.h>
 #include <stdarg.h>
 
@@ -7839,8 +7840,12 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     const uint8_t *bl_at = p; /* the blanks from here on */
     uint64_t bl = 0;
 #endif
-    double nums[64];
+    double own_nums[64], *nums = own_nums;
     int n_nums = 0;
+#if PGB_WORDS
+    pgb_words words;
+    words_init(&words, p);
+#endif
     const uint8_t *tnum_s = NULL, *tnum_e = NULL;
     double raw_c[64 * 8];
     int n_raw_c = 0;
@@ -7902,10 +7907,18 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     bool name_pending = false;
 
     while (p < end) {
-        if (PGB_UNLIKELY(p >= next_ck) && !sp_active && !raw_c_active && !in_cont && !in_text && !ir_clip_pending &&
+        const uint8_t *os, *word_end = NULL; /* the word, and where it ends if that is known already */
+        size_t olen;
+        const uint8_t *upto = p; /* from p to here there is nothing but blanks */
+#if PGB_WORDS
+        if (words.next == words.n && n_nums == 0 && !tnum_s && p >= words.again && end - p >= WORDS_LEAST) words_read(&words, p, end);
+        if (words.next < words.n) upto = words_next_at(&words);
+#endif
+        if (PGB_UNLIKELY(upto >= next_ck) && !sp_active && !raw_c_active && !in_cont && !in_text && !ir_clip_pending &&
             q_depth == 0 && bmc_depth == 0 && lpath.subs_len == 0 && !lpath.has_cur && !has_flushed_path && n_nums == 0 &&
             !name_pending && !sl->has_dots && !sl->has_cont) {
             if (sl->specks_open && !ir_specks_close(sl)) { ok = false; break; }
+            if (p < next_ck) p = next_ck;
             ck.set = true;
             ck.specks_len = sl->specks_len;
             ck.off = (size_t)(p - sbuf);
@@ -7915,6 +7928,30 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             ck.left_out = left_out;
             next_ck = p + 4096;
         }
+#if PGB_WORDS
+        if (words.next < words.n) {
+            const int more = words.nums[words.next] - words.used;
+            if (PGB_LIKELY(n_nums + more <= 64)) {
+                n_nums += more;
+                words.used += more;
+                nums = words.v + words.used - n_nums;
+                p = os = words.from + words.at[words.next];
+                word_end = words.from + words.end[words.next++];
+                olen = (size_t)(word_end - os);
+                if (PGB_LIKELY((unsigned)(*os | 32) - 'a' < 26u)) {
+                    p = word_end;
+                    if (in_text) goto text_operator;
+                    goto operator;
+                }
+            } else {
+                words.next = words.n;
+            }
+        }
+        if (PGB_UNLIKELY(nums != own_nums && !word_end)) {
+            memcpy(own_nums, nums, (size_t)n_nums * sizeof(double));
+            nums = own_nums;
+        }
+#endif
         uint8_t c = *p;
         if (c <= ' ') { p++; continue; }
         if (c == '%') {
@@ -7951,9 +7988,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 size_t from = (size_t)(p - bl_at);
                 uint64_t ends = from < 64 ? bl >> from : 0;
                 if (PGB_UNLIKELY(ends == 0)) { bl_at = p; ends = bl = pgb_blanks64(p, end); }
-                const uint8_t *word_end = p + (ends ? __builtin_ctzll(ends) : 0);
-                PGB_OPAQUE(word_end);
-                p = PGB_LIKELY(word_end == np) ? word_end : np;
+                const uint8_t *blank = p + (ends ? __builtin_ctzll(ends) : 0);
+                PGB_OPAQUE(blank);
+                p = PGB_LIKELY(blank == np) ? blank : np;
 #endif
                 while (p < end && *p <= ' ') p++;
                 if (p >= end) break;
@@ -7967,6 +8004,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             if (c == '/') {
                 tname_off = (size_t)(p - sbuf);
                 has_tname = true;
+                if (word_end) { p = word_end; continue; }
                 p++;
                 while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' &&
                        *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') p++;
@@ -7974,6 +8012,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             }
             if (c == '(') {
                 const uint8_t *const s0 = p;
+                if (word_end) { p = word_end; continue; }
                 p++;
                 int parens = 1;
                 while (p < end && parens > 0) {
@@ -7993,6 +8032,11 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if (c == '[') {
+                if (word_end) {
+                    p = word_end;
+                    if (tiny_text) n_nums = 0;
+                    continue;
+                }
                 p++;
                 while (p < end && *p != ']') {
                     uint8_t ch = *p++;
@@ -8020,14 +8064,15 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if (c == ']') { ok = false; break; }
-            const uint8_t *os = p;
+            os = p;
             while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' &&
                    *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') p++;
-            size_t olen = (size_t)(p - os);
+            olen = (size_t)(p - os);
+        text_operator:
             if (olen == 2) {
                 uint32_t op2 = ((uint32_t)os[0] << 8) | (uint32_t)os[1];
                 if (op2 == (('T' << 8) | 'd') || op2 == (('T' << 8) | 'D')) {
-                    if ((tiny_text && tnum_s) || n_nums >= 2) {
+                    if ((tiny_text && (tnum_s || n_nums > 0)) || n_nums >= 2) {
                         if (os[1] == 'D') {
                             double ty = n_nums > 0 ? nums[n_nums - 1] : 0.0;
                             for (const uint8_t *q = tnum_s; q && q < tnum_e;) {
@@ -8121,8 +8166,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             p++;
             name_pending = true;
             const uint8_t *ns = p;
-            while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' &&
-                   *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') p++;
+            if (word_end) p = word_end;
+            else while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' &&
+                        *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') p++;
             size_t nl = (size_t)(p - ns);
             prev_name_is_oc = cur_name_is_oc;
             cur_name_is_oc = (nl == 2 && ns[0] == 'O' && ns[1] == 'C');
@@ -8161,10 +8207,11 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
         if (c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']') {
             ok = false; break;
         }
-        const uint8_t *os = p;
+        os = p;
         while (p < end && *p > ' ' && *p != '/' && *p != '[' && *p != ']' &&
                *p != '(' && *p != ')' && *p != '<' && *p != '>' && *p != '%') p++;
-        size_t olen = (size_t)(p - os);
+        olen = (size_t)(p - os);
+    operator:
         name_pending = false;
         if (olen == 1) {
             uint8_t oc = os[0];
