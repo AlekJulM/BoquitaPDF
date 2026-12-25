@@ -2997,8 +2997,9 @@ typedef struct ps_grid_ctx {
     const struct ps_cols *cols;
 } ps_grid_ctx;
 
-/* Centrosymmetric 4x4 Correlated Multi-Jittered (CMJ) quadrature on [0, 1)^2:
- * mean = (0.5, 0.5) exact, 16 strata per axis, first 4 points are centrosymmetric quadrant probes. */
+/* Centrosymmetric 14-deg rotated 4x4 grid (RGSS/CMJ) on [0, 1)^2:
+ * mean = (0.5, 0.5) exact, 16 strata per axis, zero points on 45-deg diagonals,
+ * first 4 points form a centrosymmetric rotated 2x2 quadrant probe. */
 static const double k_cmj16_x[16] = {
      4.5 / 16.0, 13.5 / 16.0,  2.5 / 16.0, 11.5 / 16.0,
      0.5 / 16.0,  8.5 / 16.0, 12.5 / 16.0,  1.5 / 16.0,
@@ -3006,10 +3007,10 @@ static const double k_cmj16_x[16] = {
     14.5 / 16.0,  3.5 / 16.0,  7.5 / 16.0, 15.5 / 16.0
 };
 static const double k_cmj16_y[16] = {
-     1.5 / 16.0,  7.5 / 16.0,  8.5 / 16.0, 14.5 / 16.0,
-     0.5 / 16.0,  2.5 / 16.0,  3.5 / 16.0,  4.5 / 16.0,
-     5.5 / 16.0,  6.5 / 16.0,  9.5 / 16.0, 10.5 / 16.0,
-    11.5 / 16.0, 12.5 / 16.0, 13.5 / 16.0, 15.5 / 16.0
+     2.5 / 16.0,  4.5 / 16.0, 11.5 / 16.0, 13.5 / 16.0,
+     3.5 / 16.0,  1.5 / 16.0,  0.5 / 16.0,  7.5 / 16.0,
+     6.5 / 16.0,  5.5 / 16.0, 10.5 / 16.0,  9.5 / 16.0,
+     8.5 / 16.0, 15.5 / 16.0, 14.5 / 16.0, 12.5 / 16.0
 };
 
 static inline uint16_t ps_f2u16(double v) {
@@ -6299,7 +6300,7 @@ static void ps_cols_task(int idx, int wid, void *v) {
             for (int j = 0; j < 8; j++) {
                 for (int i = 0; i < 8; i++) {
                     ox[j * 8 + i] = ((double)(i * 8 + j) + 0.5) * (1.0 / 64.0);
-                    oy[j * 8 + i] = ((double)(j * 8 + i) + 0.5) * (1.0 / 64.0);
+                    oy[j * 8 + i] = ((double)(j * 8 + (7 - i)) + 0.5) * (1.0 / 64.0);
                 }
             }
         } else {

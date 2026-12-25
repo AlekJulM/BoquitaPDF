@@ -622,7 +622,7 @@ hi_977 = shade("{ pop 977 mul sin 1 add 2 div }")
 check("type 1 shading non-integer Nyquist wave matches integral", hi_977[2:-2, 2:-2], want977[None, :], 2)
 diag = shade("{ sub 0 gt { 1 } { 0 } ifelse }")
 diag_vals = np.array([diag[63 - i, i] for i in range(4, 60)], dtype=float)
-check("type 1 shading diagonal edge antialiased", diag_vals, 127.5, 20)
+check("type 1 shading diagonal edge antialiased", diag_vals, 127.5, 4)
 diag_t1 = draw(b"/S sh", res=b"/Shading<</S<</ShadingType 1/ColorSpace/DeviceGray/Domain[0 64 0 64]/Function 5 0 R>>>>",
                extra=[b"<</FunctionType 4/Domain[0 64 0 64]/Range[0 1]/Length 31>>stream\n{ sub 0 gt { 1 } { 0 } ifelse }\nendstream"], threads=1)
 diag_t4 = draw(b"/S sh", res=b"/Shading<</S<</ShadingType 1/ColorSpace/DeviceGray/Domain[0 64 0 64]/Function 5 0 R>>>>",
