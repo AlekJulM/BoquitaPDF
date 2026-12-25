@@ -231,8 +231,10 @@ typedef int (*pgb_inflate_wave_cb)(const uint8_t *const *bufs, const size_t *len
                                    int n_bufs, pgb_async *spare, void *ahead, void *ctx);
 
 /* Text of a wave: bytes in their place, or, if there are symbols, what these are with the 32 KB that come before */
+enum { PGB_TEXT_LUT_SZ = 33024 };
 typedef struct pgb_text { uint8_t *at; const uint16_t *sym; const uint8_t *before; size_t len; } pgb_text;
 void pgb_text_read(const pgb_text *t, size_t from, size_t to, uint8_t *dst);
+void pgb_text_read_lut(const pgb_text *t, size_t from, size_t to, uint8_t *dst, uint8_t *lut, bool *lut_ready);
 
 /* Who reads a wave before its turn, while the one before is being used. `chunk` gets the text chunk by chunk, in order and one
  * call at a time, but in any thread: each as soon as it is known what comes before. `left` is how many chunks come after.

@@ -7661,6 +7661,8 @@ static void free_ir_pool(render_ctx *rc) {
 
 typedef struct ir_wave_ctx {
     const uint8_t *s_ptr[IR_MAX_SLICES];
+    const pgb_text *s_text[IR_MAX_SLICES];
+    size_t s_off[IR_MAX_SLICES];
     size_t s_len[IR_MAX_SLICES];
     ir_slice *slices;
     pgb_mat ctm;
@@ -7956,9 +7958,24 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     ir_wave_ctx *ctx = (ir_wave_ctx *)v;
     if (ctx->spare && idx == ctx->n_slices - 1) pgb_async_go(ctx->spare); /* who asks for another slice finds none left */
     ir_slice *sl = &ctx->slices[idx];
-    const uint8_t *sbuf = ctx->s_ptr[idx];
+    const pgb_text *const src_t = ctx->s_text[idx];
+    const size_t src_base = ctx->s_off[idx];
+    const size_t total_len = ctx->s_len[idx];
+    enum { STRIP_CAP = 16384, STRIP_REFILL = 4096 };
+    uint8_t strip[STRIP_CAP + 64];
+    uint8_t lut[PGB_TEXT_LUT_SZ];
+    bool lut_ready = false;
+    size_t win_off = 0, win_len = total_len;
+    const uint8_t *sbuf;
+    if (src_t) {
+        sbuf = strip;
+        win_len = PGB_MIN((size_t)STRIP_CAP, total_len);
+        if (win_len > 0) pgb_text_read_lut(src_t, src_base, src_base + win_len, strip, lut, &lut_ready);
+    } else {
+        sbuf = ctx->s_ptr[idx];
+    }
     const uint8_t *p = sbuf;
-    const uint8_t *end = sbuf + ctx->s_len[idx];
+    const uint8_t *end = sbuf + win_len;
 
     pgb_path lpath;
     pgb_path_init(&lpath);
@@ -8032,10 +8049,40 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     /* Last point with nothing half done. An operator that needs the serial path goes back only to here */
     struct { bool set; size_t off, ops_len, dots_len, specks_len, pts_len, subs_len; ir_op last; float fr, fg, fb; bool frgb_dirty; ir_text_state left_out; } ck;
     memset(&ck, 0, sizeof(ck));
-    const uint8_t *next_ck = sbuf;
+    size_t next_ck_off = 0;
     bool name_pending = false;
 
-    while (p < end) {
+    while (p < end || (src_t && win_off + win_len < total_len)) {
+        if (src_t
+#if PGB_WORDS
+            && words.next == words.n
+#endif
+            && (size_t)(end - p) < STRIP_REFILL && win_off + win_len < total_len) {
+            const uint8_t *keep = (tnum_s && tnum_s < p) ? tnum_s : p;
+            const size_t drop = (size_t)(keep - strip);
+            const size_t rem = win_len - drop;
+            if (drop > 0 && rem <= STRIP_CAP - 4096u) {
+                if (rem > 0) memmove(strip, keep, rem);
+                size_t want = STRIP_CAP - rem;
+                const size_t left = total_len - (win_off + win_len);
+                if (want > left) want = left;
+                pgb_text_read_lut(src_t, src_base + win_off + win_len,
+                                  src_base + win_off + win_len + want,
+                                  strip + rem, lut, &lut_ready);
+                win_off += drop;
+                win_len = rem + want;
+                p -= drop;
+                end = strip + win_len;
+                if (tnum_s) { tnum_s -= drop; tnum_e -= drop; }
+#if PGB_WORDS
+                words.again = (words.again > keep) ? (words.again - drop) : p;
+#endif
+#if !PGB_ARM64
+                bl_at = p; bl = 0;
+#endif
+            }
+        }
+        if (PGB_UNLIKELY(p >= end)) { ok = false; break; }
         const uint8_t *os, *word_end = NULL; /* the word, and where it ends if that is known already */
         size_t olen;
         const uint8_t *upto = p; /* from p to here there is nothing but blanks */
@@ -8043,19 +8090,21 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
         if (words.next == words.n && n_nums == 0 && !tnum_s && p >= words.again && end - p >= WORDS_LEAST) words_read(&words, p, end);
         if (words.next < words.n) upto = words_next_at(&words);
 #endif
-        if (PGB_UNLIKELY(upto >= next_ck) && !sp_active && !raw_c_active && !in_cont && !in_text && !ir_clip_pending &&
+        const size_t upto_off = win_off + (size_t)(upto - sbuf);
+        if (PGB_UNLIKELY(upto_off >= next_ck_off) && !sp_active && !raw_c_active && !in_cont && !in_text && !ir_clip_pending &&
             q_depth == 0 && bmc_depth == 0 && lpath.subs_len == 0 && !lpath.has_cur && !has_flushed_path && n_nums == 0 &&
             !name_pending && !sl->has_dots && !sl->has_cont) {
             if (sl->specks_open && !ir_specks_close(sl)) { ok = false; break; }
-            if (p < next_ck) p = next_ck;
+            const size_t p_off = win_off + (size_t)(p - sbuf);
+            if (p_off < next_ck_off) p = sbuf + (next_ck_off - win_off);
             ck.set = true;
             ck.specks_len = sl->specks_len;
-            ck.off = (size_t)(p - sbuf);
+            ck.off = win_off + (size_t)(p - sbuf);
             ck.ops_len = sl->ops_len; ck.dots_len = sl->dots_len; ck.pts_len = sl->pts_len; ck.subs_len = sl->subs_len;
             if (sl->ops_len > 0) ck.last = sl->ops[sl->ops_len - 1];
             ck.fr = fr; ck.fg = fg; ck.fb = fb; ck.frgb_dirty = frgb_dirty;
             ck.left_out = left_out;
-            next_ck = p + 4096;
+            next_ck_off = ck.off + 4096u;
         }
 #if PGB_WORDS
         if (words.next < words.n) {
@@ -8131,7 +8180,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
         }
         if (in_text) {
             if (c == '/') {
-                tname_off = (size_t)(p - sbuf);
+                tname_off = win_off + (size_t)(p - sbuf);
                 has_tname = true;
                 if (word_end) { p = word_end; continue; }
                 p++;
@@ -8244,7 +8293,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         ir_op top; memset(&top, 0, sizeof(top));
                         top.kind = IR_TEXT_BLOCK;
                         top.u.text.off = (uint32_t)bt_start;
-                        top.u.text.len = (uint32_t)((size_t)(p - sbuf) - bt_start);
+                        top.u.text.len = (uint32_t)((win_off + (size_t)(p - sbuf)) - bt_start);
                         if (!ir_push_op(sl, top)) { ok = false; break; }
                         had_paint = true;
                         has_non_dot_paint = true;
@@ -8275,7 +8324,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         if (!has_tname) { ok = false; break; }
                         left_out.has_font = true;
                         left_out.font_off = (uint32_t)tname_off;
-                        left_out.font_len = (uint32_t)((size_t)(p - sbuf) - tname_off);
+                        left_out.font_len = (uint32_t)((win_off + (size_t)(p - sbuf)) - tname_off);
                         n_nums = 0;
                         continue;
                     }
@@ -8986,7 +9035,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             }
             if (op2 == (('B' << 8) | 'T')) {
                 in_text = true; tiny_text = false; bt_has_visible = false; bt_saw_tf = false;
-                bt_start = (size_t)(os - sbuf);
+                bt_start = win_off + (size_t)(os - sbuf);
                 before_bt = left_out;
                 has_tname = false;
                 tm_scale2 = ctx->ctm_scale2;
@@ -9042,22 +9091,23 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
         }
     }
 
+    const size_t cur_off = win_off + (size_t)(p - sbuf);
     if (sl->specks_open && !ir_specks_close(sl)) ok = false;
-    sl->done_len = ctx->s_len[idx];
-    if (!ok && ck.set && ck.off >= 4096 && !sl->has_dots && !sl->has_cont && (size_t)(p - sbuf) < ctx->s_len[idx]) {
+    sl->done_len = total_len;
+    if (!ok && ck.set && ck.off >= 4096 && !sl->has_dots && !sl->has_cont && cur_off < total_len) {
         sl->ops_len = ck.ops_len; sl->dots_len = ck.dots_len; sl->specks_len = ck.specks_len; sl->pts_len = ck.pts_len; sl->subs_len = ck.subs_len;
         if (ck.ops_len > 0) sl->ops[ck.ops_len - 1] = ck.last;
         fr = ck.fr; fg = ck.fg; fb = ck.fb; frgb_dirty = ck.frgb_dirty;
         left_out = ck.left_out;
         sl->done_len = ck.off;
-        sl->stop_off = (size_t)(p - sbuf);
+        sl->stop_off = cur_off;
         pgb_path_reset(&lpath);
         sp_active = in_text = ir_clip_pending = raw_c_active = in_cont = false;
         n_nums = bmc_depth = q_depth = 0;
         ok = true;
     } else if (!ok) {
         sl->done_len = 0;
-        sl->stop_off = (size_t)(p - sbuf);
+        sl->stop_off = cur_off;
     }
 
     /* NEVER flush an incomplete deferred cubic path across a slice boundary (preserves raw_seg!) */
@@ -9150,6 +9200,8 @@ typedef struct ir_wave_item {
     int slice_idx;
     const uint8_t *ptr;
     size_t len;
+    const pgb_text *text;
+    size_t text_off;
 } ir_wave_item;
 
 static size_t ir_find_stmt_end(const uint8_t *data, size_t len) {
@@ -9302,26 +9354,78 @@ static void exec_as_new_wave(render_ctx *rc, const uint8_t *const *bufs, const s
     rc->ir_bridges = bridges;
 }
 
+/* Resolves a small byte range of an unresolved pgb_text on demand and executes it serially */
+static void exec_text_range(render_ctx *rc, const pgb_text *t, size_t off, size_t len, bool is_text_block) {
+    if (len == 0) return;
+    if (!t->sym) {
+        exec_content_bytes(rc, t->at + off, len, is_text_block);
+        return;
+    }
+    if (len <= 4096u) {
+        uint8_t tmp[4096];
+        pgb_text_read(t, off, off + len, tmp);
+        exec_content_bytes(rc, tmp, len, is_text_block);
+        return;
+    }
+    uint8_t *tmp = (uint8_t *)malloc(len);
+    if (!tmp) return;
+    pgb_text_read(t, off, off + len, tmp);
+    exec_content_bytes(rc, tmp, len, is_text_block);
+    free(tmp);
+}
+
+typedef struct ahead_fb_job { const pgb_text *t; size_t from, to; uint8_t *dst; } ahead_fb_job;
+static void ahead_fb_resolve_task(int idx, int wid, void *v) {
+    (void)wid;
+    const ahead_fb_job *j = (const ahead_fb_job *)v + idx;
+    pgb_text_read(j->t, j->from, j->to, j->dst);
+}
+
 /* The items of a wave from the first that no longer fits on, and the end of statement it was to keep. False if it is
  * too little or too scattered to be worth it, and nothing was done */
 static bool replan_wave(render_ctx *rc, const ir_wave_item *items, int n, const uint8_t *carry, size_t carry_len) {
     enum { MOST = 64 };
     const uint8_t *seg[MOST];
-    size_t len[MOST], total = 0;
+    const pgb_text *seg_t[MOST];
+    size_t seg_off[MOST], len[MOST], total = 0;
     int m = 0;
     if (rc->wave_depth >= 6) return false;
     for (int i = 0; i <= n; i++) {
         const uint8_t *p = i < n ? items[i].ptr : carry;
+        const pgb_text *t = i < n ? items[i].text : NULL;
+        const size_t toff = i < n ? items[i].text_off : 0;
         const size_t l = i < n ? items[i].len : carry_len;
         if (l == 0) continue;
         total += l;
-        if (m > 0 && seg[m - 1] + len[m - 1] == p) { len[m - 1] += l; continue; }
+        if (m > 0) {
+            if (!t && !seg_t[m - 1] && seg[m - 1] + len[m - 1] == p) { len[m - 1] += l; continue; }
+            if (t && seg_t[m - 1] == t && seg_off[m - 1] + len[m - 1] == toff) { len[m - 1] += l; continue; }
+        }
         if (m == MOST) return false;
         seg[m] = p;
+        seg_t[m] = t;
+        seg_off[m] = toff;
         len[m++] = l;
     }
     if (total < 393216u) return false;
+    uint8_t *owned[MOST];
+    memset(owned, 0, sizeof(owned));
+    ahead_fb_job jobs[MOST];
+    int n_jobs = 0;
+    for (int i = 0; i < m; i++) {
+        if (!seg[i] && seg_t[i]) {
+            owned[i] = (uint8_t *)malloc(len[i]);
+            if (!owned[i]) {
+                for (int j = 0; j < i; j++) free(owned[j]);
+                return false;
+            }
+            seg[i] = owned[i];
+            jobs[n_jobs++] = (ahead_fb_job){ seg_t[i], seg_off[i], seg_off[i] + len[i], owned[i] };
+        }
+    }
+    if (n_jobs > 0) pgb_parallel_for(n_jobs, rc->nthreads, ahead_fb_resolve_task, jobs);
     exec_as_new_wave(rc, seg, len, m);
+    for (int i = 0; i < m; i++) free(owned[i]);
     return true;
 }
 
@@ -9450,7 +9554,8 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
     for (int ii = 0; ii < n_items; ii++) {
         if (!items[ii].is_slice) {
             ir_owed_pay(rc, &owed);
-            exec_content_bytes(rc, items[ii].ptr, items[ii].len, false);
+            if (items[ii].ptr) exec_content_bytes(rc, items[ii].ptr, items[ii].len, false);
+            else if (items[ii].text) exec_text_range(rc, items[ii].text, items[ii].text_off, items[ii].len, false);
             continue;
         }
         int k = items[ii].slice_idx;
@@ -9466,7 +9571,17 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
         if (!fits || !sl->ok) {
             ir_owed_pay(rc, &owed);
             slice_drop_dots(sl, W, H);
-            replay_slice_rest(rc, items[ii].ptr, items[ii].len, sl->ok ? items[ii].len : sl->stop_off);
+            const size_t stop = sl->ok ? items[ii].len : sl->stop_off;
+            if (items[ii].ptr) {
+                replay_slice_rest(rc, items[ii].ptr, items[ii].len, stop);
+            } else if (items[ii].text) {
+                uint8_t *tmp = (uint8_t *)malloc(items[ii].len);
+                if (tmp) {
+                    pgb_text_read(items[ii].text, items[ii].text_off, items[ii].text_off + items[ii].len, tmp);
+                    replay_slice_rest(rc, tmp, items[ii].len, stop);
+                    free(tmp);
+                }
+            }
         } else {
             rc->later_goes_on = true;
             for (size_t oi = 0; oi < sl->ops_len; oi++) {
@@ -9537,12 +9652,14 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) materialize_lt_if_active(rc, true);
                     if (PGB_UNLIKELY(rc->stroke_len > 0 || rc->dot_active)) flush_stroke_batch(rc);
                     if (PGB_UNLIKELY(rc->bg_pending)) ensure_bg_cleared(rc);
-                    exec_content_bytes(rc, items[ii].ptr + op->u.text.off, op->u.text.len, true);
+                    if (items[ii].ptr) exec_content_bytes(rc, items[ii].ptr + op->u.text.off, op->u.text.len, true);
+                    else if (items[ii].text) exec_text_range(rc, items[ii].text, items[ii].text_off + op->u.text.off, op->u.text.len, true);
                     rc->surf_is_uniform = false;
                     break;
                 }
                 case IR_SET_FONT:
-                    exec_content_bytes(rc, items[ii].ptr + op->u.text.off, op->u.text.len, true);
+                    if (items[ii].ptr) exec_content_bytes(rc, items[ii].ptr + op->u.text.off, op->u.text.len, true);
+                    else if (items[ii].text) exec_text_range(rc, items[ii].text, items[ii].text_off + op->u.text.off, op->u.text.len, true);
                     break;
                 case IR_SET_TL:
                     g->tl = op->u.num;
@@ -9693,7 +9810,17 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
             if (sl->done_len < items[ii].len) {
                 ir_owed_pay(rc, &owed);
                 size_t done = sl->done_len;
-                replay_slice_rest(rc, items[ii].ptr + done, items[ii].len - done, sl->stop_off - done);
+                if (items[ii].ptr) {
+                    replay_slice_rest(rc, items[ii].ptr + done, items[ii].len - done, sl->stop_off - done);
+                } else if (items[ii].text) {
+                    size_t rem = items[ii].len - done;
+                    uint8_t *tmp = (uint8_t *)malloc(rem);
+                    if (tmp) {
+                        pgb_text_read(items[ii].text, items[ii].text_off + done, items[ii].text_off + items[ii].len, tmp);
+                        replay_slice_rest(rc, tmp, rem, sl->stop_off - done);
+                        free(tmp);
+                    }
+                }
             }
         }
     }
@@ -9838,7 +9965,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 n_bridges++;
                 memcpy(b, carry, carry_len);
                 memcpy(b + carry_len, p, take);
-                items[n_items++] = (ir_wave_item){ false, 0, b, carry_len + take };
+                items[n_items++] = (ir_wave_item){ false, 0, b, carry_len + take, NULL, 0 };
                 carry_len = 0;
                 p += take;
                 l -= take;
@@ -9847,9 +9974,9 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 uint8_t *b = rc->ir_bridges + (size_t)n_bridges * IR_BRIDGE_SZ;
                 n_bridges++;
                 memcpy(b, carry, carry_len);
-                items[n_items++] = (ir_wave_item){ false, 0, b, carry_len };
+                items[n_items++] = (ir_wave_item){ false, 0, b, carry_len, NULL, 0 };
                 carry_len = 0;
-                items[n_items++] = (ir_wave_item){ false, 0, p, l };
+                items[n_items++] = (ir_wave_item){ false, 0, p, l, NULL, 0 };
                 continue;
             } else {
                 plan_ok = false;
@@ -9861,13 +9988,13 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             if (n_items >= 192) { plan_ok = false; break; }
             size_t sbody = (i + 1 < m) ? ir_find_stmt_end(p, l) : 0;
             if (sbody > 0 && (l - sbody) <= sizeof(carry)) {
-                items[n_items++] = (ir_wave_item){ false, 0, p, sbody };
+                items[n_items++] = (ir_wave_item){ false, 0, p, sbody, NULL, 0 };
                 if (l > sbody) {
                     memcpy(carry, p + sbody, l - sbody);
                     carry_len = l - sbody;
                 }
             } else {
-                items[n_items++] = (ir_wave_item){ false, 0, p, l };
+                items[n_items++] = (ir_wave_item){ false, 0, p, l, NULL, 0 };
             }
             continue;
         }
@@ -9876,7 +10003,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
         size_t tail_l = (body_len > 0) ? (l - body_len) : l;
         if (body_len < 32768u || tail_l > sizeof(carry)) {
             if (n_items >= 192) { plan_ok = false; break; }
-            items[n_items++] = (ir_wave_item){ false, 0, p, l };
+            items[n_items++] = (ir_wave_item){ false, 0, p, l, NULL, 0 };
             continue;
         }
 
@@ -9897,7 +10024,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
                 if (n_slices >= max_sl || n_items >= 192) { plan_ok = false; break; }
                 wctx.s_ptr[n_slices] = p + cur_off;
                 wctx.s_len[n_slices] = pos - cur_off;
-                items[n_items++] = (ir_wave_item){ true, n_slices, p + cur_off, pos - cur_off };
+                items[n_items++] = (ir_wave_item){ true, n_slices, p + cur_off, pos - cur_off, NULL, 0 };
                 n_slices++;
                 cur_off = pos;
             }
@@ -9907,7 +10034,7 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
             if (n_slices >= max_sl || n_items >= 192) { plan_ok = false; break; }
             wctx.s_ptr[n_slices] = p + cur_off;
             wctx.s_len[n_slices] = body_len - cur_off;
-            items[n_items++] = (ir_wave_item){ true, n_slices, p + cur_off, body_len - cur_off };
+            items[n_items++] = (ir_wave_item){ true, n_slices, p + cur_off, body_len - cur_off, NULL, 0 };
             n_slices++;
         }
 
@@ -9959,7 +10086,7 @@ static int content_stream_cb(const uint8_t *data, size_t len, uint64_t byte_offs
 /* ---- A wave reduced before its turn, while the one before is painted: each chunk of its text as soon as it can be read ---- */
 enum { AHEAD_CHUNKS = 32, AHEAD_TEXTS = 2 * AHEAD_CHUNKS /* never more than IR_MAX_SLICES */, AHEAD_SLICE = 1024 * 1024 };
 
-typedef struct ir_ahead_todo { struct ir_ahead *a; const pgb_text *t; size_t from, to; int slice; } ir_ahead_todo;
+typedef struct ir_ahead_todo { struct ir_ahead *a; int slice; } ir_ahead_todo;
 
 typedef struct ir_ahead {
     ir_wave_ctx w; /* the state when it was started, which is the best guess of what it will find */
@@ -9972,11 +10099,10 @@ typedef struct ir_ahead {
 
 static void ahead_task(int idx, int wid, void *v) {
     const ir_ahead_todo *const d = (const ir_ahead_todo *)v + idx;
-    if (d->t->sym) pgb_text_read(d->t, d->from, d->to, d->t->at + d->from);
-    if (d->slice >= 0) content_ir_slice_task(d->slice, wid, &d->a->w);
+    content_ir_slice_task(d->slice, wid, &d->a->w);
 }
 
-/* Cuts a text into slices at ends of statements, as in exec_content_parallel_wave. Only what is looked at is read by now */
+/* Cuts a text into slices at ends of statements, as in exec_content_parallel_wave. Only boundary probes are resolved here */
 static void ahead_cut(ir_ahead *a, const pgb_text *from, int texts_left) {
     enum { HEAD = 3072, TAIL = 4096, LOOK = 4096, BACK = 3 };
     uint8_t near[LOOK + 128];
@@ -9996,10 +10122,7 @@ static void ahead_cut(ir_ahead *a, const pgb_text *from, int texts_left) {
     }
     a->text[at].head = head;
     a->text[at].body = body;
-    if (body < head + 32768u || len - body > TAIL) {
-        a->todo[a->n_todo++] = (ir_ahead_todo){ a, t, 0, len, -1 };
-        return;
-    }
+    if (body < head + 32768u || len - body > TAIL) return;
     const size_t whole = body - head;
     const int n = PGB_MAX(PGB_MIN((int)((whole + AHEAD_SLICE / 2) / AHEAD_SLICE), IR_MAX_SLICES - a->w.n_slices - texts_left), 1);
     size_t cur = head;
@@ -10015,9 +10138,17 @@ static void ahead_cut(ir_ahead *a, const pgb_text *from, int texts_left) {
         if (cut <= cur) continue;
         const int sl = a->w.n_slices++;
         slice_reset(&a->w.slices[sl], a->w.H);
-        a->w.s_ptr[sl] = t->at + cur;
+        if (t->sym) {
+            a->w.s_ptr[sl] = NULL;
+            a->w.s_text[sl] = t;
+            a->w.s_off[sl] = cur;
+        } else {
+            a->w.s_ptr[sl] = t->at + cur;
+            a->w.s_text[sl] = NULL;
+            a->w.s_off[sl] = 0;
+        }
         a->w.s_len[sl] = cut - cur;
-        a->todo[a->n_todo++] = (ir_ahead_todo){ a, t, cur == head ? 0 : cur, cut == body ? len : cut, sl };
+        a->todo[a->n_todo++] = (ir_ahead_todo){ a, sl };
         a->text[at].n++;
         cur = cut;
     }
@@ -10027,6 +10158,7 @@ static void ahead_chunk(void *v, const pgb_text *t, int n, int left) {
     ir_ahead *const a = (ir_ahead *)v;
     const int first = a->n_todo;
     for (int i = 0; i < n; i++) ahead_cut(a, &t[i], 2 * left + n - 1 - i);
+    if (a->n_todo == first) return;
     pgb_async *const job = &a->job[a->n_chunks++];
     *job = (pgb_async){ .fn = ahead_task, .ctx = &a->todo[first], .count = a->n_todo - first, .max_threads = a->nthreads };
     pgb_async_go(job);
@@ -10096,8 +10228,8 @@ static bool ahead_fits(render_ctx *rc, const ir_ahead *a) {
            now.n_neutral_gs == w->n_neutral_gs && memcmp(now.neutral_gs, w->neutral_gs, sizeof(now.neutral_gs)) == 0;
 }
 
-/* Paints a wave that was reduced before its turn. False if it is all still to be done. Its text is there either way */
-static bool exec_ahead(content_run *run, ir_ahead *a) {
+/* Paints a wave that was reduced before its turn; falls back on demand if state changed. */
+static void exec_ahead(content_run *run, ir_ahead *a) {
     render_ctx *const rc = run->rc;
     for (int i = 0; i < a->n_chunks; i++) pgb_async_help(&a->job[i]);
     for (int i = 0; i < a->n_chunks; i++) pgb_async_wait(&a->job[i]);
@@ -10106,38 +10238,78 @@ static bool exec_ahead(content_run *run, ir_ahead *a) {
     bool good = rc->ir_bridges && a->w.n_slices > 0 && !run->disk_clips && ahead_fits(rc, a);
     if (!good) {
         ahead_forget(a);
-    } else {
-        ir_wave_item items[IR_MAX_SLICES + 2 * AHEAD_TEXTS];
-        int n = 0;
-        const uint8_t *carry = NULL;
-        size_t carry_len = 0;
+        const uint8_t *segs[AHEAD_TEXTS];
+        size_t lens[AHEAD_TEXTS];
+        uint8_t *owned[AHEAD_TEXTS];
+        memset(owned, 0, sizeof(owned));
+        ahead_fb_job jobs[AHEAD_TEXTS];
+        int n_jobs = 0;
         for (int i = 0; i < a->n_texts; i++) {
-            const uint8_t *const p = a->text[i].t.at;
-            const size_t len = a->text[i].t.len, head = a->text[i].n > 0 ? a->text[i].head : 0;
-            if (carry_len > 0) {
+            const pgb_text *const t = &a->text[i].t;
+            lens[i] = t->len;
+            if (t->sym && t->len > 0) {
+                owned[i] = (uint8_t *)malloc(t->len);
+                if (!owned[i]) {
+                    for (int j = 0; j < i; j++) free(owned[j]);
+                    return;
+                }
+                segs[i] = owned[i];
+                jobs[n_jobs++] = (ahead_fb_job){ t, 0, t->len, owned[i] };
+            } else {
+                segs[i] = t->at;
+            }
+        }
+        if (n_jobs > 0) pgb_parallel_for(n_jobs, rc->nthreads, ahead_fb_resolve_task, jobs);
+        exec_content_parallel_wave(rc, segs, lens, a->n_texts);
+        for (int i = 0; i < a->n_texts; i++) free(owned[i]);
+        run->pause = PGB_MIN(2 * run->pause + 1, 64);
+        run->rest = run->pause;
+        return;
+    }
+    ir_wave_item items[IR_MAX_SLICES + 2 * AHEAD_TEXTS];
+    int n = 0;
+    const pgb_text *carry_t = NULL;
+    size_t carry_off = 0, carry_len = 0;
+    for (int i = 0; i < a->n_texts; i++) {
+        const pgb_text *const t = &a->text[i].t;
+        const size_t len = t->len, head = a->text[i].n > 0 ? a->text[i].head : 0;
+        if (carry_len > 0) {
+            uint8_t *const b = rc->ir_bridges + (size_t)i * IR_BRIDGE_SZ;
+            pgb_text_read(carry_t, carry_off, carry_off + carry_len, b);
+            if (head > 0) pgb_text_read(t, 0, head, b + carry_len);
+            items[n++] = (ir_wave_item){ false, 0, b, carry_len + head, NULL, 0 };
+        } else if (head > 0) {
+            if (t->sym) {
                 uint8_t *const b = rc->ir_bridges + (size_t)i * IR_BRIDGE_SZ;
-                memcpy(b, carry, carry_len);
-                memcpy(b + carry_len, p, head);
-                items[n++] = (ir_wave_item){ false, 0, b, carry_len + head };
-            } else if (head > 0) {
-                items[n++] = (ir_wave_item){ false, 0, p, head };
+                pgb_text_read(t, 0, head, b);
+                items[n++] = (ir_wave_item){ false, 0, b, head, NULL, 0 };
+            } else {
+                items[n++] = (ir_wave_item){ false, 0, t->at, head, NULL, 0 };
             }
-            for (int k = 0; k < a->text[i].n; k++) {
-                const int sl = a->text[i].first + k;
-                items[n++] = (ir_wave_item){ true, sl, a->w.s_ptr[sl], a->w.s_len[sl] };
-            }
-            if (a->text[i].n == 0) items[n++] = (ir_wave_item){ false, 0, p, len };
-            carry = p + a->text[i].body;
-            carry_len = a->text[i].n > 0 ? len - a->text[i].body : 0;
         }
-        if (wave_commit(rc, &a->w, items, n, carry, carry_len)) {
-            run->pause = 0;
-            return true;
+        for (int k = 0; k < a->text[i].n; k++) {
+            const int sl = a->text[i].first + k;
+            items[n++] = (ir_wave_item){ true, sl, a->w.s_ptr[sl], a->w.s_len[sl], a->w.s_text[sl], a->w.s_off[sl] };
         }
+        if (a->text[i].n == 0) {
+            items[n++] = (ir_wave_item){ false, 0, t->sym ? NULL : t->at, len, t->sym ? t : NULL, 0 };
+        }
+        carry_t = t;
+        carry_off = a->text[i].body;
+        carry_len = a->text[i].n > 0 ? len - a->text[i].body : 0;
+    }
+    uint8_t final_carry[4096];
+    if (carry_len > 0 && carry_len <= sizeof(final_carry)) {
+        pgb_text_read(carry_t, carry_off, carry_off + carry_len, final_carry);
+    } else {
+        carry_len = 0;
+    }
+    if (wave_commit(rc, &a->w, items, n, final_carry, carry_len)) {
+        run->pause = 0;
+        return;
     }
     run->pause = PGB_MIN(2 * run->pause + 1, 64);
     run->rest = run->pause;
-    return good;
 }
 
 static int content_wave_cb(const uint8_t *const *bufs, const size_t *lens, int n_bufs, pgb_async *spare, void *ahead, void *v) {
@@ -10158,7 +10330,8 @@ static int content_wave_cb(const uint8_t *const *bufs, const size_t *lens, int n
         exec_content_parallel_wave(rc, p, l, n_bufs);
     } else {
         ahead_start(run, spare);
-        if (!ahead || !exec_ahead(run, (ir_ahead *)ahead)) exec_content_parallel_wave(rc, bufs, lens, n_bufs);
+        if (ahead) exec_ahead(run, (ir_ahead *)ahead);
+        else exec_content_parallel_wave(rc, bufs, lens, n_bufs);
     }
     rc->at_start = false;
     rc->spare = NULL;

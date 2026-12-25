@@ -1072,7 +1072,7 @@ enum { ROOM_RATIO = 9 };
 static uint16_t *pre_grow(uint16_t *pre, size_t cap) {
     uint16_t *b = (uint16_t *)realloc(pre ? pre - 32768 : NULL, (32768u + cap) * sizeof(uint16_t));
     if (!b) return NULL;
-    if (!pre) for (uint32_t i = 0; i < 32768u; i++) b[i] = (uint16_t)(0x8000u | (32767u - i));
+    if (!pre) for (uint32_t i = 0; i < 32768u; i++) b[i] = (uint16_t)(256u + i);
     return b + 32768;
 }
 
@@ -1308,7 +1308,7 @@ static inline void tp_repair_slice_copy(const uint8_t *p0, const uint8_t *p1, si
 }
 #endif
 
-/* Check if last 32 KiB of pre[] has zero taint markers (< 0x8000):
+/* Check if last 32 KiB of pre[] has zero window markers (< 256):
  * Backwards 256-elem early-exit exits in ~8 ns on tainted streams instead of scanning 64 KiB! */
 static inline bool pre_tail_is_clean(const uint16_t *p) {
 #if PGB_ARM64
@@ -1319,10 +1319,11 @@ static inline bool pre_tail_is_clean(const uint16_t *p) {
             acc0 = vorrq_u16(acc0, vld1q_u16(q + i));
             acc1 = vorrq_u16(acc1, vld1q_u16(q + i + 8));
         }
-        if ((vmaxvq_u16(vorrq_u16(acc0, acc1)) & 0x8000u) != 0) return false;
+        if (vmaxvq_u16(vorrq_u16(acc0, acc1)) >= 256u) return false;
     }
     return true;
 #elif PGB_AVX2
+    const __m256i hi_mask = _mm256_set1_epi16((short)0xFF00);
     for (int blk = 32768 - 256; blk >= 0; blk -= 256) {
         __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
         const uint16_t *q = p + blk;
@@ -1330,7 +1331,7 @@ static inline bool pre_tail_is_clean(const uint16_t *p) {
             acc0 = _mm256_or_si256(acc0, _mm256_loadu_si256((const __m256i *)(q + i)));
             acc1 = _mm256_or_si256(acc1, _mm256_loadu_si256((const __m256i *)(q + i + 16)));
         }
-        if (((uint32_t)_mm256_movemask_epi8(_mm256_or_si256(acc0, acc1)) & 0xAAAAAAAAu) != 0u) return false;
+        if (!_mm256_testz_si256(_mm256_or_si256(acc0, acc1), hi_mask)) return false;
     }
     return true;
 #else
@@ -1340,7 +1341,7 @@ static inline bool pre_tail_is_clean(const uint16_t *p) {
         for (size_t i = 0; i < 256 * 2; i += 8) {
             acc |= load_le64(q + i);
         }
-        if (acc & 0x8000800080008000ULL) return false;
+        if (acc & 0xFF00FF00FF00FF00ULL) return false;
     }
     return true;
 #endif
@@ -2000,6 +2001,7 @@ typedef struct pgb_wave_ctx {
     const uint8_t *chunk0_win;
     bool chunk0_has_win;
     bool use_two_probe;
+    bool tp_only_c1;
     const uint8_t *pred_win;
     pgb_chunk_res *results;
     double secs[32];
@@ -2036,11 +2038,12 @@ static void decode_chunk_task(int idx, int wid, void *v) {
         return;
     }
     bool known = (idx == 0 && w->chunk0_has_win);
+    bool try_tp = !known && w->use_two_probe && (!w->tp_only_c1 || idx == 1);
     w->t_start[idx] = pgb_now_s();
     double t0 = thread_cpu_s();
     decode_speculative_chunk(w->raw, w->raw_len, sb, eb, false,
                              known, known ? w->chunk0_win : NULL,
-                             !known && w->use_two_probe, w->pred_win,
+                             try_tp, w->pred_win,
                              &w->results[idx]);
     w->secs[idx] = thread_cpu_s() - t0;
 }
@@ -2093,30 +2096,12 @@ static void cut_again(wave_cut *c, const pgb_wave_ctx *w) {
 
 static inline void build_resolve_lut(const uint8_t *win, uint8_t *lut) {
     for (int i = 0; i < 256; i++) lut[i] = (uint8_t)i;
-    uint8_t *dst = lut + 0x8000;
-#if PGB_ARM64
-    for (int i = 0; i < 32768; i += 16) {
-        uint8x16_t v = vld1q_u8(win + 32752 - i);
-        uint8x16_t r = vrev64q_u8(v);
-        vst1q_u8(dst + i, vextq_u8(r, r, 8));
-    }
-#elif PGB_AVX2
-    const __m256i rev16 = _mm256_setr_epi8(
-        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
-        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
-    for (int i = 0; i < 32768; i += 32) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)(win + 32736 - i));
-        __m256i r = _mm256_shuffle_epi8(v, rev16);
-        _mm256_storeu_si256((__m256i *)(dst + i), _mm256_permute2x128_si256(r, r, 0x01));
-    }
-#else
-    for (int i = 0; i < 32768; i++) dst[i] = win[32767 - i];
-#endif
+    memcpy(lut + 256, win, 32768);
 }
 
-/* SIMD clean-vector fast path + lazy SIMD-reversed 64 KiB LUT for tainted vectors:
+/* SIMD clean-vector fast path + lazy compact 32.25 KiB LUT (256 + 32768) for tainted vectors:
  * - Clean 16-byte runs narrow in 1 SIMD cycle with zero LUT build.
- * - First tainted vector builds LUT once in ~1 us (SIMD reverse), then resolves at 1 load/byte. */
+ * - First tainted vector copies win[0..32767] once at lut+256, staying inside L1D on ARM64 and x86. */
 static inline void resolve_u16_with_lazy_lut(const uint16_t *pre, size_t plen,
                                              const uint8_t *win, uint8_t *lut,
                                              bool *lut_ready, uint8_t *dst) {
@@ -2134,11 +2119,12 @@ static inline void resolve_u16_with_lazy_lut(const uint16_t *pre, size_t plen,
         }
     }
 #elif PGB_AVX2
+    const __m128i hi_mask = _mm_set1_epi16((short)0xFF00);
     for (; k + 16 <= plen; k += 16) {
         __m128i v0 = _mm_loadu_si128((const __m128i *)(pre + k));
         __m128i v1 = _mm_loadu_si128((const __m128i *)(pre + k + 8));
         __m128i vor = _mm_or_si128(v0, v1);
-        if (PGB_LIKELY((_mm_movemask_epi8(vor) & 0xAAAA) == 0)) {
+        if (PGB_LIKELY(_mm_testz_si128(vor, hi_mask))) {
             _mm_storeu_si128((__m128i *)(dst + k), _mm_packus_epi16(v0, v1));
         } else {
             if (PGB_UNLIKELY(!*lut_ready)) { build_resolve_lut(win, lut); *lut_ready = true; }
@@ -2165,7 +2151,7 @@ static inline void resolve_u16_with_lazy_lut(const uint16_t *pre, size_t plen,
     } else {
         for (; k < plen; k++) {
             uint16_t x = pre[k];
-            dst[k] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
+            dst[k] = (x >= 256u) ? win[x - 256u] : (uint8_t)x;
         }
     }
 }
@@ -2175,11 +2161,11 @@ static inline void resolve_u16_slice(const uint16_t *pre, size_t plen,
     if (plen < 4096) {
         for (size_t k = 0; k < plen; k++) {
             uint16_t x = pre[k];
-            dst[k] = (x & 0x8000u) ? win[32767u - (x & 0x7FFFu)] : (uint8_t)x;
+            dst[k] = (x >= 256u) ? win[x - 256u] : (uint8_t)x;
         }
         return;
     }
-    uint8_t lut[65536];
+    uint8_t lut[PGB_TEXT_LUT_SZ];
     bool lut_ready = false;
     resolve_u16_with_lazy_lut(pre, plen, win, lut, &lut_ready, dst);
 }
@@ -2271,7 +2257,7 @@ static void resolve_chunk_task(int idx, int wid, void *v) {
                 int crc = rc->par_cb(l1_strip, r->pre_len, base_off, idx, rc->cb_ctx);
                 if (crc != 0) { rc->chunk_rc[idx] = crc; return; }
             } else {
-                uint8_t lut[65536];
+                uint8_t lut[PGB_TEXT_LUT_SZ];
                 bool lut_ready = false;
                 for (size_t off = 0; off < r->pre_len; off += sizeof(l1_strip)) {
                     size_t n = r->pre_len - off;
@@ -2432,6 +2418,11 @@ void pgb_text_read(const pgb_text *t, size_t from, size_t to, uint8_t *dst) {
     else if (dst != t->at + from) memcpy(dst, t->at + from, to - from);
 }
 
+void pgb_text_read_lut(const pgb_text *t, size_t from, size_t to, uint8_t *dst, uint8_t *lut, bool *lut_ready) {
+    if (t->sym) resolve_u16_with_lazy_lut(t->sym + from, to - from, t->before, lut, lut_ready, dst);
+    else if (dst != t->at + from) memcpy(dst, t->at + from, to - from);
+}
+
 /* The 32 KB before what comes after a chunk */
 static void window_after(const pgb_chunk_res *r, const uint8_t *before, uint8_t *after) {
     if (r->clean_len >= 32768) {
@@ -2472,20 +2463,14 @@ typedef struct inflate_wave {
     uint8_t (*before)[32768];   /* what comes before each chunk */
 } inflate_wave;
 
-/* Passes a chunk on to the reader */
+/* Passes a chunk on to the reader without allocating a full resolved copy */
 static bool wave_pass(inflate_wave *o, int c) {
     pgb_chunk_res *const r = &o->results[c];
     if (!r->ok || r->start_bit != o->passed_to) return false;
-    if (r->pre_len > r->resolved_cap) {
-        free(r->resolved);
-        r->resolved_cap = 0;
-        if (!(r->resolved = (uint8_t *)malloc(r->pre_len + 65536))) return false;
-        r->resolved_cap = r->pre_len + 65536;
-    }
     window_after(r, o->before[c], o->before[c + 1]);
     pgb_text t[2];
     int n = 0;
-    if (r->pre_len > 0) t[n++] = (pgb_text){ r->resolved, r->pre, o->before[c], r->pre_len };
+    if (r->pre_len > 0) t[n++] = (pgb_text){ NULL, r->pre, o->before[c], r->pre_len };
     if (r->clean_len > 0) t[n++] = (pgb_text){ r->clean + 32768, NULL, NULL, r->clean_len };
     o->passed_to = r->actual_end_bit;
     o->last_passed = r->hit_bfinal;
@@ -2559,6 +2544,7 @@ typedef struct pgb_inflate_ahead {
     inflate_wave *slots[WAVE_SLOTS];
     int cur, n_ahead; /* the wave in use, and how many of the ones after are open */
     int tp_cooldown;
+    bool tp_confirmed;
     uint8_t window[32768]; /* what comes before the wave in use, and then before the one after */
     pgb_async opening;     /* when all of it is opened before its turn */
 } inflate_waves;
@@ -2663,7 +2649,8 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, int at, bool known) {
         memcpy(o->window, w->window, 32768);
         o->use_tp = (w->tp_cooldown == 0);
         if (w->tp_cooldown > 0) w->tp_cooldown--;
-        o->ctx = (pgb_wave_ctx){ local_raw, local_len, boundaries, n_chunks, o->window, known, o->use_tp, o->window, o->results, {0}, {0} };
+        const bool tp_only_c1 = o->use_tp && !w->tp_confirmed;
+        o->ctx = (pgb_wave_ctx){ local_raw, local_len, boundaries, n_chunks, o->window, known, o->use_tp, tp_only_c1, o->window, o->results, {0}, {0} };
 
         /* Phase 1: Find real DEFLATE block boundaries in parallel */
         if (n_find > 0) {
@@ -2895,21 +2882,13 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
         else         pgb_parallel_for(valid_chunks, nt, decode_chunk_task, &o->ctx);
         if (valid_chunks == max_wave && max_wave > 1 && max_wave <= nt) cut_again(&w->cut, &o->ctx);
         if (o->is_read && !o->broken) {
-            const uint8_t *text[64];
-            size_t len[64];
-            int n = 0;
-            for (int i = 0; i < o->n_passed; i++) {
-                const pgb_chunk_res *const r = &results[i];
-                if (r->pre_len > 0) { text[n] = r->resolved; len[n++] = r->pre_len; }
-                if (r->clean_len > 0) { text[n] = r->clean + 32768; len[n++] = r->clean_len; }
-            }
             memcpy(window, o->before[o->n_passed], 32768);
             cur_bit = (uint64_t)wave_byte_base * 8u + o->passed_to;
             finished = o->last_passed;
             if (!finished) waves_open_next(w, cur_bit);
             pgb_async *const spare = w->n_ahead > 0 ? &w->slots[(w->cur + 1) % WAVE_SLOTS]->job : NULL;
             o->is_read = false;
-            if ((final_rc = wave_cb(text, len, n, spare, o->reader.ahead, ctx)) != 0) goto cleanup;
+            if ((final_rc = wave_cb(NULL, NULL, 0, spare, o->reader.ahead, ctx)) != 0) goto cleanup;
             continue;
         }
         if (o->is_read) {
@@ -3077,12 +3056,14 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 }
             }
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
-            /* If speculative chunks declined Two-Probe (dense unseparable taint) or missed twice,
-             * permanently disable Two-Probe for this stream! */
-            int tp_declined = 0;
+            /* Probe chunk 1 on Wave 0; disable Two-Probe immediately on dense-taint streams,
+             * or promote to all chunks once chunk 1 succeeds. */
+            int tp_declined = 0, tp_succeeded = 0;
             if (o->use_tp && active_chunks > 1) {
-                for (int i = 1; i < active_chunks; i++) {
-                    if (!results[i].tp_active && results[i].pre_len > 0) tp_declined++;
+                int hi = o->ctx.tp_only_c1 ? 2 : active_chunks;
+                for (int i = 1; i < hi; i++) {
+                    if (results[i].tp_active) tp_succeeded++;
+                    else if (results[i].pre_len > 0) tp_declined++;
                 }
             }
             if (!tp_framing_ok) {
@@ -3093,10 +3074,14 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 tp_miss_streak += (tp_declined > 0) ? 2 : 1;
                 if (tp_miss_streak >= 2) {
                     w->tp_cooldown = 1000000;
+                    w->tp_confirmed = false;
                     tp_miss_streak = 0;
                     /* Defer freeing Two-Probe scratch until AFTER Phase 3b/3c finishes reading this wave! */
                     reclaim_tp_after_wave = true;
                 }
+            } else if (tp_succeeded > 0) {
+                w->tp_confirmed = true;
+                tp_miss_streak = 0;
             } else if (tp_tested > 0) {
                 tp_miss_streak = 0;
             }
