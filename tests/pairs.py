@@ -112,6 +112,15 @@ CASES = {
             cy + 0.21 * math.sin(2 * math.pi * k / 36), 'l' if k else 'm') for k in range(36)) + ' h f'
             for cx, cy in ((100.0, 100.0), (100.25, 100.0), (100.0, 100.25), (100.25, 100.25))),), 2),
     'spaces': (('BT /F .4 Tf 20 100 Td 0.4 TL ' + '(%s) Tj T* ' % (' ' * 600) * 40 + 'ET', '/Font<</F 5 0 R>>', [FONT]), ('',), 0),
+    # 12 nested isolated transparency groups with non-8-bit alpha (0.90^12 = 0.2824295) must match 1 flat rect
+    'nested-group-alpha-12': (
+        ('/A gs /G12 Do', '/ExtGState<</A<</ca .9>>>>/XObject<</G12 16 0 R>>',
+         [stream('/Type/XObject/Subtype/Form/BBox[0 0 300 300]/Group<</S/Transparency/I true/CS/DeviceRGB>>',
+                 '.2 .7 .4 rg 20 20 260 260 re f')] +
+         [stream('/Type/XObject/Subtype/Form/BBox[0 0 300 300]/Group<</S/Transparency/I true/CS/DeviceRGB>>'
+                 '/Resources<</ExtGState<</A<</ca .9>>>>/XObject<</G%d %d 0 R>>>>' % (k - 1, 4 + k - 1),
+                 '/A gs /G%d Do' % (k - 1)) for k in range(2, 13)]),
+        ('/A gs .2 .7 .4 rg 20 20 260 260 re f', '/ExtGState<</A<</ca 0.282429536>>>>'), 1),
     'page-group-equiv': (
         ('q .9 .5 .7 rg 0 0 150 300 re f /D gs .3 .8 .2 rg 0 0 300 100 re f /S gs .2 .6 .3 rg 0 100 300 100 re f '
          '/A gs .2 .2 .2 rg 0 200 300 100 re f /K gs .55 .55 .55 rg 0 200 150 100 re f /H gs .8 .2 .4 rg 150 200 150 100 re f Q /X Do',

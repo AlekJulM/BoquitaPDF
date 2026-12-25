@@ -372,8 +372,9 @@ typedef struct pgb_tex_cache_entry {
     double decode[10];
     uint64_t look; /* of what a form inherits; 0 if nothing was set */
     uint32_t use_count;
-    uint8_t *rgba; /* premultiplied RGBA8 (NULL until Theorem 9 reuse threshold reached) */
+    uint8_t *rgba; /* premultiplied RGBA8 (4 bytes/px, NULL until Theorem 9 reuse threshold reached) */
     uint8_t *drawn; /* see pgb_surface; made when it is first used again */
+    uint16_t *rgba16; /* optional premultiplied RGBA16 [0..65535] for isolated transparency groups */
 } pgb_tex_cache_entry;
 
 /* A form as drawn on a page, for the pages that show it again: a letterhead, a border, a watermark. It is the same
@@ -692,6 +693,8 @@ typedef struct pgb_surface {
     uint8_t *clip; /* optional 1 byte/px clip mask (0..255), NULL = unclipped */
     bool is_image;   /* sampled past its border repeats the last sample and ends sharp, so image strips meet without seams */
     const uint8_t *drawn; /* or NULL. For each row, whether each block of PGB_DRAWN_PX pixels has any drawn */
+    uint16_t *rgba16; /* optional premultiplied RGBA16 [0..65535] (8 bytes/px) */
+    uint8_t hi_state; /* 0 = no rgba16, 1 = rgba16 authoritative, 2 = rgba8 authoritative */
 } pgb_surface;
 
 enum { PGB_DRAWN_PX = 16 };
@@ -699,6 +702,15 @@ uint8_t *pgb_surface_drawn_map(const uint8_t *rgba, int w, int h);
 
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba);
 void pgb_surface_free(pgb_surface *s);
+void pgb_surface_16_to_8(pgb_surface *s);
+void pgb_surface_8_to_16(pgb_surface *s);
+
+static inline void pgb_surface_begin_u8_write(pgb_surface *s) {
+    if (PGB_UNLIKELY(s && s->rgba16 != NULL)) {
+        if (s->hi_state == 1) pgb_surface_16_to_8(s);
+        s->hi_state = 2;
+    }
+}
 
 void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa,
                                 pgb_blend_mode bm);

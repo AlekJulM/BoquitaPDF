@@ -28,7 +28,7 @@ pgb_blend_mode pgb_parse_blend_mode(const char *name) {
 }
 
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba) {
-    pgb_surface s = { 0, 0, NULL, NULL, false, NULL };
+    pgb_surface s = { 0, 0, NULL, NULL, false, NULL, NULL, 0 };
     if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > 67108864ULL) return s;
     s.w = w;
     s.h = h;
@@ -53,9 +53,32 @@ pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba) {
 
 void pgb_surface_free(pgb_surface *s) {
     free(s->rgba);
+    free(s->rgba16);
     free(s->clip);
     s->rgba = NULL;
+    s->rgba16 = NULL;
     s->clip = NULL;
+    s->hi_state = 0;
+}
+
+void pgb_surface_16_to_8(pgb_surface *s) {
+    if (!s || !s->rgba || !s->rgba16) return;
+    size_t n = (size_t)s->w * (size_t)s->h * 4u;
+    const uint16_t *src = s->rgba16;
+    uint8_t *dst = s->rgba;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = (uint8_t)(((uint32_t)src[i] * 255u + 32767u) / 65535u);
+    }
+}
+
+void pgb_surface_8_to_16(pgb_surface *s) {
+    if (!s || !s->rgba || !s->rgba16) return;
+    size_t n = (size_t)s->w * (size_t)s->h * 4u;
+    const uint8_t *src = s->rgba;
+    uint16_t *dst = s->rgba16;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = (uint16_t)((uint32_t)src[i] * 257u);
+    }
 }
 
 /* ISO 32000-1 non-separable blend mode helpers (Lum, SetLum, Sat, SetSat) */
@@ -645,6 +668,267 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
     }
 }
 
+static inline uint16_t pgb_f2u16(float v) {
+    if (v <= 0.0f) return 0u;
+    if (v >= 1.0f) return 65535u;
+    return (uint16_t)(v * 65535.0f + 0.5f);
+}
+
+/* Bilinear sample in 16.16 source coordinates with full fractional precision into premultiplied float[4] in [0, 1]. */
+static inline bool sample_bilinear_hi(const uint16_t *s16, const uint8_t *s8, int sw, int sh,
+                                      bool clamp, int64_t fx, int64_t fy, float out[4]) {
+    if (clamp) {
+        int64_t mx = (int64_t)(sw - 1) << 16, my = (int64_t)(sh - 1) << 16;
+        fx = fx < 0 ? 0 : fx > mx ? mx : fx;
+        fy = fy < 0 ? 0 : fy > my ? my : fy;
+    }
+    int x = (int)(fx >> 16), y = (int)(fy >> 16);
+    if (x < -1 || y < -1 || x >= sw || y >= sh) return false;
+    float tx = (float)(fx & 0xFFFF) * (1.0f / 65536.0f);
+    float ty = (float)(fy & 0xFFFF) * (1.0f / 65536.0f);
+    float w00 = (1.0f - tx) * (1.0f - ty), w10 = tx * (1.0f - ty), w01 = (1.0f - tx) * ty, w11 = tx * ty;
+    if (s16) {
+        static const uint16_t z16[4] = { 0, 0, 0, 0 };
+        const uint16_t *r0 = y >= 0 ? s16 + (size_t)y * (size_t)sw * 4u : NULL;
+        const uint16_t *r1 = y + 1 < sh ? s16 + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
+        const uint16_t *p00 = r0 && x >= 0 ? r0 + (size_t)x * 4u : z16;
+        const uint16_t *p10 = r0 && x + 1 < sw ? r0 + (size_t)(x + 1) * 4u : z16;
+        const uint16_t *p01 = r1 && x >= 0 ? r1 + (size_t)x * 4u : z16;
+        const uint16_t *p11 = r1 && x + 1 < sw ? r1 + (size_t)(x + 1) * 4u : z16;
+        if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) return false;
+        const float inv = 1.0f / 65535.0f;
+        for (int k = 0; k < 4; k++) {
+            out[k] = ((float)p00[k] * w00 + (float)p10[k] * w10 + (float)p01[k] * w01 + (float)p11[k] * w11) * inv;
+        }
+        return true;
+    } else {
+        static const uint8_t z8[4] = { 0, 0, 0, 0 };
+        const uint8_t *r0 = y >= 0 ? s8 + (size_t)y * (size_t)sw * 4u : NULL;
+        const uint8_t *r1 = y + 1 < sh ? s8 + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
+        const uint8_t *p00 = r0 && x >= 0 ? r0 + (size_t)x * 4u : z8;
+        const uint8_t *p10 = r0 && x + 1 < sw ? r0 + (size_t)(x + 1) * 4u : z8;
+        const uint8_t *p01 = r1 && x >= 0 ? r1 + (size_t)x * 4u : z8;
+        const uint8_t *p11 = r1 && x + 1 < sw ? r1 + (size_t)(x + 1) * 4u : z8;
+        if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) return false;
+        const float inv = 1.0f / 255.0f;
+        for (int k = 0; k < 4; k++) {
+            out[k] = ((float)p00[k] * w00 + (float)p10[k] * w10 + (float)p01[k] * w01 + (float)p11[k] * w11) * inv;
+        }
+        return true;
+    }
+}
+
+static inline void sample_box_f(const uint8_t *rgba, int w, const box_span *u, const box_span *v, float out[4]) {
+    float all[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int32_t y = v->from; y <= v->to; y++) {
+        const uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)u->from) * 4u;
+        float row[4];
+        for (int k = 0; k < 4; k++) row[k] = (float)p[k] * u->first;
+        if (u->to > u->from) {
+            uint32_t mid[4] = { 0, 0, 0, 0 };
+            const uint8_t *const end = p + (size_t)(u->to - u->from) * 4u;
+            for (p += 4; p < end; p += 4) for (int k = 0; k < 4; k++) mid[k] += p[k];
+            for (int k = 0; k < 4; k++) row[k] += (float)mid[k] + (float)p[k] * u->last;
+        }
+        const float f = y == v->from ? v->first : y == v->to ? v->last : 1.0f;
+        for (int k = 0; k < 4; k++) all[k] += row[k] * f;
+    }
+    const float inv = (u->inv * v->inv) * (1.0f / 255.0f);
+    for (int k = 0; k < 4; k++) out[k] = all[k] * inv;
+}
+
+/* Exact ISO 32000-1 §11.3.3 premultiplied float compositing */
+static inline void blend_premul_f(float d[4], const float s[4], pgb_blend_mode bm) {
+    float sa = s[3];
+    if (sa <= 1e-7f) return;
+    if (bm == PGB_BM_NORMAL) {
+        if (sa >= 1.0f - 1e-7f) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 1.0f; return; }
+        float inv = 1.0f - sa;
+        d[0] = s[0] + d[0] * inv;
+        d[1] = s[1] + d[1] * inv;
+        d[2] = s[2] + d[2] * inv;
+        d[3] = sa + d[3] * inv;
+        return;
+    }
+    float da = d[3];
+    if (da <= 1e-7f) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = sa; return; }
+    if (bm == PGB_BM_MULTIPLY) {
+        float inv_s = 1.0f - sa, inv_d = 1.0f - da;
+        d[0] = d[0] * inv_s + s[0] * inv_d + s[0] * d[0];
+        d[1] = d[1] * inv_s + s[1] * inv_d + s[1] * d[1];
+        d[2] = d[2] * inv_s + s[2] * inv_d + s[2] * d[2];
+        d[3] = da + sa - da * sa;
+        return;
+    }
+    if (bm == PGB_BM_SCREEN) {
+        d[0] = d[0] + s[0] - d[0] * s[0];
+        d[1] = d[1] + s[1] - d[1] * s[1];
+        d[2] = d[2] + s[2] - d[2] * s[2];
+        d[3] = da + sa - da * sa;
+        return;
+    }
+    float inv_sa = 1.0f / sa, inv_da = 1.0f / da;
+    float csr = pgb_clampf(s[0] * inv_sa, 0.0f, 1.0f);
+    float csg = pgb_clampf(s[1] * inv_sa, 0.0f, 1.0f);
+    float csb = pgb_clampf(s[2] * inv_sa, 0.0f, 1.0f);
+    float cbr = pgb_clampf(d[0] * inv_da, 0.0f, 1.0f);
+    float cbg = pgb_clampf(d[1] * inv_da, 0.0f, 1.0f);
+    float cbb = pgb_clampf(d[2] * inv_da, 0.0f, 1.0f);
+    float br = 0.0f, bg = 0.0f, bb = 0.0f;
+    pdf_blend_rgb(bm, cbr, cbg, cbb, csr, csg, csb, &br, &bg, &bb);
+    float ab_as = da * sa;
+    float c1 = (1.0f - sa) * da;
+    float c2 = (1.0f - da) * sa;
+    d[0] = c1 * cbr + c2 * csr + ab_as * br;
+    d[1] = c1 * cbg + c2 * csg + ab_as * bg;
+    d[2] = c1 * cbb + c2 * csb + ab_as * bb;
+    d[3] = da + sa - ab_as;
+}
+
+static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
+    (void)wid;
+    comp_surf_ctx *c = (comp_surf_ctx *)v;
+    int rows = 16;
+    int ty0 = c->y0 + tile_idx * rows;
+    int ty1 = ty0 + rows;
+    if (ty1 > c->y1) ty1 = c->y1;
+
+    int sw = c->src->w, sh = c->src->h;
+    int dw = c->dst->w;
+    const bool src_hi = (c->src->rgba16 != NULL && c->src->hi_state == 1);
+    const bool dst_hi = (c->dst->rgba16 != NULL);
+    const uint16_t *s16 = src_hi ? c->src->rgba16 : NULL;
+    const uint8_t *s8 = c->src->rgba;
+    uint16_t *d16_base = dst_hi ? c->dst->rgba16 : NULL;
+    uint8_t *d8_base = c->dst->rgba;
+    const uint8_t *dclip = c->dst->clip;
+    const uint8_t *smask = c->smask;
+    pgb_mat m = c->dst_to_src;
+    float alpha = c->alpha;
+    pgb_blend_mode bm = c->bm;
+
+    bool image = c->src->is_image;
+    double shrink = sqrt(fabs(m.a * m.d - m.b * m.c));
+    const bool upright = fabs(m.b) < 1e-6 * fabs(m.a) && fabs(m.c) < 1e-6 * fabs(m.d);
+    const bool turned = !upright && fabs(m.a) < 1e-6 * fabs(m.b) && fabs(m.d) < 1e-6 * fabs(m.c);
+    const bool boxes = image && !src_hi && (upright ? fmax(fabs(m.a), fabs(m.d)) > 1.05 : turned && fmax(fabs(m.b), fabs(m.c)) > 1.05);
+    int nss = shrink <= 1.05 ? 1 : shrink >= 3.0 ? 4 : pgb_iceil(shrink);
+    const float inv_nss2 = 1.0f / (float)(nss * nss);
+
+    bool is_ident = (fabs(m.a - 1.0) < 1e-6 && fabs(m.d - 1.0) < 1e-6 &&
+                     fabs(m.b) < 1e-6 && fabs(m.c) < 1e-6 &&
+                     fabs(m.e) < 1e-6 && fabs(m.f) < 1e-6 && sw == dw && sh == c->dst->h);
+
+    int64_t fdx = fixed16(m.a, 0x1p28);
+    int64_t fdy = fixed16(m.b, 0x1p28);
+    int64_t x_end = ((int64_t)sw << 16) - 32768, y_end = ((int64_t)sh << 16) - 32768;
+    int64_t ss_x[16], ss_y[16];
+    for (int k = 0; k < nss * nss; k++) {
+        double ox = ((double)(k % nss) + 0.5) / nss - 0.5, oy = ((double)(k / nss) + 0.5) / nss - 0.5;
+        ss_x[k] = fixed16(m.a * ox + m.c * oy, 0x1p28);
+        ss_y[k] = fixed16(m.b * ox + m.d * oy, 0x1p28);
+    }
+
+    for (int y = ty0; y < ty1; y++) {
+        uint16_t *d16row = dst_hi ? (d16_base + (size_t)y * (size_t)dw * 4u) : NULL;
+        uint8_t *d8row = d8_base + (size_t)y * (size_t)dw * 4u;
+        const uint8_t *crow = dclip ? (dclip + (size_t)y * (size_t)dw) : NULL;
+        const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)dw) : NULL;
+
+        if (is_ident) {
+            const uint16_t *s16row = s16 ? (s16 + (size_t)y * (size_t)sw * 4u) : NULL;
+            const uint8_t *s8row = s8 + (size_t)y * (size_t)sw * 4u;
+            for (int x = c->x0; x < c->x1; x++) {
+                float sp[4];
+                if (s16row) {
+                    const uint16_t *q = s16row + (size_t)x * 4u;
+                    if (q[3] == 0u) continue;
+                    const float inv = 1.0f / 65535.0f;
+                    sp[0] = q[0] * inv; sp[1] = q[1] * inv; sp[2] = q[2] * inv; sp[3] = q[3] * inv;
+                } else {
+                    const uint8_t *q = s8row + (size_t)x * 4u;
+                    if (q[3] == 0u) continue;
+                    const float inv = 1.0f / 255.0f;
+                    sp[0] = q[0] * inv; sp[1] = q[1] * inv; sp[2] = q[2] * inv; sp[3] = q[3] * inv;
+                }
+                float f = alpha;
+                if (crow) f *= crow[x] * (1.0f / 255.0f);
+                if (mrow) f *= mrow[x] * (1.0f / 255.0f);
+                if (f <= 1e-6f) continue;
+                sp[0] *= f; sp[1] *= f; sp[2] *= f; sp[3] *= f;
+                float dp[4];
+                if (dst_hi) {
+                    uint16_t *q = d16row + (size_t)x * 4u;
+                    const float inv = 1.0f / 65535.0f;
+                    dp[0] = q[0] * inv; dp[1] = q[1] * inv; dp[2] = q[2] * inv; dp[3] = q[3] * inv;
+                    blend_premul_f(dp, sp, bm);
+                    q[0] = pgb_f2u16(dp[0]); q[1] = pgb_f2u16(dp[1]); q[2] = pgb_f2u16(dp[2]); q[3] = pgb_f2u16(dp[3]);
+                } else {
+                    uint8_t *q = d8row + (size_t)x * 4u;
+                    const float inv = 1.0f / 255.0f;
+                    dp[0] = q[0] * inv; dp[1] = q[1] * inv; dp[2] = q[2] * inv; dp[3] = q[3] * inv;
+                    blend_premul_f(dp, sp, bm);
+                    q[0] = pgb_f2u8(dp[0]); q[1] = pgb_f2u8(dp[1]); q[2] = pgb_f2u8(dp[2]); q[3] = pgb_f2u8(dp[3]);
+                }
+            }
+            continue;
+        }
+
+        double py = (double)y + 0.5;
+        double bx = m.c * py + m.e + m.a * ((double)c->x0 + 0.5) - 0.5;
+        double by = m.d * py + m.f + m.b * ((double)c->x0 + 0.5) - 0.5;
+        int64_t fx_cur = fixed16(bx, 0x1p44);
+        int64_t fy_cur = fixed16(by, 0x1p44);
+        const box_span row_span = boxes ? (turned ? box_span_at(m.c * py + m.e, fabs(m.c) * 0.5, sw) : box_span_at(m.d * py + m.f, fabs(m.d) * 0.5, sh))
+                                        : (box_span){ 0, 0, 0.0f, 0.0f, 0.0f };
+        if (row_span.to < row_span.from) continue;
+
+        for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
+            if (!boxes && image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
+            float sp[4];
+            if (boxes) {
+                const double px_mid = (double)x + 0.5;
+                const box_span at = turned ? box_span_at(m.b * px_mid + m.f, fabs(m.b) * 0.5, sh) : box_span_at(m.a * px_mid + m.e, fabs(m.a) * 0.5, sw);
+                if (at.to < at.from) continue;
+                sample_box_f(s8, sw, turned ? &row_span : &at, turned ? &at : &row_span, sp);
+            } else if (nss == 1) {
+                if (!sample_bilinear_hi(s16, s8, sw, sh, image, fx_cur, fy_cur, sp)) continue;
+            } else {
+                float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                bool any = false;
+                for (int k = 0; k < nss * nss; k++) {
+                    float t[4];
+                    if (!sample_bilinear_hi(s16, s8, sw, sh, image, fx_cur + ss_x[k], fy_cur + ss_y[k], t)) continue;
+                    any = true;
+                    acc[0] += t[0]; acc[1] += t[1]; acc[2] += t[2]; acc[3] += t[3];
+                }
+                if (!any) continue;
+                sp[0] = acc[0] * inv_nss2; sp[1] = acc[1] * inv_nss2; sp[2] = acc[2] * inv_nss2; sp[3] = acc[3] * inv_nss2;
+            }
+            if (sp[3] <= 1e-7f) continue;
+            float f = alpha;
+            if (crow) f *= crow[x] * (1.0f / 255.0f);
+            if (mrow) f *= mrow[x] * (1.0f / 255.0f);
+            if (f <= 1e-6f) continue;
+            sp[0] *= f; sp[1] *= f; sp[2] *= f; sp[3] *= f;
+            float dp[4];
+            if (dst_hi) {
+                uint16_t *q = d16row + (size_t)x * 4u;
+                const float inv = 1.0f / 65535.0f;
+                dp[0] = q[0] * inv; dp[1] = q[1] * inv; dp[2] = q[2] * inv; dp[3] = q[3] * inv;
+                blend_premul_f(dp, sp, bm);
+                q[0] = pgb_f2u16(dp[0]); q[1] = pgb_f2u16(dp[1]); q[2] = pgb_f2u16(dp[2]); q[3] = pgb_f2u16(dp[3]);
+            } else {
+                uint8_t *q = d8row + (size_t)x * 4u;
+                const float inv = 1.0f / 255.0f;
+                dp[0] = q[0] * inv; dp[1] = q[1] * inv; dp[2] = q[2] * inv; dp[3] = q[3] * inv;
+                blend_premul_f(dp, sp, bm);
+                q[0] = pgb_f2u8(dp[0]); q[1] = pgb_f2u8(dp[1]); q[2] = pgb_f2u8(dp[2]); q[3] = pgb_f2u8(dp[3]);
+            }
+        }
+    }
+}
+
 void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
                            pgb_mat src_to_dst, double alpha,
                            pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
@@ -668,13 +952,21 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
     int y0 = miny > 1.0 ? pgb_ifloor(miny) - 1 : 0, y1 = maxy < dst->h - 1 ? pgb_iceil(maxy) + 1 : dst->h;
     if (x0 >= x1 || y0 >= y1) return;
 
+    bool src_hi = (src->rgba16 != NULL && src->hi_state == 1);
+    bool dst_hi = (dst->rgba16 != NULL);
+    if (dst_hi && dst->hi_state == 2) {
+        pgb_surface_8_to_16(dst);
+        dst->hi_state = 1;
+    }
+    pgb_parallel_fn task_fn = (src_hi || dst_hi) ? comp_surf_hi_task : comp_surf_task;
+
     comp_surf_ctx ctx = { dst, src, dst_to_src, (float)alpha, bm, smask, x0, x1, y0, y1 };
     int rows = y1 - y0;
     int ntasks = (rows + 15) / 16;
     if (ntasks <= 1 || (size_t)(x1 - x0) * (size_t)rows < 16384) {
-        for (int i = 0; i < ntasks; i++) comp_surf_task(i, 0, &ctx);
+        for (int i = 0; i < ntasks; i++) task_fn(i, 0, &ctx);
     } else {
-        pgb_parallel_for(ntasks, nthreads, comp_surf_task, &ctx);
+        pgb_parallel_for(ntasks, nthreads, task_fn, &ctx);
     }
 }
 

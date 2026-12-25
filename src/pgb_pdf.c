@@ -3973,6 +3973,7 @@ static void reset_document_tables(pgb_doc *doc) {
     doc->fast_index_built = false;
     for (int i = 0; i < doc->tex_cache_len; i++) {
         free(doc->tex_cache[i].rgba);
+        free(doc->tex_cache[i].rgba16);
         free(doc->tex_cache[i].drawn);
     }
     doc->tex_cache_len = 0;
@@ -4435,6 +4436,7 @@ void pgb_close(pgb_doc *doc) {
     }
     for (int i = 0; i < doc->tex_cache_len; i++) {
         free(doc->tex_cache[i].rgba);
+        free(doc->tex_cache[i].rgba16);
         free(doc->tex_cache[i].drawn);
     }
     for (int i = 0; i < doc->smask_cache_len; i++) {
