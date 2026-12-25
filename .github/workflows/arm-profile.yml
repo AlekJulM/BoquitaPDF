@@ -26,23 +26,11 @@ jobs:
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
           git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
           /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/pdfs --niveles 10 --semilla 42
-      - name: Times
-        run: |
-          cat > /tmp/t.py <<'P'
-          import json, os, statistics as st, subprocess
-          V = ['gcc', 'gcc_vec', 'clang', 'clang_vec']
-          for th in '1', '4':
-              R = {v: [] for v in V}
-              for _ in range(5 if th == '1' else 15):
-                  for v in V:
-                      o = subprocess.run(['/tmp/' + v, '/tmp/pdfs/singularidad_abismo.pdf', '1000', '/tmp/o_' + v, '1'], capture_output=True, text=True, env=dict(os.environ, PGB_THREADS=th)).stdout
-                      R[v].append(sum(json.loads(x).get('s', 0) for x in o.splitlines() if x[0] == '{') * 1000)
-              for v in V: print('TIMES', th, v, 'median %.0f min %.0f' % (st.median(R[v]), min(R[v])), flush=True)
-          P
-          python3 /tmp/t.py; md5sum /tmp/o_*_p1.ppm
       - name: Profile
         run: |
-          for v in gcc clang_vec; do
-            sudo env PGB_THREADS=1 perf record -e cpu-clock -F 4000 -q -o /tmp/p.data /tmp/$v /tmp/pdfs/singularidad_abismo.pdf 1000 /tmp/o 1 > /dev/null 2>&1 || true
-            echo "PROFILE $v"; sudo perf report -i /tmp/p.data --stdio 2>/dev/null | grep -v '^#' | grep . | head -32
-          done
+          gcc -O3 -g -no-pie -fno-math-errno -fno-trapping-math -DNDEBUG -std=gnu11 -Iinclude -Isrc src/*.c cli/main.c -lm -lpthread -o /tmp/np
+          for k in 1 2 3; do sudo env PGB_THREADS=4 perf record -e cpu-clock -F 4000 -q -o /tmp/p$k.data /tmp/np /tmp/pdfs/singularidad_abismo.pdf 1000 /tmp/o 1 > /dev/null 2>&1; done
+          sudo perf report -i /tmp/p1.data --stdio 2>/dev/null | grep -v '^#' | grep . | head -24
+          for k in 1 2 3; do sudo perf script -i /tmp/p$k.data -F ip 2>/dev/null; done | awk '{print $1}' | sort | uniq -c | sort -rn > /tmp/ips
+          head -4000 /tmp/ips | awk '{print $2}' | addr2line -e /tmp/np -f -s | paste - - > /tmp/lines
+          head -4000 /tmp/ips | awk '{print $1}' | paste - /tmp/lines | awk '{n[$2" "$3]+=$1; t+=$1} END {for (k in n) printf "LINE %.2f %s\n", 100*n[k]/t, k}' | sort -k2 -rn | head -75
