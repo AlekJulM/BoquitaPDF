@@ -1,0 +1,281 @@
+name: Full 14-Page Fidelity & Real PDFs Corpus
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: 'Primary round seed'
+        required: false
+        default: '525608750'
+
+jobs:
+  fidelity-14:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build BoquitaPDF (v5-wip and v3.2.1)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          git worktree add --detach /tmp/v321 v3.2.1
+          cmake -S /tmp/v321 -B /tmp/v321-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/v321-build --parallel
+
+      - name: Measure all 14 reference pages (primary seed) + 5 extra seeds for guiones and oraculo
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q numpy pillow
+          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          SEED="${INPUT_SEED:-525608750}"
+          mkdir -p /tmp/pdf-arena/out
+          for m in fractal infinito babel oraculo firmamento enigma guiones ovillo cebolla helipuerto; do
+            /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py "$m" --out /tmp/pdf-arena/out --semilla "$SEED" > /dev/null
+          done
+          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py gigapixel --out /tmp/pdf-arena/out --lado 6000 --semilla "$SEED" > /dev/null
+
+          # Compute all 14 arena references via arena's own referencia.py CLI
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py fractal gigapixel babel &
+          P1=$!
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py infinito oraculo firmamento &
+          P2=$!
+          /tmp/venv/bin/python3 /tmp/pdf-arena/medir/referencia.py enigma guiones ovillo cebolla helipuerto &
+          P3=$!
+          wait $P1 $P2 $P3
+
+          /tmp/venv/bin/python3 - <<'PY'
+          import glob, os, re, subprocess, sys
+          import numpy as np
+
+          sys.path.insert(0, "/tmp/pdf-arena")
+          sys.path.insert(0, "/tmp/pdf-arena/medir")
+          import generar
+
+          seed = int(os.environ.get("INPUT_SEED") or "525608750")
+          side = generar.lado_ronda(seed)
+          out_dir = "/tmp/pdf-arena/out"
+          ref_dir = f"{out_dir}/medidas/referencias/{seed}"
+          exe_now = os.path.abspath("build/boquitapdf")
+          exe_old = "/tmp/v321-build/boquitapdf"
+
+          def load_ppm(path):
+              with open(path, "rb") as f:
+                  toks = []
+                  while len(toks) < 4:
+                      line = f.readline()
+                      if line.startswith(b"#"): continue
+                      toks.extend(line.split())
+                  w, h = int(toks[1]), int(toks[2])
+                  return np.frombuffer(f.read(w * h * 3), dtype=np.uint8).reshape(h, w, 3)
+
+          def run_one(exe, pdf, s, page, pref):
+              subprocess.check_call([exe, pdf, str(s), pref, str(page)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              return load_ppm(f"{pref}_p{page}.ppm")
+
+          def fit_common(a, b):
+              if a.shape != b.shape and all(abs(x - y) <= 1 for x, y in zip(a.shape, b.shape)):
+                  h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+                  a, b = a[:h, :w], b[:h, :w]
+              assert a.shape == b.shape, f"shape mismatch: {a.shape} vs {b.shape}"
+              return a, b
+
+          def mae_and_bias(im, ref):
+              a, b = fit_common(im, ref)
+              diff = a.astype(np.float64) - b.astype(np.float64)
+              return float(np.abs(diff).mean()), diff.mean(axis=(0, 1))
+
+          ref_files = sorted(glob.glob(f"{ref_dir}/referencia_*.ppm"))
+          assert len(ref_files) == 14, f"expected 14 references, found {len(ref_files)}: {ref_files}"
+
+          print(f"\n=== 14-page Fidelity (seed={seed}, side={side}) ===", flush=True)
+          print(f"{'Page':<20} {'v3.2.1':>8} {'v5-wip':>8} {'delta':>8} {'bias(R,G,B)':>24}", flush=True)
+          scores_old, scores_now = [], []
+          for rf in ref_files:
+              m = re.match(r"referencia_(.+)_p(\d+)\.ppm$", os.path.basename(rf))
+              pdf, pg = m.group(1), int(m.group(2))
+              pfile = f"{out_dir}/singularidad_{pdf}.pdf"
+              ref = load_ppm(rf)
+              im_old = run_one(exe_old, pfile, side, pg, f"/tmp/o_{pdf}_{pg}")
+              im_now = run_one(exe_now, pfile, side, pg, f"/tmp/n_{pdf}_{pg}")
+              d_old, _ = mae_and_bias(im_old, ref)
+              d_now, bias = mae_and_bias(im_now, ref)
+              scores_old.append(max(0.0, 1.0 - d_old / 16.0))
+              scores_now.append(max(0.0, 1.0 - d_now / 16.0))
+              print(f"{pdf + ' p' + str(pg):<20} {d_old:8.3f} {d_now:8.3f} {d_now - d_old:+8.3f}   ({bias[0]:+6.2f},{bias[1]:+6.2f},{bias[2]:+6.2f})", flush=True)
+          print(f"\nFIDELITY (14 pages, seed={seed}): v3.2.1={100*np.mean(scores_old):.2f}%  v5-wip={100*np.mean(scores_now):.2f}%", flush=True)
+
+          # Validate guiones & oraculo across 5 OTHER independent seeds
+          print("\n=== 5-seed validation for guiones and oraculo ===", flush=True)
+          for s2 in (1001, 2002, 3003, 4004, 5005):
+              sd2 = generar.lado_ronda(s2)
+              for mon in ("guiones", "oraculo"):
+                  subprocess.check_call([sys.executable, "/tmp/pdf-arena/generar.py", mon, "--out", out_dir, "--semilla", str(s2)], stdout=subprocess.DEVNULL)
+              subprocess.check_call([sys.executable, "/tmp/pdf-arena/medir/referencia.py", "guiones", "oraculo"], stdout=subprocess.DEVNULL)
+              for mon in ("guiones", "oraculo"):
+                  pfile = f"{out_dir}/singularidad_{mon}.pdf"
+                  ref = load_ppm(f"{out_dir}/medidas/referencias/{s2}/referencia_{mon}_p1.ppm")
+                  im_old = run_one(exe_old, pfile, sd2, 1, f"/tmp/o_{mon}_{s2}")
+                  im_now = run_one(exe_now, pfile, sd2, 1, f"/tmp/n_{mon}_{s2}")
+                  d_old, _ = mae_and_bias(im_old, ref)
+                  d_now, bias = mae_and_bias(im_now, ref)
+                  forma = generar.oraculo_params(s2).get("forma", "-") if mon == "oraculo" else "-"
+                  print(f"seed={s2} side={sd2} {mon:<8} ({forma:<13}): v3.2.1={d_old:6.3f}  v5-wip={d_now:6.3f}  bias=({bias[0]:+5.2f},{bias[1]:+5.2f},{bias[2]:+5.2f})", flush=True)
+                  if mon == "guiones":
+                      assert d_now < 0.30, f"guiones regression on seed {s2}: {d_now}"
+          PY
+        env:
+          INPUT_SEED: ${{ github.event.inputs.seed }}
+
+  reales-813:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install MuPDF + Poppler judges and build BoquitaPDF
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mupdf-tools poppler-utils
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          git worktree add --detach /tmp/v321 v3.2.1
+          cmake -S /tmp/v321 -B /tmp/v321-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/v321-build --parallel
+
+      - name: Fetch pdf.js corpus (pinned arena commit) and judge all real PDFs
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q numpy
+          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          mkdir -p /tmp/pdfjs
+          git -C /tmp/pdfjs init -q
+          git -C /tmp/pdfjs config remote.origin.url https://github.com/mozilla/pdf.js.git
+          git -C /tmp/pdfjs config remote.origin.promisor true
+          git -C /tmp/pdfjs config remote.origin.partialclonefilter blob:none
+          git -C /tmp/pdfjs sparse-checkout set --no-cone '/test/pdfs/*.pdf'
+          git -C /tmp/pdfjs fetch -q --depth 1 --filter=blob:none origin fee7cd0a70f98f3b3daed070ea6a3e16596b842d
+          git -C /tmp/pdfjs checkout -q fee7cd0a70f98f3b3daed070ea6a3e16596b842d
+          /tmp/venv/bin/python3 - <<'PY'
+          import glob, json, os, subprocess, sys, tempfile
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+
+          corpus = json.load(open("/tmp/pdf-arena/medir/reales_corpus.json"))
+          judged = set(corpus["paginas"].keys())
+          pdfs = sorted(glob.glob("/tmp/pdfjs/test/pdfs/*.pdf"))
+          exe_now = os.path.abspath("build/boquitapdf")
+          exe_old = "/tmp/v321-build/boquitapdf"
+          tmp = tempfile.mkdtemp()
+
+          def load_pnm(path):
+              with open(path, "rb") as f:
+                  toks = []
+                  while len(toks) < 4:
+                      line = f.readline()
+                      if line.startswith(b"#"): continue
+                      toks.extend(line.split())
+                  magic, w, h = toks[0], int(toks[1]), int(toks[2])
+                  if magic == b"P6":
+                      return np.frombuffer(f.read(w * h * 3), dtype=np.uint8).reshape(h, w, 3)
+                  if magic == b"P5":
+                      g = np.frombuffer(f.read(w * h), dtype=np.uint8).reshape(h, w, 1)
+                      return np.repeat(g, 3, axis=2)
+                  raise ValueError(f"unsupported PNM magic: {magic}")
+
+          def blocks(im):
+              h, w = im.shape[0] // 8, im.shape[1] // 8
+              if h == 0 or w == 0: return None
+              return im[:h * 8, :w * 8].reshape(h, 8, w, 8, 3).mean((1, 3)).round().astype(np.uint8)
+
+          def distintos(a, b):
+              if a is None or b is None: return 1.0
+              if abs(a.shape[0] - b.shape[0]) > 1 or abs(a.shape[1] - b.shape[1]) > 1:
+                  return 1.0
+              h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+              return float((np.abs(a[:h, :w].astype(int) - b[:h, :w]).max(2) > 32).mean())
+
+          def close(a, b):
+              return distintos(a, b) <= 0.01
+
+          def render_boquita(exe, pdf, tag):
+              pref = os.path.join(tmp, tag)
+              try:
+                  r = subprocess.run([exe, pdf, "800", pref, "1"], capture_output=True, timeout=25)
+              except subprocess.TimeoutExpired:
+                  return ("cuelgue", None)
+              if r.returncode < 0: return ("cierre", None)
+              ppm = pref + "_p1.ppm"
+              if not os.path.exists(ppm): return ("error", None)
+              im = load_pnm(ppm); os.remove(ppm)
+              return ("ok", blocks(im))
+
+          def render_mutool(pdf, tag):
+              out = os.path.join(tmp, tag + ".ppm")
+              try:
+                  r = subprocess.run(["mutool", "draw", "-c", "rgb", "-w", "800", "-h", "800", "-o", out, pdf, "1"],
+                                     capture_output=True, timeout=25)
+              except subprocess.TimeoutExpired:
+                  return None
+              if r.returncode != 0 or not os.path.exists(out): return None
+              im = load_pnm(out); os.remove(out)
+              return blocks(im)
+
+          def render_poppler(pdf, tag):
+              pref = os.path.join(tmp, tag + "_pop")
+              try:
+                  r = subprocess.run(["pdftoppm", "-f", "1", "-l", "1", "-scale-to", "800", pdf, pref],
+                                     capture_output=True, timeout=25)
+              except subprocess.TimeoutExpired:
+                  return None
+              cands = glob.glob(pref + "*.ppm")
+              if r.returncode != 0 or not cands: return None
+              im = load_pnm(cands[0]); os.remove(cands[0])
+              return blocks(im)
+
+          def check(pdf):
+              name = os.path.basename(pdf)[:-4]
+              st_now, b_now = render_boquita(exe_now, pdf, "n_" + name)
+              st_old, b_old = render_boquita(exe_old, pdf, "o_" + name)
+              changed = (st_now != st_old) or not close(b_now, b_old)
+              in_j = name in judged
+              if not in_j:
+                  return (name, in_j, st_now, "unjudged", changed, -1.0)
+              if st_now != "ok" or b_now is None:
+                  return (name, in_j, st_now, st_now if st_now != "ok" else "error", changed, 1.0)
+              bm = render_mutool(pdf, "m_" + name)
+              dm = distintos(b_now, bm)
+              if dm <= 0.01:
+                  return (name, in_j, st_now, "bien", changed, dm)
+              bp = render_poppler(pdf, "p_" + name)
+              dp = distintos(b_now, bp)
+              if dp <= 0.01:
+                  return (name, in_j, st_now, "bien", changed, dp)
+              if bm is not None and bp is not None and not close(bm, bp):
+                  return (name, in_j, st_now, "disputa", changed, min(dm, dp))
+              cls = "blanco" if (b_now.std() < 1 and ((bm is not None and bm.std() >= 1) or (bp is not None and bp.std() >= 1))) else "mal"
+              return (name, in_j, st_now, cls, changed, min(dm, dp))
+
+          with ThreadPoolExecutor(4) as pool:
+              res = list(pool.map(check, pdfs))
+
+          tot_all = len(res)
+          crashes = [r for r in res if r[2] in ("cierre", "cuelgue")]
+          j_rows = [r for r in res if r[1]]
+          bien = [r for r in j_rows if r[3] == "bien"]
+          mal = [r for r in j_rows if r[3] not in ("bien", "disputa")]
+          disp = [r for r in j_rows if r[3] == "disputa"]
+          changed_j = [r for r in j_rows if r[4]]
+          print(f"ALL PDFs ({tot_all}): crashes/hangs={len(crashes)} {[r[:3] for r in crashes]}")
+          print(f"JUDGED ({len(j_rows)}): bien={len(bien)} disputa={len(disp)} mal/err={len(mal)}")
+          for r in mal:
+              print(f"  FAIL: {r[0]:<40} class={r[3]} diff={r[5]:.4f} changed_vs_321={r[4]}")
+          for r in disp:
+              print(f"  DISP: {r[0]:<40} diff={r[5]:.4f} changed_vs_321={r[4]}")
+          print(f"Changed vs v3.2.1 (in judged): {len(changed_j)} {[r[0] for r in changed_j[:30]]}")
+          assert len(crashes) == 0, f"crashes/hangs on real PDFs: {crashes}"
+          PY

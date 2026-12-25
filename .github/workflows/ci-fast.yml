@@ -3,7 +3,7 @@ name: Cloud Fast CI & Verify
 on:
   push:
     branches: [ main, v5-wip ]
-    paths-ignore: [ .github/workflows/mac-variants.yml, .github/workflows/arm-profile.yml ]
+    paths-ignore: [ .github/workflows/mac-variants.yml, .github/workflows/arm-profile.yml, .github/workflows/verify-full.yml ]
   workflow_dispatch:
 
 jobs:
@@ -25,20 +25,22 @@ jobs:
 
       - name: Clone pdf-arena & build boquitapdf (v5-wip + v3.1.1 baseline)
         run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q numpy
           git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
           cp -r adapters/pdf-arena /tmp/pdf-arena/medir/adaptadores/boquitapdf
           cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-adapter-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/boquita-bin -DBOQUITAPDF_FUENTE="$PWD"
           cmake --build /tmp/boquita-adapter-build --parallel
+          mkdir -p /tmp/pdf-arena/lectores/bin
+          cp /tmp/boquita-bin/boquitapdf /tmp/pdf-arena/lectores/bin/boquitapdf
           git worktree add --detach /tmp/boquita-v311 v3.1.1
           cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B /tmp/boquita-v311-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/tmp/boquita-v311-bin -DBOQUITAPDF_FUENTE=/tmp/boquita-v311
           cmake --build /tmp/boquita-v311-build --parallel
 
       - name: Verify Conformidad (ISO 32000-1)
+        id: conf
+        continue-on-error: true
         run: |
-          python3 -m venv /tmp/venv
-          /tmp/venv/bin/pip install -q numpy
-          mkdir -p /tmp/pdf-arena/lectores/bin
-          cp /tmp/boquita-bin/boquitapdf /tmp/pdf-arena/lectores/bin/boquitapdf
           /tmp/venv/bin/python3 /tmp/pdf-arena/conforme.py todos
           rm -f /tmp/pdf-arena/medir/conformidad.jsonl
           /tmp/venv/bin/python3 /tmp/pdf-arena/medir/conformidad.py medir --lectores boquitapdf
@@ -54,6 +56,8 @@ jobs:
           PY
 
       - name: Verify ordinary pages (random seed)
+        id: ord
+        continue-on-error: true
         if: runner.os == 'Linux' && runner.arch == 'X64' # the output is the same on all, and the answers take minutes
         run: |
           /tmp/venv/bin/pip install -q pillow
@@ -91,6 +95,8 @@ jobs:
         run: /tmp/venv/bin/python3 tests/nested_clips.py /tmp/boquita-bin/boquitapdf
 
       - name: Verify Estabilidad (hostile + 150 fuzz under ASan + UBSan)
+        id: stab
+        continue-on-error: true
         run: |
           mkdir -p /tmp/pdf-arena/lectores/bin-asan
           # GCC en Linux ARM64: la pila falsa de ASan no libera sus marcos y cada llamada recorre la tabla entera
@@ -128,9 +134,13 @@ jobs:
           PY
 
       - name: Verify extreme and broken pages (under ASan + UBSan)
+        id: broken
+        continue-on-error: true
         run: /tmp/venv/bin/python3 tests/broken.py /tmp/pdf-arena/lectores/bin-asan/boquitapdf 300
 
       - name: Verify Interactividad (pergamino scroll / salto / zoom 4000px)
+        id: inter
+        continue-on-error: true
         run: |
           SEED=$RANDOM
           echo "SEED=$SEED" >> "$GITHUB_ENV"
@@ -346,3 +356,9 @@ jobs:
           /tmp/venv/bin/python3 tests/speed.py /tmp/boquita-bin/boquitapdf /tmp/boquita-last-bin/boquitapdf --turns 15 /tmp/pdfs_full/singularidad_abismo.pdf
           /tmp/venv/bin/python3 tests/speed.py /tmp/boquita-bin/boquitapdf /tmp/boquita-last-bin/boquitapdf --turns 5 --threads 1 /tmp/pdfs_full/singularidad_abismo.pdf
           /tmp/venv/bin/python3 tests/speed.py /tmp/boquita-bin/boquitapdf /tmp/boquita-last-bin/boquitapdf --turns 5 /tmp/pdf-arena/out/singularidad_*.pdf
+
+      - name: Gate all axes
+        if: always() && (steps.conf.outcome == 'failure' || steps.ord.outcome == 'failure' || steps.stab.outcome == 'failure' || steps.broken.outcome == 'failure' || steps.inter.outcome == 'failure')
+        run: |
+          echo "Axis failure: conf=${{ steps.conf.outcome }} ord=${{ steps.ord.outcome }} stab=${{ steps.stab.outcome }} broken=${{ steps.broken.outcome }} inter=${{ steps.inter.outcome }}"
+          exit 1

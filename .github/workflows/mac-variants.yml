@@ -4,36 +4,55 @@ on:
   push:
     branches: [ v5-wip ]
     paths: [ .github/workflows/mac-variants.yml ]
+  workflow_dispatch:
 
 jobs:
   variants:
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Build
         run: |
           F="-O3 -mcpu=apple-m1 -fno-math-errno -fno-trapping-math -DNDEBUG -std=gnu11 -Iinclude -Isrc -DPGB_HAVE_ZLIB=1"
           clang $F src/*.c cli/main.c -lz -lm -o /tmp/now
-          git fetch -q --depth 1 origin 87cd484 2>/dev/null || git fetch -q --unshallow; git worktree add -q --detach /tmp/old 87cd484
-          cd /tmp/old && clang $F src/*.c cli/main.c -lz -lm -o /tmp/before
+          git worktree add -q --detach /tmp/base a06d936
+          (cd /tmp/base && clang $F src/*.c cli/main.c -lz -lm -o /tmp/a06d936)
+          git worktree add -q --detach /tmp/v321 v3.2.1
+          (cd /tmp/v321 && clang $F src/*.c cli/main.c -lz -lm -o /tmp/v321)
       - name: Make the documents
         run: |
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
           git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
-          for m in abismo pergamino oraculo; do /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py $m --out /tmp/pdfs --semilla 4242 > /dev/null; done; ls -l /tmp/pdfs
+          for s in 4242 525608750; do
+            mkdir -p /tmp/pdfs_$s
+            for m in abismo pergamino oraculo guiones; do
+              /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py $m --out /tmp/pdfs_$s --semilla $s > /dev/null
+            done
+          done
+          ls -lh /tmp/pdfs_4242 /tmp/pdfs_525608750
       - name: Times
         run: |
           cat > /tmp/t.py <<'P'
           import json, os, resource, statistics as st, subprocess
-          for m in 'abismo', 'pergamino', 'oraculo':
-              R = {v: [] for v in ('before', 'now')}
-              for _ in range(9):
-                  for v in R:
-                      a = resource.getrusage(resource.RUSAGE_CHILDREN)
-                      o = subprocess.run(['/tmp/' + v, '/tmp/pdfs/singularidad_%s.pdf' % m, '1000', '/tmp/o', '1'], capture_output=True, text=True).stdout
-                      b = resource.getrusage(resource.RUSAGE_CHILDREN)
-                      R[v].append((sum(json.loads(x).get('s', 0) for x in o.splitlines() if x[0] == '{') * 1000, (b.ru_utime + b.ru_stime - a.ru_utime - a.ru_stime) * 1000))
-              print('TIMES', m, *['%s %.0f ms (cpu %.0f)' % (v, st.median(x[0] for x in R[v]), st.median(x[1] for x in R[v])) for v in R], flush=True)
+          bins = [('v3.2.1', '/tmp/v321'), ('a06d936', '/tmp/a06d936'), ('now', '/tmp/now')]
+          for s, side in ((4242, '1000'), (525608750, '1008')):
+              for m in ('abismo', 'pergamino', 'oraculo', 'guiones'):
+                  R = {name: [] for name, _ in bins}
+                  turns = 9 if m in ('abismo', 'pergamino') else 5
+                  for turn in range(turns):
+                      order = bins[turn % len(bins):] + bins[:turn % len(bins)]
+                      for name, exe in order:
+                          a = resource.getrusage(resource.RUSAGE_CHILDREN)
+                          o = subprocess.run([exe, f'/tmp/pdfs_{s}/singularidad_{m}.pdf', side, '/tmp/o', '1'],
+                                             capture_output=True, text=True).stdout
+                          b = resource.getrusage(resource.RUSAGE_CHILDREN)
+                          wall = sum(json.loads(x).get('s', 0) for x in o.splitlines() if x.startswith('{')) * 1000
+                          cpu = (b.ru_utime + b.ru_stime - a.ru_utime - a.ru_stime) * 1000
+                          R[name].append((wall, cpu))
+                  parts = [f'{name} {st.median(x[0] for x in R[name]):.0f} ms (cpu {st.median(x[1] for x in R[name]):.0f})' for name, _ in bins]
+                  print(f'TIMES s={s} side={side} {m:<10}', ' | '.join(parts), flush=True)
           P
           python3 /tmp/t.py
