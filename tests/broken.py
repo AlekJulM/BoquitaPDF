@@ -243,6 +243,19 @@ CASES["dash-thick-sparse-rot"] = pdf(b"0 0 1 RG 1000 w [.0001 1] 0 d\n" +
              250 - 250 * __import__('math').sin(k * 0.01),
              250 + 250 * __import__('math').cos(k * 0.01),
              250 + 250 * __import__('math').sin(k * 0.01)) for k in range(3000)) + b"S")
+# Sub-pixel polygons with 25..32 vertices straddling 1x1, 1x2, 2x1 and 2x2 pixel borders (convex and concave)
+_m = __import__('math')
+_subpx = []
+for _n in (25, 28, 32):
+    for _cx, _cy in ((10.0, 10.0), (10.24, 10.0), (10.0, 10.24), (10.24, 10.24), (12.5, 12.5)):
+        for _star in (0, 1):
+            _pts = []
+            for _k in range(_n):
+                _r = 0.11 if (_star and (_k & 1)) else 0.21
+                _a = 2.0 * _m.pi * _k / _n
+                _pts.append(b"%.5f %.5f %s " % (_cx + _r * _m.cos(_a), _cy + _r * _m.sin(_a), b"l" if _k else b"m"))
+            _subpx.append(b"".join(_pts) + b"h f\n")
+CASES["subpx-32-gon"] = pdf(b".2 .5 .8 rg\n" + b"".join(_subpx))
 for i in range(pages): CASES["extreme-%d-%d" % (seed, i)] = extreme()
 
 tmp = tempfile.mkdtemp()

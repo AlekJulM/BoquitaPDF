@@ -6719,7 +6719,8 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
         else            { float xc = (float)ix1; wx[0] = xc - minx; wx[1] = maxx - xc; }
         if (iy0 == iy1) { hy[0] = bh; hy[1] = 0.0f; }
         else            { float yc = (float)iy1; hy[0] = yc - miny; hy[1] = maxy - yc; }
-        int cnt = 0;
+        if (n < 3 || n > 32) return -1;
+    int cnt = 0;
         for (int dx = 0; dx <= (ix1 - ix0); dx++) {
             int px = ix0 + dx;
             if ((unsigned)px >= (unsigned)W || wx[dx] <= 1e-7f) continue;
@@ -6737,6 +6738,7 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
         return cnt;
     }
 
+    if (n < 3 || n > 32) return -1;
     int cnt = 0;
     float xsplit = (float)ix1;
     float ysplit = (float)iy1;
@@ -6754,7 +6756,7 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
             if (iy0 != iy1 && PGB_LIKELY(bn <= 14)) {
                 poly16_cut(bx, by, bn, true, ysplit, qx, qy, qn);
             } else if (iy0 != iy1) {
-                for (int k = 0; k < 2; k++) qn[k] = sh_clip_poly_axis(bx, by, bn, qx[k], qy[k], 28, true, k == 1, ysplit);
+                for (int k = 0; k < 2; k++) qn[k] = sh_clip_poly_axis(bx, by, bn, qx[k], qy[k], 34, true, k == 1, ysplit);
             }
             for (int py = iy0; py <= iy1; py++) {
                 if ((unsigned)py >= (unsigned)H) continue;
@@ -6771,14 +6773,14 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
 #endif
     for (int px = ix0; px <= ix1; px++) {
         if ((unsigned)px >= (unsigned)W) continue;
-        float bx[24], by[24];
+        float bx[64], by[64];
         int bn;
         if (ix0 == ix1) {
             memcpy(bx, tx, (size_t)n * sizeof(float));
             memcpy(by, ty, (size_t)n * sizeof(float));
             bn = n;
         } else {
-            bn = sh_clip_poly_axis(tx, ty, n, bx, by, 24, false, px == ix1, xsplit);
+            bn = sh_clip_poly_axis(tx, ty, n, bx, by, 64, false, px == ix1, xsplit);
         }
         if (bn < 3) continue;
         for (int py = iy0; py <= iy1; py++) {
@@ -6791,8 +6793,8 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
                     cnt++;
                 }
             } else {
-                float cx[28], cy[28];
-                int cn = sh_clip_poly_axis(bx, by, bn, cx, cy, 28, true, py == iy1, ysplit);
+                float cx[96], cy[96];
+                int cn = sh_clip_poly_axis(bx, by, bn, cx, cy, 96, true, py == iy1, ysplit);
                 float a = poly_area_f(cx, cy, cn);
                 if (a > 1e-7f) {
                     out_ix[cnt] = px; out_iy[cnt] = py;

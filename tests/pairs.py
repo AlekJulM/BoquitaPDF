@@ -103,6 +103,14 @@ CASES = {
     'star-hole-clip': (('q 1 0 0 1 150 150 cm -52 -52 104 104 re W n .7 .1 .3 rg ' + STAR + ' f* Q',), ('',), 0),
     'star-clip-winding': (('q 1 0 0 1 150 150 cm -52 -52 104 104 re W n .7 .1 .3 rg ' + STAR + ' f Q',),
                           ('.7 .1 .3 rg 98 98 104 104 re f',), 1),
+    # Sub-pixel 30-gons spanning 1x2, 2x1 and 2x2 pixel edges must match the general rasterizer (36-gon)
+    'subpx-32-gon-equiv': (
+        ('.2 .6 .3 rg ' + ' '.join(' '.join('%.5f %.5f %s' % (cx + 0.21 * math.cos(2 * math.pi * k / 30),
+            cy + 0.21 * math.sin(2 * math.pi * k / 30), 'l' if k else 'm') for k in range(30)) + ' h f'
+            for cx, cy in ((100.0, 100.0), (100.25, 100.0), (100.0, 100.25), (100.25, 100.25))),),
+        ('.2 .6 .3 rg ' + ' '.join(' '.join('%.5f %.5f %s' % (cx + 0.21 * math.cos(2 * math.pi * k / 36),
+            cy + 0.21 * math.sin(2 * math.pi * k / 36), 'l' if k else 'm') for k in range(36)) + ' h f'
+            for cx, cy in ((100.0, 100.0), (100.25, 100.0), (100.0, 100.25), (100.25, 100.25))),), 2),
     'spaces': (('BT /F .4 Tf 20 100 Td 0.4 TL ' + '(%s) Tj T* ' % (' ' * 600) * 40 + 'ET', '/Font<</F 5 0 R>>', [FONT]), ('',), 0),
     'page-group-equiv': (
         ('q .9 .5 .7 rg 0 0 150 300 re f /D gs .3 .8 .2 rg 0 0 300 100 re f /S gs .2 .6 .3 rg 0 100 300 100 re f '
