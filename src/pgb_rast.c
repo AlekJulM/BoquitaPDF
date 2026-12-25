@@ -4594,43 +4594,28 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
     uint32_t full_sg = (cg_u * full_sa + 127u) / 255u;
     uint32_t full_sb = (cb_u * full_sa + 127u) / 255u;
 
-    /* Fast-path for exact axis-aligned dashed bands (e.g. guiones witness bands):
-     * computes exact analytical 1D overlap in ~8 ns/px instead of Sutherland-Hodgman! */
-    if (fast_norm && fabs(ds_dy) < 1e-12 && fabs(dr_dx) < 1e-12 && !duty_exact_ok &&
+    /* Fast-path for exact axis-aligned dashed bands (hoists 1D dash moments out of the 2D pixel loop!) */
+    if (fabs(ds_dy) < 1e-12 && fabs(dr_dx) < 1e-12 && !duty_exact_ok &&
         fabs(ds_dx) > 1e-18 && fabs(dr_dy) > 1e-18) {
         double abs_ds = fabs(ds_dx), abs_dr = fabs(dr_dy);
         double inv_abs_ds = 1.0 / abs_ds, inv_abs_dr = 1.0 / abs_dr;
-        uint32_t solid_sa = (uint32_t)(alpha * 255.0f + 0.5f);
-        uint32_t solid_inv = 255u - solid_sa;
-        uint32_t solid_sr = (cr_u * solid_sa + 127u) / 255u;
-        uint32_t solid_sg = (cg_u * solid_sa + 127u) / 255u;
-        uint32_t solid_sb = (cb_u * solid_sa + 127u) / 255u;
-        double d0_dummy = 0.0, d1_dummy = 0.0;
-        for (int y = iy0; y < iy1; y++) {
-            double r0 = r_org + (double)y * dr_dy;
-            double r1 = r0 + dr_dy;
-            if (r0 > r1) { double t = r0; r0 = r1; r1 = t; }
-            double r_ov = (r1 < hw ? r1 : hw) - (r0 > -hw ? r0 : -hw);
-            if (r_ov <= 0.0) continue;
-            double h_cov = r_ov * inv_abs_dr;
-            if (h_cov > 1.0) h_cov = 1.0;
-
-            double yc = (double)y + 0.5;
-            double s_row = s_org + yc * ds_dy;
-            int rx0 = ix0, rx1 = ix1;
-            double s_lo_lim = -s_half - 1e-9, s_hi_lim = L + s_half + 1e-9;
-            if (inv_ds_dx != 0.0) {
-                double x_a = (s_lo_lim - s_row) * inv_ds_dx - 0.5;
-                double x_b = (s_hi_lim - s_row) * inv_ds_dx - 0.5;
-                if (x_a > x_b) { double t = x_a; x_a = x_b; x_b = t; }
-                int c0 = pgb_ifloor(x_a);
-                int c1 = pgb_iceil(x_b) + 1;
-                if (c0 > rx0) rx0 = c0;
-                if (c1 < rx1) rx1 = c1;
-            }
-            if (rx0 >= rx1) continue;
-            uint8_t *drow = surf->rgba + (size_t)y * (size_t)surf->w * 4u;
-            bool full_h = (h_cov >= 0.9999);
+        int rx0 = ix0, rx1 = ix1;
+        double s_lo_lim = -s_half - 1e-9, s_hi_lim = L + s_half + 1e-9;
+        if (inv_ds_dx != 0.0) {
+            double x_a = (s_lo_lim - s_org) * inv_ds_dx - 0.5;
+            double x_b = (s_hi_lim - s_org) * inv_ds_dx - 0.5;
+            if (x_a > x_b) { double t = x_a; x_a = x_b; x_b = t; }
+            int c0 = pgb_ifloor(x_a);
+            int c1 = pgb_iceil(x_b) + 1;
+            if (c0 > rx0) rx0 = c0;
+            if (c1 < rx1) rx1 = c1;
+        }
+        if (rx0 >= rx1) return;
+        int span_x = rx1 - rx0;
+        double sc_stk[2048];
+        double *sc_arr = (span_x <= 2048) ? sc_stk : (double *)malloc((size_t)span_x * sizeof(double));
+        if (sc_arr) {
+            double d0_dummy = 0.0, d1_dummy = 0.0;
             for (int x = rx0; x < rx1; x++) {
                 double s0 = s_org + (double)x * ds_dx;
                 double s1 = s0 + ds_dx;
@@ -4638,48 +4623,78 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
                 double u = s0 > 0.0 ? s0 : 0.0;
                 double v = s1 < L ? s1 : L;
                 double du = v - u;
-                if (du <= 1e-12) continue;
-                double s_cov;
-                if (du > 1e6 * dm->T) {
-                    s_cov = du * duty * inv_abs_ds;
+                if (du <= 1e-12) {
+                    sc_arr[x - rx0] = 0.0;
+                } else if (du > 1e6 * dm->T) {
+                    sc_arr[x - rx0] = du * duty * inv_abs_ds;
                 } else {
                     double q0 = floor((u + phase) / dm->T);
                     double shift = q0 * dm->T - phase;
                     double d0u = 0.0, d0v = 0.0;
                     dash_eval_moments(dm, u - shift, &d0u, &d0_dummy);
                     dash_eval_moments(dm, v - shift, &d0v, &d1_dummy);
-                    s_cov = (d0v - d0u) * inv_abs_ds;
+                    sc_arr[x - rx0] = (d0v - d0u) * inv_abs_ds;
                 }
-                double cov = h_cov * s_cov;
-                if (cov <= 1e-5) continue;
-                uint8_t *dp = drow + x * 4;
-                if (full_h && cov >= 0.9999) {
-                    if (solid_sa == 255u) {
-                        dp[0] = (uint8_t)cr_u; dp[1] = (uint8_t)cg_u;
-                        dp[2] = (uint8_t)cb_u; dp[3] = 255u;
-                    } else if (solid_sa > 0u) {
-                        uint32_t t0 = dp[0] * solid_inv + 128u; dp[0] = (uint8_t)(solid_sr + ((t0 + (t0 >> 8)) >> 8));
-                        uint32_t t1 = dp[1] * solid_inv + 128u; dp[1] = (uint8_t)(solid_sg + ((t1 + (t1 >> 8)) >> 8));
-                        uint32_t t2 = dp[2] * solid_inv + 128u; dp[2] = (uint8_t)(solid_sb + ((t2 + (t2 >> 8)) >> 8));
-                        uint32_t t3 = dp[3] * solid_inv + 128u; dp[3] = (uint8_t)(solid_sa + ((t3 + (t3 >> 8)) >> 8));
-                    }
-                } else {
+            }
+            uint32_t solid_sa = (uint32_t)(alpha * 255.0f + 0.5f);
+            uint32_t solid_inv = 255u - solid_sa;
+            uint32_t solid_sr = (cr_u * solid_sa + 127u) / 255u;
+            uint32_t solid_sg = (cg_u * solid_sa + 127u) / 255u;
+            uint32_t solid_sb = (cb_u * solid_sa + 127u) / 255u;
+            for (int y = iy0; y < iy1; y++) {
+                double r0 = r_org + (double)y * dr_dy;
+                double r1 = r0 + dr_dy;
+                if (r0 > r1) { double t = r0; r0 = r1; r1 = t; }
+                double r_ov = (r1 < hw ? r1 : hw) - (r0 > -hw ? r0 : -hw);
+                if (r_ov <= 0.0) continue;
+                double h_cov = r_ov * inv_abs_dr;
+                if (h_cov > 1.0) h_cov = 1.0;
+                uint8_t *drow = surf->rgba + (size_t)y * (size_t)surf->w * 4u;
+                const uint8_t *crow = surf->clip ? (surf->clip + (size_t)y * (size_t)surf->w) : NULL;
+                const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)surf->w) : NULL;
+                bool full_h = (h_cov >= 0.9999);
+                for (int x = rx0; x < rx1; x++) {
+                    double s_cov = sc_arr[x - rx0];
+                    if (s_cov <= 1e-5) continue;
+                    double cov = h_cov * s_cov;
+                    if (cov <= 1e-5) continue;
                     if (cov > 1.0) cov = 1.0;
-                    uint32_t sa = (uint32_t)(cov * (double)alpha * 255.0 + 0.5);
-                    if (sa > 0u) {
-                        uint32_t inv = 255u - sa;
-                        uint32_t sr = (cr_u * sa + 127u) / 255u;
-                        uint32_t sg = (cg_u * sa + 127u) / 255u;
-                        uint32_t sb = (cb_u * sa + 127u) / 255u;
-                        uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
-                        uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
-                        uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
-                        uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
+                    if (fast_norm) {
+                        uint8_t *dp = drow + x * 4;
+                        if (full_h && cov >= 0.9999) {
+                            if (solid_sa == 255u) {
+                                dp[0] = (uint8_t)cr_u; dp[1] = (uint8_t)cg_u;
+                                dp[2] = (uint8_t)cb_u; dp[3] = 255u;
+                            } else if (solid_sa > 0u) {
+                                uint32_t t0 = dp[0] * solid_inv + 128u; dp[0] = (uint8_t)(solid_sr + ((t0 + (t0 >> 8)) >> 8));
+                                uint32_t t1 = dp[1] * solid_inv + 128u; dp[1] = (uint8_t)(solid_sg + ((t1 + (t1 >> 8)) >> 8));
+                                uint32_t t2 = dp[2] * solid_inv + 128u; dp[2] = (uint8_t)(solid_sb + ((t2 + (t2 >> 8)) >> 8));
+                                uint32_t t3 = dp[3] * solid_inv + 128u; dp[3] = (uint8_t)(solid_sa + ((t3 + (t3 >> 8)) >> 8));
+                            }
+                        } else {
+                            uint32_t sa = (uint32_t)(cov * (double)alpha * 255.0 + 0.5);
+                            if (sa > 0u) {
+                                uint32_t inv = 255u - sa;
+                                uint32_t sr = (cr_u * sa + 127u) / 255u;
+                                uint32_t sg = (cg_u * sa + 127u) / 255u;
+                                uint32_t sb = (cb_u * sa + 127u) / 255u;
+                                uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
+                                uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
+                                uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
+                                uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
+                            }
+                        }
+                    } else {
+                        float eff = (float)cov * alpha;
+                        if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                        if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
+                        blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
                     }
                 }
             }
+            if (sc_arr != sc_stk) free(sc_arr);
+            return;
         }
-        return;
     }
 
     for (int y = iy0; y < iy1; y++) {
@@ -4844,6 +4859,421 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
             if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
             blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
         }
+    }
+}
+
+/* Single-object union reduction and parallel band rasterizer for multi-segment moment-dashed strokes.
+ * Deduplicates identical subpaths, merges overlapping parallel same-phase strips (exact set union),
+ * and evaluates remaining segments in parallel bands with per-row saturation early-out. */
+typedef struct mom_seg {
+    double ux0, uy0, ux1, uy1;
+    double lw, phase;
+    double ex, ey, L, s0, rc;
+    int64_t qk[5];
+    int ix0, iy0, ix1, iy1;
+} mom_seg;
+
+static inline double norm_zero_d(double v) { return v == 0.0 ? 0.0 : v; }
+
+static inline uint64_t mom_seg_hash(double ux0, double uy0, double ux1, double uy1, double phase) {
+    double a[5] = { norm_zero_d(ux0), norm_zero_d(uy0), norm_zero_d(ux1), norm_zero_d(uy1), norm_zero_d(phase) };
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < 5; i++) {
+        uint64_t bits;
+        memcpy(&bits, &a[i], sizeof(bits));
+        h ^= bits;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static int mom_seg_cmp(const void *pa, const void *pb) {
+    const mom_seg *a = (const mom_seg *)pa, *b = (const mom_seg *)pb;
+    for (int i = 0; i < 5; i++) {
+        if (a->qk[i] < b->qk[i]) return -1;
+        if (a->qk[i] > b->qk[i]) return 1;
+    }
+    if (a->rc < b->rc) return -1;
+    if (a->rc > b->rc) return 1;
+    return 0;
+}
+
+static size_t mom_seg_reduce(mom_seg *segs, size_t n) {
+    if (n <= 1) return n;
+    for (size_t i = 0; i < n; i++) {
+        double dx = segs[i].ux1 - segs[i].ux0, dy = segs[i].uy1 - segs[i].uy0;
+        double L = hypot(dx, dy);
+        double ex = dx / L, ey = dy / L;
+        double nx = -ey, ny = ex;
+        double s0 = segs[i].ux0 * ex + segs[i].uy0 * ey;
+        double rc = segs[i].ux0 * nx + segs[i].uy0 * ny;
+        segs[i].ex = ex; segs[i].ey = ey; segs[i].L = L; segs[i].s0 = s0; segs[i].rc = rc;
+        double vals[5] = { ex, ey, s0, L, segs[i].phase };
+        for (int k = 0; k < 5; k++) {
+            double sc = vals[k] * 1e5;
+            segs[i].qk[k] = (isfinite(sc) && fabs(sc) < 4e18) ? (int64_t)llround(sc) : 0;
+        }
+    }
+    qsort(segs, n, sizeof(mom_seg), mom_seg_cmp);
+    size_t out = 0;
+    for (size_t i = 0; i < n; ) {
+        mom_seg cur = segs[i++];
+        double r_lo = cur.rc - 0.5 * cur.lw;
+        double r_hi = cur.rc + 0.5 * cur.lw;
+        while (i < n) {
+            const mom_seg *nx_s = &segs[i];
+            if (fabs(nx_s->ex - cur.ex) > 1e-8 || fabs(nx_s->ey - cur.ey) > 1e-8 ||
+                fabs(nx_s->s0 - cur.s0) > 1e-7 * (1.0 + fabs(cur.s0)) ||
+                fabs(nx_s->L - cur.L) > 1e-7 * (1.0 + cur.L) ||
+                fabs(nx_s->phase - cur.phase) > 1e-8 * (1.0 + fabs(cur.phase))) {
+                break;
+            }
+            double nlo = nx_s->rc - 0.5 * nx_s->lw;
+            double nhi = nx_s->rc + 0.5 * nx_s->lw;
+            if (nlo > r_hi + 1e-7) break;
+            if (nlo < r_lo) r_lo = nlo;
+            if (nhi > r_hi) r_hi = nhi;
+            i++;
+        }
+        double new_lw = r_hi - r_lo;
+        double r_mid = 0.5 * (r_lo + r_hi);
+        cur.lw = new_lw;
+        cur.rc = r_mid;
+        cur.ux0 = cur.s0 * cur.ex + r_mid * (-cur.ey);
+        cur.uy0 = cur.s0 * cur.ey + r_mid * cur.ex;
+        cur.ux1 = cur.ux0 + cur.L * cur.ex;
+        cur.uy1 = cur.uy0 + cur.L * cur.ey;
+        segs[out++] = cur;
+    }
+    return out;
+}
+
+typedef struct mom_band_ctx {
+    pgb_surface *surf;
+    const mom_seg *segs;
+    size_t n_segs;
+    pgb_mat ctm, inv_ctm;
+    double det_abs;
+    const pgb_dash_moments *dm;
+    float r, g, b, alpha;
+    pgb_blend_mode bm;
+    const uint8_t *smask;
+    int y_min, y_max, n_bands;
+} mom_band_ctx;
+
+static void mom_band_task(int bidx, int wid, void *vp) {
+    (void)wid;
+    const mom_band_ctx *c = (const mom_band_ctx *)vp;
+    int W = c->surf->w;
+    int span = c->y_max - c->y_min;
+    int by0 = c->y_min + (int)((int64_t)bidx * span / c->n_bands);
+    int by1 = c->y_min + (int)((int64_t)(bidx + 1) * span / c->n_bands);
+    int bh = by1 - by0;
+    if (bh <= 0) return;
+
+    size_t npx = (size_t)bh * (size_t)W;
+    float *cov = (float *)calloc(npx, sizeof(float));
+    int *row_open = (int *)malloc((size_t)bh * sizeof(int));
+    if (!cov || !row_open) { free(cov); free(row_open); return; }
+    int band_open = bh;
+    for (int ly = 0; ly < bh; ly++) {
+        if (c->surf->clip) {
+            const uint8_t *crow = c->surf->clip + (size_t)(by0 + ly) * (size_t)W;
+            int cnt = 0;
+            for (int x = 0; x < W; x++) cnt += (crow[x] != 0);
+            row_open[ly] = cnt;
+            if (cnt == 0) band_open--;
+        } else {
+            row_open[ly] = W;
+        }
+    }
+
+    const pgb_dash_moments *dm = c->dm;
+    const double duty = dm->I0 / dm->T;
+    const pgb_mat ctm = c->ctm, inv_ctm = c->inv_ctm;
+    const double dev_period_x = dm->T * hypot(ctm.a, ctm.b);
+    const double dev_period_y = dm->T * hypot(ctm.c, ctm.d);
+    uint64_t work = 0;
+    const uint64_t WORK_CAP = 64000000ULL;
+
+    for (size_t si = 0; si < c->n_segs && band_open > 0 && work < WORK_CAP; si++) {
+        const mom_seg *ms = &c->segs[si];
+        int iy0 = ms->iy0 > by0 ? ms->iy0 : by0;
+        int iy1 = ms->iy1 < by1 ? ms->iy1 : by1;
+        if (iy0 >= iy1) continue;
+        int ix0 = ms->ix0, ix1 = ms->ix1;
+        if (ix0 >= ix1) continue;
+
+        double ux0 = ms->ux0, uy0 = ms->uy0, L = ms->L, hw = 0.5 * ms->lw, phase = ms->phase;
+        double ex = ms->ex, ey = ms->ey, nx = -ey, ny = ex;
+        double ds_dx = inv_ctm.a * ex + inv_ctm.b * ey;
+        double ds_dy = inv_ctm.c * ex + inv_ctm.d * ey;
+        double dr_dx = inv_ctm.a * nx + inv_ctm.b * ny;
+        double dr_dy = inv_ctm.c * nx + inv_ctm.d * ny;
+        double s_org = (inv_ctm.e - ux0) * ex + (inv_ctm.f - uy0) * ey;
+        double r_org = (inv_ctm.e - ux0) * nx + (inv_ctm.f - uy0) * ny;
+        double a_n = fabs(dr_dx), b_n = fabs(dr_dy);
+        if (a_n < b_n) { double tmp = a_n; a_n = b_n; b_n = tmp; }
+        double r_half = 0.5 * (a_n + b_n);
+        double s_half = 0.5 * (fabs(ds_dx) + fabs(ds_dy));
+        double inv_dr_dx = (fabs(dr_dx) > 1e-12) ? (1.0 / dr_dx) : 0.0;
+        double inv_ds_dx = (fabs(ds_dx) > 1e-12) ? (1.0 / ds_dx) : 0.0;
+        bool duty_exact_ok = (dev_period_x < 1e-4 && dev_period_y < 1e-4 && a_n > 1e-15);
+
+        if (fabs(ds_dy) < 1e-12 && fabs(dr_dx) < 1e-12 && !duty_exact_ok &&
+            fabs(ds_dx) > 1e-18 && fabs(dr_dy) > 1e-18) {
+            double abs_ds = fabs(ds_dx), abs_dr = fabs(dr_dy);
+            double inv_abs_ds = 1.0 / abs_ds, inv_abs_dr = 1.0 / abs_dr;
+            int rx0 = ix0, rx1 = ix1;
+            double s_lo_lim = -s_half - 1e-9, s_hi_lim = L + s_half + 1e-9;
+            if (inv_ds_dx != 0.0) {
+                double xa = (s_lo_lim - s_org) * inv_ds_dx - 0.5, xb = (s_hi_lim - s_org) * inv_ds_dx - 0.5;
+                if (xa > xb) { double t = xa; xa = xb; xb = t; }
+                int c0 = pgb_ifloor(xa), c1 = pgb_iceil(xb) + 1;
+                if (c0 > rx0) rx0 = c0;
+                if (c1 < rx1) rx1 = c1;
+            }
+            if (rx0 >= rx1) continue;
+            int span_x = rx1 - rx0;
+            double sc_stk[2048];
+            double *sc_arr = (span_x <= 2048) ? sc_stk : (double *)malloc((size_t)span_x * sizeof(double));
+            if (sc_arr) {
+                double d0_d = 0.0, d1_d = 0.0;
+                for (int x = rx0; x < rx1; x++) {
+                    double s0 = s_org + (double)x * ds_dx, s1 = s0 + ds_dx;
+                    if (s0 > s1) { double t = s0; s0 = s1; s1 = t; }
+                    double u = s0 > 0.0 ? s0 : 0.0, v = s1 < L ? s1 : L, du = v - u;
+                    if (du <= 1e-12) sc_arr[x - rx0] = 0.0;
+                    else if (du > 1e6 * dm->T) sc_arr[x - rx0] = du * duty * inv_abs_ds;
+                    else {
+                        double q0 = floor((u + phase) / dm->T), shift = q0 * dm->T - phase, d0u = 0.0, d0v = 0.0;
+                        dash_eval_moments(dm, u - shift, &d0u, &d0_d);
+                        dash_eval_moments(dm, v - shift, &d0v, &d1_d);
+                        sc_arr[x - rx0] = (d0v - d0u) * inv_abs_ds;
+                    }
+                }
+                for (int y = iy0; y < iy1 && work < WORK_CAP; y++) {
+                    int ly = y - by0;
+                    if (row_open[ly] <= 0) continue;
+                    double r0 = r_org + (double)y * dr_dy, r1 = r0 + dr_dy;
+                    if (r0 > r1) { double t = r0; r0 = r1; r1 = t; }
+                    double r_ov = (r1 < hw ? r1 : hw) - (r0 > -hw ? r0 : -hw);
+                    if (r_ov <= 0.0) continue;
+                    double h_cov = r_ov * inv_abs_dr;
+                    if (h_cov > 1.0) h_cov = 1.0;
+                    float *crow_f = cov + (size_t)ly * (size_t)W;
+                    const uint8_t *cmask = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
+                    work += (uint64_t)(rx1 - rx0);
+                    for (int x = rx0; x < rx1; x++) {
+                        if (cmask && cmask[x] == 0) continue;
+                        float old_c = crow_f[x];
+                        if (old_c >= 0.9999f) continue;
+                        double scv = h_cov * sc_arr[x - rx0];
+                        if (scv <= 1e-5) continue;
+                        if (scv > 1.0) scv = 1.0;
+                        float nc = old_c + (1.0f - old_c) * (float)scv;
+                        if (nc >= 0.9999f) {
+                            crow_f[x] = 1.0f;
+                            if (--row_open[ly] == 0) { band_open--; break; }
+                        } else {
+                            crow_f[x] = nc;
+                        }
+                    }
+                }
+                if (sc_arr != sc_stk) free(sc_arr);
+                continue;
+            }
+        }
+
+        for (int y = iy0; y < iy1 && work < WORK_CAP; y++) {
+            int ly = y - by0;
+            if (row_open[ly] <= 0) continue;
+            int rx0 = ix0, rx1 = ix1;
+            double yc = (double)y + 0.5;
+            double r_row = r_org + yc * dr_dy;
+            double r_lim = hw + r_half + 1e-9;
+            if (inv_dr_dx != 0.0) {
+                double xa = (-r_lim - r_row) * inv_dr_dx - 0.5, xb = (r_lim - r_row) * inv_dr_dx - 0.5;
+                if (xa > xb) { double t = xa; xa = xb; xb = t; }
+                int c0 = pgb_ifloor(xa), c1 = pgb_iceil(xb) + 1;
+                if (c0 > rx0) rx0 = c0;
+                if (c1 < rx1) rx1 = c1;
+            } else if (fabs(r_row) > r_lim) continue;
+            double s_row = s_org + yc * ds_dy;
+            double s_lo_lim = -s_half - 1e-9, s_hi_lim = L + s_half + 1e-9;
+            if (inv_ds_dx != 0.0) {
+                double xa = (s_lo_lim - s_row) * inv_ds_dx - 0.5, xb = (s_hi_lim - s_row) * inv_ds_dx - 0.5;
+                if (xa > xb) { double t = xa; xa = xb; xb = t; }
+                int c0 = pgb_ifloor(xa), c1 = pgb_iceil(xb) + 1;
+                if (c0 > rx0) rx0 = c0;
+                if (c1 < rx1) rx1 = c1;
+            } else if (s_row < s_lo_lim || s_row > s_hi_lim) continue;
+            if (rx0 >= rx1) continue;
+
+            float *crow_f = cov + (size_t)ly * (size_t)W;
+            const uint8_t *cmask = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
+            work += (uint64_t)(rx1 - rx0);
+            for (int x = rx0; x < rx1; x++) {
+                if (cmask && cmask[x] == 0) continue;
+                float old_c = crow_f[x];
+                if (old_c >= 0.9999f) continue;
+                double scv = 0.0;
+                double xc = (double)x + 0.5;
+                double rc_val = r_row + xc * dr_dx;
+                double sc_val = s_row + xc * ds_dx;
+                if (duty_exact_ok && sc_val - s_half >= 0.0 && sc_val + s_half <= L) {
+                    if (fabs(rc_val) + r_half <= hw) {
+                        scv = duty;
+                    } else {
+                        double q = sq_proj_cdf(hw - rc_val, a_n, b_n, r_half) -
+                                   sq_proj_cdf(-hw - rc_val, a_n, b_n, r_half);
+                        scv = q * duty;
+                    }
+                } else {
+                    double px[12], py[12], tx[12], ty[12];
+                    double s00 = s_org + x * ds_dx + y * ds_dy;
+                    double r00 = r_org + x * dr_dx + y * dr_dy;
+                    px[0] = s00;                 py[0] = r00;
+                    px[1] = s00 + ds_dx;         py[1] = r00 + dr_dx;
+                    px[2] = s00 + ds_dx + ds_dy; py[2] = r00 + dr_dx + dr_dy;
+                    px[3] = s00 + ds_dy;         py[3] = r00 + dr_dy;
+                    int n = clip_poly_halfplane(px, py, 4, tx, ty, 0, 0.0, 1);
+                    n = clip_poly_halfplane(tx, ty, n, px, py, 0, L, 0);
+                    n = clip_poly_halfplane(px, py, n, tx, ty, 1, -hw, 1);
+                    n = clip_poly_halfplane(tx, ty, n, px, py, 1, hw, 0);
+                    if (n < 3) continue;
+                    double sb[12];
+                    int ns = 0;
+                    for (int i = 0; i < n; i++) sb[ns++] = px[i];
+                    for (int i = 1; i < ns; i++) {
+                        double key = sb[i]; int j = i - 1;
+                        while (j >= 0 && sb[j] > key) { sb[j + 1] = sb[j]; j--; }
+                        sb[j + 1] = key;
+                    }
+                    double area_on = 0.0;
+                    for (int m = 0; m + 1 < ns; m++) {
+                        double u = sb[m], v = sb[m + 1], du = v - u;
+                        if (du <= 1e-12) continue;
+                        double lo_u = 1e30, hi_u = -1e30, lo_v = 1e30, hi_v = -1e30;
+                        double smid = 0.5 * (u + v), lo_m = 1e30, hi_m = -1e30;
+                        for (int i = 0; i < n; i++) {
+                            int j = (i + 1 == n) ? 0 : (i + 1);
+                            double x0 = px[i], y0 = py[i], x1 = px[j], y1 = py[j];
+                            if (fabs(x1 - x0) <= 1e-12) continue;
+                            double xmin = x0 < x1 ? x0 : x1, xmax = x0 > x1 ? x0 : x1;
+                            if (smid >= xmin && smid <= xmax) {
+                                double inv_dx = 1.0 / (x1 - x0);
+                                double ym = y0 + (y1 - y0) * ((smid - x0) * inv_dx);
+                                double yu = y0 + (y1 - y0) * ((u - x0) * inv_dx);
+                                double yv = y0 + (y1 - y0) * ((v - x0) * inv_dx);
+                                if (ym < lo_m) { lo_m = ym; lo_u = yu; lo_v = yv; }
+                                if (ym > hi_m) { hi_m = ym; hi_u = yu; hi_v = yv; }
+                            }
+                        }
+                        if (hi_m <= lo_m) continue;
+                        double h_u = hi_u - lo_u; if (h_u < 0.0) h_u = 0.0;
+                        double h_v = hi_v - lo_v; if (h_v < 0.0) h_v = 0.0;
+                        if (du > 1e6 * dm->T) {
+                            area_on += 0.5 * (h_u + h_v) * du * duty;
+                        } else {
+                            double a_sl = (h_v - h_u) / du, b_in = h_u - a_sl * u;
+                            double q0 = floor((u + phase) / dm->T), shift = q0 * dm->T - phase;
+                            double d0u, d1u, d0v, d1v;
+                            dash_eval_moments(dm, u - shift, &d0u, &d1u);
+                            dash_eval_moments(dm, v - shift, &d0v, &d1v);
+                            area_on += a_sl * (d1v - d1u) + (b_in + a_sl * shift) * (d0v - d0u);
+                        }
+                    }
+                    scv = c->det_abs * area_on;
+                }
+                if (scv <= 1e-5) continue;
+                if (scv > 1.0) scv = 1.0;
+                float nc = old_c + (1.0f - old_c) * (float)scv;
+                if (nc >= 0.9999f) {
+                    crow_f[x] = 1.0f;
+                    if (--row_open[ly] == 0) { band_open--; break; }
+                } else {
+                    crow_f[x] = nc;
+                }
+            }
+        }
+    }
+
+    for (int y = by0; y < by1; y++) {
+        const float *crow_f = cov + (size_t)(y - by0) * (size_t)W;
+        uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
+        const uint8_t *cmask = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
+        const uint8_t *mrow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
+        for (int x = 0; x < W; x++) {
+            float scv = crow_f[x];
+            if (scv <= 1e-5f) continue;
+            if (scv > 1.0f) scv = 1.0f;
+            float eff = scv * c->alpha;
+            if (cmask) eff *= cmask[x] * (1.0f / 255.0f);
+            if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
+            blend_unpremul_cov(drow + x * 4, c->r, c->g, c->b, eff, c->bm);
+        }
+    }
+    free(row_open);
+    free(cov);
+}
+
+static void draw_dashed_moments_batch(pgb_surface *surf, mom_seg *segs, size_t n,
+                                      pgb_mat ctm, pgb_mat inv_ctm, double det_abs,
+                                      const pgb_dash_moments *dm,
+                                      float r, float g, float b, float alpha,
+                                      pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    n = mom_seg_reduce(segs, n);
+    if (n == 0) return;
+    if (n == 1) {
+        draw_dashed_segment_moments(surf, segs[0].ux0, segs[0].uy0, segs[0].ux1, segs[0].uy1,
+                                    segs[0].lw, ctm, inv_ctm, det_abs, dm, segs[0].phase,
+                                    r, g, b, alpha, bm, smask);
+        return;
+    }
+    size_t kept = 0;
+    int y_min = surf->h, y_max = 0;
+    for (size_t i = 0; i < n; i++) {
+        mom_seg s = segs[i];
+        double hw = 0.5 * s.lw, nx = -s.ey, ny = s.ex;
+        double minx = 1e30, maxx = -1e30, miny = 1e30, maxy = -1e30;
+        for (int k = 0; k < 4; k++) {
+            double sv = (k & 1) ? s.L : 0.0, rv = (k & 2) ? hw : -hw;
+            double dx, dy;
+            pgb_mat_apply(ctm, s.ux0 + sv * s.ex + rv * nx, s.uy0 + sv * s.ey + rv * ny, &dx, &dy);
+            if (dx < minx) minx = dx;
+            if (dx > maxx) maxx = dx;
+            if (dy < miny) miny = dy;
+            if (dy > maxy) maxy = dy;
+        }
+        if (!(minx < surf->w && miny < surf->h && maxx > 0.0 && maxy > 0.0)) continue;
+        s.ix0 = minx > 0.0 ? pgb_ifloor(minx) : 0;
+        s.ix1 = maxx < surf->w ? pgb_iceil(maxx) : surf->w;
+        s.iy0 = miny > 0.0 ? pgb_ifloor(miny) : 0;
+        s.iy1 = maxy < surf->h ? pgb_iceil(maxy) : surf->h;
+        if (s.ix0 >= s.ix1 || s.iy0 >= s.iy1) continue;
+        if (s.iy0 < y_min) y_min = s.iy0;
+        if (s.iy1 > y_max) y_max = s.iy1;
+        segs[kept++] = s;
+    }
+    if (kept == 0 || y_min >= y_max) return;
+    if (kept == 1) {
+        draw_dashed_segment_moments(surf, segs[0].ux0, segs[0].uy0, segs[0].ux1, segs[0].uy1,
+                                    segs[0].lw, ctm, inv_ctm, det_abs, dm, segs[0].phase,
+                                    r, g, b, alpha, bm, smask);
+        return;
+    }
+    int span = y_max - y_min;
+    int nbands = nthreads > 1 ? nthreads : 1;
+    if (nbands > 16) nbands = 16;
+    int min_bands = (span + 255) / 256;
+    if (nbands < min_bands) nbands = min_bands;
+    if (nbands > span) nbands = span;
+    mom_band_ctx ctx = { surf, segs, kept, ctm, inv_ctm, det_abs, dm, r, g, b, alpha, bm, smask, y_min, y_max, nbands };
+    if (nbands <= 1 || nthreads <= 1) {
+        for (int bi = 0; bi < nbands; bi++) mom_band_task(bi, 0, &ctx);
+    } else {
+        pgb_parallel_for(nbands, nthreads, mom_band_task, &ctx);
     }
 }
 
@@ -5186,6 +5616,10 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
 
     pgb_path outline;
     bool outline_inited = false;
+    mom_seg *m_segs = NULL;
+    size_t m_len = 0, m_cap = 0;
+    size_t *m_ht = NULL;
+    size_t m_ht_cap = 0;
     double half_w = 0.5 * line_width;
     double tol_u = 0.01 / scale; /* of an arc from its chords: under 3 levels in 255 */
 
@@ -5291,10 +5725,59 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                 if (cur_phase < 0.0) cur_phase += dm.T;
                 for (size_t i = 0; i < nseg; i++) {
                     size_t j = (i + 1 == nv) ? 0 : (i + 1);
-                    draw_dashed_segment_moments(surf, vx[i], vy[i], vx[j], vy[j], line_width,
-                                                ctm, inv_ctm, det_abs, &dm, cur_phase,
-                                                r, g, b, eff_alpha, bm, smask);
-                    cur_phase = fmod(cur_phase + hypot(vx[j] - vx[i], vy[j] - vy[i]), dm.T);
+                    double sx0 = vx[i], sy0 = vy[i], sx1 = vx[j], sy1 = vy[j];
+                    double slen = hypot(sx1 - sx0, sy1 - sy0);
+                    double seg_phase = cur_phase;
+                    cur_phase = fmod(cur_phase + slen, dm.T);
+                    if (slen < 1e-12) continue;
+                    /* Deduplicate identical segments within the same stroke object (ISO §8.5.3.2 set union) */
+                    if (m_len * 2 >= m_ht_cap) {
+                        size_t ncap = m_ht_cap ? m_ht_cap * 2 : 64;
+                        size_t *nht = (size_t *)calloc(ncap, sizeof(size_t));
+                        if (nht) {
+                            for (size_t k = 0; k < m_len; k++) {
+                                uint64_t kh = mom_seg_hash(m_segs[k].ux0, m_segs[k].uy0, m_segs[k].ux1, m_segs[k].uy1, m_segs[k].phase);
+                                size_t slot = (size_t)(kh & (ncap - 1));
+                                while (nht[slot]) slot = (slot + 1) & (ncap - 1);
+                                nht[slot] = k + 1;
+                            }
+                            free(m_ht);
+                            m_ht = nht;
+                            m_ht_cap = ncap;
+                        }
+                    }
+                    bool dup = false;
+                    if (m_ht) {
+                        uint64_t h = mom_seg_hash(sx0, sy0, sx1, sy1, seg_phase);
+                        size_t slot = (size_t)(h & (m_ht_cap - 1));
+                        while (m_ht[slot]) {
+                            const mom_seg *ex_s = &m_segs[m_ht[slot] - 1];
+                            if (ex_s->ux0 == sx0 && ex_s->uy0 == sy0 && ex_s->ux1 == sx1 && ex_s->uy1 == sy1 &&
+                                ex_s->phase == seg_phase) {
+                                dup = true;
+                                break;
+                            }
+                            slot = (slot + 1) & (m_ht_cap - 1);
+                        }
+                        if (!dup) {
+                            if (m_len == m_cap) {
+                                size_t nc = m_cap ? m_cap * 2 : 32;
+                                mom_seg *ns = (mom_seg *)realloc(m_segs, nc * sizeof(mom_seg));
+                                if (!ns) continue;
+                                m_segs = ns;
+                                m_cap = nc;
+                            }
+                            m_segs[m_len] = (mom_seg){
+                                .ux0 = sx0, .uy0 = sy0, .ux1 = sx1, .uy1 = sy1,
+                                .lw = line_width, .phase = seg_phase
+                            };
+                            m_ht[slot] = ++m_len;
+                        }
+                    } else {
+                        draw_dashed_segment_moments(surf, sx0, sy0, sx1, sy1, line_width,
+                                                    ctm, inv_ctm, det_abs, &dm, seg_phase,
+                                                    r, g, b, eff_alpha, bm, smask);
+                    }
                 }
             } else if (!(seen_periods <= 16384.0 && seen_points <= 4e6)) {
                 /* Extreme dash count with round/square cap: paint what they cover on average */
@@ -5430,6 +5913,13 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         if (vx != vx_stk) free(vx);
         if (vy != vy_stk) free(vy);
     }
+
+    if (m_len > 0) {
+        draw_dashed_moments_batch(surf, m_segs, m_len, ctm, inv_ctm, det_abs, &dm,
+                                  r, g, b, eff_alpha, bm, smask, nthreads);
+    }
+    free(m_segs);
+    free(m_ht);
 
     if (outline_inited) {
         if (outline.subs_len > 0) {

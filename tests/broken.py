@@ -229,6 +229,20 @@ CASES["form-huge-bbox-empty"] = pdf(b"/X Do " * 60000, b"/XObject<</X 5 0 R>>",
 CASES["form-huge-bbox-drawn"] = pdf(b"/X Do " * 20000, b"/XObject<</X 5 0 R>>",
     [stream(b"0 0 1 1 re f", b"/Type/XObject/Subtype/Form/BBox 6 0 R/Matrix 7 0 R/Resources<<>>"),
      b"[0 0 1 1" + b" 0" * 20000 + b"]", b"[1 0 0 1 0 0" + b" 0" * 20000 + b"]"])
+# Thick micro-dashed multi-subpath strokes: identical, shifted parallel, rotated, and sparse rotated
+CASES["dash-thick-repeat"] = pdf(b"0 0 1 RG 1000 w [.016 .016] 0 d\n" + b"0 250 m 500 250 l\n" * 6600 + b"S")
+CASES["dash-thick-shifted"] = pdf(b"0 0 1 RG 1000 w [.016 .016] 0 d\n" +
+    b"".join(b"0 %.3f m 500 %.3f l\n" % (250 + 0.01 * k, 250 + 0.01 * k) for k in range(4000)) + b"S")
+CASES["dash-thick-rotated"] = pdf(b"0 0 1 RG 1000 w [.016 .016] 0 d\n" +
+    b"".join(b"%.3f %.3f m %.3f %.3f l\n" % (250 - 250 * __import__('math').cos(k * 0.01),
+             250 - 250 * __import__('math').sin(k * 0.01),
+             250 + 250 * __import__('math').cos(k * 0.01),
+             250 + 250 * __import__('math').sin(k * 0.01)) for k in range(3000)) + b"S")
+CASES["dash-thick-sparse-rot"] = pdf(b"0 0 1 RG 1000 w [.0001 1] 0 d\n" +
+    b"".join(b"%.3f %.3f m %.3f %.3f l\n" % (250 - 250 * __import__('math').cos(k * 0.01),
+             250 - 250 * __import__('math').sin(k * 0.01),
+             250 + 250 * __import__('math').cos(k * 0.01),
+             250 + 250 * __import__('math').sin(k * 0.01)) for k in range(3000)) + b"S")
 for i in range(pages): CASES["extreme-%d-%d" % (seed, i)] = extreme()
 
 tmp = tempfile.mkdtemp()

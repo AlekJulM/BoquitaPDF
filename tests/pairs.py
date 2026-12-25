@@ -86,6 +86,12 @@ CASES = {
                          (dots([(20, 280, 50)], 12, 5),), 3),
     'dashes-huge-matrix': (('q 1e10 0 0 1e10 0 0 cm 5e-10 w [6e-10] 0 d 2e-9 5e-9 m 2.6e-8 5e-9 l S Q',),
                            ('5 w [6] 0 d 20 50 m 260 50 l S',), 2),
+    'dash-stroke-idempotent': (
+        ('0 0 1 RG 60 w [.08 .08] 0 d ' + '20 150 m 280 150 l ' * 40 + 'S',),
+        ('0 0 1 RG 60 w [.08 .08] 0 d 20 150 m 280 150 l S',), 0),
+    'dash-stroke-parallel-union': (
+        ('0 .5 .8 RG 20 w [4 4] 0 d ' + ' '.join('20 %g m 280 %g l' % (120 + 2 * k, 120 + 2 * k) for k in range(21)) + ' S',),
+        ('0 .5 .8 RG 60 w [4 4] 0 d 20 140 m 280 140 l S',), 1),
     'wave-dense': (('.1 .2 .6 RG 9 w 1 j ' + wave(90000),), ('.1 .2 .6 RG 9 w 1 j ' + wave(3000),), 6),
     'wave-dense-faint': (('/A gs .1 .2 .6 RG 9 w 1 j ' + wave(90000), '/ExtGState<</A<</CA .5>>>>'),
                          ('/A gs .1 .2 .6 RG 9 w 1 j ' + wave(3000), '/ExtGState<</A<</CA .5>>>>'), 4),
