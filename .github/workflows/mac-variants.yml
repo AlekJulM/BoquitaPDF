@@ -20,8 +20,8 @@ jobs:
           clang $F src/*.c cli/main.c -lz -lm -o /tmp/now
           git worktree add -q --detach /tmp/base a06d936
           (cd /tmp/base && clang $F src/*.c cli/main.c -lz -lm -o /tmp/a06d936)
-          git worktree add -q --detach /tmp/v321 v3.2.1
-          (cd /tmp/v321 && clang $F src/*.c cli/main.c -lz -lm -o /tmp/v321)
+          git worktree add -q --detach /tmp/wt-v321 v3.2.1
+          (cd /tmp/wt-v321 && clang $F src/*.c cli/main.c -lz -lm -o /tmp/v321)
       - name: Make the documents
         run: |
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
