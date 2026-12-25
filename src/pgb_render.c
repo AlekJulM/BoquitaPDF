@@ -8053,61 +8053,10 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     bool name_pending = false;
 
     while (p < end || (src_t && win_off + win_len < total_len)) {
-        if (src_t
-#if PGB_WORDS
-            && words.next == words.n
-#endif
-            && (size_t)(end - p) < STRIP_REFILL && win_off + win_len < total_len) {
-            const uint8_t *keep = (tnum_s && tnum_s < p) ? tnum_s : p;
-            const size_t drop = (size_t)(keep - strip);
-            const size_t rem = win_len - drop;
-            if (drop > 0 && rem <= STRIP_CAP - 4096u) {
-                if (rem > 0) memmove(strip, keep, rem);
-                size_t want = STRIP_CAP - rem;
-                const size_t left = total_len - (win_off + win_len);
-                if (want > left) want = left;
-                pgb_text_read_lut(src_t, src_base + win_off + win_len,
-                                  src_base + win_off + win_len + want,
-                                  strip + rem, lut, &lut_ready);
-                win_off += drop;
-                win_len = rem + want;
-                p -= drop;
-                end = strip + win_len;
-                if (tnum_s) { tnum_s -= drop; tnum_e -= drop; }
-#if PGB_WORDS
-                words.again = (words.again > keep) ? (words.again - drop) : p;
-#endif
-#if !PGB_ARM64
-                bl_at = p; bl = 0;
-#endif
-            }
-        }
-        if (PGB_UNLIKELY(p >= end)) { ok = false; break; }
         const uint8_t *os, *word_end = NULL; /* the word, and where it ends if that is known already */
         size_t olen;
-        const uint8_t *upto = p; /* from p to here there is nothing but blanks */
 #if PGB_WORDS
-        if (words.next == words.n && n_nums == 0 && !tnum_s && p >= words.again && end - p >= WORDS_LEAST) words_read(&words, p, end);
-        if (words.next < words.n) upto = words_next_at(&words);
-#endif
-        const size_t upto_off = win_off + (size_t)(upto - sbuf);
-        if (PGB_UNLIKELY(upto_off >= next_ck_off) && !sp_active && !raw_c_active && !in_cont && !in_text && !ir_clip_pending &&
-            q_depth == 0 && bmc_depth == 0 && lpath.subs_len == 0 && !lpath.has_cur && !has_flushed_path && n_nums == 0 &&
-            !name_pending && !sl->has_dots && !sl->has_cont) {
-            if (sl->specks_open && !ir_specks_close(sl)) { ok = false; break; }
-            const size_t p_off = win_off + (size_t)(p - sbuf);
-            if (p_off < next_ck_off) p = sbuf + (next_ck_off - win_off);
-            ck.set = true;
-            ck.specks_len = sl->specks_len;
-            ck.off = win_off + (size_t)(p - sbuf);
-            ck.ops_len = sl->ops_len; ck.dots_len = sl->dots_len; ck.pts_len = sl->pts_len; ck.subs_len = sl->subs_len;
-            if (sl->ops_len > 0) ck.last = sl->ops[sl->ops_len - 1];
-            ck.fr = fr; ck.fg = fg; ck.fb = fb; ck.frgb_dirty = frgb_dirty;
-            ck.left_out = left_out;
-            next_ck_off = ck.off + 4096u;
-        }
-#if PGB_WORDS
-        if (words.next < words.n) {
+        if (PGB_LIKELY(words.next < words.n)) {
             const int more = words.nums[words.next] - words.used;
             if (PGB_LIKELY(n_nums + more <= 64)) {
                 n_nums += more;
@@ -8125,9 +8074,91 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 words.next = words.n;
             }
         }
+        if (words.next == words.n && !word_end) {
+            if (src_t && (size_t)(end - p) < STRIP_REFILL && win_off + win_len < total_len) {
+                const uint8_t *keep = (tnum_s && tnum_s < p) ? tnum_s : p;
+                const size_t drop = (size_t)(keep - strip);
+                const size_t rem = win_len - drop;
+                if (drop > 0 && rem <= STRIP_CAP - 4096u) {
+                    if (rem > 0) memmove(strip, keep, rem);
+                    size_t want = STRIP_CAP - rem;
+                    const size_t left = total_len - (win_off + win_len);
+                    if (want > left) want = left;
+                    pgb_text_read_lut(src_t, src_base + win_off + win_len,
+                                      src_base + win_off + win_len + want,
+                                      strip + rem, lut, &lut_ready);
+                    win_off += drop;
+                    win_len = rem + want;
+                    p -= drop;
+                    end = strip + win_len;
+                    if (tnum_s) { tnum_s -= drop; tnum_e -= drop; }
+                    words.again = (words.again > keep) ? (words.again - drop) : p;
+#if !PGB_ARM64
+                    bl_at = p; bl = 0;
+#endif
+                }
+            }
+            if (PGB_UNLIKELY(p >= end)) { ok = false; break; }
+            const size_t p_off = win_off + (size_t)(p - sbuf);
+            if (PGB_UNLIKELY(p_off >= next_ck_off) && !sp_active && !raw_c_active && !in_cont && !in_text && !ir_clip_pending &&
+                q_depth == 0 && bmc_depth == 0 && lpath.subs_len == 0 && !lpath.has_cur && !has_flushed_path && n_nums == 0 &&
+                !name_pending && !sl->has_dots && !sl->has_cont) {
+                if (sl->specks_open && !ir_specks_close(sl)) { ok = false; break; }
+                ck.set = true;
+                ck.specks_len = sl->specks_len;
+                ck.off = p_off;
+                ck.ops_len = sl->ops_len; ck.dots_len = sl->dots_len; ck.pts_len = sl->pts_len; ck.subs_len = sl->subs_len;
+                if (sl->ops_len > 0) ck.last = sl->ops[sl->ops_len - 1];
+                ck.fr = fr; ck.fg = fg; ck.fb = fb; ck.frgb_dirty = frgb_dirty;
+                ck.left_out = left_out;
+                next_ck_off = ck.off + 4096u;
+            }
+            if (n_nums == 0 && !tnum_s && p >= words.again && end - p >= WORDS_LEAST) {
+                words_read(&words, p, end);
+                if (words.next < words.n) continue;
+            }
+        }
         if (PGB_UNLIKELY(nums != own_nums && !word_end)) {
             memcpy(own_nums, nums, (size_t)n_nums * sizeof(double));
             nums = own_nums;
+        }
+#else
+        if (src_t && (size_t)(end - p) < STRIP_REFILL && win_off + win_len < total_len) {
+            const uint8_t *keep = (tnum_s && tnum_s < p) ? tnum_s : p;
+            const size_t drop = (size_t)(keep - strip);
+            const size_t rem = win_len - drop;
+            if (drop > 0 && rem <= STRIP_CAP - 4096u) {
+                if (rem > 0) memmove(strip, keep, rem);
+                size_t want = STRIP_CAP - rem;
+                const size_t left = total_len - (win_off + win_len);
+                if (want > left) want = left;
+                pgb_text_read_lut(src_t, src_base + win_off + win_len,
+                                  src_base + win_off + win_len + want,
+                                  strip + rem, lut, &lut_ready);
+                win_off += drop;
+                win_len = rem + want;
+                p -= drop;
+                end = strip + win_len;
+                if (tnum_s) { tnum_s -= drop; tnum_e -= drop; }
+#if !PGB_ARM64
+                bl_at = p; bl = 0;
+#endif
+            }
+        }
+        if (PGB_UNLIKELY(p >= end)) { ok = false; break; }
+        const size_t p_off = win_off + (size_t)(p - sbuf);
+        if (PGB_UNLIKELY(p_off >= next_ck_off) && !sp_active && !raw_c_active && !in_cont && !in_text && !ir_clip_pending &&
+            q_depth == 0 && bmc_depth == 0 && lpath.subs_len == 0 && !lpath.has_cur && !has_flushed_path && n_nums == 0 &&
+            !name_pending && !sl->has_dots && !sl->has_cont) {
+            if (sl->specks_open && !ir_specks_close(sl)) { ok = false; break; }
+            ck.set = true;
+            ck.specks_len = sl->specks_len;
+            ck.off = p_off;
+            ck.ops_len = sl->ops_len; ck.dots_len = sl->dots_len; ck.pts_len = sl->pts_len; ck.subs_len = sl->subs_len;
+            if (sl->ops_len > 0) ck.last = sl->ops[sl->ops_len - 1];
+            ck.fr = fr; ck.fg = fg; ck.fb = fb; ck.frgb_dirty = frgb_dirty;
+            ck.left_out = left_out;
+            next_ck_off = ck.off + 4096u;
         }
 #endif
         uint8_t c = *p;
@@ -8393,21 +8424,20 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
         name_pending = false;
         if (olen == 1) {
             uint8_t oc = os[0];
-            if (oc == 'q') {
+            if (PGB_UNLIKELY(q_depth > 0 && oc != 'q' && oc != 'Q')) { ok = false; break; }
+            switch (oc) {
+            case 'q':
                 if (ir_clip_pending) { ok = false; break; }
                 q_depth++;
                 n_nums = 0;
                 continue;
-            }
-            if (oc == 'Q') {
+            case 'Q':
                 if (ir_clip_pending || q_depth <= 0) { ok = false; break; }
                 q_depth--;
                 n_nums = 0;
                 continue;
-            }
-            if (PGB_UNLIKELY(q_depth > 0)) { ok = false; break; }
-            if (oc == 'l' && n_nums >= 2) {
-                if (ir_clip_pending) { ok = false; break; }
+            case 'l': {
+                if (n_nums < 2 || ir_clip_pending) { ok = false; break; }
                 double nx = nums[n_nums - 2], ny = nums[n_nums - 1];
                 if (sp_active) {
                     if (!sp_closed && sp_n < 16) {
@@ -8431,8 +8461,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 n_nums = 0;
                 continue;
             }
-            if (oc == 'm' && n_nums >= 2) {
-                if (ir_clip_pending) { ok = false; break; }
+            case 'm': {
+                if (n_nums < 2 || ir_clip_pending) { ok = false; break; }
                 if (in_cont) {
                     ir_op op; memset(&op, 0, sizeof(op));
                     op.kind = IR_PATH_CONT; op.flags = 0;
@@ -8464,8 +8494,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 n_nums = 0;
                 continue;
             }
-            if ((oc == 'c' && n_nums >= 6) || ((oc == 'v' || oc == 'y') && n_nums >= 4)) {
-                if (ir_clip_pending) { ok = false; break; }
+            case 'c': case 'v': case 'y': {
+                if ((oc == 'c' ? n_nums < 6 : n_nums < 4) || ir_clip_pending) { ok = false; break; }
                 double x1, y1, x2, y2, x3, y3;
                 if (sp_active) {
                     if (oc == 'c') {
@@ -8574,7 +8604,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 }
                 ok = false; break;
             }
-            if (oc == 'h') {
+            case 'h':
                 if (ir_clip_pending) { ok = false; break; }
                 if (sp_active) {
                     sp_closed = true;
@@ -8599,16 +8629,14 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 }
                 n_nums = 0;
                 continue;
-            }
-            if (oc == 'W') {
+            case 'W':
                 if (ctx->allow_disk_clip && raw_c_active && n_raw_c >= 4 && !in_cont && lpath.subs_len == 0) {
                     ir_clip_pending = true;
                     n_nums = 0;
                     continue;
                 }
                 ok = false; break;
-            }
-            if (oc == 'n') {
+            case 'n':
                 if (ir_clip_pending && raw_c_active && n_raw_c >= 4) {
                     double dcx, dcy, dr_in, dr_out;
                     if (pgb_clip_lt_certify_disk_cubics(raw_c, n_raw_c, ctx->ctm, &dcx, &dcy, &dr_in, &dr_out)) {
@@ -8636,8 +8664,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     continue;
                 }
                 ok = false; break;
-            }
-            if (oc == 'f' || oc == 'F') {
+            case 'f': case 'F':
                 if (ir_clip_pending || sl->has_dots) { ok = false; break; }
                 if (!in_cont && !sl->has_cont && !has_flushed_path && !raw_c_active &&
                     (sp_active ? (sp_n == 4 || sp_n == 5) && lpath.subs_len == 0 : lpath.subs_len == 1 && (lpath.subs[0].count == 4 || lpath.subs[0].count == 5))) {
@@ -8775,15 +8802,16 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     if (!ir_push_op(sl, fop)) { ok = false; break; }
                     frgb_dirty = false;
                 }
-                ir_op op; memset(&op, 0, sizeof(op)); op.kind = IR_FILL; op.flags = 0;
-                if (!ir_push_op(sl, op)) { ok = false; break; }
+                {
+                    ir_op op; memset(&op, 0, sizeof(op)); op.kind = IR_FILL; op.flags = 0;
+                    if (!ir_push_op(sl, op)) { ok = false; break; }
+                }
                 had_paint = true;
                 has_non_dot_paint = true;
                 has_flushed_path = false;
                 n_nums = 0;
                 continue;
-            }
-            if (oc == 'S' || oc == 's') {
+            case 'S': case 's':
                 if (ir_clip_pending) { ok = false; break; }
                 if (fine_pen && sp_active && !in_cont && !sl->has_cont && !has_flushed_path && lpath.subs_len == 0 && sp_n <= 2 &&
                     !(sp_n == 1 && !sp_closed && oc == 'S')) {
@@ -8859,15 +8887,17 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     pgb_path_close(&lpath);
                 }
                 if (!ir_flush_lpath(sl, &lpath)) { ok = false; break; }
-                ir_op op; memset(&op, 0, sizeof(op)); op.kind = IR_STROKE;
-                if (!ir_push_op(sl, op)) { ok = false; break; }
+                {
+                    ir_op op; memset(&op, 0, sizeof(op)); op.kind = IR_STROKE;
+                    if (!ir_push_op(sl, op)) { ok = false; break; }
+                }
                 had_paint = true;
                 has_non_dot_paint = true;
                 has_flushed_path = false;
                 n_nums = 0;
                 continue;
-            }
-            if (oc == 'g' && n_nums >= 1) {
+            case 'g': {
+                if (n_nums < 1) { ok = false; break; }
                 float gv = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
                 fr = fg = fb = gv;
                 if (PGB_UNLIKELY(ctx->def[0] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[0], nums + n_nums - 1, rgb); fr = rgb[0]; fg = rgb[1]; fb = rgb[2]; }
@@ -8877,7 +8907,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 n_nums = 0;
                 continue;
             }
-            if (oc == 'k' && n_nums >= 4) {
+            case 'k': {
+                if (n_nums < 4) { ok = false; break; }
                 float rgb[3];
                 if (PGB_UNLIKELY(ctx->def[2] != NULL)) pgb_cs_to_rgb(ctx->def[2], nums + n_nums - 4, rgb);
                 else pgb_icc_cmyk(NULL, nums + n_nums - 4, rgb);
@@ -8888,8 +8919,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 n_nums = 0;
                 continue;
             }
-            if (oc == 'w' && n_nums >= 1) {
-                if (sl->has_dots) { ok = false; break; }
+            case 'w': {
+                if (n_nums < 1 || sl->has_dots) { ok = false; break; }
                 cur_lw = nums[n_nums - 1];
                 has_own_lw = true;
                 double wpx_new = cur_lw * ctx->ctm_scale;
@@ -8906,15 +8937,20 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 n_nums = 0;
                 continue;
             }
-            ok = false; break;
+            default:
+                ok = false; break;
+            }
+            break;
         } else if (olen == 2) {
             uint32_t op2 = ((uint32_t)os[0] << 8) | (uint32_t)os[1];
-            /* True ISO no-ops allowed even inside balanced q..Q! */
-            if (op2 == (('r' << 8) | 'i')) {
+            if (PGB_UNLIKELY(q_depth > 0 && op2 != (('r' << 8) | 'i') && op2 != (('c' << 8) | 'm') && op2 != (('g' << 8) | 's'))) {
+                ok = false; break;
+            }
+            switch (op2) {
+            case (('r' << 8) | 'i'):
                 n_nums = 0; last_name[0] = '\0'; prev_name_is_oc = cur_name_is_oc = false;
                 continue;
-            }
-            if (op2 == (('c' << 8) | 'm')) {
+            case (('c' << 8) | 'm'):
                 if (n_nums >= 6 &&
                     fabs(nums[n_nums - 6] - 1.0) <= 1e-12 && fabs(nums[n_nums - 5]) <= 1e-12 &&
                     fabs(nums[n_nums - 4]) <= 1e-12 && fabs(nums[n_nums - 3] - 1.0) <= 1e-12 &&
@@ -8923,8 +8959,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     continue;
                 }
                 ok = false; break;
-            }
-            if (op2 == (('g' << 8) | 's')) {
+            case (('g' << 8) | 's'): {
                 bool is_neut = false;
                 for (int gi = 0; gi < ctx->n_neutral_gs; gi++) {
                     if (strcmp(ctx->neutral_gs[gi], last_name) == 0) { is_neut = true; break; }
@@ -8935,16 +8970,14 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 }
                 ok = false; break;
             }
-            if (PGB_UNLIKELY(q_depth > 0)) { ok = false; break; }
-            if (op2 == (('W' << 8) | '*')) {
+            case (('W' << 8) | '*'):
                 if (ctx->allow_disk_clip && raw_c_active && n_raw_c >= 4 && !in_cont && lpath.subs_len == 0) {
                     ir_clip_pending = true;
                     n_nums = 0;
                     continue;
                 }
                 ok = false; break;
-            }
-            if (op2 == (('f' << 8) | '*')) {
+            case (('f' << 8) | '*'):
                 if (ir_clip_pending || sl->has_dots) { ok = false; break; }
                 if (sp_active) ir_flush_sp(&lpath, spx, spy, &sp_n, &sp_active, &sp_closed);
                 if (raw_c_active) ir_flush_raw_cubics(&lpath, raw_c, &n_raw_c, &raw_c_active, &raw_c_closed, raw_sx, raw_sy);
@@ -8965,9 +8998,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     continue;
                 }
                 ok = false; break;
-            }
-            if (op2 == (('r' << 8) | 'e') && n_nums >= 4) {
-                if (ir_clip_pending) { ok = false; break; }
+            case (('r' << 8) | 'e'):
+                if (n_nums < 4 || ir_clip_pending) { ok = false; break; }
                 if (fine_pen && !sp_active && !raw_c_active && !in_cont && lpath.subs_len == 0 && !lpath.has_cur && !has_flushed_path) {
                     const double x = nums[n_nums - 4], y = nums[n_nums - 3], x1 = x + nums[n_nums - 2], y1 = y + nums[n_nums - 1];
                     spx[0] = spx[3] = (float)x; spx[1] = spx[2] = (float)x1;
@@ -8994,23 +9026,23 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 pgb_path_rect(&lpath, nums[n_nums - 4], nums[n_nums - 3], nums[n_nums - 2], nums[n_nums - 1]);
                 n_nums = 0;
                 continue;
-            }
-            if (op2 == (('c' << 8) | 's') && is_devrgb_name) {
-                if (ctx->def[1]) { ok = false; break; }
+            case (('c' << 8) | 's'):
+                if (!is_devrgb_name || ctx->def[1]) { ok = false; break; }
                 fr = fg = fb = 0.0f; /* the initial colour of the space */
                 has_own_frgb = true;
                 frgb_dirty = true;
-                fill_cs_devrgb = true; is_devrgb_name = false; n_nums = 0; continue;
-            }
-            if (op2 == (('C' << 8) | 'S') && is_devrgb_name) {
-                if (ctx->def[1]) { ok = false; break; }
-                if (sl->has_dots) { ok = false; break; }
+                fill_cs_devrgb = true; is_devrgb_name = false; n_nums = 0;
+                continue;
+            case (('C' << 8) | 'S'):
+                if (!is_devrgb_name || ctx->def[1] || sl->has_dots) { ok = false; break; }
                 cur_sr = cur_sg = cur_sb = 0.0f;
                 has_own_srgb = true;
                 if (!ir_push_srgb(sl, 0.0f, 0.0f, 0.0f)) { ok = false; break; }
-                stroke_cs_devrgb = true; is_devrgb_name = false; n_nums = 0; continue;
-            }
-            if ((op2 == (('r' << 8) | 'g') || (op2 == (('s' << 8) | 'c') && fill_cs_devrgb && n_nums == 3)) && n_nums >= 3) {
+                stroke_cs_devrgb = true; is_devrgb_name = false; n_nums = 0;
+                continue;
+            case (('r' << 8) | 'g'):
+            case (('s' << 8) | 'c'):
+                if ((op2 == (('s' << 8) | 'c') && (!fill_cs_devrgb || n_nums != 3)) || n_nums < 3) { ok = false; break; }
                 fr = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
                 fg = (float)pgb_clampd(nums[n_nums - 2], 0.0, 1.0);
                 fb = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
@@ -9020,9 +9052,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 fill_cs_devrgb = true;
                 n_nums = 0;
                 continue;
-            }
-            if ((op2 == (('R' << 8) | 'G') || (op2 == (('S' << 8) | 'C') && stroke_cs_devrgb && n_nums == 3)) && n_nums >= 3) {
-                if (sl->has_dots) { ok = false; break; }
+            case (('R' << 8) | 'G'):
+            case (('S' << 8) | 'C'):
+                if ((op2 == (('S' << 8) | 'C') && (!stroke_cs_devrgb || n_nums != 3)) || n_nums < 3 || sl->has_dots) { ok = false; break; }
                 cur_sr = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
                 cur_sg = (float)pgb_clampd(nums[n_nums - 2], 0.0, 1.0);
                 cur_sb = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
@@ -9032,8 +9064,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb)) { ok = false; break; }
                 n_nums = 0;
                 continue;
-            }
-            if (op2 == (('B' << 8) | 'T')) {
+            case (('B' << 8) | 'T'):
                 in_text = true; tiny_text = false; bt_has_visible = false; bt_saw_tf = false;
                 bt_start = win_off + (size_t)(os - sbuf);
                 before_bt = left_out;
@@ -9042,8 +9073,10 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 tiny_text = fs_known && !ctx->keep_tiny && cur_fs * cur_fs * tm_scale2 < 0.1225;
                 tnum_s = tnum_e = NULL; n_nums = 0;
                 continue;
+            default:
+                ok = false; break;
             }
-            ok = false; break;
+            break;
         } else if (olen == 3) {
             if (os[0] == 'B' && os[1] == 'M' && os[2] == 'C') {
                 if (cur_name_is_oc) { ok = false; break; }
@@ -10331,17 +10364,19 @@ static void exec_ahead(content_run *run, ir_ahead *a) {
 static int content_wave_cb(const uint8_t *const *bufs, const size_t *lens, int n_bufs, pgb_async *spare, void *ahead, void *v) {
     content_run *const run = (content_run *)v;
     render_ctx *const rc = run->rc;
-    enum { HEAD = 65536, MOST = 64 };
+    enum { HEAD_MIN = 65536, MOST = 64 };
     rc->spare = spare;
-    if (rc->at_start && !ahead && n_bufs > 0 && n_bufs <= MOST && lens[0] > HEAD) {
-        /* The matrix, the clip and the like that a page sets at its start: slices reduced without them would be for nothing */
+    if (rc->at_start && !ahead && n_bufs > 0 && n_bufs <= MOST && lens[0] > HEAD_MIN) {
+        /* Process only the opening page setup serially (to a statement boundary near 4 KiB) before fanning out */
+        size_t head = ir_find_stmt_split(bufs[0], 4096, 8192);
+        if (head > 8192u) head = 8192u;
         const uint8_t *p[MOST];
         size_t l[MOST];
         memcpy(p, bufs, (size_t)n_bufs * sizeof(p[0]));
         memcpy(l, lens, (size_t)n_bufs * sizeof(l[0]));
-        exec_content_bytes(rc, p[0], HEAD, false);
-        p[0] += HEAD;
-        l[0] -= HEAD;
+        exec_content_bytes(rc, p[0], head, false);
+        p[0] += head;
+        l[0] -= head;
         ahead_start(run, spare);
         exec_content_parallel_wave(rc, p, l, n_bufs);
     } else {

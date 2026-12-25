@@ -618,23 +618,30 @@ static fast_end NAME(pgb_bitr *br, const pgb_huff *hl, const pgb_huff *hd, SAMPL
 }
 
 static PGB_ALWAYS_INLINE void put2_u8(uint8_t *op, uint32_t e) { op[0] = (uint8_t)(e >> 16); op[1] = (uint8_t)(e >> 24); }
-static PGB_ALWAYS_INLINE void put2_u16(uint16_t *op, uint32_t e) { op[0] = (uint16_t)((e >> 16) & 0xFFu); op[1] = (uint16_t)(e >> 24); }
+static PGB_ALWAYS_INLINE void put2_u16(uint16_t *op, uint32_t e) {
+    uint32_t v = ((e >> 16) & 0xFFu) | ((e >> 8) & 0xFF0000u);
+    memcpy(op, &v, 4);
+}
 
-/* With FAST_ROOM behind dst: most matches are shorter than what is copied without asking */
+/* With FAST_ROOM behind dst: most matches fit in 16 bytes, avoiding a second unconditional store */
 static PGB_ALWAYS_INLINE void copy_match_u8(uint8_t *dst, size_t dist, size_t len) {
     const uint8_t *const src = dst - dist;
     if (PGB_UNLIKELY(dist < 16)) { pgb_copy_match(dst, dist, len, FAST_ROOM); return; }
     memcpy(dst, src, 16);
-    memcpy(dst + 16, src + 16, 16);
-    for (size_t n = 32; PGB_UNLIKELY(n < len); n += 16) memcpy(dst + n, src + n, 16);
+    if (PGB_UNLIKELY(len > 16)) {
+        memcpy(dst + 16, src + 16, 16);
+        for (size_t n = 32; PGB_UNLIKELY(n < len); n += 16) memcpy(dst + n, src + n, 16);
+    }
 }
 
 static PGB_ALWAYS_INLINE void copy_match_u16(uint16_t *dst, size_t dist, size_t len) {
     const uint16_t *const src = dst - dist;
     if (PGB_UNLIKELY(dist < 8)) { pgb_copy_match_u16(dst, dist, len, FAST_ROOM); return; }
     memcpy(dst, src, 16);
-    memcpy(dst + 8, src + 8, 16);
-    for (size_t n = 16; PGB_UNLIKELY(n < len); n += 8) memcpy(dst + n, src + n, 16);
+    if (PGB_UNLIKELY(len > 8)) {
+        memcpy(dst + 8, src + 8, 16);
+        for (size_t n = 16; PGB_UNLIKELY(n < len); n += 8) memcpy(dst + n, src + n, 16);
+    }
 }
 
 PGB_FAST_LOOP(fast_loop_u8, uint8_t, put2_u8, copy_match_u8)
