@@ -28,7 +28,7 @@ jobs:
           import json, os, resource, statistics as st, subprocess
           for m in 'abismo', 'pergamino', 'oraculo':
               R = {v: [] for v in ('before', 'now')}
-              for _ in range(7):
+              for _ in range(9):
                   for v in R:
                       a = resource.getrusage(resource.RUSAGE_CHILDREN)
                       o = subprocess.run(['/tmp/' + v, '/tmp/pdfs/singularidad_%s.pdf' % m, '1000', '/tmp/o', '1'], capture_output=True, text=True).stdout
