@@ -5463,7 +5463,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
                         else can_batch = false;
                     }
                 }
-                if (can_batch) {
+                if (can_batch && (!rc->surf->clip || is_md)) {
                     /* Flush when color or micro-dash mode changes so each same-color micro-dash family
                      * is accumulated cleanly without conflation holes! */
                     if (rc->stroke_len > 0 &&
@@ -7315,7 +7315,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                         continue;
                     }
                 }
-                if (PGB_LIKELY(g->bm == PGB_BM_NORMAL && !g->smask && g->dash_len == 0 &&
+                if (PGB_LIKELY(g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask && g->dash_len == 0 &&
                                !rc->path.defer_flatten && rc->path.subs_len > 0 && rc->path.subs_len < 4096)) {
                     double wpx = g->lw * g->ctm_scale;
                     if (wpx <= 0.0) wpx = PGB_THINNEST_PX;
