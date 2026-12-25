@@ -321,4 +321,4 @@ jobs:
 
       - name: Verify page-order independence across all pdf.js multi-page PDFs (paginas.py)
         run: |
-          /tmp/venv/bin/python3 tests/paginas.py "$PWD/build/boquitapdf" --self-test /tmp/pdfjs/test/pdfs/*.pdf
+          /tmp/venv/bin/python3 tests/paginas.py "$PWD/build/boquitapdf" --self-test --mem-mb 2048 --threads 2 /tmp/pdfjs/test/pdfs/*.pdf

@@ -3740,11 +3740,13 @@ static void parse_form_bbox_matrix(pgb_doc *doc, const pgb_obj *form_obj, double
     pgb_dict_mat(doc, form_obj, "Matrix", fmat);
 }
 
-static pgb_tex_cache_entry *find_tex_cache_entry(pgb_doc *doc, int form_obj_num, int cw, int ch, uint64_t look) {
+static pgb_tex_cache_entry *find_tex_cache_entry(pgb_doc *doc, int form_obj_num, int cw, int ch, uint64_t look,
+                                                 bool require_same_page) {
     if (form_obj_num <= 0) return NULL;
     for (int i = 0; i < doc->tex_cache_len; i++) {
         pgb_tex_cache_entry *e = &doc->tex_cache[i];
-        if (e->obj_num == form_obj_num && !e->is_mesh && e->w == cw && e->h == ch && e->look == look) {
+        if (e->obj_num == form_obj_num && !e->is_mesh && e->w == cw && e->h == ch && e->look == look &&
+            (!require_same_page || e->page_seq == doc->page_seq)) {
             return e;
         }
     }
@@ -3756,9 +3758,43 @@ static bool group_texture_fits(const pgb_doc *doc, int w, int h) {
     uint64_t held = (uint64_t)w * (uint64_t)h;
     for (int i = 0; i < doc->tex_cache_len; i++) {
         const pgb_tex_cache_entry *e = &doc->tex_cache[i];
-        if (e->rgba) held += (uint64_t)e->w * (uint64_t)e->h * (e->rgba16 ? 3ULL : 1ULL);
+        if (e->obj_num > 0 && e->rgba) held += (uint64_t)e->w * (uint64_t)e->h * (e->rgba16 ? 3ULL : 1ULL);
     }
     return held <= 128ULL * 1024 * 1024;
+}
+
+/* Free cached textures from earlier pages in-place so earlier pages never shrink or disable buffers on this page. */
+static void evict_old_tex_cache(pgb_doc *doc, int need_w, int need_h, bool need_slot) {
+    while ((!group_texture_fits(doc, need_w, need_h) || (need_slot && doc->tex_cache_len >= PGB_TEX_CACHE_MAX))) {
+        int victim = -1;
+        uint32_t oldest = UINT32_MAX;
+        for (int i = 0; i < doc->tex_cache_len; i++) {
+            pgb_tex_cache_entry *e = &doc->tex_cache[i];
+            if (e->obj_num > 0 && e->page_seq != doc->page_seq && e->page_seq < oldest) {
+                oldest = e->page_seq;
+                victim = i;
+            }
+        }
+        if (victim < 0) break;
+        pgb_tex_cache_entry *e = &doc->tex_cache[victim];
+        free(e->rgba);
+        free(e->rgba16);
+        free(e->drawn);
+        memset(e, 0, sizeof(*e));
+        if (need_slot) break;
+    }
+}
+
+static pgb_tex_cache_entry *alloc_tex_cache_slot(pgb_doc *doc) {
+    for (int i = 0; i < doc->tex_cache_len; i++) {
+        if (doc->tex_cache[i].obj_num == 0 && !doc->tex_cache[i].is_mesh) return &doc->tex_cache[i];
+    }
+    if (doc->tex_cache_len < PGB_TEX_CACHE_MAX) return &doc->tex_cache[doc->tex_cache_len++];
+    evict_old_tex_cache(doc, 0, 0, true);
+    for (int i = 0; i < doc->tex_cache_len; i++) {
+        if (doc->tex_cache[i].obj_num == 0 && !doc->tex_cache[i].is_mesh) return &doc->tex_cache[i];
+    }
+    return NULL;
 }
 
 /* Neither upright nor by right angles */
@@ -3781,8 +3817,10 @@ static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, do
         *h = quantize_res_bucket(proj_h, max_dim, fine);
     }
     while (*w > 64 && *h > 64) {
-        const pgb_tex_cache_entry *e = find_tex_cache_entry(doc, obj_num, *w, *h, look);
+        const pgb_tex_cache_entry *e = find_tex_cache_entry(doc, obj_num, *w, *h, look, false);
         if ((e && e->rgba) || group_texture_fits(doc, *w, *h)) break;
+        evict_old_tex_cache(doc, *w, *h, false);
+        if (group_texture_fits(doc, *w, *h)) break;
         *w /= 2;
         *h /= 2;
     }
@@ -4302,14 +4340,19 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
 
     bool bbox_covers_dst = (bminx <= 0.5 && bminy <= 0.5 &&
                             bmaxx >= (double)dst->w - 0.5 && bmaxy >= (double)dst->h - 0.5);
+    if (!window && own_look) evict_old_tex_cache(doc, cw, ch, false);
     bool too_big_for_cache = window || !own_look || !group_texture_fits(doc, cw, ch);
 
     /* Check Form XObject texture cache with Theorem 9 minimax reuse threshold:
      *  - depth == 0 (top-level page Form, e.g. envolver / pergamino): B = 2 (render direct on 1st use, cache on 2nd!)
-     *  - depth >= 1 (nested Form DAG, e.g. fractal): B = 1 (cache on 1st use to keep O(d) DAG complexity!) */
-    pgb_tex_cache_entry *ce = window || !own_look ? NULL : find_tex_cache_entry(doc, form_obj_num, cw, ch, look);
+     *  - depth >= 1 (nested Form DAG, e.g. fractal): B = 1 (cache on 1st use to keep O(d) DAG complexity!)
+     * Non-group forms only reuse tex_cache within the same page so solo vs multi-page draws never switch paths. */
+    pgb_tex_cache_entry *ce = window || !own_look ? NULL : find_tex_cache_entry(doc, form_obj_num, cw, ch, look, !is_group);
     uint8_t *cached_rgba = (ce && ce->rgba) ? ce->rgba : NULL;
-    if (ce) ce->use_count++;
+    if (ce) {
+        ce->use_count++;
+        ce->page_seq = doc->page_seq;
+    }
 
     /* Without /Group the content blends straight with the page, so its blend modes must see it (§8.10.1) */
     bool sees_page = !is_group && !parent_grp && !force_isolated && bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask &&
@@ -4320,15 +4363,19 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                       ((depth <= 1 && (uint64_t)cw * (uint64_t)ch > 8000000ULL && bbox_covers_dst) ||
                        (depth == 0 && (!ce || ce->use_count < 2) && bbox_covers_dst)));
     if (direct_ok) {
-        if (!sees_page && !ce && form_obj_num > 0 && !too_big_for_cache && doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
-            pgb_tex_cache_entry *ne = &doc->tex_cache[doc->tex_cache_len++];
-            memset(ne, 0, sizeof(*ne));
-            ne->obj_num = form_obj_num;
-            ne->w = cw; ne->h = ch;
-            ne->is_mesh = false;
-            ne->look = look;
-            ne->use_count = 1;
-            ne->rgba = NULL;
+        if (!sees_page && !ce && form_obj_num > 0 && !too_big_for_cache) {
+            pgb_tex_cache_entry *ne = alloc_tex_cache_slot(doc);
+            if (ne) {
+                memset(ne, 0, sizeof(*ne));
+                ne->obj_num = form_obj_num;
+                ne->w = cw; ne->h = ch;
+                ne->is_mesh = false;
+                ne->is_group = is_group;
+                ne->page_seq = doc->page_seq;
+                ne->look = look;
+                ne->use_count = 1;
+                ne->rgba = NULL;
+            }
         }
         bool r_owned = false;
         pgb_obj *res = form_resources(doc, form_obj, &r_owned);
@@ -4385,10 +4432,12 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     } else {
         tex = pgb_surface_create(cw, ch, 0x00000000u); /* transparent isolated group backdrop */
         owned_tex = true;
-        if ((is_group || depth >= 1) && !window && tex.rgba && (uint64_t)cw * (uint64_t)ch <= 4194304ULL &&
-            group_texture_fits(doc, cw * 3, ch)) {
-            tex.rgba16 = (uint16_t *)calloc((size_t)cw * (size_t)ch * 4u, sizeof(uint16_t));
-            if (tex.rgba16) tex.hi_state = 1;
+        if ((is_group || depth >= 1) && !window && tex.rgba && (uint64_t)cw * (uint64_t)ch <= 4194304ULL) {
+            evict_old_tex_cache(doc, cw * 3, ch, false);
+            if (group_texture_fits(doc, cw * 3, ch)) {
+                tex.rgba16 = (uint16_t *)calloc((size_t)cw * (size_t)ch * 4u, sizeof(uint16_t));
+                if (tex.rgba16) tex.hi_state = 1;
+            }
         }
         if (look || !own_look) doc->inline_work += (uint64_t)cw * (uint64_t)ch + 64u * (uint64_t)form_obj->u.stm.data_len + 20000u;
 
@@ -4483,18 +4532,23 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             } else if (ce) {
                 ce->rgba = tex.rgba;
                 ce->rgba16 = tex.rgba16;
+                ce->page_seq = doc->page_seq;
                 owned_tex = false;
-            } else if (doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
-                pgb_tex_cache_entry *ne = &doc->tex_cache[doc->tex_cache_len++];
-                memset(ne, 0, sizeof(*ne));
-                ne->obj_num = form_obj_num;
-                ne->w = cw; ne->h = ch;
-                ne->is_mesh = false;
-                ne->look = look;
-                ne->use_count = 1;
-                ne->rgba = tex.rgba;
-                ne->rgba16 = tex.rgba16;
-                owned_tex = false;
+            } else {
+                pgb_tex_cache_entry *ne = alloc_tex_cache_slot(doc);
+                if (ne) {
+                    memset(ne, 0, sizeof(*ne));
+                    ne->obj_num = form_obj_num;
+                    ne->w = cw; ne->h = ch;
+                    ne->is_mesh = false;
+                    ne->is_group = is_group;
+                    ne->page_seq = doc->page_seq;
+                    ne->look = look;
+                    ne->use_count = 1;
+                    ne->rgba = tex.rgba;
+                    ne->rgba16 = tex.rgba16;
+                    owned_tex = false;
+                }
             }
         }
     }
@@ -5919,23 +5973,21 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     return true;
 }
 
-/* The same matrix is seldom written the same way on every page: its last digits are not */
+/* Exact placement match so a cached form never shifts pixels relative to drawing a page alone */
 static bool same_place(pgb_mat a, pgb_mat b, const double box[4]) {
-    for (int i = 0; i < 4; i++) {
-        double ax, ay, bx, by;
-        pgb_mat_apply(a, box[(i & 1) * 2], box[(i & 2) + 1], &ax, &ay);
-        pgb_mat_apply(b, box[(i & 1) * 2], box[(i & 2) + 1], &bx, &by);
-        if (!(fabs(ax - bx) < 1e-3 && fabs(ay - by) < 1e-3)) return false;
-    }
-    return true;
+    (void)box;
+    return a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d && a.e == b.e && a.f == b.f;
 }
 
-/* A form seen before with the same look comes from the drawing kept of it. The first time it is only written down */
+/* On multi-page documents, render qualifying reusable forms through the same offscreen texture on the first
+ * sighting as on subsequent ones so any page renders identically whether drawn alone or after other pages. */
 static bool show_kept_form(render_ctx *rc, int num, const pgb_obj *form_obj, const double bbox[4], pgb_mat ctm) {
-    enum { WORTH = 2000 }; /* bytes of content: less is drawn as fast as copied */
+    enum { WORTH = 2000, MAX_KEEP_LEN = 262144 };
     pgb_form_look look;
-    if (num <= 0 || form_obj->u.stm.data_len < WORTH || !form_look_of(rc, &look)) return false;
     pgb_doc *doc = rc->doc;
+    if (doc->page_count <= 1 || num <= 0 ||
+        form_obj->u.stm.data_len < WORTH || form_obj->u.stm.data_len > MAX_KEEP_LEN ||
+        !form_look_of(rc, &look)) return false;
     pgb_kept_form *kf = NULL;
     for (int i = 0; i < PGB_KEPT_FORMS && !kf; i++) {
         pgb_kept_form *e = &doc->kept_forms[i];
@@ -5947,7 +5999,6 @@ static bool show_kept_form(render_ctx *rc, int num, const pgb_obj *form_obj, con
         free(kf->drawn);
         *kf = (pgb_kept_form){ .obj_num = num, .ctm = ctm };
         memcpy(&kf->look, &look, sizeof(look));
-        return false;
     }
     if (!kf->never && !kf->rgba) kf->never = !keep_form(rc, form_obj, bbox, kf);
     if (kf->never) return false;
@@ -6408,9 +6459,10 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                             if (dy < bminy) bminy = dy;
                                             if (dy > bmaxy) bmaxy = dy;
                                         }
-                                        bool bbox_covers_dst = (bminx <= 0.5 && bminy <= 0.5 &&
-                                                                bmaxx >= (double)rc->surf->w - 0.5 &&
-                                                                bmaxy >= (double)rc->surf->h - 0.5);
+                                        const double btol = 1.0 / 512.0;
+                                        bool bbox_covers_dst = (bminx <= btol && bminy <= btol &&
+                                                                bmaxx >= (double)rc->surf->w - btol &&
+                                                                bmaxy >= (double)rc->surf->h - btol);
                                         int max_dim = rc->surf->w > rc->surf->h ? rc->surf->w : rc->surf->h;
                                         if (max_dim < 64) max_dim = 64;
                                         int cw, ch;
@@ -6422,25 +6474,28 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                             pick_group_texture_size(rc->doc, xnum, proj_w, proj_h, max_dim, mat_turns(full_ctm), 0, &cw, &ch);
                                         }
                                         bool too_big = (uint64_t)cw * (uint64_t)ch > 8000000ULL;
-                                        pgb_tex_cache_entry *ce = find_tex_cache_entry(rc->doc, xnum, cw, ch, 0);
+                                        pgb_tex_cache_entry *ce = find_tex_cache_entry(rc->doc, xnum, cw, ch, 0, true);
                                         bool has_cached = (ce && ce->rgba != NULL);
                                         bool can_inline = (rc->grp != NULL ||
                                                            (!has_cached && bbox_covers_dst &&
                                                             ((rc->depth <= 2 && (!ce || ce->use_count < 1)) ||
                                                              (rc->depth <= 1 && too_big))));
-                                        /* Over the whole page and with nothing to inherit, a second time comes from its texture */
+                                        /* Over the whole page and with nothing to inherit, a second time on the same page comes from its texture */
                                         const bool plain = gs_is_untouched(g);
                                         if (!plain && !rc->grp) can_inline = false;
-                                        did_inline = !can_inline && !(plain && bbox_covers_dst) && show_kept_form(rc, xnum, xo, bbox, full_ctm);
+                                        did_inline = !rc->grp && show_kept_form(rc, xnum, xo, bbox, full_ctm);
                                         const bool in_place = !did_inline && !can_inline && !(plain && bbox_covers_dst) && form_goes_in_place(rc, xo);
-                                        can_inline = can_inline || in_place;
+                                        can_inline = !did_inline && (can_inline || in_place);
                                         if (can_inline && bw > 1e-9 && bh > 1e-9 && (proj_w >= 0.05 || proj_h >= 0.05)) {
-                                            if (!rc->grp && !in_place && !ce && xnum > 0 && !too_big &&
-                                                rc->doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
-                                                pgb_tex_cache_entry *ne = &rc->doc->tex_cache[rc->doc->tex_cache_len++];
-                                                memset(ne, 0, sizeof(*ne));
-                                                ne->obj_num = xnum; ne->w = cw; ne->h = ch;
-                                                ne->is_mesh = false; ne->use_count = 1; ne->rgba = NULL;
+                                            if (!rc->grp && !in_place && !ce && xnum > 0 && !too_big) {
+                                                pgb_tex_cache_entry *ne = alloc_tex_cache_slot(rc->doc);
+                                                if (ne) {
+                                                    memset(ne, 0, sizeof(*ne));
+                                                    ne->obj_num = xnum; ne->w = cw; ne->h = ch;
+                                                    ne->is_mesh = false; ne->is_group = false;
+                                                    ne->page_seq = rc->doc->page_seq;
+                                                    ne->use_count = 1; ne->rgba = NULL;
+                                                }
                                             }
                                             inline_form_xobject(rc, xo, bbox, full_ctm, bbox_covers_dst);
                                             did_inline = true;
@@ -11283,6 +11338,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     doc->inline_work = 0;
     doc->page_res = res;
     doc->page_obj_num = pr.page_obj_num;
+    doc->page_seq++;
     rc.doc = doc;
     rc.surf = &surf;
     rc.resources = res;

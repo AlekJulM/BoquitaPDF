@@ -370,6 +370,8 @@ typedef struct pgb_tex_cache_entry {
     int obj_num;
     int w, h;
     bool is_mesh;
+    bool is_group;
+    uint32_t page_seq;
     pgb_mat ctm;
     double decode[10];
     uint64_t look; /* of what a form inherits; 0 if nothing was set */
@@ -442,6 +444,7 @@ struct pgb_doc {
     uint64_t inline_work;         /* what forms drawn in place have cost, on this page */
     const pgb_obj *page_res;      /* resources of the page being drawn */
     int page_obj_num;
+    uint32_t page_seq;            /* incremented once per page render */
     pgb_obj *acroform;            /* loaded when the first form field is drawn */
     bool acroform_tried;
     uint8_t *map;

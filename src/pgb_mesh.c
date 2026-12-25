@@ -561,6 +561,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
             pgb_tex_cache_entry *e = &doc->tex_cache[i];
             if (e->obj_num == sh_obj_num && e->is_mesh && e->w == dst->w && e->h == dst->h &&
                 mat_exact_eq(e->ctm, ctm) && memcmp(e->decode, decode, sizeof(decode)) == 0) {
+                e->page_seq = doc->page_seq;
                 cached_rgba = e->rgba;
                 break;
             }
@@ -638,10 +639,12 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         /* Store in doc->tex_cache if space available! */
         if (sh_obj_num > 0 && doc->tex_cache_len < PGB_TEX_CACHE_MAX) {
             pgb_tex_cache_entry *ce = &doc->tex_cache[doc->tex_cache_len++];
+            memset(ce, 0, sizeof(*ce));
             ce->obj_num = sh_obj_num;
             ce->w = dst->w;
             ce->h = dst->h;
             ce->is_mesh = true;
+            ce->page_seq = doc->page_seq;
             ce->ctm = ctm;
             memcpy(ce->decode, decode, sizeof(decode));
             ce->rgba = mesh_rgba;
