@@ -304,7 +304,7 @@ jobs:
                   extra = f" [testigo_gigapixel({seed_fast}) OK, inner_std={inner.std():.1f}]"
               elif name == "helipuerto_22M":
                   referencia.N = 1000
-                  ref_f = referencia.ref_helipuerto(semilla=42)
+                  ref_f = referencia.con_sueltas(referencia.ref_helipuerto(semilla=42), 42, "helipuerto", 1)
                   ref = (np.clip(ref_f, 0, 1) * 255 + 0.5).astype(np.uint8)
                   mae = float(np.abs(img.astype(np.int16) - ref.astype(np.int16)).mean())
                   # pdf-arena of 2026-12-23 mixes dots, one-unit strokes and squares: v3.1.1 is at 0.426, this at 0.325
