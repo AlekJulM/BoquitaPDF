@@ -2559,7 +2559,8 @@ typedef struct pgb_inflate_ahead {
     pgb_async opening;     /* when all of it is opened before its turn */
 } inflate_waves;
 
-enum { WAVE_MIN_CHUNK = 384 * 1024, CONTENT_MIN_CHUNK = 192 * 1024, HALVES_CORES = 6 };
+enum { WAVE_MIN_CHUNK = 384 * 1024, CONTENT_MIN_CHUNK = 192 * 1024, HALVES_CORES = 6,
+       CONTENT_MOST_CHUNK = 320 * 1024 }; /* what comes out of it stays in the cache of its core */
 
 /* Reads the wave that starts at cur_bit and finds where its chunks start. They are left to decode, into slot `at`.
  * What comes before it is in w->window if `known`, and otherwise it is still being decoded */
@@ -2775,7 +2776,7 @@ static inflate_waves *waves_new(const uint8_t *mem_raw, int fd, size_t raw_file_
      * and with one each all would wait for the last to start. With few it is not worth finding twice as many starts */
     const bool halves = for_waves && nt >= HALVES_CORES;
     const int max_wave = halves ? cores * 2 : cores;
-    const size_t min_chunk = halves ? CONTENT_MIN_CHUNK : WAVE_MIN_CHUNK;
+    const size_t min_chunk = for_waves ? CONTENT_MIN_CHUNK : WAVE_MIN_CHUNK;
 
     /* Waves start in equal chunks, and cut_again moves the cuts from then on */
     size_t cbytes = raw_len / (size_t)cores;
@@ -2789,6 +2790,7 @@ static inflate_waves *waves_new(const uint8_t *mem_raw, int fd, size_t raw_file_
     if (max_cbytes * (size_t)cores > max_wave_in) max_cbytes = max_wave_in / (size_t)cores;
     if (cbytes > max_cbytes) cbytes = max_cbytes;
     if (halves) cbytes /= 2;
+    if (for_waves && cbytes > CONTENT_MOST_CHUNK) cbytes = CONTENT_MOST_CHUNK;
     if (cbytes < min_chunk) cbytes = min_chunk;
 
     inflate_waves *w = (inflate_waves *)calloc(1, sizeof(inflate_waves));
