@@ -5010,7 +5010,7 @@ static void mom_band_task(int bidx, int wid, void *vp) {
     const double dev_period_x = dm->T * hypot(ctm.a, ctm.b);
     const double dev_period_y = dm->T * hypot(ctm.c, ctm.d);
     uint64_t work = 0;
-    const uint64_t WORK_CAP = 64000000ULL;
+    const uint64_t WORK_CAP = (8000000ULL + (uint64_t)c->n_bands - 1ULL) / (uint64_t)c->n_bands;
 
     for (size_t si = 0; si < c->n_segs && band_open > 0 && work < WORK_CAP; si++) {
         const mom_seg *ms = &c->segs[si];
