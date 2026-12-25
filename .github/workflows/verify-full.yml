@@ -33,6 +33,7 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q numpy pillow
           git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          echo "pdf-arena HEAD: $(git -C /tmp/pdf-arena rev-parse --short HEAD)"
           SEED="${INPUT_SEED:-525608750}"
           mkdir -p /tmp/pdf-arena/out
           for m in fractal infinito babel oraculo firmamento enigma guiones ovillo cebolla helipuerto; do
@@ -155,6 +156,7 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q numpy
           git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          echo "pdf-arena HEAD: $(git -C /tmp/pdf-arena rev-parse --short HEAD)"
           mkdir -p /tmp/pdfjs
           git -C /tmp/pdfjs init -q
           git -C /tmp/pdfjs config remote.origin.url https://github.com/mozilla/pdf.js.git

@@ -46,10 +46,10 @@ jobs:
                       order = bins[turn % len(bins):] + bins[:turn % len(bins)]
                       for name, exe in order:
                           a = resource.getrusage(resource.RUSAGE_CHILDREN)
-                          o = subprocess.run([exe, f'/tmp/pdfs_{s}/singularidad_{m}.pdf', side, '/tmp/o', '1'],
-                                             capture_output=True, text=True).stdout
+                          p = subprocess.run([exe, f'/tmp/pdfs_{s}/singularidad_{m}.pdf', side, '/tmp/o', '1'],
+                                             capture_output=True, text=True, check=True)
                           b = resource.getrusage(resource.RUSAGE_CHILDREN)
-                          wall = sum(json.loads(x).get('s', 0) for x in o.splitlines() if x.startswith('{')) * 1000
+                          wall = sum(json.loads(x).get('s', 0) for x in p.stdout.splitlines() if x.startswith('{')) * 1000
                           cpu = (b.ru_utime + b.ru_stime - a.ru_utime - a.ru_stime) * 1000
                           R[name].append((wall, cpu))
                   parts = [f'{name} {st.median(x[0] for x in R[name]):.0f} ms (cpu {st.median(x[1] for x in R[name]):.0f})' for name, _ in bins]
