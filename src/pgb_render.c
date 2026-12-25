@@ -6105,7 +6105,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 if (xod) {
                     pgb_obj *xref = pgb_dict_get(xod, rc->last_name);
                     int xnum = (xref && xref->type == PGB_OBJ_REF) ? xref->u.ref.num : 0;
-                    bool x_o = false; pgb_obj *xo = pgb_resolve(rc->doc, xref, &x_o);
+                    bool x_o = false; pgb_obj *xo = pgb_resolve_kept(rc->doc, xref, &x_o);
                     if (xo && xo->type == PGB_OBJ_STREAM) {
                         /* ISO §8.11.3.2: check XObject /OC visibility via OCMD/OCG */
                         pgb_obj *xoc = pgb_dict_get(xo, "OC");
@@ -6119,6 +6119,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                     rc->doc->forms_open[rc->doc->n_forms_open++] = xnum;
                                 }
                                 if (again) {
+                                } else if (strcmp(st->u.name, "Form") == 0 && xo->u.stm.data_len == 0) {
+                                    /* Empty Form XObject draws nothing and leaves caller state intact (§8.10.1) */
                                 } else if (strcmp(st->u.name, "Form") == 0) {
                                     /* Fast check: if Form has /Group, skip inline analysis & go straight to render_form_xobject_ex! */
                                     bool has_group_key = (pgb_dict_get(xo, "Group") != NULL);

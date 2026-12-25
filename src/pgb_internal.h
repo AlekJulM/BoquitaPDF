@@ -494,6 +494,7 @@ struct pgb_doc {
     int tex_cache_len;
     uint64_t uid; /* never repeated: tells documents apart in what outlives them, where an address would come back as another */
     struct { int num; struct pgb_obj *obj; } kept[64]; /* font objects read once and used by every string */
+    struct { int num; int count; double v[8]; } num_cache[128]; /* leading numbers of indirect arrays (BBox, Matrix, etc.) */
     struct { int num; struct pgb_obj *obj; } *vals; /* values behind references, see pgb_val */
     size_t vals_len, vals_cap;
     struct { double *v; int n; } *dashes; /* dash patterns too long for the graphics state */

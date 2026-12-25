@@ -222,6 +222,13 @@ def subroutines(levels, calls):
 
 
 CASES["subroutine-tower"] = with_font(subroutines(9, 100), b"FontFile3")
+# Repeated Form XObjects with huge indirect numeric arrays (empty and non-empty)
+CASES["form-huge-bbox-empty"] = pdf(b"/X Do " * 60000, b"/XObject<</X 5 0 R>>",
+    [stream(b"", b"/Type/XObject/Subtype/Form/BBox 6 0 R/Matrix 7 0 R/Resources<<>>"),
+     b"[0 0 1 1" + b" 0" * 20000 + b"]", b"[1 0 0 1 0 0" + b" 0" * 20000 + b"]"])
+CASES["form-huge-bbox-drawn"] = pdf(b"/X Do " * 20000, b"/XObject<</X 5 0 R>>",
+    [stream(b"0 0 1 1 re f", b"/Type/XObject/Subtype/Form/BBox 6 0 R/Matrix 7 0 R/Resources<<>>"),
+     b"[0 0 1 1" + b" 0" * 20000 + b"]", b"[1 0 0 1 0 0" + b" 0" * 20000 + b"]"])
 for i in range(pages): CASES["extreme-%d-%d" % (seed, i)] = extreme()
 
 tmp = tempfile.mkdtemp()

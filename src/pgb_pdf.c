@@ -1956,6 +1956,7 @@ static void kept_clear(pgb_doc *doc) {
     doc_new_uid(doc);
     for (size_t i = 0; i < sizeof(doc->kept) / sizeof(doc->kept[0]); i++) pgb_obj_free(doc->kept[i].obj);
     memset(doc->kept, 0, sizeof(doc->kept));
+    memset(doc->num_cache, 0, sizeof(doc->num_cache));
     for (size_t i = 0; i < doc->vals_len; i++) pgb_obj_free(doc->vals[i].obj);
     free(doc->vals);
     doc->vals = NULL;
@@ -2043,9 +2044,107 @@ pgb_obj *pgb_dict_val(pgb_doc *doc, const pgb_obj *dict, const char *key) {
     return pgb_val(doc, pgb_dict_get(dict, key));
 }
 
+/* Reads only the first `cap` leading numbers of an uncompressed indirect array object without materializing the rest. */
+static bool load_uncompressed_array_nums(pgb_doc *doc, int obj_num, double *out, int cap, int *got) {
+    if (!doc || obj_num <= 0 || doc->load_depth >= 16) return false;
+    pgb_xref_entry e = pgb_xref_lookup(doc, obj_num);
+    if (e.type != 1) return false;
+    const uint8_t *buf = doc->data;
+    size_t len = doc->size, pos = (size_t)e.f1;
+    if (pos >= len) return false;
+    skip_ws_comments(buf, len, &pos);
+    uint64_t parsed_num = 0;
+    bool has_num = false;
+    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
+        if (parsed_num < 100000000ULL) parsed_num = parsed_num * 10u + (uint64_t)(buf[pos] - '0');
+        has_num = true;
+        pos++;
+    }
+    skip_ws_comments(buf, len, &pos);
+    uint64_t parsed_gen = 0;
+    bool has_gen = false;
+    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
+        if (parsed_gen < 100000ULL) parsed_gen = parsed_gen * 10u + (uint64_t)(buf[pos] - '0');
+        has_gen = true;
+        pos++;
+    }
+    skip_ws_comments(buf, len, &pos);
+    if (pos + 3 > len || memcmp(buf + pos, "obj", 3) != 0 ||
+        (has_num && parsed_num != (uint64_t)obj_num)) {
+        return false;
+    }
+    pos += 3;
+    skip_ws_comments(buf, len, &pos);
+    if (pos >= len || buf[pos] != '[') return false;
+    pos++;
+    int gen = has_gen ? (int)parsed_gen : (int)e.f2;
+    bool do_dec = (doc->crypt && doc->crypt->active && obj_num != doc->crypt->enc_obj_num);
+    int n = 0;
+    doc->load_depth++;
+    while (n < cap) {
+        skip_ws_comments(buf, len, &pos);
+        if (pos >= len || buf[pos] == ']') break;
+        pgb_obj *item = parse_obj_depth(buf, len, &pos, 1, doc->crypt, obj_num, gen, do_dec);
+        if (!item) break;
+        bool i_own = false;
+        pgb_obj *vobj = pgb_resolve(doc, item, &i_own);
+        double v;
+        bool ok = pgb_obj_as_num(vobj, &v);
+        if (i_own) pgb_obj_free(vobj);
+        pgb_obj_free(item);
+        if (!ok) break;
+        out[n++] = v;
+    }
+    doc->load_depth--;
+    *got = n;
+    return true;
+}
+
 int pgb_dict_nums(pgb_doc *doc, const pgb_obj *dict, const char *key, double *out, int max) {
+    pgb_obj *raw = pgb_dict_get(dict, key);
+    if (!raw || max <= 0) return 0;
+    if (raw->type == PGB_OBJ_REF && raw->u.ref.num > 0 && max <= 8) {
+        const int cap = (int)(sizeof(doc->num_cache) / sizeof(doc->num_cache[0]));
+        int num = raw->u.ref.num;
+        int slot = num % cap;
+        pthread_mutex_lock(&doc->cache_mu);
+        if (doc->num_cache[slot].num == num) {
+            int n = doc->num_cache[slot].count;
+            if (n > max) n = max;
+            if (n > 0) memcpy(out, doc->num_cache[slot].v, (size_t)n * sizeof(double));
+            pthread_mutex_unlock(&doc->cache_mu);
+            return n;
+        }
+        pthread_mutex_unlock(&doc->cache_mu);
+
+        double tmp[8];
+        int got = 0;
+        if (!load_uncompressed_array_nums(doc, num, tmp, 8, &got)) {
+            pgb_obj *a = pgb_load_obj(doc, num);
+            if (a && a->type == PGB_OBJ_ARRAY) {
+                for (; got < 8 && (size_t)got < a->u.arr.len; got++) {
+                    bool e_own = false;
+                    pgb_obj *e = pgb_resolve(doc, a->u.arr.items[got], &e_own);
+                    double v;
+                    bool ok = pgb_obj_as_num(e, &v);
+                    if (e_own) pgb_obj_free(e);
+                    if (!ok) break;
+                    tmp[got] = v;
+                }
+            }
+            pgb_obj_free(a);
+        }
+        pthread_mutex_lock(&doc->cache_mu);
+        doc->num_cache[slot].num = num;
+        doc->num_cache[slot].count = got;
+        if (got > 0) memcpy(doc->num_cache[slot].v, tmp, (size_t)got * sizeof(double));
+        pthread_mutex_unlock(&doc->cache_mu);
+        int n = got < max ? got : max;
+        if (n > 0) memcpy(out, tmp, (size_t)n * sizeof(double));
+        return n;
+    }
     bool own = false;
-    pgb_obj *a = pgb_resolve(doc, pgb_dict_get(dict, key), &own);
+    pgb_obj *a = pgb_resolve(doc, raw, &own);
     int n = 0;
     if (a && a->type == PGB_OBJ_ARRAY) {
         for (; n < max && (size_t)n < a->u.arr.len; n++) {
