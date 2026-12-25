@@ -4763,6 +4763,7 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
     outline_key key = { 0, 0 };
     const bool keyed = outline_key_of(cpath, ctm, eo, &key);
     if (keyed && rc->clip_ref && rc->surf->clip == rc->clip_ref->data && mask_has_cut(rc->clip_ref, key)) return;
+    if (rc->dot_active || rc->stroke_len > 0) flush_stroke_batch(rc);
     pgb_mask_ref *before = NULL;
     if (!rc->clip_ref) {
         rc->clip_ref = mask_ref_alloc(npx);
@@ -5437,7 +5438,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
         pgb_path_ensure_flat(&rc->path);
         rc->surf_is_uniform = false;
         bool batched = (!rc->grp && !g->stroke_is_pat && !rc->clip_pending && (try_stroke_specks(rc, g) || try_stroke_zero_len_dots(rc, g)));
-        if (!batched && !rc->grp && !g->stroke_is_pat && !rc->clip_pending && g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask) {
+        if (!batched && !rc->grp && !g->stroke_is_pat && !rc->clip_pending && g->bm == PGB_BM_NORMAL && !g->smask) {
             double scale = g->ctm_scale;
             double wpx = g->lw * scale;
             if (wpx <= 0.0) wpx = PGB_THINNEST_PX;
@@ -5475,8 +5476,6 @@ static void end_path(render_ctx *rc, path_end_op op) {
                     uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(eff_a);
                     if (eff_a > 1e-6f) {
                         uint8_t cap_code = (uint8_t)g->line_cap;
-                        float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
-                        float me = (float)g->ctm.e, mf = (float)g->ctm.f;
                         for (size_t si = 0; si < rc->path.subs_len; si++) {
                             const pgb_subpath *sp = &rc->path.subs[si];
                             if (sp->count < 2) continue;
@@ -5484,10 +5483,9 @@ static void end_path(render_ctx *rc, path_end_op op) {
                             size_t nseg = sp->closed ? sp->count : (sp->count - 1);
                             for (size_t k = 0; k < nseg; k++) {
                                 size_t j = (k + 1 == sp->count) ? 0 : (k + 1);
-                                float x0 = ma * pts[k].x + mc * pts[k].y + me;
-                                float y0 = mb * pts[k].x + md * pts[k].y + mf;
-                                float x1 = ma * pts[j].x + mc * pts[j].y + me;
-                                float y1 = mb * pts[j].x + md * pts[j].y + mf;
+                                double x0, y0, x1, y1;
+                                pgb_mat_apply(g->ctm, pts[k].x, pts[k].y, &x0, &y0);
+                                pgb_mat_apply(g->ctm, pts[j].x, pts[j].y, &x1, &y1);
                                 push_stroke_seg(rc, x0, y0, x1, y1, even ? wpx : stroke_box_width(g, pts[j].x - pts[k].x, pts[j].y - pts[k].y), cap_code,
                                                 g->sr, g->sg, g->sb, eff_a, cr, cg, cb, ca, is_md);
                             }
@@ -5748,6 +5746,7 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
 
     /* Clip to Form /BBox unless it already provably covers the entire destination */
     if (!bbox_covers_dst) {
+        if (rc->dot_active || rc->stroke_len > 0) flush_stroke_batch(rc);
         pgb_path bpath;
         pgb_path_init(&bpath);
         pgb_path_rect(&bpath, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
@@ -5963,6 +5962,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             if (rc->lost_q > 0) {
                 rc->lost_q--;
             } else if (rc->sp > rc->sp_floor) {
+                if (rc->stroke_len > 0 && (pgb_clip_lt_is_active(rc->lt) || g->saved_clip_ref != rc->clip_ref))
+                    flush_stroke_batch(rc);
                 if (rc->later_waits && (pgb_clip_lt_is_active(rc->lt) || g->saved_clip_ref != rc->clip_ref || g->smask != rc->stk[rc->sp - 1].smask))
                     later_settle(rc);
                 if (pgb_clip_lt_is_active(rc->lt)) {
@@ -7314,7 +7315,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                         continue;
                     }
                 }
-                if (PGB_LIKELY(g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask && g->dash_len == 0 &&
+                if (PGB_LIKELY(g->bm == PGB_BM_NORMAL && !g->smask && g->dash_len == 0 &&
                                !rc->path.defer_flatten && rc->path.subs_len > 0 && rc->path.subs_len < 4096)) {
                     double wpx = g->lw * g->ctm_scale;
                     if (wpx <= 0.0) wpx = PGB_THINNEST_PX;

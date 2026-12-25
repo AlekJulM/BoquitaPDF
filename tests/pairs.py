@@ -92,6 +92,11 @@ CASES = {
     'dash-stroke-parallel-union': (
         ('0 .5 .8 RG 20 w [4 4] 0 d ' + ' '.join('20 %g m 280 %g l' % (120 + 2 * k, 120 + 2 * k) for k in range(21)) + ' S',),
         ('0 .5 .8 RG 60 w [4 4] 0 d 20 140 m 280 140 l S',), 1),
+    'clipped-abutting-microdash': (
+        ('q 0 0 300 300 re W n 0 J 0.866025 0.5 -0.5 0.866025 150 150 cm .1 .4 .8 RG 15 w ' +
+         ' '.join('[.0004 .0002] 0 d -240 %g m 240 %g l S' % (-225 + 15 * k, -225 + 15 * k) for k in range(32)) + ' Q',),
+        ('q 0 J 0.866025 0.5 -0.5 0.866025 150 150 cm .1 .4 .8 RG 15 w ' +
+         ' '.join('[.0004 .0002] 0 d -240 %g m 240 %g l S' % (-225 + 15 * k, -225 + 15 * k) for k in range(32)) + ' Q',), 0),
     'wave-dense': (('.1 .2 .6 RG 9 w 1 j ' + wave(90000),), ('.1 .2 .6 RG 9 w 1 j ' + wave(3000),), 6),
     'wave-dense-faint': (('/A gs .1 .2 .6 RG 9 w 1 j ' + wave(90000), '/ExtGState<</A<</CA .5>>>>'),
                          ('/A gs .1 .2 .6 RG 9 w 1 j ' + wave(3000), '/ExtGState<</A<</CA .5>>>>'), 4),

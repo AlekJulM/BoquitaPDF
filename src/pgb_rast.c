@@ -3882,12 +3882,13 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
             }
             if (rx0 >= rx1) continue;
             uint8_t *drow = rgba + (size_t)y * (size_t)W * 4u;
+            const uint8_t *crow = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
             double px0 = (double)rx0 + 0.5 - x0;
             double along = px0 * ux + py * uy;
             double perp_s = px0 * nx + py * ny;
             /* Fast exact interior span [in_l, in_r) where ALL pixels have 100% coverage! */
             int in_l = rx0, in_r = rx1;
-            if (rx1 - rx0 >= 6 && hw_in > 0.0 && len + 2.0 * cap_ext > 1.0) {
+            if (!crow && rx1 - rx0 >= 6 && hw_in > 0.0 && len + 2.0 * cap_ext > 1.0) {
                 double lo_x = (double)rx0, hi_x = (double)rx1;
                 if (fabs(nx) > 1e-9) {
                     double t0 = (-hw_in - ny * py) / nx + x0 - 0.5;
@@ -4001,21 +4002,29 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
                 perp_s += nx * (double)(in_r - in_l);
             }
 
-            /* Right boundary pixels [in_r, rx1) */
+            /* Right boundary pixels [in_r, rx1) (or full row when clipped) */
             for (x = in_r; x < rx1; x++, along += ux, perp_s += nx) {
+                uint8_t cv = crow ? crow[x] : 255u;
+                if (cv == 0u) continue;
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
                 if (along <= -cap_ext - r_half || along >= len + cap_ext + r_half) continue;
                 uint8_t *dp = drow + x * 4;
-                if (ap <= hw_in && along >= -cap_ext + r_half && along <= len + cap_ext - r_half) {
+                if (cv == 255u && ap <= hw_in && along >= -cap_ext + r_half && along <= len + cap_ext - r_half) {
                     uint32_t t0 = dp[0] * base_inv + 128u; dp[0] = (uint8_t)(base_sr + ((t0 + (t0 >> 8)) >> 8));
                     uint32_t t1 = dp[1] * base_inv + 128u; dp[1] = (uint8_t)(base_sg + ((t1 + (t1 >> 8)) >> 8));
                     uint32_t t2 = dp[2] * base_inv + 128u; dp[2] = (uint8_t)(base_sb + ((t2 + (t2 >> 8)) >> 8));
                     uint32_t t3 = dp[3] * base_inv + 128u; dp[3] = (uint8_t)(base_a  + ((t3 + (t3 >> 8)) >> 8));
                 } else {
-                    double cp = sq_proj_cdf(half_w - perp_s, a_n, b_n, r_half) -
-                                sq_proj_cdf(-half_w - perp_s, a_n, b_n, r_half);
-                    double cov = fmin(along + cap_ext, len + cap_ext - along) < r_half ? box_end_area(along, perp_s, ux, uy, half_w, len, cap_ext) : cp;
+                    double cov;
+                    if (ap <= hw_in && along >= -cap_ext + r_half && along <= len + cap_ext - r_half) {
+                        cov = 1.0;
+                    } else {
+                        double cp = sq_proj_cdf(half_w - perp_s, a_n, b_n, r_half) -
+                                    sq_proj_cdf(-half_w - perp_s, a_n, b_n, r_half);
+                        cov = fmin(along + cap_ext, len + cap_ext - along) < r_half ? box_end_area(along, perp_s, ux, uy, half_w, len, cap_ext) : cp;
+                    }
+                    if (cv != 255u) cov *= (double)cv * (1.0 / 255.0);
                     uint32_t sa = (uint32_t)(cov * (double)base_a + 0.5);
                     if (sa == 0) continue;
                     uint32_t inv = 255u - sa;
@@ -4218,13 +4227,20 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
 
     float fr = segs[0].fr, fg = segs[0].fg, fb = segs[0].fb;
     uint8_t *rgba = c->surf->rgba;
+    const uint8_t *clip = c->surf->clip;
     for (int y = by0; y < by1; y++) {
         const float *irow = ink + (size_t)(y - by0) * (size_t)W;
         uint8_t *drow = rgba + (size_t)y * (size_t)W * 4u;
+        const uint8_t *crow = clip ? (clip + (size_t)y * (size_t)W) : NULL;
         for (int x = 0; x < W; x++) {
             float a = irow[x];
             if (a <= 1e-6f) continue;
             if (a > 1.0f) a = 1.0f;
+            if (crow) {
+                uint8_t cv = crow[x];
+                if (cv == 0u) continue;
+                if (cv != 255u) a *= (float)cv * (1.0f / 255.0f);
+            }
             float inv = 1.0f - a;
             uint8_t *dp = drow + x * 4;
             dp[0] = (uint8_t)(fr * a + (float)dp[0] * inv + 0.5f);
