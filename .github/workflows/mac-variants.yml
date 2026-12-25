@@ -52,7 +52,9 @@ jobs:
                           wall = sum(json.loads(x).get('s', 0) for x in p.stdout.splitlines() if x.startswith('{')) * 1000
                           cpu = (b.ru_utime + b.ru_stime - a.ru_utime - a.ru_stime) * 1000
                           R[name].append((wall, cpu))
-                  parts = [f'{name} {st.median(x[0] for x in R[name]):.0f} ms (cpu {st.median(x[1] for x in R[name]):.0f})' for name, _ in bins]
-                  print(f'TIMES s={s} side={side} {m:<10}', ' | '.join(parts), flush=True)
+                  med = {name: (st.median(x[0] for x in R[name]), st.median(x[1] for x in R[name])) for name, _ in bins}
+                  parts = [f'{name} {med[name][0]:.0f} ms (cpu {med[name][1]:.0f})' for name, _ in bins]
+                  delta = (med['now'][0] - med['a06d936'][0]) / max(med['a06d936'][0], 1e-6) * 100.0
+                  print(f'TIMES s={s} side={side} {m:<10}', ' | '.join(parts), f'[{delta:+.1f}% vs a06d936]', flush=True)
           P
           python3 /tmp/t.py

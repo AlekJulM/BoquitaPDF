@@ -24,9 +24,16 @@ jobs:
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
+          cmake -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined,float-cast-overflow"
+          cmake --build build-asan --parallel
           git worktree add --detach /tmp/v321 v3.2.1
           cmake -S /tmp/v321 -B /tmp/v321-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/v321-build --parallel
+          git worktree add --detach /tmp/a06d a06d936
+          cmake -S /tmp/a06d -B /tmp/a06d-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/a06d-build --parallel
 
       - name: Measure all 14 reference pages (primary seed) + 5 extra seeds for guiones and oraculo
         run: |
@@ -114,9 +121,9 @@ jobs:
           # Validate guiones & oraculo across 5 OTHER independent seeds
           print("\n=== 5-seed validation for guiones and oraculo ===", flush=True)
           for s2 in (1001, 2002, 3003, 4004, 5005):
-              sd2 = generar.lado_ronda(s2)
               for mon in ("guiones", "oraculo"):
                   subprocess.check_call([sys.executable, "/tmp/pdf-arena/generar.py", mon, "--out", out_dir, "--semilla", str(s2)], stdout=subprocess.DEVNULL)
+              sd2 = generar.lado_ronda(s2)
               subprocess.check_call([sys.executable, "/tmp/pdf-arena/medir/referencia.py", "guiones", "oraculo"], stdout=subprocess.DEVNULL)
               for mon in ("guiones", "oraculo"):
                   pfile = f"{out_dir}/singularidad_{mon}.pdf"
@@ -147,9 +154,16 @@ jobs:
           sudo apt-get install -y -qq mupdf-tools poppler-utils
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
+          cmake -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined,float-cast-overflow"
+          cmake --build build-asan --parallel
           git worktree add --detach /tmp/v321 v3.2.1
           cmake -S /tmp/v321 -B /tmp/v321-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/v321-build --parallel
+          git worktree add --detach /tmp/a06d a06d936
+          cmake -S /tmp/a06d -B /tmp/a06d-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/a06d-build --parallel
 
       - name: Fetch pdf.js corpus (pinned arena commit) and judge all real PDFs
         run: |
@@ -282,5 +296,15 @@ jobs:
           for r in disp:
               print(f"  DISP: {r[0]:<40} diff={r[5]:.4f} changed_vs_321={r[4]}")
           print(f"Changed vs v3.2.1 (in judged): {len(changed_j)} {[r[0] for r in changed_j[:30]]}")
+          if crashes:
+              exe_asan = os.path.abspath("build-asan/boquitapdf")
+              exe_a06 = "/tmp/a06d-build/boquitapdf"
+              for r in crashes[:5]:
+                  pdf_path = f"/tmp/pdfjs/test/pdfs/{r[0]}.pdf"
+                  print(f"\n=== ASAN TRACE FOR {r[0]} ===", flush=True)
+                  ra = subprocess.run([exe_asan, pdf_path, "800", f"/tmp/asan_{r[0]}", "1"], capture_output=True, text=True, timeout=30)
+                  print("HEAD ASan rc=", ra.returncode, "\n", ra.stderr[-4000:], flush=True)
+                  rb = subprocess.run([exe_a06, pdf_path, "800", f"/tmp/a06_{r[0]}", "1"], capture_output=True, text=True, timeout=30)
+                  print("a06d936 rc=", rb.returncode, flush=True)
           assert len(crashes) == 0, f"crashes/hangs on real PDFs: {crashes}"
           PY
