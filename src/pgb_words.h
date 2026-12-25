@@ -29,7 +29,6 @@ typedef struct pgb_words {
     uint16_t num_at[WORDS_SPAN / 2 + WORDS_SPARE];
     uint64_t num_end[WORDS_SPAN / 64 + 2], num_stop[WORDS_SPAN / 64 + 2]; /* a bit where each ends, and where its point is or else its end */
     double v[WORDS_SPAN / 2 + WORDS_SPARE];
-    uint8_t order[16][16][16]; /* [bytes from the point to the end][length]: the digits of a number, against the right side */
 } pgb_words;
 
 /* The kinds, a bit each, as what the two halves of a byte have in common */
@@ -47,6 +46,16 @@ static PGB_ALWAYS_INLINE uint64_t bits_of(uint8x16_t a, uint8x16_t b, uint8x16_t
     const uint8x16_t z = vpaddq_u8(x, y);
     return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(z, z)), 0);
 }
+static PGB_ALWAYS_INLINE uint64x2_t bits_of_pair(uint8x16_t a0, uint8x16_t a1, uint8x16_t a2, uint8x16_t a3,
+                                                 uint8x16_t b0, uint8x16_t b1, uint8x16_t b2, uint8x16_t b3) {
+    static const uint8_t k_weight[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint8x16_t w = vld1q_u8(k_weight);
+    const uint8x16_t ax = vpaddq_u8(vandq_u8(a0, w), vandq_u8(a1, w));
+    const uint8x16_t ay = vpaddq_u8(vandq_u8(a2, w), vandq_u8(a3, w));
+    const uint8x16_t bx = vpaddq_u8(vandq_u8(b0, w), vandq_u8(b1, w));
+    const uint8x16_t by = vpaddq_u8(vandq_u8(b2, w), vandq_u8(b3, w));
+    return vreinterpretq_u64_u8(vpaddq_u8(vpaddq_u8(ax, ay), vpaddq_u8(bx, by)));
+}
 static PGB_ALWAYS_INLINE void word_kinds(const uint8_t *p, word_bits *b) {
     const uint8x16_t low = vld1q_u8(k_kind_low), high = vld1q_u8(k_kind_high), nib = vdupq_n_u8(15), sp = vdupq_n_u8(' ');
     uint8x16_t v[4], k[4];
@@ -54,20 +63,39 @@ static PGB_ALWAYS_INLINE void word_kinds(const uint8_t *p, word_bits *b) {
         v[i] = vld1q_u8(p + 16 * i);
         k[i] = vandq_u8(vqtbl1q_u8(low, vandq_u8(v[i], nib)), vqtbl1q_u8(high, vshrq_n_u8(v[i], 4)));
     }
+    const uint8x16_t or_k = vorrq_u8(vorrq_u8(k[0], k[1]), vorrq_u8(k[2], k[3]));
+    const uint64x2_t o64 = vreinterpretq_u64_u8(or_k);
+    uint64_t o = vgetq_lane_u64(o64, 0) | vgetq_lane_u64(o64, 1);
+    o |= o >> 32; o |= o >> 16; o |= o >> 8;
+    const uint8_t any = (uint8_t)o;
 #define BITS(what) ({ const uint8x16_t m_ = vdupq_n_u8(what); bits_of(vtstq_u8(k[0], m_), vtstq_u8(k[1], m_), vtstq_u8(k[2], m_), vtstq_u8(k[3], m_)); })
-    b->blank = bits_of(vcleq_u8(v[0], sp), vcleq_u8(v[1], sp), vcleq_u8(v[2], sp), vcleq_u8(v[3], sp));
-    b->number = BITS(KIND_NUMBER);
-    b->sign = BITS(KIND_SIGN);
-    b->point = BITS(KIND_POINT);
-    b->letter = BITS(KIND_LETTER);
+    const uint8x16_t mn = vdupq_n_u8(KIND_NUMBER);
+    const uint64x2_t bn = bits_of_pair(vcleq_u8(v[0], sp), vcleq_u8(v[1], sp), vcleq_u8(v[2], sp), vcleq_u8(v[3], sp),
+                                       vtstq_u8(k[0], mn), vtstq_u8(k[1], mn), vtstq_u8(k[2], mn), vtstq_u8(k[3], mn));
+    b->blank = vgetq_lane_u64(bn, 0);
+    b->number = vgetq_lane_u64(bn, 1);
+    if ((any & (KIND_LETTER | KIND_POINT)) == (KIND_LETTER | KIND_POINT)) {
+        const uint8x16_t ml = vdupq_n_u8(KIND_LETTER), mp = vdupq_n_u8(KIND_POINT);
+        const uint64x2_t lp = bits_of_pair(vtstq_u8(k[0], ml), vtstq_u8(k[1], ml), vtstq_u8(k[2], ml), vtstq_u8(k[3], ml),
+                                           vtstq_u8(k[0], mp), vtstq_u8(k[1], mp), vtstq_u8(k[2], mp), vtstq_u8(k[3], mp));
+        b->letter = vgetq_lane_u64(lp, 0);
+        b->point = vgetq_lane_u64(lp, 1);
+    } else {
+        b->letter = (any & KIND_LETTER) ? BITS(KIND_LETTER) : 0;
+        b->point = (any & KIND_POINT) ? BITS(KIND_POINT) : 0;
+    }
+    b->sign = PGB_UNLIKELY(any & KIND_SIGN) ? BITS(KIND_SIGN) : 0;
     b->open = b->close = b->slash = b->escape = 0;
-    if (vmaxvq_u8(vorrq_u8(vorrq_u8(k[0], k[1]), vorrq_u8(k[2], k[3]))) >= 0x40) {
-        const uint8x16_t e = vdupq_n_u8('\\');
-        const uint8x16_t o = vdupq_n_u8('('), c = vdupq_n_u8(')'), s = vdupq_n_u8('/');
-        b->open = bits_of(vceqq_u8(v[0], o), vceqq_u8(v[1], o), vceqq_u8(v[2], o), vceqq_u8(v[3], o));
-        b->close = bits_of(vceqq_u8(v[0], c), vceqq_u8(v[1], c), vceqq_u8(v[2], c), vceqq_u8(v[3], c));
-        b->slash = bits_of(vceqq_u8(v[0], s), vceqq_u8(v[1], s), vceqq_u8(v[2], s), vceqq_u8(v[3], s));
-        b->escape = bits_of(vceqq_u8(v[0], e), vceqq_u8(v[1], e), vceqq_u8(v[2], e), vceqq_u8(v[3], e));
+    if (PGB_UNLIKELY(any & KIND_OTHER)) {
+        const uint8x16_t op = vdupq_n_u8('('), cl = vdupq_n_u8(')'), sl = vdupq_n_u8('/'), es = vdupq_n_u8('\\');
+        const uint64x2_t oc = bits_of_pair(vceqq_u8(v[0], op), vceqq_u8(v[1], op), vceqq_u8(v[2], op), vceqq_u8(v[3], op),
+                                           vceqq_u8(v[0], cl), vceqq_u8(v[1], cl), vceqq_u8(v[2], cl), vceqq_u8(v[3], cl));
+        const uint64x2_t se = bits_of_pair(vceqq_u8(v[0], sl), vceqq_u8(v[1], sl), vceqq_u8(v[2], sl), vceqq_u8(v[3], sl),
+                                           vceqq_u8(v[0], es), vceqq_u8(v[1], es), vceqq_u8(v[2], es), vceqq_u8(v[3], es));
+        b->open = vgetq_lane_u64(oc, 0);
+        b->close = vgetq_lane_u64(oc, 1);
+        b->slash = vgetq_lane_u64(se, 0);
+        b->escape = vgetq_lane_u64(se, 1);
     }
 #undef BITS
 }
@@ -132,16 +160,60 @@ static PGB_ALWAYS_INLINE void put_places(uint16_t *out, uint64_t m, unsigned bas
     for (; PGB_UNLIKELY(i < count); i++, m &= m - 1) out[i] = (uint16_t)(base + (unsigned)__builtin_ctzll(m));
 }
 
-/* What to multiply by for so many bytes from the point to the end, with the point */
-static const double k_tenths[16] = { 1e-0, 1e-0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14 };
+/* What to multiply by for so many bytes from the point to the end, with the point (0..15 positive, 16..31 negative) */
+static const double k_tenths[32] = {
+     1e-0,  1e-0,  1e-1,  1e-2,  1e-3,  1e-4,  1e-5,  1e-6,  1e-7,  1e-8,  1e-9,  1e-10,  1e-11,  1e-12,  1e-13,  1e-14,
+    -1e-0, -1e-0, -1e-1, -1e-2, -1e-3, -1e-4, -1e-5, -1e-6, -1e-7, -1e-8, -1e-9, -1e-10, -1e-11, -1e-12, -1e-13, -1e-14
+};
+
+/* Compile-time shuffle tables [bytes from point to end][length] to right-align digits without runtime init */
+#if PGB_ARM64 && defined(__ARM_FEATURE_DOTPROD)
+#define PGB_O12(e, n, s) ((uint8_t)((e) == 0 ? ((s) + (n) - 12) : ((s) >= 13 - (e) ? ((s) + (n) - 12) : ((s) + (n) - 13))))
+#define PGB_O12_ROW(e, n) { \
+    0xFFu, PGB_O12(e, n, 0), PGB_O12(e, n, 1), PGB_O12(e, n, 2), \
+    0xFFu, PGB_O12(e, n, 3), PGB_O12(e, n, 4), PGB_O12(e, n, 5), \
+    0xFFu, PGB_O12(e, n, 6), PGB_O12(e, n, 7), PGB_O12(e, n, 8), \
+    0xFFu, PGB_O12(e, n, 9), PGB_O12(e, n, 10), PGB_O12(e, n, 11) }
+#define PGB_O12_PLANE(e) { \
+    PGB_O12_ROW(e, 0),  PGB_O12_ROW(e, 1),  PGB_O12_ROW(e, 2),  PGB_O12_ROW(e, 3), \
+    PGB_O12_ROW(e, 4),  PGB_O12_ROW(e, 5),  PGB_O12_ROW(e, 6),  PGB_O12_ROW(e, 7), \
+    PGB_O12_ROW(e, 8),  PGB_O12_ROW(e, 9),  PGB_O12_ROW(e, 10), PGB_O12_ROW(e, 11), \
+    PGB_O12_ROW(e, 12), PGB_O12_ROW(e, 13), PGB_O12_ROW(e, 14), PGB_O12_ROW(e, 15) }
+static const uint8_t k_words_order12[16][16][16] = {
+    PGB_O12_PLANE(0),  PGB_O12_PLANE(1),  PGB_O12_PLANE(2),  PGB_O12_PLANE(3),
+    PGB_O12_PLANE(4),  PGB_O12_PLANE(5),  PGB_O12_PLANE(6),  PGB_O12_PLANE(7),
+    PGB_O12_PLANE(8),  PGB_O12_PLANE(9),  PGB_O12_PLANE(10), PGB_O12_PLANE(11),
+    PGB_O12_PLANE(12), PGB_O12_PLANE(13), PGB_O12_PLANE(14), PGB_O12_PLANE(15)
+};
+#undef PGB_O12
+#undef PGB_O12_ROW
+#undef PGB_O12_PLANE
+#else
+#define PGB_O16(e, n, i) ((uint8_t)((e) == 0 ? ((i) + (n) - 16) : ((i) >= 17 - (e) ? ((i) + (n) - 16) : ((i) + (n) - 17))))
+#define PGB_O16_ROW(e, n) { \
+    PGB_O16(e, n, 0),  PGB_O16(e, n, 1),  PGB_O16(e, n, 2),  PGB_O16(e, n, 3), \
+    PGB_O16(e, n, 4),  PGB_O16(e, n, 5),  PGB_O16(e, n, 6),  PGB_O16(e, n, 7), \
+    PGB_O16(e, n, 8),  PGB_O16(e, n, 9),  PGB_O16(e, n, 10), PGB_O16(e, n, 11), \
+    PGB_O16(e, n, 12), PGB_O16(e, n, 13), PGB_O16(e, n, 14), PGB_O16(e, n, 15) }
+#define PGB_O16_PLANE(e) { \
+    PGB_O16_ROW(e, 0),  PGB_O16_ROW(e, 1),  PGB_O16_ROW(e, 2),  PGB_O16_ROW(e, 3), \
+    PGB_O16_ROW(e, 4),  PGB_O16_ROW(e, 5),  PGB_O16_ROW(e, 6),  PGB_O16_ROW(e, 7), \
+    PGB_O16_ROW(e, 8),  PGB_O16_ROW(e, 9),  PGB_O16_ROW(e, 10), PGB_O16_ROW(e, 11), \
+    PGB_O16_ROW(e, 12), PGB_O16_ROW(e, 13), PGB_O16_ROW(e, 14), PGB_O16_ROW(e, 15) }
+static const uint8_t k_words_order[16][16][16] = {
+    PGB_O16_PLANE(0),  PGB_O16_PLANE(1),  PGB_O16_PLANE(2),  PGB_O16_PLANE(3),
+    PGB_O16_PLANE(4),  PGB_O16_PLANE(5),  PGB_O16_PLANE(6),  PGB_O16_PLANE(7),
+    PGB_O16_PLANE(8),  PGB_O16_PLANE(9),  PGB_O16_PLANE(10), PGB_O16_PLANE(11),
+    PGB_O16_PLANE(12), PGB_O16_PLANE(13), PGB_O16_PLANE(14), PGB_O16_PLANE(15)
+};
+#undef PGB_O16
+#undef PGB_O16_ROW
+#undef PGB_O16_PLANE
+#endif
 
 static void words_init(pgb_words *t, const uint8_t *p) {
     t->n = t->next = t->used = 0;
     t->again = p;
-    for (int e = 0; e < 16; e++) for (int n = 0; n < 16; n++) for (int i = 0; i < 16; i++) {
-        const int k = i + n - 16; /* 0 is the first byte */
-        t->order[e][n][i] = (uint8_t)(e == 0 ? k : i >= 17 - e ? k : k - 1);
-    }
 }
 
 static PGB_ALWAYS_INLINE unsigned next_bit(const uint64_t *m, unsigned at) {
@@ -157,19 +229,58 @@ static int words_numbers(pgb_words *t, const uint8_t *end, int n) {
     const uint64_t *const ends = t->num_end, *const stops = t->num_stop;
     double *const v = t->v;
     unsigned most = 0;
-#if PGB_ARM64
+    unsigned max_fast = 15u;
+#if PGB_ARM64 && defined(__ARM_FEATURE_DOTPROD)
+    static const uint8_t k_w100[16] = { 0, 100, 10, 1, 0, 100, 10, 1, 0, 100, 10, 1, 0, 100, 10, 1 };
+    const uint8x16_t zero = vdupq_n_u8('0'), w100 = vld1q_u8(k_w100);
+    const uint32x4_t z32 = vdupq_n_u32(0);
+    max_fast = 12u;
+    t->num_at[n] = t->num_at[n > 0 ? n - 1 : 0]; /* they go in pairs */
+    for (int i = 0; i < n; i += 2) {
+        const unsigned a = at[i], b = at[i + 1];
+        const unsigned la = next_bit(ends, a), ea = la - next_bit(stops, a);
+        const unsigned lb = next_bit(ends, b), eb = lb - next_bit(stops, b);
+        most |= (la + 3u) | (lb + 3u); /* > 15 iff la > 12 or lb > 12 */
+        const uint8x16_t da = vqsubq_u8(vld1q_u8(from + a), zero); /* the sign and the point are left at zero */
+        const uint8x16_t db = vqsubq_u8(vld1q_u8(from + b), zero);
+        const uint8x16_t ta = vqtbl1q_u8(da, vld1q_u8(k_words_order12[ea & 15][la & 15]));
+        const uint8x16_t tb = vqtbl1q_u8(db, vld1q_u8(k_words_order12[eb & 15][lb & 15]));
+        const uint32x4_t ua = vdotq_u32(z32, ta, w100), ub = vdotq_u32(z32, tb, w100);
+        const uint32x4_t m6 = vmlaq_n_u32(vuzp2q_u32(ua, ub), vuzp1q_u32(ua, ub), 1000u);
+        const uint32x2_t hi6 = vuzp1_u32(vget_low_u32(m6), vget_high_u32(m6));
+        const uint32x2_t lo6 = vuzp2_u32(vget_low_u32(m6), vget_high_u32(m6));
+        const float64x2_t val = vfmaq_n_f64(vcvtq_f64_u64(vmovl_u32(lo6)), vcvtq_f64_u64(vmovl_u32(hi6)), 1e6);
+        const unsigned sa = (ea & 15u) | ((unsigned)(from[a] == '-') << 4);
+        const unsigned sb = (eb & 15u) | ((unsigned)(from[b] == '-') << 4);
+        float64x2_t sc = vld1q_dup_f64(&k_tenths[sa]);
+        sc = vld1q_lane_f64(&k_tenths[sb], sc, 1);
+        vst1q_f64(v + i, vmulq_f64(val, sc));
+    }
+#elif PGB_ARM64
     const uint8x16_t zero = vdupq_n_u8('0'), tens = vreinterpretq_u8_u16(vdupq_n_u16(0x010A));
     const uint16x8_t hundreds = vreinterpretq_u16_u32(vdupq_n_u32(0x00010064));
     const uint32x4_t tenk = vreinterpretq_u32_u64(vdupq_n_u64(0x0000000100002710ULL));
-    for (int i = 0; i < n; i++) {
-        const unsigned a = at[i], len = next_bit(ends, a), e = len - next_bit(stops, a);
-        most |= len;
-        const uint8x16_t d = vqsubq_u8(vld1q_u8(from + a), zero); /* the sign and the point are left at zero */
-        const uint8x16_t t1 = vqtbl1q_u8(d, vld1q_u8(t->order[e & 15][len & 15]));
-        const uint32x4_t t4 = vpaddlq_u16(vmulq_u16(vpaddlq_u8(vmulq_u8(t1, tens)), hundreds));
-        const float64x2_t f = vcvtq_f64_u64(vpaddlq_u32(vmulq_u32(t4, tenk))); /* eight digits in each: exact, and so is their sum */
-        const double x = (vgetq_lane_f64(f, 0) * 1e8 + vgetq_lane_f64(f, 1)) * k_tenths[e & 15];
-        v[i] = from[a] == '-' ? -x : x;
+    t->num_at[n] = t->num_at[n > 0 ? n - 1 : 0]; /* they go in pairs */
+    for (int i = 0; i < n; i += 2) {
+        const unsigned a = at[i], b = at[i + 1];
+        const unsigned la = next_bit(ends, a), ea = la - next_bit(stops, a);
+        const unsigned lb = next_bit(ends, b), eb = lb - next_bit(stops, b);
+        most |= la | lb;
+        const uint8x16_t da = vqsubq_u8(vld1q_u8(from + a), zero);
+        const uint8x16_t db = vqsubq_u8(vld1q_u8(from + b), zero);
+        const uint8x16_t ta = vqtbl1q_u8(da, vld1q_u8(k_words_order[ea & 15][la & 15]));
+        const uint8x16_t tb = vqtbl1q_u8(db, vld1q_u8(k_words_order[eb & 15][lb & 15]));
+        const uint32x4_t t4a = vpaddlq_u16(vmulq_u16(vpaddlq_u8(vmulq_u8(ta, tens)), hundreds));
+        const uint32x4_t t4b = vpaddlq_u16(vmulq_u16(vpaddlq_u8(vmulq_u8(tb, tens)), hundreds));
+        const uint64x2_t fa64 = vpaddlq_u32(vmulq_u32(t4a, tenk));
+        const uint64x2_t fb64 = vpaddlq_u32(vmulq_u32(t4b, tenk));
+        const float64x2_t val = vfmaq_n_f64(vcvtq_f64_u64(vtrn2q_u64(fa64, fb64)),
+                                            vcvtq_f64_u64(vtrn1q_u64(fa64, fb64)), 1e8);
+        const unsigned sa = (ea & 15u) | ((unsigned)(from[a] == '-') << 4);
+        const unsigned sb = (eb & 15u) | ((unsigned)(from[b] == '-') << 4);
+        float64x2_t sc = vld1q_dup_f64(&k_tenths[sa]);
+        sc = vld1q_lane_f64(&k_tenths[sb], sc, 1);
+        vst1q_f64(v + i, vmulq_f64(val, sc));
     }
 #else
     const __m256i zero = _mm256_set1_epi8('0'), minus = _mm256_set1_epi8('-');
@@ -181,8 +292,8 @@ static int words_numbers(pgb_words *t, const uint8_t *end, int n) {
         most |= la | lb;
         const __m256i s = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(from + a))),
                                                   _mm_loadu_si128((const __m128i *)(from + b)), 1);
-        const __m256i o = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)t->order[ea & 15][la & 15])),
-                                                  _mm_loadu_si128((const __m128i *)t->order[eb & 15][lb & 15]), 1);
+        const __m256i o = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)k_words_order[ea & 15][la & 15])),
+                                                  _mm_loadu_si128((const __m128i *)k_words_order[eb & 15][lb & 15]), 1);
         __m256i x = _mm256_shuffle_epi8(_mm256_subs_epu8(s, zero), o); /* the sign and the point are left at zero */
         x = _mm256_madd_epi16(_mm256_maddubs_epi16(x, tens), hundreds);
         x = _mm256_madd_epi16(_mm256_packus_epi32(x, x), tenk);
@@ -197,7 +308,7 @@ static int words_numbers(pgb_words *t, const uint8_t *end, int n) {
 #endif
     if (PGB_UNLIKELY(most > 15u)) { /* some are longer */
         for (int i = 0; i < n; i++) {
-            if (next_bit(ends, at[i]) <= 15u) continue;
+            if (next_bit(ends, at[i]) <= max_fast) continue;
             const uint8_t *const p = pgb_fast_parse_double(from + at[i], end, &v[i]);
             const size_t to = (size_t)(p - from);
             if (to <= at[i] || to >= WORDS_SPAN || !(ends[to >> 6] >> (to & 63) & 1)) return i;
@@ -222,7 +333,8 @@ static void words_read(pgb_words *t, const uint8_t *p, const uint8_t *end) {
         if (PGB_UNLIKELY((b.open | b.close | in_str) != 0)) {
             uint64_t before;
             out = word_pairs(b.open, b.close, &in_str, &before, &odd);
-            odd |= b.escape & out;
+            const uint64_t esc = (b.open | b.close | b.slash) ? b.escape : word_byte(p + 64 * i, '\\');
+            odd |= esc & out;
             set_at = b.open & ~before;
             c_set = b.close & before;
         }
