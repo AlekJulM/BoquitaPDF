@@ -1459,7 +1459,8 @@ struct pgb_later {
     int waiting;
     size_t left;
     atomic_int n_ready; /* less than 0 when nothing is left */
-    struct later_room { pgb_plan_room plans; atomic_bool taken; } *rooms; /* as many as threads */
+    struct later_room { pgb_plan_room plans; atomic_bool taken; } *rooms; /* one for each thread that may be at it */
+    int n_rooms;
     /* A queue that is drawn by the other cores while this one is filled: it has the arrays that this one had */
     pgb_later *behind;
     bool is_out;               /* it is being drawn */
@@ -1489,7 +1490,8 @@ pgb_later *pgb_later_new(pgb_surface *surf, int nthreads) {
         l->surf = surf;
         l->nthreads = nthreads;
         l->n_strips = (surf->h + LATER_STRIP - 1) / LATER_STRIP;
-        l->rooms = (struct later_room *)calloc((size_t)PGB_MAX(nthreads, 1), sizeof(*l->rooms));
+        l->n_rooms = PGB_MAX(nthreads, pgb_num_all_cpus()) + 1;
+        l->rooms = (struct later_room *)calloc((size_t)l->n_rooms, sizeof(*l->rooms));
         if (!l->rooms) { free(l); return NULL; }
         pthread_mutex_init(&l->mu, NULL);
         pthread_cond_init(&l->cv, NULL);
@@ -1503,7 +1505,7 @@ void pgb_later_free(pgb_later *l) {
     if (!l) return;
     later_wait(l);
     pgb_later_free(l->behind);
-    for (int i = 0; i < l->nthreads; i++) pgb_plan_room_free(&l->rooms[i].plans);
+    for (int i = 0; i < l->n_rooms; i++) pgb_plan_room_free(&l->rooms[i].plans);
     free(l->rooms);
     free(l->jobs);
     free(l->items);
@@ -1672,7 +1674,11 @@ static bool later_deal(pgb_later *l) {
     return true;
 }
 
-static void later_plan(const pgb_later *l, size_t from, size_t to, pgb_plan_room *plans) {
+static void later_plan(const pgb_later *l, size_t from, size_t to) {
+    /* The number of the worker does not tell threads apart everywhere (see pgb_threads.c): a room is whose takes it */
+    int k = 0;
+    while (atomic_exchange_explicit(&l->rooms[k].taken, true, memory_order_acquire)) k = (k + 1) % l->n_rooms;
+    pgb_plan_room *const plans = &l->rooms[k].plans;
     pgb_path room;
     pgb_path_init(&room);
     for (size_t i = from; i < to; i++) {
@@ -1693,11 +1699,13 @@ static void later_plan(const pgb_later *l, size_t from, size_t to, pgb_plan_room
                                        j->r, j->g, j->b, j->alpha, j->bm, j->smask, plans);
     }
     pgb_path_free(&room);
+    atomic_store_explicit(&l->rooms[k].taken, false, memory_order_release);
 }
 
 static void later_plan_task(int idx, int wid, void *v) {
+    (void)wid;
     const pgb_later *const l = (const pgb_later *)v;
-    later_plan(l, (size_t)idx * LATER_PIECE, PGB_MIN(((size_t)idx + 1u) * LATER_PIECE, l->n), &l->rooms[wid].plans);
+    later_plan(l, (size_t)idx * LATER_PIECE, PGB_MIN(((size_t)idx + 1u) * LATER_PIECE, l->n));
 }
 
 typedef struct later_rows {
@@ -1735,7 +1743,7 @@ static void later_piled_free(pgb_later *l) {
         free(j->own_pts);
         free(j->own_subs);
     }
-    for (int i = 0; i < l->nthreads; i++) pgb_plan_room_empty(&l->rooms[i].plans);
+    for (int i = 0; i < l->n_rooms; i++) pgb_plan_room_empty(&l->rooms[i].plans);
     free(l->span);
     l->span = NULL;
 }
@@ -1773,12 +1781,9 @@ static void behind_paint_task(int idx, int wid, void *v) {
 
 /* Whoever is done with the last piece has the painting begin */
 static void behind_plan_task(int idx, int wid, void *v) {
-    (void)wid; /* the same one for all in what is left for later: there are as many rooms as may be at it */
+    (void)wid;
     pgb_later *const l = (pgb_later *)v;
-    int k = 0;
-    while (atomic_exchange_explicit(&l->rooms[k].taken, true, memory_order_acquire)) k = (k + 1) % l->nthreads;
-    later_plan(l, (size_t)idx * LATER_BEHIND, PGB_MIN(((size_t)idx + 1u) * LATER_BEHIND, l->n), &l->rooms[k].plans);
-    atomic_store_explicit(&l->rooms[k].taken, false, memory_order_release);
+    later_plan(l, (size_t)idx * LATER_BEHIND, PGB_MIN(((size_t)idx + 1u) * LATER_BEHIND, l->n));
     if (atomic_fetch_sub_explicit(&l->to_plan, 1, memory_order_acq_rel) != 1) return;
     l->is_painted = later_spans(l);
     if (l->is_painted) pgb_async_go(&l->painting);

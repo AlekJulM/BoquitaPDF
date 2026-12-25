@@ -97,6 +97,7 @@ static inline uint8_t pgb_f2u8(double v) {
 int pgb_num_cpus(void);
 int pgb_num_all_cpus(void);
 
+/* Two tasks may have the same worker_id at once: it is not to pick memory by, unless it is guarded */
 typedef void (*pgb_parallel_fn)(int task_idx, int worker_id, void *ctx);
 void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx);
 void pgb_parallel_for_all_cpus(int count, pgb_parallel_fn fn, void *ctx);
