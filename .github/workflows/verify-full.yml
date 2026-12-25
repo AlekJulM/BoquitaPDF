@@ -1,6 +1,9 @@
 name: Full 14-Page Fidelity & Real PDFs Corpus
 
 on:
+  push:
+    branches: [ v5-wip ]
+    paths: [ .github/workflows/verify-full.yml ]
   workflow_dispatch:
     inputs:
       seed:
