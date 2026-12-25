@@ -6448,6 +6448,175 @@ static PGB_ALWAYS_INLINE bool poly_crosses_f(const float *x, const float *y, int
     return false;
 }
 
+/* The same for polygons of up to 16 corners, which are nearly all the tiny ones, with little to foresee corner by corner.
+ * The sums come out bit for bit as above */
+#if PGB_AVX2 || PGB_ARM64
+#define PGB_POLY16 1
+enum { POLY16 = 16, F16_PARTS = PGB_AVX2 ? 2 : 4 };
+#if PGB_AVX2
+typedef __m256 f8;
+static const uint32_t k_lanes[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+#define F_LOAD(p)      _mm256_loadu_ps(p)
+#define F_STORE(p, a)  _mm256_storeu_ps(p, a)
+#define F_ALL(v)       _mm256_set1_ps(v)
+#define F_SUB(a, b)    _mm256_sub_ps(a, b)
+#define F_DIV(a, b)    _mm256_div_ps(a, b)
+#define F_LEAST(a, b)  _mm256_min_ps(a, b)
+#define F_MOST(a, b)   _mm256_max_ps(a, b)
+/* a where d is not next to nothing, and 0 there */
+#define F_UNLESS_TINY(a, d) _mm256_and_ps(a, _mm256_cmp_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.0f), d), _mm256_set1_ps(1e-12f), _CMP_GT_OQ))
+#define F_BITS_LT(a, b) ((unsigned)_mm256_movemask_ps(_mm256_cmp_ps(a, b, _CMP_LT_OQ)))
+#define F_BITS_LE(a, b) ((unsigned)_mm256_movemask_ps(_mm256_cmp_ps(a, b, _CMP_LE_OQ)))
+/* The lanes of part k below n, and v in the rest */
+#define F_FILL(a, k, n, v) _mm256_blendv_ps(v, a, _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(n), \
+                                            _mm256_loadu_si256((const __m256i *)(k_lanes + 8 * (k))))))
+#define F_NEXT(a, after)  _mm256_permutevar8x32_ps(_mm256_blend_ps(a, after, 1), _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 0))
+#define F_PREV(a, before) _mm256_permutevar8x32_ps(_mm256_blend_ps(a, before, 0x80), _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6))
+enum { F_WIDE = 8 };
+#else
+typedef float32x4_t f8;
+static const uint32_t k_lanes[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+static PGB_ALWAYS_INLINE unsigned f_bits(uint32x4_t m) {
+    static const uint32_t k_weight[4] = { 1, 2, 4, 8 };
+    return vaddvq_u32(vandq_u32(m, vld1q_u32(k_weight)));
+}
+#define F_LOAD(p)      vld1q_f32(p)
+#define F_STORE(p, a)  vst1q_f32(p, a)
+#define F_ALL(v)       vdupq_n_f32(v)
+#define F_SUB(a, b)    vsubq_f32(a, b)
+#define F_DIV(a, b)    vdivq_f32(a, b)
+#define F_LEAST(a, b)  vminq_f32(a, b)
+#define F_MOST(a, b)   vmaxq_f32(a, b)
+#define F_UNLESS_TINY(a, d) vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a), vcagtq_f32(d, vdupq_n_f32(1e-12f))))
+#define F_BITS_LT(a, b) f_bits(vcltq_f32(a, b))
+#define F_BITS_LE(a, b) f_bits(vcleq_f32(a, b))
+#define F_FILL(a, k, n, v) vbslq_f32(vcltq_u32(vld1q_u32(k_lanes + 4 * (k)), vdupq_n_u32((uint32_t)(n))), a, v)
+#define F_NEXT(a, after)  vextq_f32(a, after, 1)
+#define F_PREV(a, before) vextq_f32(before, a, 3)
+enum { F_WIDE = 4 };
+#endif
+/* Left to the compiler to fuse or not, as in the plain code, which gives the same numbers then. Only gcc for ARM fuses the
+ * other product in vectors than in plain code, so there it is told */
+#if PGB_ARM64 && !defined(__clang__)
+#define F_CROSS(a, b, c, d) vfmaq_f32(vnegq_f32(vmulq_f32(c, d)), a, b)
+#else
+#define F_CROSS(a, b, c, d) ((a) * (b) - (c) * (d))
+#endif
+#define F_MULADD(a, b, c)   ((c) + (a) * (b))
+#define F_EACH(k) for (int k = 0; k < F16_PARTS; k++)
+typedef struct f16 { f8 p[F16_PARTS]; } f16;
+
+/* n numbers, and in the places left over the first again */
+static PGB_ALWAYS_INLINE f16 f16_ring(const float *v, int n) {
+    f16 r;
+    const f8 first = F_ALL(v[0]);
+    F_EACH(k) r.p[k] = F_FILL(F_LOAD(v + F_WIDE * k), k, n, first);
+    return r;
+}
+/* For each corner the one after, with `fill` in the places left over, and the one before. `first` is what f16_ring fills with */
+static PGB_ALWAYS_INLINE f16 f16_next(const f16 *a, int n, float first, float fill) {
+    f16 r;
+    F_EACH(k) r.p[k] = F_FILL(F_NEXT(a->p[k], k + 1 < F16_PARTS ? a->p[(k + 1) % F16_PARTS] : F_ALL(first)), k, n, F_ALL(fill));
+    return r;
+}
+static PGB_ALWAYS_INLINE f16 f16_prev(const f16 *a, float last) {
+    f16 r;
+    F_EACH(k) r.p[k] = F_PREV(a->p[k], k > 0 ? a->p[k > 0 ? k - 1 : 0] : F_ALL(last));
+    return r;
+}
+static PGB_ALWAYS_INLINE unsigned ring_next(unsigned bits, int n) { return bits >> 1 | (bits & 1) << (n - 1); }
+static PGB_ALWAYS_INLINE unsigned ring_prev(unsigned bits, int n) { return (bits << 1 | bits >> (n - 1)) & ((1u << n) - 1u); }
+
+/* poly_crosses_f, for those that are not convex */
+static __attribute__((noinline)) bool poly16_crosses(const float *x, const float *y, int n) {
+    const unsigned all = (1u << n) - 1u;
+    const f16 cx = f16_ring(x, n), cy = f16_ring(y, n);
+    unsigned apart[16]; /* of each edge, the others whose ends it leaves one on each side */
+    for (int i = 0; i < n; i++) {
+        const int j = i + 1 < n ? i + 1 : 0;
+        const f8 xi = F_ALL(x[i]), yi = F_ALL(y[i]), dx = F_ALL(x[j] - x[i]), dy = F_ALL(y[j] - y[i]), zero = F_ALL(0.0f);
+        unsigned left = 0, right = 0;
+        F_EACH(k) {
+            const f8 t = F_CROSS(dx, F_SUB(cy.p[k], yi), dy, F_SUB(cx.p[k], xi));
+            left |= F_BITS_LT(zero, t) << (F_WIDE * k);
+            right |= F_BITS_LT(t, zero) << (F_WIDE * k);
+        }
+        left &= all;
+        right &= all;
+        apart[i] = (left & ring_next(right, n)) | (right & ring_next(left, n));
+    }
+    for (int i = 0; i < n; i++) {
+        unsigned m = apart[i] & ~((4u << i) - 1u); /* from i + 2 on */
+        if (i == 0) m &= ~(1u << (n - 1));
+        for (; m; m &= m - 1) if (apart[__builtin_ctz(m)] >> i & 1) return true;
+    }
+    return false;
+}
+
+/* Its area, and whether it is certain that the outline does not cross itself. `upright`: two edges in a row go straight up or
+ * down, and that is for poly_crosses_f to tell */
+static PGB_ALWAYS_INLINE bool poly16_measure(const float *x, const float *y, int n, float *area, bool *upright) {
+    const f16 x0 = f16_ring(x, n), y0 = f16_ring(y, n);
+    const f16 x1 = f16_next(&x0, n, x[0], x[1]), y1 = f16_next(&y0, n, y[0], y[1]);
+    const f16 x2 = f16_next(&x1, n, x[1], x[1]), y2 = f16_next(&y1, n, y[1], y[1]);
+    const unsigned all = (1u << n) - 1u;
+    float part[16], sum = 0.0f;
+    unsigned east = 0, west = 0, left = 0, right = 0;
+    F_EACH(k) {
+        const f8 dx = F_SUB(x1.p[k], x0.p[k]), dy = F_SUB(y1.p[k], y0.p[k]), zero = F_ALL(0.0f);
+        const f8 turn = F_CROSS(dx, F_SUB(y2.p[k], y0.p[k]), dy, F_SUB(x2.p[k], x0.p[k]));
+        F_STORE(part + F_WIDE * k, F_CROSS(x0.p[k], y1.p[k], x1.p[k], y0.p[k]));
+        east |= F_BITS_LT(x0.p[k], x1.p[k]) << (F_WIDE * k);
+        west |= F_BITS_LT(x1.p[k], x0.p[k]) << (F_WIDE * k);
+        left |= F_BITS_LT(zero, turn) << (F_WIDE * k);
+        right |= F_BITS_LT(turn, zero) << (F_WIDE * k);
+    }
+    for (int i = 0; i < n; i++) sum += part[i];
+    *area = 0.5f * fabsf(sum);
+    /* An edge that goes straight up or down counts as the one before it */
+    const unsigned still = all & ~(east | west);
+    east &= all;
+    east |= ring_prev(east, n) & still;
+    *upright = (still & ring_prev(still, n)) != 0;
+    return n < 4 || (!*upright && ((left & all) == 0 || (right & all) == 0) && __builtin_popcount(east ^ ring_prev(east, n)) <= 2);
+}
+
+/* sh_clip_poly_axis on both sides of a line at once */
+static PGB_ALWAYS_INLINE void poly16_cut(const float *x, const float *y, int n, bool is_y, float bound,
+                                         float ox[2][34], float oy[2][34], int on[2]) {
+    const f16 cx = f16_ring(x, n), cy = f16_ring(y, n), px = f16_prev(&cx, x[n - 1]), py = f16_prev(&cy, y[n - 1]);
+    const f8 at = F_ALL(bound);
+    float qx[16], qy[16];
+    unsigned in0 = 0, in1 = 0;
+    F_EACH(k) {
+        const f8 cv = is_y ? cy.p[k] : cx.p[k], pv = is_y ? py.p[k] : px.p[k], dv = F_SUB(cv, pv);
+        const f8 t = F_UNLESS_TINY(F_DIV(F_SUB(at, pv), dv), dv);
+        F_STORE(qx + F_WIDE * k, F_MULADD(t, F_SUB(cx.p[k], px.p[k]), px.p[k]));
+        F_STORE(qy + F_WIDE * k, F_MULADD(t, F_SUB(cy.p[k], py.p[k]), py.p[k]));
+        in0 |= F_BITS_LE(cv, at) << (F_WIDE * k);
+        in1 |= F_BITS_LE(at, cv) << (F_WIDE * k);
+    }
+    in0 &= (1u << n) - 1u;
+    in1 &= (1u << n) - 1u;
+    unsigned cross0 = in0 ^ ring_prev(in0, n), cross1 = in1 ^ ring_prev(in1, n);
+    int a = 0, b = 0;
+    for (int i = 0; i < n; i++, in0 >>= 1, in1 >>= 1, cross0 >>= 1, cross1 >>= 1) {
+        ox[0][a] = ox[1][b] = qx[i];
+        oy[0][a] = oy[1][b] = qy[i];
+        a += cross0 & 1;
+        b += cross1 & 1;
+        ox[0][a] = ox[1][b] = x[i];
+        oy[0][a] = oy[1][b] = y[i];
+        a += in0 & 1;
+        b += in1 & 1;
+    }
+    on[0] = a;
+    on[1] = b;
+}
+#else
+#define PGB_POLY16 0
+#endif
+
 /* Split a sub-pixel polygon (bbox <= 1x1 px) into exact pixel coverages (1, 2, or 4 pixels).
  * Zero-floorf integer binning + exact 4-mul box split for rectangles! */
 static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *ty, int n,
@@ -6462,10 +6631,19 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
     int iy1 = (int)my1; if (my1 < (float)iy1) iy1--;
     if (ix1 < ix0) ix1 = ix0;
     if (iy1 < iy0) iy1 = iy0;
-    if (PGB_UNLIKELY(poly_crosses_f(tx, ty, n))) return -1;
+    float area;
+#if PGB_POLY16
+    if (PGB_LIKELY(n <= POLY16)) {
+        bool upright;
+        if (!poly16_measure(tx, ty, n, &area, &upright) && (upright ? poly_crosses_f(tx, ty, n) : poly16_crosses(tx, ty, n))) return -1;
+    } else
+#endif
+    {
+        if (PGB_UNLIKELY(poly_crosses_f(tx, ty, n))) return -1;
+        area = poly_area_f(tx, ty, n);
+    }
     if (PGB_LIKELY(ix0 == ix1 && iy0 == iy1)) {
         if ((unsigned)ix0 >= (unsigned)W || (unsigned)iy0 >= (unsigned)H) return 0;
-        float area = poly_area_f(tx, ty, n);
         if (area <= 1e-7f) return 0;
         out_ix[0] = ix0; out_iy[0] = iy0;
         out_cov[0] = area > 1.0f ? 1.0f : area;
@@ -6473,7 +6651,6 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
     }
     if (ix1 - ix0 > 1 || iy1 - iy0 > 1) return -1; /* spans > 2x2 -> fallback to general rasterizer */
 
-    float area = poly_area_f(tx, ty, n);
     if (area <= 1e-7f) return 0;
     float bw = maxx - minx, bh = maxy - miny;
     float box_a = bw * bh;
@@ -6507,6 +6684,35 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
     int cnt = 0;
     float xsplit = (float)ix1;
     float ysplit = (float)iy1;
+#if PGB_POLY16
+    if (PGB_LIKELY(n <= 12)) { /* so that what the first cut leaves fits too */
+        float hx[2][34], hy[2][34];
+        int hn[2] = { n, 0 };
+        if (ix0 != ix1) poly16_cut(tx, ty, n, false, xsplit, hx, hy, hn);
+        for (int px = ix0; px <= ix1; px++) {
+            const float *const bx = ix0 == ix1 ? tx : hx[px - ix0], *const by = ix0 == ix1 ? ty : hy[px - ix0];
+            const int bn = hn[px - ix0];
+            if ((unsigned)px >= (unsigned)W || bn < 3) continue;
+            float qx[2][34], qy[2][34];
+            int qn[2];
+            if (iy0 != iy1 && PGB_LIKELY(bn <= 14)) {
+                poly16_cut(bx, by, bn, true, ysplit, qx, qy, qn);
+            } else if (iy0 != iy1) {
+                for (int k = 0; k < 2; k++) qn[k] = sh_clip_poly_axis(bx, by, bn, qx[k], qy[k], 28, true, k == 1, ysplit);
+            }
+            for (int py = iy0; py <= iy1; py++) {
+                if ((unsigned)py >= (unsigned)H) continue;
+                const float a = iy0 == iy1 ? poly_area_f(bx, by, bn) : poly_area_f(qx[py - iy0], qy[py - iy0], qn[py - iy0]);
+                if (a > 1e-7f) {
+                    out_ix[cnt] = px; out_iy[cnt] = py;
+                    out_cov[cnt] = a > 1.0f ? 1.0f : a;
+                    cnt++;
+                }
+            }
+        }
+        return cnt;
+    }
+#endif
     for (int px = ix0; px <= ix1; px++) {
         if ((unsigned)px >= (unsigned)W) continue;
         float bx[24], by[24];
