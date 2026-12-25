@@ -6752,10 +6752,29 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
 }
 
 /* Inline fast sub-pixel Shoelace fill for tiny 3..16-vertex single-subpath polygons (exact pixel clip!) */
+/* What a tiny polygon leaves on a pixel, already multiplied by its coverage. The clip comes last, on the rounded values:
+ * the slices of a wave do not know it */
+static PGB_ALWAYS_INLINE void paint_dot(pgb_surface *surf, size_t i, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa) {
+    if (surf->clip) {
+        const uint32_t c = surf->clip[i];
+        if (c == 0) return;
+        if (c < 255u) {
+            sr = (sr * c + 127u) / 255u; sg = (sg * c + 127u) / 255u;
+            sb = (sb * c + 127u) / 255u; sa = (sa * c + 127u) / 255u;
+        }
+    }
+    const uint32_t inv = 255u - sa;
+    uint8_t *const dp = surf->rgba + i * 4u;
+    uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
+    uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
+    uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
+    uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
+}
+
 static inline bool try_fast_subpixel_fill(render_ctx *rc, const gs_state *g) {
     if (rc->grp || rc->path.has_deferred_cubics || rc->path.subs_len != 1) return false;
     uint32_t n = rc->path.subs[0].count;
-    if (n < 3 || n > 16 || g->bm != PGB_BM_NORMAL || rc->surf->clip || g->smask) return false;
+    if (n < 3 || n > 16 || g->bm != PGB_BM_NORMAL || g->smask) return false;
     const pgb_pt *pts = rc->path.pts + rc->path.subs[0].start;
     float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
     float me = (float)g->ctm.e, mf = (float)g->ctm.f;
@@ -6784,15 +6803,8 @@ static inline bool try_fast_subpixel_fill(render_ctx *rc, const gs_state *g) {
         for (int k = 0; k < np; k++) {
             uint32_t sa = (uint32_t)(pix_cov[k] * g->ca * 255.0f + 0.5f);
             if (sa > 0) {
-                uint32_t inv = 255u - sa;
-                uint32_t sr = (uint32_t)(g->fr * (float)sa + 0.5f);
-                uint32_t sg = (uint32_t)(g->fg * (float)sa + 0.5f);
-                uint32_t sb = (uint32_t)(g->fb * (float)sa + 0.5f);
-                uint8_t *dp = rc->surf->rgba + ((size_t)pix_y[k] * (size_t)W + (size_t)pix_x[k]) * 4u;
-                uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
-                uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
-                uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
-                uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
+                paint_dot(rc->surf, (size_t)pix_y[k] * (size_t)W + (size_t)pix_x[k], (uint8_t)(g->fr * (float)sa + 0.5f),
+                          (uint8_t)(g->fg * (float)sa + 0.5f), (uint8_t)(g->fb * (float)sa + 0.5f), (uint8_t)sa);
             }
         }
     }
@@ -7552,11 +7564,12 @@ typedef struct ir_wave_ctx {
     int stroke_cap;
     float dot_radius;
     bool allow_disk_clip;
-    bool allow_subpx_dot;
+    bool allow_full_fill;
     bool stroke_dot_ok;
     bool pen_could; /* pen_is_fine but for its width */
     speck_tab *speck_tab; /* for the width at the start, or NULL */
     bool has_rect_clip;
+    bool has_mask_clip; /* of any other shape: the slices need not know which, it is applied when they are painted */
     float clip_x0, clip_y0, clip_x1, clip_y1;
     char neutral_gs[8][32];
     int n_neutral_gs;
@@ -8496,7 +8509,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     }
                 }
                 if (sp_active) {
-                    if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && !has_flushed_path && sp_n >= 3) {
+                    if (!in_cont && !sl->has_cont && !has_flushed_path && sp_n >= 3) {
                         float tx[16], ty[16];
                         float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
                         for (int i = 0; i < sp_n; i++) {
@@ -8534,7 +8547,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     ir_flush_sp(&lpath, spx, spy, &sp_n, &sp_active, &sp_closed);
                 }
                 if (raw_c_active) ir_flush_raw_cubics(&lpath, raw_c, &n_raw_c, &raw_c_active, &raw_c_closed, raw_sx, raw_sy);
-                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && !has_flushed_path && ir_lpath_covers_surface(&lpath, ctx->ctm, ctx->W, ctx->H)) {
+                if (ctx->allow_full_fill && !in_cont && !sl->has_cont && !has_flushed_path && ir_lpath_covers_surface(&lpath, ctx->ctm, ctx->W, ctx->H)) {
                     if (!had_paint) sl->needs_empty_path_at_entry = true;
                     had_paint = true;
                     if (frgb_dirty) {
@@ -8549,7 +8562,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     n_nums = 0;
                     continue;
                 }
-                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && !has_flushed_path && lpath.subs_len == 1 &&
+                if (!in_cont && !sl->has_cont && !has_flushed_path && lpath.subs_len == 1 &&
                     lpath.subs[0].count >= 3 && lpath.subs[0].count <= 32) {
                     const pgb_pt *pts = lpath.pts + lpath.subs[0].start;
                     uint32_t n = lpath.subs[0].count;
@@ -8772,7 +8785,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 if (ir_clip_pending || sl->has_dots) { ok = false; break; }
                 if (sp_active) ir_flush_sp(&lpath, spx, spy, &sp_n, &sp_active, &sp_closed);
                 if (raw_c_active) ir_flush_raw_cubics(&lpath, raw_c, &n_raw_c, &raw_c_active, &raw_c_closed, raw_sx, raw_sy);
-                if (ctx->allow_subpx_dot && !in_cont && !sl->has_cont && !has_flushed_path && ir_lpath_covers_surface(&lpath, ctx->ctm, ctx->W, ctx->H)) {
+                if (ctx->allow_full_fill && !in_cont && !sl->has_cont && !has_flushed_path && ir_lpath_covers_surface(&lpath, ctx->ctm, ctx->W, ctx->H)) {
                     if (!had_paint) sl->needs_empty_path_at_entry = true;
                     had_paint = true;
                     has_non_dot_paint = true;
@@ -9072,19 +9085,12 @@ static void ir_dots_task(int idx, int wid, void *v) {
     (void)wid;
     const ir_owed *o = (const ir_owed *)v;
     const size_t W = (size_t)o->surf->w;
-    uint8_t *const rgba = o->surf->rgba;
     const uint32_t rows = o->rows, y0 = (uint32_t)idx * rows;
     for (int k = 0; k < o->n_runs; k++) {
         const ir_dot *const d = o->runs[k].d;
         for (size_t di = 0; di < o->runs[k].n; di++) {
             if ((uint32_t)d[di].iy - y0 >= rows) continue;
-            uint32_t sa = d[di].sa;
-            uint32_t inv = 255u - sa;
-            uint8_t *dp = rgba + ((size_t)d[di].iy * W + (size_t)d[di].ix) * 4u;
-            uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(d[di].sr + ((t0 + (t0 >> 8)) >> 8));
-            uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(d[di].sg + ((t1 + (t1 >> 8)) >> 8));
-            uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(d[di].sb + ((t2 + (t2 >> 8)) >> 8));
-            uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
+            paint_dot(o->surf, (size_t)d[di].iy * W + (size_t)d[di].ix, d[di].sr, d[di].sg, d[di].sb, d[di].sa);
         }
     }
 }
@@ -9127,7 +9133,8 @@ static void ir_owed_pay(render_ctx *rc, ir_owed *o) {
 static bool slice_fits(const render_ctx *rc, const ir_wave_ctx *w, const ir_slice *sl) {
     const gs_state *g = &rc->stk[rc->sp];
     bool slice_lt_ok = (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt));
-    bool slice_clip_ok = (!rc->surf->clip && !w->has_rect_clip) ||
+    bool slice_clip_ok = (!rc->surf->clip && !w->has_rect_clip && !w->has_mask_clip) ||
+                         (rc->surf->clip && w->has_mask_clip && !g->clip_is_rect) ||
                          (rc->surf->clip && w->has_rect_clip && g->clip_is_rect &&
                           g->clip_x0 == w->clip_x0 && g->clip_y0 == w->clip_y0 &&
                           g->clip_x1 == w->clip_x1 && g->clip_y1 == w->clip_y1);
@@ -9221,7 +9228,7 @@ enum { HALFWAY_MOST = 65536 };
 static bool wave_state_is_plain(const render_ctx *rc) {
     const gs_state *g = &rc->stk[rc->sp];
     return !rc->grp && rc->bi_len == 0 && (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt)) && rc->oc_hidden_depth == 0 &&
-           (!rc->surf->clip || g->clip_is_rect) && !g->smask && g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->fill_is_pat &&
+           !g->smask && g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->fill_is_pat &&
            !g->stroke_is_pat && g->text_render_mode < 4 && g->fill_cs_name[0] == '\0' && g->stroke_cs_name[0] == '\0';
 }
 
@@ -9252,7 +9259,7 @@ static void wave_ctx_of(render_ctx *rc, ir_wave_ctx *w, ir_slice *slices, speck_
     w->allow_disk_clip = (!rc->surf->clip && rc->lt != NULL &&
                             (!pgb_clip_lt_is_active(rc->lt) || rc->sp <= rc->lt_base_sp) &&
                             (int64_t)rc->surf->w * (int64_t)rc->surf->h <= 4194304);
-    w->allow_subpx_dot = (!rc->surf->clip);
+    w->allow_full_fill = (!rc->surf->clip);
     w->stroke_dot_ok = (g0->dash_len == 0 && g0->CA >= 0.999f && wpx0 <= 8.0 &&
                           (int64_t)rc->surf->w * (int64_t)rc->surf->h <= 4194304);
     w->pen_could = pen_is_fine(g0, 1.0 / g0->ctm_scale, rc->surf->w, rc->surf->h);
@@ -9263,6 +9270,7 @@ static void wave_ctx_of(render_ctx *rc, ir_wave_ctx *w, ir_slice *slices, speck_
         w->speck_tab = *tab;
     }
     w->has_rect_clip = (rc->surf->clip != NULL && g0->clip_is_rect);
+    w->has_mask_clip = (rc->surf->clip != NULL && !g0->clip_is_rect);
     w->clip_x0 = g0->clip_x0; w->clip_y0 = g0->clip_y0;
     w->clip_x1 = g0->clip_x1; w->clip_y1 = g0->clip_y1;
     w->n_neutral_gs = rc->n_neutral_gs;
@@ -9942,8 +9950,8 @@ static bool ahead_fits(render_ctx *rc, const ir_ahead *a) {
     wave_ctx_of(rc, &now, NULL, NULL);
     return memcmp(&now.ctm, &w->ctm, sizeof(now.ctm)) == 0 && now.ctm_scale == w->ctm_scale && now.ctm_scale2 == w->ctm_scale2 &&
            now.flat_tol_u == w->flat_tol_u && now.tz == w->tz && now.keep_tiny == w->keep_tiny && now.W == w->W && now.H == w->H &&
-           now.stroke_cap == w->stroke_cap && now.allow_subpx_dot == w->allow_subpx_dot && now.allow_disk_clip == w->allow_disk_clip &&
-           now.has_rect_clip == w->has_rect_clip && now.clip_x0 == w->clip_x0 && now.clip_y0 == w->clip_y0 &&
+           now.stroke_cap == w->stroke_cap && now.allow_full_fill == w->allow_full_fill && now.allow_disk_clip == w->allow_disk_clip &&
+           now.has_rect_clip == w->has_rect_clip && now.has_mask_clip == w->has_mask_clip && now.clip_x0 == w->clip_x0 && now.clip_y0 == w->clip_y0 &&
            now.clip_x1 == w->clip_x1 && now.clip_y1 == w->clip_y1 &&
            now.n_neutral_gs == w->n_neutral_gs && memcmp(now.neutral_gs, w->neutral_gs, sizeof(now.neutral_gs)) == 0;
 }
