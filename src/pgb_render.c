@@ -7601,15 +7601,7 @@ static inline bool ir_lpath_covers_surface(const pgb_path *lp, pgb_mat ctm, int 
     }
     if (nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= 1e-6) nv--;
     if (nv < 3) return false;
-    int sign = 0;
-    for (int i = 0; i < nv; i++) {
-        int j = (i + 1) % nv, k = (i + 2) % nv;
-        double cr = (vx[j] - vx[i]) * (vy[k] - vy[j]) - (vy[j] - vy[i]) * (vx[k] - vx[j]);
-        if (fabs(cr) <= 1e-6) continue;
-        int s = (cr > 0.0) ? 1 : -1;
-        if (sign == 0) sign = s;
-        else if (s != sign) return false;
-    }
+    const int sign = pgb_convex_turn(vx, vy, nv, 1e-6);
     if (sign == 0) return false;
     double cx[4] = { 0.0, (double)W, (double)W, 0.0 };
     double cy[4] = { 0.0, 0.0, (double)H, (double)H };

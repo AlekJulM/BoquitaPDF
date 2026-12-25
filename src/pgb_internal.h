@@ -645,6 +645,23 @@ typedef enum pgb_blend_mode {
     PGB_BM_COLOR
 } pgb_blend_mode;
 
+/* 1 or -1, the side a closed polygon turns to, if it is convex; 0 if it is not. A star turns always to the same side too, but
+ * goes around more than once: it also has to go up and come down only once. Turns up to `eps` count as none */
+static inline int pgb_convex_turn(const double *x, const double *y, int n, double eps) {
+    int turn = 0, up = 0, first = 0, flips = 0;
+    for (int i = 0; i < n; i++) {
+        const int j = (i + 1) % n, k = (i + 2) % n;
+        const double t = (x[j] - x[i]) * (y[k] - y[j]) - (y[j] - y[i]) * (x[k] - x[j]);
+        const int d = (t > eps) - (t < -eps), v = (y[j] > y[i]) - (y[j] < y[i]);
+        if (d * turn < 0) return 0;
+        if (d) turn = d;
+        if (v && up && v != up) flips++;
+        if (v) up = v;
+        if (!first) first = v;
+    }
+    return flips + (up != first) <= 2 ? turn : 0;
+}
+
 pgb_blend_mode pgb_parse_blend_mode(const char *name);
 
 typedef struct pgb_surface {

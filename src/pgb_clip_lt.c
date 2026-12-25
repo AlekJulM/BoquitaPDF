@@ -1959,16 +1959,7 @@ static bool lt_path_covers_bbox(const pgb_path *path, pgb_mat ctm,
     if (hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= 1e-9) nv--;
     if (nv < 3) return false;
 
-    /* Certify convex polygon by consistent cross-product sign */
-    int sign = 0;
-    for (int i = 0; i < nv; i++) {
-        int j = (i + 1) % nv, k = (i + 2) % nv;
-        double cr = (vx[j] - vx[i]) * (vy[k] - vy[j]) - (vy[j] - vy[i]) * (vx[k] - vx[j]);
-        if (fabs(cr) <= 1e-9) continue;
-        int s = (cr > 0.0) ? 1 : -1;
-        if (sign == 0) sign = s;
-        else if (s != sign) return false;
-    }
+    const int sign = pgb_convex_turn(vx, vy, nv, 1e-9);
     if (sign == 0) return false;
 
     /* A convex polygon contains [x0,x1]x[y0,y1] iff it contains all 4 corners! */

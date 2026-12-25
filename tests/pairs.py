@@ -64,6 +64,7 @@ def dots(lines, gap, w):
 
 ROWS = [(20 + 30 * (k % 8), 20 + 30 * (k % 8) + 3 + 3 * k, 20 + 11 * k) for k in range(24)]
 GRID = ' '.join('%g %g 1.5 1.5 re' % (1 + 3 * (k % 10), 1 + 3 * (k // 10)) for k in range(100))
+STAR = '176 -191 m -31 258 l -127 -227 l 236 109 l -255 51 l h'
 CASES = {
     'tile-hole': (*tiles('.2 .4 .8 rg 2 2 26 26 re 9 9 12 12 re f*', (0, 0, 30, 30), 30), 2),
     'tile-hole-winding': (*tiles('.2 .4 .8 rg 2 2 26 26 re 9 9 m 9 21 l 21 21 l 21 9 l h f', (0, 0, 30, 30), 30), 2),
@@ -88,6 +89,9 @@ CASES = {
     'wave-dense': (('.1 .2 .6 RG 9 w 1 j ' + wave(90000),), ('.1 .2 .6 RG 9 w 1 j ' + wave(3000),), 6),
     'wave-dense-faint': (('/A gs .1 .2 .6 RG 9 w 1 j ' + wave(90000), '/ExtGState<</A<</CA .5>>>>'),
                          ('/A gs .1 .2 .6 RG 9 w 1 j ' + wave(3000), '/ExtGState<</A<</CA .5>>>>'), 4),
+    'star-hole-clip': (('q 1 0 0 1 150 150 cm -52 -52 104 104 re W n .7 .1 .3 rg ' + STAR + ' f* Q',), ('',), 0),
+    'star-clip-winding': (('q 1 0 0 1 150 150 cm -52 -52 104 104 re W n .7 .1 .3 rg ' + STAR + ' f Q',),
+                          ('.7 .1 .3 rg 98 98 104 104 re f',), 1),
     'spaces': (('BT /F .4 Tf 20 100 Td 0.4 TL ' + '(%s) Tj T* ' % (' ' * 600) * 40 + 'ET', '/Font<</F 5 0 R>>', [FONT]), ('',), 0),
 }
 
