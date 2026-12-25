@@ -633,6 +633,7 @@ typedef struct render_ctx {
     size_t stroke_len, stroke_cap;
 
     /* Exact 4x4 subpixel bitmask batch for same-color opaque round-cap zero-length strokes (ISO 32000 §8.4.3.3) */
+    pgb_room hair_room;     /* what hairlines add up in, kept from one path to the next */
     uint16_t *dot_mask;
     bool dot_active;
     uint8_t dot_r, dot_g, dot_b;
@@ -4185,6 +4186,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             exec_content_end(&sub);
             flush_stroke_batch(&sub);
             free(sub.dot_mask);
+            free(sub.hair_room.p);
             free(sub.specks);
             free(sub.speck_tab);
             free(sub.stroke_batch);
@@ -4293,6 +4295,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         flush_stroke_batch(&sub);
         free_ir_pool(&sub);
         free(sub.dot_mask);
+        free(sub.hair_room.p);
         free(sub.specks);
         free(sub.speck_tab);
         free(sub.stroke_batch);
@@ -4365,6 +4368,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             doc->tex_nesting--;
             pgb_clip_lt_free(sub.lt);
             free(sub.dot_mask);
+            free(sub.hair_room.p);
             free(sub.specks);
             free(sub.speck_tab);
             free(sub.stroke_batch);
@@ -4476,6 +4480,7 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     exec_content_end(&sub);
     flush_stroke_batch(&sub);
     free(sub.dot_mask);
+    free(sub.hair_room.p);
     free(sub.specks);
     free(sub.speck_tab);
     free(sub.stroke_batch);
@@ -5232,7 +5237,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
         const pgb_blend_mode bm = rc->grp ? PGB_BM_NORMAL : g->bm;
         const uint8_t *smask = rc->grp ? NULL : g->smask;
         if (dst->rgba && !(g->dash_len == 0 && stroke_is_even(g) &&
-                           pgb_raster_hairlines(dst, path, g->ctm, g->lw * g->ctm_scale, g->sr, g->sg, g->sb, ink, bm, smask, rc->nthreads))) {
+                           pgb_raster_hairlines(dst, path, g->ctm, g->lw * g->ctm_scale, g->sr, g->sg, g->sb, ink, bm, smask, rc->nthreads, &rc->hair_room))) {
             pgb_raster_stroke(dst, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit,
                               gs_dash(g), g->dash_len, g->dash_phase, g->sr, g->sg, g->sb,
                               ink, bm, smask, rc->nthreads);
@@ -5636,6 +5641,7 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     flush_stroke_batch(&sub);
     free_ir_pool(&sub);
     free(sub.dot_mask);
+    free(sub.hair_room.p);
     free(sub.specks);
     free(sub.speck_tab);
     free(sub.stroke_batch);
@@ -10946,6 +10952,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     free_ir_pool(&rc);
     pgb_clip_lt_free(rc.lt);
     free(rc.dot_mask);
+    free(rc.hair_room.p);
     free(rc.specks);
     free(rc.speck_tab);
     free(rc.stroke_batch);

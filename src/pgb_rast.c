@@ -2708,6 +2708,19 @@ done:
     free(cov);
 }
 
+/* A large rectangle that has to be blended pixel by pixel, a few rows at a time */
+enum { FILL_ROWS = 24 };
+typedef struct fill_rows_ctx {
+    pgb_surface *surf;
+    const pgb_path *path;
+    pgb_mat ctm;
+    float r, g, b, alpha;
+    pgb_blend_mode bm;
+    const uint8_t *smask;
+    int y0, y1;
+} fill_rows_ctx;
+static void fill_rows_task(int idx, int wid, void *v);
+
 static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_intersect,
                              int W, int H, const pgb_path *path, pgb_mat ctm,
                              bool even_odd, float r, float g, float b, float alpha,
@@ -2781,6 +2794,11 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                         r, g, b, alpha, px_u32, base_a, base_sr, base_sg, base_sb, base_inv, bh
                     };
                     pgb_parallel_for_all_cpus(nb, rect_fill_band_task, &rctx);
+                    return;
+                }
+                if (!fast_norm && area_px >= 60000u && nthreads > 1 && row0 == 0 && row1 == H) {
+                    fill_rows_ctx all = { surf, path, ctm, r, g, b, alpha, bm, smask, iy0, iy1 };
+                    pgb_parallel_for((iy1 - iy0 + FILL_ROWS - 1) / FILL_ROWS, nthreads, fill_rows_task, &all);
                     return;
                 }
                 for (int y = PGB_MAX(iy0, row0); y < PGB_MIN(iy1, row1); y++) {
@@ -3257,6 +3275,14 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     free((void *)bctx.band_off);
     free(edges);
     free(over.v);
+}
+
+static void fill_rows_task(int idx, int wid, void *v) {
+    (void)wid;
+    const fill_rows_ctx *c = (const fill_rows_ctx *)v;
+    const int y0 = c->y0 + idx * FILL_ROWS;
+    raster_fill_impl(c->surf, NULL, false, c->surf->w, c->surf->h, c->path, c->ctm, false, c->r, c->g, c->b, c->alpha, c->bm,
+                     c->smask, 1, y0, PGB_MIN(y0 + FILL_ROWS, c->y1), NULL, NULL);
 }
 
 void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
@@ -4319,16 +4345,22 @@ static void hair_paint_task(int idx, int wid, void *v) {
 }
 
 bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
-                          float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+                          float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_room *room) {
     const bool any = path->pts_len > MAX_STROKE_PTS;
     if (!(width > 0.0) || width > (any ? HAIR_WIDEST : HAIR_MOST) || path->subs_len < 4096) return false;
     const size_t area = (size_t)surf->w * (size_t)surf->h;
     int n = nthreads < 1 ? 1 : nthreads > 16 ? 16 : nthreads;
     while (n > 0 && area * (size_t)n > ((size_t)1 << 26)) n--;
     if (n == 0) return false;
+    const size_t bytes = area * (size_t)n * sizeof(uint32_t);
+    if (room->cap < bytes) {
+        free(room->p); /* nothing in it is needed any more */
+        room->p = malloc(bytes);
+        room->cap = room->p ? bytes : 0;
+        if (!room->p) return false;
+    }
     hair_ctx c = { surf, path, (float)ctm.a, (float)ctm.b, (float)ctm.c, (float)ctm.d, (float)ctm.e, (float)ctm.f,
-                   malloc(area * (size_t)n * sizeof(uint32_t)), surf->h, n, 0, 0, (float)width, r, g, b, alpha, bm, smask, 0, false };
-    if (!c.len) return false;
+                   (uint32_t *)room->p, surf->h, n, 0, 0, (float)width, r, g, b, alpha, bm, smask, 0, false };
     c.most = any ? UINT32_MAX : (uint32_t)fmin(HAIR_MOST / width * (double)HAIR_ONE, 4294967294.0);
     pgb_parallel_for(n, nthreads, hair_length_task, &c);
     const int bands = (surf->h + 63) / 64;
@@ -4337,7 +4369,6 @@ bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, 
         c.measured = true;
         pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
     }
-    free(c.len);
     return !c.over;
 }
 

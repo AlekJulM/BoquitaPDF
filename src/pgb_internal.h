@@ -926,8 +926,13 @@ typedef struct pgb_stroke_seg {
 
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads);
 /* Many strokes far thinner than a pixel; false, and nothing painted, when they have to be resolved as outlines */
+/* Memory that a caller keeps from one call to the next; whoever uses it may make it grow */
+typedef struct pgb_room {
+    void *p;
+    size_t cap;
+} pgb_room;
 bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
-                          float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads);
+                          float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_room *room);
 
 /* Rasterize stroked path (handles sub-pixel strokes & sub-pixel dash duty-cycle!). */
 void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
