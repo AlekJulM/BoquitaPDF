@@ -19,9 +19,14 @@
 #define LT_SCALE        8388608.0   /* 2^23 */
 #define LT_SCALE_I      8388608
 #define LT_TWO_PI       (2.0 * M_PI)
-#define LT_CHUNK_MAX    128
-#define LT_CHUNK_SPLIT  64
+#define LT_CHUNK_MAX    64
+#define LT_CHUNK_SPLIT  32
 #define LT_DEAD_BATCH   8192
+
+/* Nested clips wait to be merged many at once, by sectors of the plane around the witness: what happens in one does not depend on
+ * the others. How many sectors there are never depends on the threads, since an arc is cut where they meet, and that rounds */
+enum { LT_WAIT_AFTER = 64 /* clips merged one by one before */, LT_WAIT_MOST = 2048, LT_SECTORS = 32, LT_SECTOR_ARCS = 4,
+       LT_BAND_ROWS = 32 /* not as many as threads either, for the same reason */ };
 
 typedef struct lt_cubic {
     double x0, y0, x1, y1, x2, y2, x3, y3;
@@ -61,9 +66,44 @@ typedef struct lt_disk_blk {
     float r_in;          /* guaranteed all-survive radius around (cx, cy) */
 } lt_disk_blk;
 
+
+/* What tells whether an arc has anything to do with a sector */
+typedef struct lt_arc_key { double th0, th1, r2_lo; } lt_arc_key;
+
+/* A clip that waits: its arcs, up to those of the next one, and the colour there was when it came */
+typedef struct lt_waiting {
+    int arcs_end;
+    int32_t q[4];
+} lt_waiting;
+
+typedef struct lt_batch {
+    lt_waiting *clips;
+    lt_live_arc *arcs;
+    lt_arc_key *keys;
+    int n, n_arcs, arcs_cap;
+} lt_batch;
+
+/* What the other cores do while more clips come: merge a batch by sectors, and integrate by rows what the one before it retired */
+typedef struct lt_job {
+    bool on;
+    pgb_async async;
+    lt_batch batch;
+    lt_live_arc *live; /* the boundary it starts from */
+    int n_live, n_sectors;
+    lt_dead_arc *dead;
+    int n_dead, dead_cap, base_y, end_y;
+} lt_job;
+
 struct pgb_clip_lt {
     int w, h;
     int nthreads;
+    bool sector; /* one of the sectors: what it retires is integrated by the whole */
+
+    lt_batch wait;
+    int n_merged;
+    lt_job job;
+    pgb_clip_lt *sectors;
+
     bool active;
     bool is_empty;
     bool diff_ready;
@@ -104,6 +144,9 @@ struct pgb_clip_lt {
     /* Right-to-left modular Q23 suffix-difference plane (W*H*4 * 4 bytes = 16 MB @ 1000^2) */
     uint32_t *diff;
 };
+
+static PGB_ALWAYS_INLINE double lt_min(double a, double b) { return a < b ? a : b; }
+static PGB_ALWAYS_INLINE double lt_max(double a, double b) { return a > b ? a : b; }
 
 static inline int32_t lt_f_to_q23(double v) {
     if (v <= 0.0) return 0;
@@ -210,8 +253,8 @@ static inline void lt_radial_bounds_sq(const lt_cubic *c, double ox, double oy,
     double w5 = d23;
     double w6 = d33;
 
-    double lo = fmin(fmin(fmin(w0, w1), fmin(w2, w3)), fmin(fmin(w4, w5), w6));
-    double hi = fmax(fmax(fmax(w0, w1), fmax(w2, w3)), fmax(fmax(w4, w5), w6));
+    double lo = lt_min(lt_min(lt_min(w0, w1), lt_min(w2, w3)), lt_min(lt_min(w4, w5), w6));
+    double hi = lt_max(lt_max(lt_max(w0, w1), lt_max(w2, w3)), lt_max(lt_max(w4, w5), w6));
     double pad = hi * 1e-9 + 1e-12;
     lo -= pad;
     hi += pad;
@@ -258,6 +301,9 @@ static double lt_ray_param_vec(const lt_cubic *c, double ox, double oy, double r
     double nx = -ry, ny = rx;
     double h0 = (c->x0 - ox) * nx + (c->y0 - oy) * ny;
     double h1 = (c->x3 - ox) * nx + (c->y3 - oy) * ny;
+    /* How far it is from the ray: a cubic too */
+    const double p1 = (c->x1 - ox) * nx + (c->y1 - oy) * ny, p2 = (c->x2 - ox) * nx + (c->y2 - oy) * ny;
+    const double d0 = 3.0 * (p1 - h0), d1 = 6.0 * (p2 - p1), d2 = 3.0 * (h1 - p2);
     double scale = fabs(rx) + fabs(ry) + 1.0;
     double tol = 1e-12 * scale;
     if (fabs(h0) <= tol) return 0.0;
@@ -268,14 +314,12 @@ static double lt_ray_param_vec(const lt_cubic *c, double ox, double oy, double r
     if (t <= 0.0 || t >= 1.0) t = 0.5;
 
     for (int it = 0; it < 16; it++) {
-        double px, py, dx, dy;
-        lt_eval_cubic(c, t, &px, &py);
-        double f = (px - ox) * nx + (py - oy) * ny;
+        const double mt = 1.0 - t;
+        const double f = mt * mt * (mt * h0 + 3.0 * t * p1) + t * t * (3.0 * mt * p2 + t * h1);
         if (fabs(f) <= tol) return t;
         if (f < 0.0) lo = t;
         else hi = t;
-        lt_eval_deriv(c, t, &dx, &dy);
-        double df = dx * nx + dy * ny;
+        const double df = mt * (mt * d0 + t * d1) + t * t * d2;
         if (df > 1e-12 * scale) {
             double tn = t - f / df;
             if (tn > lo && tn < hi) { t = tn; continue; }
@@ -319,10 +363,10 @@ static inline bool lt_cubics_certified_disjoint(const lt_cubic *ca, const lt_cub
         double a2 = ca->x2 * nx + ca->y2 * ny, a3 = ca->x3 * nx + ca->y3 * ny;
         double b0 = cb->x0 * nx + cb->y0 * ny, b1 = cb->x1 * nx + cb->y1 * ny;
         double b2 = cb->x2 * nx + cb->y2 * ny, b3 = cb->x3 * nx + cb->y3 * ny;
-        double alo = fmin(fmin(a0, a1), fmin(a2, a3));
-        double ahi = fmax(fmax(a0, a1), fmax(a2, a3));
-        double blo = fmin(fmin(b0, b1), fmin(b2, b3));
-        double bhi = fmax(fmax(b0, b1), fmax(b2, b3));
+        double alo = lt_min(lt_min(a0, a1), lt_min(a2, a3));
+        double ahi = lt_max(lt_max(a0, a1), lt_max(a2, a3));
+        double blo = lt_min(lt_min(b0, b1), lt_min(b2, b3));
+        double bhi = lt_max(lt_max(b0, b1), lt_max(b2, b3));
         if (blo > ahi || bhi < alo) return true;
     }
     double x1 = ca->x0, y1 = ca->y0;
@@ -378,14 +422,14 @@ static void lt_find_crossings_rec(const lt_cubic *ca, const lt_cubic *cb,
     lt_radial_bounds_sq(cb, ox, oy, &rb_lo, &rb_hi);
     if (ra_hi < rb_lo || rb_hi < ra_lo) return;
 
-    double ax0 = fmin(fmin(ca->x0, ca->x1), fmin(ca->x2, ca->x3));
-    double ax1 = fmax(fmax(ca->x0, ca->x1), fmax(ca->x2, ca->x3));
-    double ay0 = fmin(fmin(ca->y0, ca->y1), fmin(ca->y2, ca->y3));
-    double ay1 = fmax(fmax(ca->y0, ca->y1), fmax(ca->y2, ca->y3));
-    double bx0 = fmin(fmin(cb->x0, cb->x1), fmin(cb->x2, cb->x3));
-    double bx1 = fmax(fmax(cb->x0, cb->x1), fmax(cb->x2, cb->x3));
-    double by0 = fmin(fmin(cb->y0, cb->y1), fmin(cb->y2, cb->y3));
-    double by1 = fmax(fmax(cb->y0, cb->y1), fmax(cb->y2, cb->y3));
+    double ax0 = lt_min(lt_min(ca->x0, ca->x1), lt_min(ca->x2, ca->x3));
+    double ax1 = lt_max(lt_max(ca->x0, ca->x1), lt_max(ca->x2, ca->x3));
+    double ay0 = lt_min(lt_min(ca->y0, ca->y1), lt_min(ca->y2, ca->y3));
+    double ay1 = lt_max(lt_max(ca->y0, ca->y1), lt_max(ca->y2, ca->y3));
+    double bx0 = lt_min(lt_min(cb->x0, cb->x1), lt_min(cb->x2, cb->x3));
+    double bx1 = lt_max(lt_max(cb->x0, cb->x1), lt_max(cb->x2, cb->x3));
+    double by0 = lt_min(lt_min(cb->y0, cb->y1), lt_min(cb->y2, cb->y3));
+    double by1 = lt_max(lt_max(cb->y0, cb->y1), lt_max(cb->y2, cb->y3));
     if (ax1 + 1e-9 < bx0 || bx1 + 1e-9 < ax0 || ay1 + 1e-9 < by0 || by1 + 1e-9 < ay0) return;
 
     if (lt_cubics_certified_disjoint(ca, cb)) return;
@@ -574,8 +618,8 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
     if (fabs(cy1 - cy0) < 1e-12) return;
 
     /* Fast path: entire piece fits in a single pixel cell (row, col)! */
-    double r_lo_d = fmin(cy0, cy1), r_hi_d = fmax(cy0, cy1);
-    double c_lo_d = fmin(x0, x1),   c_hi_d = fmax(x0, x1);
+    double r_lo_d = lt_min(cy0, cy1), r_hi_d = lt_max(cy0, cy1);
+    double c_lo_d = lt_min(x0, x1),   c_hi_d = lt_max(x0, x1);
     int r0 = pgb_ifloor(r_lo_d + 1e-11);
     int r1 = pgb_ifloor(r_hi_d - 1e-11);
     if (r0 < band_y0) r0 = band_y0;
@@ -654,7 +698,7 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
         } else if (hit_x) {
             un = ux; step_x = true;
         }
-        if (un <= u + 1e-12) un = fmin(1.0, u + 1e-9);
+        if (un <= u + 1e-12) un = lt_min(1.0, u + 1e-9);
 
         lt_cubic seg = lt_sub_cubic(&c, u, un);
         double dy = seg.y3 - seg.y0;
@@ -726,6 +770,8 @@ typedef struct lt_band_task_ctx {
     int base_y;
     int end_y;
     int band_rows;
+    const lt_dead_arc *dead;
+    int n_dead;
 } lt_band_task_ctx;
 
 static void lt_band_worker(int task_idx, int wid, void *v) {
@@ -737,8 +783,8 @@ static void lt_band_worker(int task_idx, int wid, void *v) {
     if (y1 > bc->end_y) y1 = bc->end_y;
     if (y0 >= y1) return;
 
-    const lt_dead_arc *dead = lt->dead;
-    int nd = lt->n_dead;
+    const lt_dead_arc *dead = bc->dead;
+    int nd = bc->n_dead;
     uint32_t *diff = lt->diff;
     int W = lt->w;
     float fy0 = (float)y0, fy1 = (float)y1;
@@ -764,9 +810,8 @@ static void lt_flush_dead(pgb_clip_lt *lt) {
     if (lt->dirty_y0 >= lt->dirty_y1) { lt->n_dead = 0; return; }
     if (!lt_ensure_diff(lt)) { lt->n_dead = 0; return; }
     int span = lt->dirty_y1 - lt->dirty_y0;
-    const int band_rows = 32; /* not as many as threads: an arc is cut at each band, and that rounds */
-    int actual_bands = (span + band_rows - 1) / band_rows;
-    lt_band_task_ctx bc = { lt, lt->dirty_y0, lt->dirty_y1, band_rows };
+    int actual_bands = (span + LT_BAND_ROWS - 1) / LT_BAND_ROWS;
+    lt_band_task_ctx bc = { lt, lt->dirty_y0, lt->dirty_y1, LT_BAND_ROWS, lt->dead, lt->n_dead };
     if (lt->n_dead < 64 || lt->nthreads <= 1) {
         for (int b = 0; b < actual_bands; b++) lt_band_worker(b, 0, &bc);
     } else {
@@ -781,15 +826,15 @@ static inline void lt_push_dead(pgb_clip_lt *lt, const lt_cubic *c,
     int32_t dr = er - br, dg = eg - bg, db = eb - bb, da = ea - ba;
     if ((dr | dg | db | da) == 0) return;
     if (PGB_UNLIKELY(lt->n_dead >= lt->dead_cap)) {
-        if (lt->dead_cap < LT_DEAD_BATCH) {
-            lt->dead_cap = LT_DEAD_BATCH;
+        if (lt->dead_cap < LT_DEAD_BATCH || lt->sector) {
+            lt->dead_cap = lt->sector ? PGB_MAX(lt->dead_cap * 2, 256) : LT_DEAD_BATCH;
             lt->dead = (lt_dead_arc *)realloc(lt->dead, (size_t)lt->dead_cap * sizeof(lt_dead_arc));
         } else {
             lt_flush_dead(lt);
         }
     }
-    double ymin = fmin(fmin(c->y0, c->y1), fmin(c->y2, c->y3));
-    double ymax = fmax(fmax(c->y0, c->y1), fmax(c->y2, c->y3));
+    double ymin = lt_min(lt_min(c->y0, c->y1), lt_min(c->y2, c->y3));
+    double ymax = lt_max(lt_max(c->y0, c->y1), lt_max(c->y2, c->y3));
     if (ymax <= 0.0 || ymin >= (double)lt->h) return;
     int r0 = pgb_ifloor(ymin) - 1;
     int r1 = pgb_iceil(ymax) + 1;
@@ -997,10 +1042,10 @@ static void lt_chunk_recompute(lt_chunk *ch) {
         if (a->r2_lo < r2_lo) r2_lo = a->r2_lo;
         if (a->r2_hi > r2_hi) r2_hi = a->r2_hi;
         const lt_cubic *c = &a->c;
-        double cx0 = fmin(fmin(c->x0, c->x1), fmin(c->x2, c->x3));
-        double cx1 = fmax(fmax(c->x0, c->x1), fmax(c->x2, c->x3));
-        double cy0 = fmin(fmin(c->y0, c->y1), fmin(c->y2, c->y3));
-        double cy1 = fmax(fmax(c->y0, c->y1), fmax(c->y2, c->y3));
+        double cx0 = lt_min(lt_min(c->x0, c->x1), lt_min(c->x2, c->x3));
+        double cx1 = lt_max(lt_max(c->x0, c->x1), lt_max(c->x2, c->x3));
+        double cy0 = lt_min(lt_min(c->y0, c->y1), lt_min(c->y2, c->y3));
+        double cy1 = lt_max(lt_max(c->y0, c->y1), lt_max(c->y2, c->y3));
         if (cx0 < x0) x0 = cx0;
         if (cx1 > x1) x1 = cx1;
         if (cy0 < y0) y0 = cy0;
@@ -1142,8 +1187,8 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
             /* O(1) chunk radial skip: skips untouched chunks with ZERO memcpy or tree work! */
             if (ia->r2_lo >= ch->r2_hi) continue;
 
-            double ch_a = fmax(ch->th0, inc_th0);
-            double ch_b = fmin(ch->th1, inc_th1);
+            double ch_a = lt_max(ch->th0, inc_th0);
+            double ch_b = lt_min(ch->th1, inc_th1);
             if (ch_b - ch_a <= 1e-12) continue;
 
             /* Restrict incoming arc to [ch_a, ch_b] ONCE for the whole chunk (trig-free when aligned!) */
@@ -1193,8 +1238,8 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
                     lt_push_arc(&lt->scratch, &cm.n_out, &lt->scratch_cap, oa);
                     continue;
                 }
-                double a = fmax(oa->th0, ch_a);
-                double b = fmin(oa->th1, ch_b);
+                double a = lt_max(oa->th0, ch_a);
+                double b = lt_min(oa->th1, ch_b);
                 if (b - a <= 1e-12) {
                     lt_cm_flush_pend(&cm);
                     lt_push_arc(&lt->scratch, &cm.n_out, &lt->scratch_cap, oa);
@@ -1414,6 +1459,172 @@ static void lt_radial_merge(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) 
     }
 }
 
+static void lt_job_task(int idx, int wid, void *v) {
+    pgb_clip_lt *lt = (pgb_clip_lt *)v;
+    const lt_job *c = &lt->job;
+    if (idx >= c->n_sectors) {
+        lt_band_task_ctx bc = { lt, c->base_y, c->end_y, LT_BAND_ROWS, c->dead, c->n_dead };
+        lt_band_worker(idx - c->n_sectors, wid, &bc);
+        return;
+    }
+    pgb_clip_lt *s = &lt->sectors[idx];
+    const int from = (int)((int64_t)c->n_live * idx / c->n_sectors), to = (int)((int64_t)c->n_live * (idx + 1) / c->n_sectors);
+    s->w = lt->w; s->h = lt->h;
+    s->ox = lt->ox; s->oy = lt->oy;
+    s->sector = true;
+    s->n_dead = 0;
+    s->dirty_y0 = lt->h; s->dirty_y1 = 0;
+    lt_load_arcs_into_chunks(s, c->live + from, to - from);
+    const double th0 = c->live[from].th0, th1 = c->live[to - 1].th1;
+    const lt_arc_key *const key = c->batch.keys;
+    for (int i = 0, a = 0; i < c->batch.n; a = c->batch.clips[i++].arcs_end) {
+        int e = c->batch.clips[i].arcs_end;
+        const double r2_hi = s->global_r2_hi;
+        while (a < e && (key[a].r2_lo >= r2_hi || key[a].th1 <= th0)) a++;
+        while (a < e && (key[e - 1].r2_lo >= r2_hi || key[e - 1].th0 >= th1)) e--;
+        if (a == e) continue;
+        memcpy(s->q_cur, c->batch.clips[i].q, sizeof(s->q_cur));
+        lt_radial_merge(s, c->batch.arcs + a, e - a);
+    }
+}
+
+/* Hands out the clips that wait, with no other job on. Not if they are too few for that, or there is no memory */
+static bool lt_job_start(pgb_clip_lt *lt) {
+    lt_job *c = &lt->job;
+    int n_live = 0;
+    for (int i = 0; i < lt->n_chunks; i++) n_live += lt->chunks[i].n;
+    c->n_sectors = PGB_MIN(n_live / LT_SECTOR_ARCS, LT_SECTORS);
+    if (c->n_sectors < 2 || lt->wait.n < 32) return false;
+    if (!lt->sectors) lt->sectors = (pgb_clip_lt *)calloc(LT_SECTORS, sizeof(pgb_clip_lt));
+    if (!lt->sectors) return false;
+    c->live = (lt_live_arc *)malloc((size_t)n_live * sizeof(lt_live_arc));
+    if (!c->live) return false;
+    c->n_live = 0;
+    for (int i = 0; i < lt->n_chunks; c->n_live += lt->chunks[i++].n)
+        memcpy(c->live + c->n_live, lt->chunks[i].arcs, (size_t)lt->chunks[i].n * sizeof(lt_live_arc));
+    const lt_batch b = c->batch;
+    c->batch = lt->wait;
+    lt->wait = b;
+    lt->wait.n = lt->wait.n_arcs = 0;
+
+    int bands = 0;
+    c->n_dead = 0;
+    if (lt->n_dead >= LT_DEAD_BATCH && lt_ensure_diff(lt)) {
+        lt_dead_arc *const d = c->dead;
+        const int cap = c->dead_cap;
+        c->dead = lt->dead; c->n_dead = lt->n_dead; c->dead_cap = lt->dead_cap;
+        lt->dead = d; lt->n_dead = 0; lt->dead_cap = cap;
+        c->base_y = lt->dirty_y0; c->end_y = lt->dirty_y1;
+        bands = (c->end_y - c->base_y + LT_BAND_ROWS - 1) / LT_BAND_ROWS;
+    }
+    c->async = (pgb_async){ .fn = lt_job_task, .ctx = lt, .count = c->n_sectors + bands, .max_threads = lt->nthreads };
+    c->on = true;
+    pgb_async_go(&c->async);
+    return true;
+}
+
+/* Waits for the job there is, if any, and takes what came of it */
+static void lt_job_finish(pgb_clip_lt *lt) {
+    lt_job *c = &lt->job;
+    if (!c->on) return;
+    pgb_async_wait(&c->async);
+    c->on = false;
+    free(c->live);
+    c->live = NULL;
+    const int n = c->n_sectors;
+    int n_chunks = 0, n_dead = lt->n_dead;
+    for (int i = 0; i < n; i++) { n_chunks += lt->sectors[i].n_chunks; n_dead += lt->sectors[i].n_dead; }
+    lt_ensure_chunks(lt, n_chunks);
+    if (n_dead > lt->dead_cap) {
+        lt->dead_cap = PGB_MAX(n_dead, LT_DEAD_BATCH);
+        lt->dead = (lt_dead_arc *)realloc(lt->dead, (size_t)lt->dead_cap * sizeof(lt_dead_arc));
+    }
+    lt->n_chunks = 0;
+    for (int i = 0; i < n; i++) {
+        const pgb_clip_lt *s = &lt->sectors[i];
+        if (s->n_dead > 0) memcpy(lt->dead + lt->n_dead, s->dead, (size_t)s->n_dead * sizeof(lt_dead_arc));
+        lt->n_dead += s->n_dead;
+        lt->dirty_y0 = PGB_MIN(lt->dirty_y0, s->dirty_y0);
+        lt->dirty_y1 = PGB_MAX(lt->dirty_y1, s->dirty_y1);
+        for (int k = 0; k < s->n_chunks; k++) {
+            lt_chunk *last = lt->n_chunks > 0 ? &lt->chunks[lt->n_chunks - 1] : NULL;
+            const lt_chunk *ch = &s->chunks[k];
+            if (last && last->n + ch->n <= LT_CHUNK_SPLIT) {
+                memcpy(last->arcs + last->n, ch->arcs, (size_t)ch->n * sizeof(lt_live_arc));
+                last->n += ch->n;
+            } else {
+                lt->chunks[lt->n_chunks++] = *ch;
+            }
+        }
+    }
+    for (int i = 0; i < lt->n_chunks; i++) lt_chunk_recompute(&lt->chunks[i]);
+    lt_update_global_bounds(lt);
+}
+
+static bool lt_is_behind(const pgb_clip_lt *lt) { return lt->job.on || lt->wait.n > 0; }
+
+/* After this no clip waits */
+static void lt_catch_up(pgb_clip_lt *lt) {
+    lt_job_finish(lt);
+    if (lt->wait.n == 0) return;
+    if (lt_job_start(lt)) {
+        lt_job_finish(lt);
+        return;
+    }
+    int32_t q[4];
+    memcpy(q, lt->q_cur, sizeof(q));
+    for (int i = 0, a = 0; i < lt->wait.n; a = lt->wait.clips[i++].arcs_end) {
+        memcpy(lt->q_cur, lt->wait.clips[i].q, sizeof(q));
+        lt_radial_merge(lt, lt->wait.arcs + a, lt->wait.clips[i].arcs_end - a);
+    }
+    memcpy(lt->q_cur, q, sizeof(q));
+    lt->wait.n = lt->wait.n_arcs = 0;
+}
+
+/* The bounds are tight only with the witness near the middle of what is left */
+static bool lt_witness_is_off(const pgb_clip_lt *lt) {
+    const double dx = 0.5 * (lt->live_x0 + lt->live_x1) - lt->ox, dy = 0.5 * (lt->live_y0 + lt->live_y1) - lt->oy;
+    return dx * dx + dy * dy > 64.0;
+}
+
+/* The clip with these arcs, now or together with those that come */
+static void lt_merge_clip(pgb_clip_lt *lt, const lt_live_arc *inc, int n_inc) {
+    if (lt->n_merged < LT_WAIT_AFTER) {
+        lt->n_merged++;
+        lt_radial_merge(lt, inc, n_inc);
+        return;
+    }
+    lt_batch *b = &lt->wait;
+    if (!b->clips) b->clips = (lt_waiting *)malloc(LT_WAIT_MOST * sizeof(lt_waiting));
+    if (b->clips && b->n_arcs + n_inc > b->arcs_cap) {
+        const int cap = PGB_MAX(b->arcs_cap * 2, 1024);
+        lt_live_arc *arcs = (lt_live_arc *)realloc(b->arcs, (size_t)cap * sizeof(lt_live_arc));
+        if (arcs) b->arcs = arcs;
+        lt_arc_key *keys = arcs ? (lt_arc_key *)realloc(b->keys, (size_t)cap * sizeof(lt_arc_key)) : NULL;
+        if (keys) { b->keys = keys; b->arcs_cap = cap; }
+    }
+    if (!b->clips || b->n_arcs + n_inc > b->arcs_cap) {
+        lt_catch_up(lt);
+        lt_radial_merge(lt, inc, n_inc);
+        return;
+    }
+    memcpy(b->arcs + b->n_arcs, inc, (size_t)n_inc * sizeof(lt_live_arc));
+    for (int i = 0; i < n_inc; i++) b->keys[b->n_arcs + i] = (lt_arc_key){ inc[i].th0, inc[i].th1, inc[i].r2_lo };
+    b->n_arcs += n_inc;
+    lt_waiting *w = &b->clips[b->n++];
+    w->arcs_end = b->n_arcs;
+    memcpy(w->q, lt->q_cur, sizeof(w->q));
+    if (b->n < LT_WAIT_MOST) return;
+    lt_job_finish(lt);
+    if (lt_witness_is_off(lt) || !lt_job_start(lt)) lt_catch_up(lt); /* the witness changes only with nothing behind */
+}
+
+static void lt_batch_free(lt_batch *b) {
+    free(b->clips);
+    free(b->arcs);
+    free(b->keys);
+}
+
 /* ============================================================================
  * Public Lifecycle & Event API
  * ============================================================================ */
@@ -1443,6 +1654,17 @@ pgb_clip_lt *pgb_clip_lt_create(int w, int h, uint32_t bg_rgba, int nthreads) {
 
 void pgb_clip_lt_free(pgb_clip_lt *lt) {
     if (!lt) return;
+    if (lt->job.on) pgb_async_drop(&lt->job.async);
+    free(lt->job.live);
+    free(lt->job.dead);
+    lt_batch_free(&lt->job.batch);
+    lt_batch_free(&lt->wait);
+    for (int i = 0; lt->sectors && i < LT_SECTORS; i++) {
+        free(lt->sectors[i].chunks);
+        free(lt->sectors[i].scratch);
+        free(lt->sectors[i].dead);
+    }
+    free(lt->sectors);
     free(lt->chunks);
     free(lt->scratch);
     free(lt->dead);
@@ -1837,22 +2059,24 @@ bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bo
         lt_init_page_rect(lt, ox, oy);
         if (lt->n_chunks == 0) return false;
         lt->active = true;
-        lt_radial_merge(lt, inc, n_inc);
+        lt->n_merged = 0;
+        lt_merge_clip(lt, inc, n_inc);
         return true;
     }
 
     /* Keep witness centered within 8 px of live bbox center so radial bounds stay tight */
-    double lmx = 0.5 * (lt->live_x0 + lt->live_x1);
-    double lmy = 0.5 * (lt->live_y0 + lt->live_y1);
-    if ((lmx - lt->ox) * (lmx - lt->ox) + (lmy - lt->oy) * (lmy - lt->oy) > 64.0) {
-        lt_reindex_live(lt, lmx, lmy);
-    }
+    if (!lt_is_behind(lt) && lt_witness_is_off(lt))
+        lt_reindex_live(lt, 0.5 * (lt->live_x0 + lt->live_x1), 0.5 * (lt->live_y0 + lt->live_y1));
 
     lt_live_arc inc[256];
     int n_inc = 0;
     if (lt_extract_star_loop(path, ctm, lt->ox, lt->oy, inc, &n_inc, 256)) {
-        lt_radial_merge(lt, inc, n_inc);
+        lt_merge_clip(lt, inc, n_inc);
         return true;
+    }
+    if (lt_is_behind(lt)) { /* once it is not, the witness may be another */
+        lt_catch_up(lt);
+        return pgb_clip_lt_add_clip(lt, path, ctm, overlay);
     }
 
     double cx, cy, bx0, by0, bx1, by1;
@@ -1872,8 +2096,8 @@ bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bo
         return true;
     }
 
-    double nx = 0.5 * (fmax(lt->live_x0, bx0) + fmin(lt->live_x1, bx1));
-    double ny = 0.5 * (fmax(lt->live_y0, by0) + fmin(lt->live_y1, by1));
+    double nx = 0.5 * (lt_max(lt->live_x0, bx0) + lt_min(lt->live_x1, bx1));
+    double ny = 0.5 * (lt_max(lt->live_y0, by0) + lt_min(lt->live_y1, by1));
     if (lt_extract_star_loop(path, ctm, nx, ny, inc, &n_inc, 256) && lt_reindex_live(lt, nx, ny)) {
         lt_radial_merge(lt, inc, n_inc);
         return true;
@@ -2025,7 +2249,9 @@ bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
     if (!lt || !lt->active) return false;
     if (lt->is_empty) return true;
     if (!lt_path_covers_bbox(path, ctm, lt->live_x0, lt->live_y0, lt->live_x1, lt->live_y1)) {
-        return false;
+        if (!lt_is_behind(lt)) return false;
+        lt_catch_up(lt); /* what is left may be smaller */
+        if (!lt_path_covers_bbox(path, ctm, lt->live_x0, lt->live_y0, lt->live_x1, lt->live_y1)) return false;
     }
     return pgb_clip_lt_paint_full(lt, r, g, b, alpha, bm);
 }
@@ -2520,6 +2746,8 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
         lt->overlay_mode = false;
         return;
     }
+
+    lt_catch_up(lt);
 
     /* 1. Retire all surviving live arcs with their final weight (U_cur - U_before) */
     int32_t er = lt->q_cur[0], eg = lt->q_cur[1], eb = lt->q_cur[2], ea = lt->q_cur[3];

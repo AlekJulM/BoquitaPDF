@@ -13,53 +13,27 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: |
-          mkdir -p /tmp/w; cat > /tmp/w/pcs.c <<'C'
-          #include <mach/mach.h>
-          #include <mach-o/dyld.h>
-          #include <pthread.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <unistd.h>
-          static uint64_t *pcs; static size_t n; static volatile int off;
-          static void *look(void *v) {
-              (void)v; const mach_port_t me = mach_thread_self();
-              while (!off) {
-                  usleep(400);
-                  thread_act_array_t l; mach_msg_type_number_t c;
-                  if (task_threads(mach_task_self(), &l, &c)) continue;
-                  for (unsigned i = 0; i < c; i++) {
-                      thread_basic_info_data_t b; mach_msg_type_number_t bc = THREAD_BASIC_INFO_COUNT;
-                      arm_thread_state64_t s; mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
-                      if (l[i] != me && !thread_info(l[i], THREAD_BASIC_INFO, (thread_info_t)&b, &bc) && b.run_state == TH_STATE_RUNNING &&
-                          !thread_get_state(l[i], ARM_THREAD_STATE64, (thread_state_t)&s, &sc) && n < 1000000) pcs[n++] = arm_thread_state64_get_pc(s);
-                      mach_port_deallocate(mach_task_self(), l[i]);
-                  }
-                  vm_deallocate(mach_task_self(), (vm_address_t)l, c * sizeof(*l));
-              }
-              return NULL;
-          }
-          static void done(void) {
-              off = 1; usleep(2000); FILE *f = fopen("/tmp/w/pcs", "a");
-              const intptr_t s = _dyld_get_image_vmaddr_slide(0);
-              for (size_t i = 0; i < n; i++) fprintf(f, "0x%llx\n", (unsigned long long)(pcs[i] - (uint64_t)s));
-              fclose(f);
-          }
-          __attribute__((constructor)) static void go(void) { pcs = malloc(8000000); pthread_t t; pthread_create(&t, NULL, look, NULL); atexit(done); }
-          C
-          F="-O3 -g -mcpu=apple-m1 -fno-math-errno -fno-trapping-math -DNDEBUG -std=gnu11 -Iinclude -Isrc"
-          clang $F src/*.c cli/main.c /tmp/w/pcs.c -lm -o /tmp/w/prof
-      - name: Make the document
+          F="-O3 -mcpu=apple-m1 -fno-math-errno -fno-trapping-math -DNDEBUG -std=gnu11 -Iinclude -Isrc -DPGB_HAVE_ZLIB=1"
+          clang $F src/*.c cli/main.c -lz -lm -o /tmp/now
+          git fetch -q --depth 1 origin tag v3.2.1 && git worktree add -q --detach /tmp/old v3.2.1
+          cd /tmp/old && clang $F src/*.c cli/main.c -lz -lm -o /tmp/before
+      - name: Make the documents
         run: |
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
           git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
-          /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py abismo --out /tmp/pdfs --niveles 10 --semilla 42
-      - name: Profile
+          for m in abismo cebolla ovillo enigma helipuerto malla; do /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py $m --out /tmp/pdfs --semilla 4242 > /dev/null; done; ls -l /tmp/pdfs
+      - name: Times
         run: |
-          for k in 1 2 3 4 5 6; do PGB_THREADS=3 /tmp/w/prof /tmp/pdfs/singularidad_abismo.pdf 1000 /tmp/o 1 | tail -1 | cut -c1-60; done
-          wc -l /tmp/w/pcs
-          sort /tmp/w/pcs | uniq -c | sort -rn > /tmp/w/n
-          awk '{print $2}' /tmp/w/n | head -6000 > /tmp/w/a; xcrun atos -o /tmp/w/prof -f /tmp/w/a > /tmp/w/l
-          head -6000 /tmp/w/n | awk '{print $1}' | paste - /tmp/w/l > /tmp/w/j
-          awk '{t+=$1; f[$2]+=$1; k=$2" "$NF; n[k]+=$1} END {for (x in f) printf "FUNC %.2f %s\n", 100*f[x]/t, x; for (x in n) printf "LINE %.2f %s\n", 100*n[x]/t, x}' /tmp/w/j > /tmp/w/o
-          grep ^FUNC /tmp/w/o | sort -k2 -rn | head -24; grep ^LINE /tmp/w/o | sort -k2 -rn | head -75
-          xcrun objdump -d --no-show-raw-insn /tmp/w/prof > /tmp/w/d; head -45 /tmp/w/n | while read c a; do echo "INSN $c $(grep -m1 "^ *${a#0x}:" /tmp/w/d)"; done
+          cat > /tmp/t.py <<'P'
+          import json, os, resource, statistics as st, subprocess
+          for m in 'abismo', 'cebolla', 'ovillo', 'enigma', 'helipuerto', 'malla':
+              R = {v: [] for v in ('before', 'now')}
+              for _ in range(7):
+                  for v in R:
+                      a = resource.getrusage(resource.RUSAGE_CHILDREN)
+                      o = subprocess.run(['/tmp/' + v, '/tmp/pdfs/singularidad_%s.pdf' % m, '1000', '/tmp/o', '1'], capture_output=True, text=True).stdout
+                      b = resource.getrusage(resource.RUSAGE_CHILDREN)
+                      R[v].append((sum(json.loads(x).get('s', 0) for x in o.splitlines() if x[0] == '{') * 1000, (b.ru_utime + b.ru_stime - a.ru_utime - a.ru_stime) * 1000))
+              print('TIMES', m, *['%s %.0f ms (cpu %.0f)' % (v, st.median(x[0] for x in R[v]), st.median(x[1] for x in R[v])) for v in R], flush=True)
+          P
+          python3 /tmp/t.py
