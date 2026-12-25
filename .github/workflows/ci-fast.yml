@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-26, ubuntu-24.04-arm ]
+        os: [ ubuntu-latest, macos-15, ubuntu-24.04-arm ]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -79,7 +79,9 @@ jobs:
 
       - name: Verify the quick number reader against the slow one
         run: |
-          cc -O2 -Isrc -Iinclude tests/numbers.c build/libboquitapdf.a -lm -lpthread $([ "$(uname)" != Darwin ] || echo -lz) -o /tmp/numbers
+          ARCH_FLAGS=""
+          if [ "$(uname)" = Darwin ]; then ARCH_FLAGS="-mcpu=apple-m1 -lz"; elif [ "$(uname -m)" = x86_64 ]; then ARCH_FLAGS="-mavx2 -mfma"; fi
+          cc -O2 -Isrc -Iinclude tests/numbers.c build/libboquitapdf.a -lm -lpthread $ARCH_FLAGS -o /tmp/numbers
           /tmp/numbers
 
       - name: Verify that the same picture written in two ways comes out the same
