@@ -2989,7 +2989,6 @@ typedef struct ps_grid_ctx {
     uint8_t *out_rgba;
     uint16_t *out_rgba16;
     const uint8_t *clip_mask;
-    uint8_t *flat_mask;
     int aa_n;
     double d0, d1, d2, d3;
     pgb_mat dev_to_dom;
@@ -4254,10 +4253,8 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
     if (fn->epilogue_slot < 0 || fn->epilogue_pc != next_pc || L->stack_depth > 16) return false;
     pgb_mat m = g->dev_to_dom;
     double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
-    /* Certify over the full continuous pixel footprint [tx0, tx1] x [ty0, ty1] so any certified tile
-     * is mathematically constant at every subpixel inside the tile. */
-    double cx[4] = { (double)tx0, (double)tx1, (double)tx0, (double)tx1 };
-    double cy[4] = { (double)ty0, (double)ty0, (double)ty1, (double)ty1 };
+    double cx[4] = { (double)tx0 + 0.5, (double)(tx1 - 1) + 0.5, (double)tx0 + 0.5, (double)(tx1 - 1) + 0.5 };
+    double cy[4] = { (double)ty0 + 0.5, (double)ty0 + 0.5, (double)(ty1 - 1) + 0.5, (double)(ty1 - 1) + 0.5 };
     double u_lo = 1e300, u_hi = -1e300, v_lo = 1e300, v_hi = -1e300;
     for (int k = 0; k < 4; k++) {
         double u = m.a * cx[k] + m.c * cy[k] + m.e;
@@ -4587,9 +4584,6 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
         uint32_t *row32 = (uint32_t *)(g->out_rgba + ((size_t)y * (size_t)g->w + (size_t)tx0) * 4u);
         int len = tx1 - tx0;
         for (int i = 0; i < len; i++) row32[i] = packed;
-        if (g->flat_mask) {
-            memset(g->flat_mask + (size_t)y * (size_t)g->w + (size_t)tx0, 1, (size_t)len);
-        }
     }
     return true;
 }
@@ -6405,141 +6399,6 @@ static void ps_cols_edge_aa_task(int chunk_idx, int wid, void *v) {
     free(room);
 }
 
-/* Adaptive boundary/filament supersampling for iterative Type 1 shadings (Pass 2) */
-typedef struct ps_aa_ctx {
-    const ps_grid_ctx *g;
-    const ps_rerolled_loop *L;
-    const ps_seq_loop *S_next;
-    int lpc, next_pc;
-    int64_t lit, seq_it;
-    const uint32_t *coords;
-    size_t n_coords;
-    int max_aa; /* 4 or 16 */
-} ps_aa_ctx;
-
-static inline void eval_loop_batch4(const ps_grid_ctx *g, const ps_rerolled_loop *L,
-                                    const ps_seq_loop *S_next, int lpc, int next_pc,
-                                    int64_t lit, int64_t seq_it,
-                                    const double us[4], const double vs[4],
-                                    uint8_t out4[4][4]) {
-    const pgb_ps_func *fn = g->fn;
-    const double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
-    bool all_in = true;
-    for (int k = 0; k < 4; k++) {
-        if (!(us[k] >= d0 && us[k] <= d1 && vs[k] >= d2 && vs[k] <= d3)) { all_in = false; break; }
-    }
-#if PGB_AVX2
-    if (all_in && L && fn->n_in == 2 && L->stack_depth == 2 + lpc && L->stack_depth <= 16 && L->n_nodes <= 64) {
-        double s4[16][4];
-        for (int k = 0; k < 4; k++) {
-            s4[0][k] = pgb_clampd(us[k], fn->domain[0], fn->domain[1]);
-            s4[1][k] = pgb_clampd(vs[k], fn->domain[2], fn->domain[3]);
-            for (int p = 0; p < lpc; p++) s4[2 + p][k] = fn->code[p].val;
-        }
-        exec_avx2_cycle_fast(L, s4, lit);
-        if (S_next) exec_seq_avx2_fast(fn, S_next, s4, seq_it);
-        for (int k = 0; k < 4; k++) {
-            double stk[128];
-            for (int s = 0; s < L->stack_depth; s++) stk[s] = s4[s][k];
-            eval_epilogue_cached(fn, next_pc, stk, L->stack_depth, g->pal, out4[k]);
-        }
-        return;
-    }
-#elif PGB_ARM64
-    if (all_in && L && L->jit2_fn && (!S_next || S_next->jit2_fn) && fn->n_in == 2 &&
-        L->stack_depth == 2 + lpc && L->stack_depth <= 16) {
-        for (int pair = 0; pair < 4; pair += 2) {
-            double s2[32];
-            s2[0] = pgb_clampd(us[pair],     fn->domain[0], fn->domain[1]);
-            s2[1] = pgb_clampd(us[pair + 1], fn->domain[0], fn->domain[1]);
-            s2[2] = pgb_clampd(vs[pair],     fn->domain[2], fn->domain[3]);
-            s2[3] = pgb_clampd(vs[pair + 1], fn->domain[2], fn->domain[3]);
-            for (int p = 0; p < lpc; p++) {
-                s2[(2 + p) * 2 + 0] = fn->code[p].val;
-                s2[(2 + p) * 2 + 1] = fn->code[p].val;
-            }
-            exec_jit2_cycle_fast(L, s2, lit);
-            if (S_next) exec_seq_jit2_fast(fn, S_next, s2, seq_it);
-            double stk0[128], stk1[128];
-            for (int s = 0; s < L->stack_depth; s++) { stk0[s] = s2[s * 2]; stk1[s] = s2[s * 2 + 1]; }
-            eval_epilogue_cached(fn, next_pc, stk0, L->stack_depth, g->pal, out4[pair]);
-            eval_epilogue_cached(fn, next_pc, stk1, L->stack_depth, g->pal, out4[pair + 1]);
-        }
-        return;
-    }
-#endif
-    for (int k = 0; k < 4; k++) {
-        if (us[k] >= d0 && us[k] <= d1 && vs[k] >= d2 && vs[k] <= d3) {
-            double in[2] = { us[k], vs[k] }, rgb[4] = { 0 };
-            pgb_ps_eval_scalar(fn, in, rgb);
-            write_rgb_px(out4[k], fn->n_out, rgb);
-        } else {
-            memset(out4[k], 0, 4);
-        }
-    }
-}
-
-static void ps_grid_aa_task(int chunk_idx, int wid, void *v) {
-    (void)wid;
-    const ps_aa_ctx *a = (const ps_aa_ctx *)v;
-    const ps_grid_ctx *g = a->g;
-    const pgb_mat m = g->dev_to_dom;
-    size_t i0 = (size_t)chunk_idx * 32u;
-    size_t i1 = i0 + 32u;
-    if (i1 > a->n_coords) i1 = a->n_coords;
-
-    double du[16], dv[16];
-    for (int s = 0; s < 16; s++) {
-        du[s] = m.a * k_cmj16_x[s] + m.c * k_cmj16_y[s];
-        dv[s] = m.b * k_cmj16_x[s] + m.d * k_cmj16_y[s];
-    }
-
-    for (size_t i = i0; i < i1; i++) {
-        const uint32_t coord = a->coords[i];
-        const int x = (int)(coord & 0xFFFFu), y = (int)(coord >> 16);
-        const size_t px = (size_t)y * (size_t)g->w + (size_t)x;
-        uint8_t *dst8 = g->out_rgba + px * 4u;
-        const uint8_t p0[4] = { dst8[0], dst8[1], dst8[2], dst8[3] };
-        const double u0 = m.a * (double)x + m.c * (double)y + m.e;
-        const double v0 = m.b * (double)x + m.d * (double)y + m.f;
-
-        double us[4], vs[4];
-        uint8_t s4[4][4];
-        for (int k = 0; k < 4; k++) { us[k] = u0 + du[k]; vs[k] = v0 + dv[k]; }
-        eval_loop_batch4(g, a->L, a->S_next, a->lpc, a->next_pc, a->lit, a->seq_it, us, vs, s4);
-
-        uint32_t sum[4] = { 0, 0, 0, 0 };
-        bool agree = (a->max_aa <= 4);
-        bool all_close = true;
-        for (int k = 0; k < 4; k++) {
-            for (int c = 0; c < 4; c++) sum[c] += s4[k][c];
-            if (s4[k][3] != p0[3] ||
-                abs((int)s4[k][0] - (int)p0[0]) > 2 ||
-                abs((int)s4[k][1] - (int)p0[1]) > 2 ||
-                abs((int)s4[k][2] - (int)p0[2]) > 2) {
-                all_close = false;
-            }
-        }
-        int n_used = 4;
-        if (!agree && !all_close) {
-            for (int b = 4; b < 16; b += 4) {
-                for (int k = 0; k < 4; k++) { us[k] = u0 + du[b + k]; vs[k] = v0 + dv[b + k]; }
-                eval_loop_batch4(g, a->L, a->S_next, a->lpc, a->next_pc, a->lit, a->seq_it, us, vs, s4);
-                for (int k = 0; k < 4; k++) {
-                    for (int c = 0; c < 4; c++) sum[c] += s4[k][c];
-                }
-            }
-            n_used = 16;
-        }
-        const uint32_t half = (uint32_t)(n_used >> 1);
-        for (int c = 0; c < 4; c++) dst8[c] = (uint8_t)((sum[c] + half) / (uint32_t)n_used);
-        if (g->out_rgba16) {
-            uint16_t *dst16 = g->out_rgba16 + px * 4u;
-            for (int c = 0; c < 4; c++) dst16[c] = (uint16_t)((sum[c] * 257u + half) / (uint32_t)n_used);
-        }
-    }
-}
-
 /* Probe intra-pixel variation across active region to detect above-Nyquist oscillations or sharp edges */
 static void ps_probe_variation(const ps_grid_ctx *g, double *out_mean, double *out_max) {
     *out_mean = 0.0;
@@ -6714,9 +6573,6 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
 
     ctx.cols = NULL;
     ctx.pal = (fn->epilogue_slot >= 0) ? (_Atomic uint32_t *)calloc(PS_PALETTE_MAX, sizeof(_Atomic uint32_t)) : NULL;
-    const bool do_aa = (fn->n_in == 2 && fn->main_loop_pc >= 0 &&
-                        (uint64_t)w * (uint64_t)h <= 4194304ULL && w <= 65535 && h <= 65535);
-    if (do_aa) ctx.flat_mask = (uint8_t *)calloc((size_t)w * (size_t)h, 1);
     int rows_per_task = (fn->main_loop_pc >= 0 && fn->epilogue_slot >= 0) ? 8 : 4;
     ctx.rows_per_task = rows_per_task;
     int ntasks = (h + rows_per_task - 1) / rows_per_task;
@@ -6727,89 +6583,5 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
         for (size_t i = 0; i < npx; i++) out_rgba16[i] = (uint16_t)((uint32_t)out_rgba[i] * 257u);
     }
 
-    if (do_aa && ctx.flat_mask) {
-        const size_t npx = (size_t)w * (size_t)h;
-        uint8_t *need = (uint8_t *)calloc(npx, 1);
-        if (need) {
-            size_t n_aa = 0;
-            for (int y = by0; y < by1; y++) {
-                for (int x = bx0; x < bx1; x++) {
-                    const size_t px = (size_t)y * (size_t)w + (size_t)x;
-                    if (ctx.flat_mask[px] || (clip_mask && !clip_mask[px])) continue;
-                    const uint8_t *p = out_rgba + px * 4u;
-                    bool edge = false;
-                    const int dx4[4] = { -1, 1, 0, 0 }, dy4[4] = { 0, 0, -1, 1 };
-                    for (int k = 0; k < 4; k++) {
-                        int nx = x + dx4[k], ny = y + dy4[k];
-                        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
-                        const uint8_t *q = out_rgba + ((size_t)ny * (size_t)w + (size_t)nx) * 4u;
-                        if (q[3] != p[3] ||
-                            abs((int)q[0] - (int)p[0]) > 6 ||
-                            abs((int)q[1] - (int)p[1]) > 6 ||
-                            abs((int)q[2] - (int)p[2]) > 6) {
-                            edge = true;
-                            break;
-                        }
-                    }
-                    if (edge) need[px] = 1;
-                }
-            }
-            /* Dilate edge set by 1 pixel into adjacent non-certified pixels to capture subpixel filaments */
-            for (int y = by0; y < by1; y++) {
-                for (int x = bx0; x < bx1; x++) {
-                    const size_t px = (size_t)y * (size_t)w + (size_t)x;
-                    if (need[px] == 1) { n_aa++; continue; }
-                    if (ctx.flat_mask[px] || (clip_mask && !clip_mask[px])) continue;
-                    bool adj = false;
-                    for (int dy2 = -1; dy2 <= 1 && !adj; dy2++) {
-                        int ny = y + dy2;
-                        if (ny < 0 || ny >= h) continue;
-                        for (int dx2 = -1; dx2 <= 1; dx2++) {
-                            int nx = x + dx2;
-                            if (nx < 0 || nx >= w) continue;
-                            if (need[(size_t)ny * (size_t)w + (size_t)nx] == 1) { adj = true; break; }
-                        }
-                    }
-                    if (adj) { need[px] = 2; n_aa++; }
-                }
-            }
-            if (n_aa > 0) {
-                uint32_t *coords = (uint32_t *)malloc(n_aa * sizeof(uint32_t));
-                if (coords) {
-                    size_t ci = 0;
-                    for (int y = by0; y < by1; y++) {
-                        for (int x = bx0; x < bx1; x++) {
-                            if (need[(size_t)y * (size_t)w + (size_t)x]) {
-                                coords[ci++] = ((uint32_t)y << 16) | (uint32_t)x;
-                            }
-                        }
-                    }
-                    int lpc = fn->main_loop_pc;
-                    const ps_rerolled_loop *L = &fn->loops[fn->code[lpc].loop_idx];
-                    int64_t lit = fn->code[lpc].j1;
-                    const ps_seq_loop *S_next = NULL;
-                    int64_t seq_it = 0;
-                    int next_pc = lpc + 1;
-                    if (lpc + 1 < fn->code_len && fn->code[lpc + 1].op == PS_REPEAT_SEQ) {
-                        const ps_seq_loop *cand = &fn->seqs[fn->code[lpc + 1].loop_idx];
-                        if (cand->stack_depth == L->stack_depth) {
-                            S_next = cand;
-                            seq_it = fn->code[lpc + 1].j1;
-                            next_pc = lpc + 2;
-                        }
-                    }
-                    ps_aa_ctx actx = {
-                        &ctx, L, S_next, lpc, next_pc, lit, seq_it,
-                        coords, ci, (ci > npx / 3u) ? 4 : 16
-                    };
-                    int aa_chunks = (int)((ci + 31u) / 32u);
-                    pgb_parallel_for(aa_chunks, nthreads, ps_grid_aa_task, &actx);
-                    free(coords);
-                }
-            }
-            free(need);
-        }
-    }
-    free(ctx.flat_mask);
     free(ctx.pal);
 }
