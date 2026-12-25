@@ -80,6 +80,9 @@ jobs:
       - name: Verify that the same picture written in two ways comes out the same
         run: /tmp/venv/bin/python3 tests/pairs.py /tmp/boquita-bin/boquitapdf
 
+      - name: Rules of the standard that few files use
+        run: /tmp/venv/bin/python3 tests/rules.py /tmp/boquita-bin/boquitapdf
+
       - name: Verify Estabilidad (hostile + 150 fuzz under ASan + UBSan)
         run: |
           mkdir -p /tmp/pdf-arena/lectores/bin-asan

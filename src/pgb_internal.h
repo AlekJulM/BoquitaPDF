@@ -412,6 +412,8 @@ typedef struct pgb_crypt {
     int v, r, key_bits;
     uint8_t file_key[32];
     int str_cfm, stm_cfm;
+    struct { char name[32]; int cfm; } cf[8]; /* the filters of /CF, that a stream may choose by name */
+    int n_cf;
     bool encrypt_metadata;
     uint8_t id0[64];
     size_t id0_len;
@@ -1161,6 +1163,10 @@ void pgb_cs_free(pgb_doc *doc, pgb_cs *cs);
 const pgb_icc *pgb_cs_profile(const pgb_cs *cs);
 int pgb_cs_components(const pgb_cs *cs);
 pgb_cs_kind pgb_cs_get_kind(const pgb_cs *cs);
+/* The same where /DefaultGray, /DefaultRGB and /DefaultCMYK of the resources stand for the device spaces (8.6.5.6) */
+pgb_cs *pgb_cs_load_default(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw);
+/* What stands for the device space of n components, or NULL if it gives the same colours */
+pgb_cs *pgb_cs_default_of(pgb_doc *doc, const pgb_obj *res, int n);
 bool pgb_cs_is_none(const pgb_cs *cs); /* its colorants are all /None: painting with it leaves no mark */
 const pgb_cs *pgb_cs_base(const pgb_cs *cs);
 void pgb_cs_to_rgb(const pgb_cs *cs, const double *comps, float rgb[3]);

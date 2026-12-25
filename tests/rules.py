@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Rules of ISO 32000 that few files use, each in a PDF of one page and with the colour that must come out.
+
+    python3 tests/rules.py EXE
+"""
+import hashlib, os, struct, subprocess, sys, tempfile, zlib
+
+EXE = os.path.abspath(sys.argv[1])
+TMP = tempfile.TemporaryDirectory()
+D = TMP.name
+
+def pdf(name,objs,trail=b'',xref=None):
+    o=b'%PDF-1.7\n';off={}
+    for k,v in objs.items():off[k]=len(o);o+=b'%d 0 obj\n'%k+v+b'\nendobj\n'
+    x=len(o);n=max(objs)+1
+    o+=(xref or b'xref\n0 %d\n0000000000 65535 f \n'%n+b''.join(b'%010d 00000 n \n'%off.get(i,0) for i in range(1,n)))+b'trailer\n<</Size %d/Root 1 0 R%s>>\nstartxref\n%d\n%%%%EOF\n'%(n,trail,x)
+    open(os.path.join(D,name+'.pdf'),'wb').write(o)
+S=lambda d,x=b'':b'<<'+x+b'/Length %d>>\nstream\n'%len(d)+d+b'\nendstream'
+def page(name,content,res=b'',more={},**k):
+    d={1:b'<</Type/Catalog/Pages 2 0 R>>',2:b'<</Type/Pages/Kids[3 0 R]/Count 1>>',3:b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 500 500]/Contents 4 0 R/Resources<<'+res+b'>>>>',4:S(content)};d.update(more);pdf(name,d,**k)
+E={}
+def t(name,exp,content,res=b'',more={},**k):
+    page(name,content,res,more,**k);E[name]=exp
+F=b'0 0 500 500 re f';K=b'/FunctionType 2/Domain[0 1]/N 1'
+def fn(n,a,b):return b'<</FunctionType 4/Domain[%s]/Range[%s]'%(b'0 1 '*n,b'0 1 '*3)
+sep=lambda ps,n:S(ps,b'/FunctionType 4/Domain[%s]/Range[0 1 0 1 0 1]'%(b'0 1 '*n))
+# Default spaces: to a DeviceN that swaps channels
+dn=lambda n:b'[/DeviceN[%s]/DeviceRGB 9 0 R]'%b''.join(b'/C%d'%i for i in range(n))
+t('def_rgb',[(250,250,(0,0,255))],b'1 0 0 rg '+F,b'/ColorSpace<</DefaultRGB[/CalRGB<</WhitePoint[0.9505 1 1.089]/Matrix[0.1805 0.0722 0.9505 0.3576 0.7152 0.1192 0.4124 0.2126 0.0193]/Gamma[2.2 2.2 2.2]>>]>>')
+t('def_gray',[(250,250,(255,0,0))],b'0.3 g '+F,b'/ColorSpace<</DefaultGray 8 0 R>>',{8:dn(1),9:sep(b'{pop 1 0 0}',1)})
+t('def_cmyk',[(250,250,(0,255,0))],b'0 1 1 0 k '+F,b'/ColorSpace<</DefaultCMYK 8 0 R>>',{8:dn(4),9:sep(b'{pop pop pop pop 0 1 0}',4)})
+t('def_cs',[(250,250,(0,255,0))],b'/DeviceCMYK cs 0 1 1 0 sc '+F,b'/ColorSpace<</DefaultCMYK 8 0 R>>',{8:dn(4),9:sep(b'{pop pop pop pop 0 1 0}',4)})
+t('def_img',[(250,250,(255,0,0))],b'q 500 0 0 500 0 0 cm /I Do Q',b'/ColorSpace<</DefaultGray 8 0 R>>/XObject<</I 5 0 R>>',{5:S(bytes([90]*4),b'/Subtype/Image/Width 2/Height 2/BitsPerComponent 8/ColorSpace/DeviceGray'),8:dn(1),9:sep(b'{pop 1 0 0}',1)})
+# PS
+for n,ps,c in(('ps_not',b'{pop 5 not -6 eq {0 1 0}{1 0 0} ifelse}',(0,255,0)),('ps_not_bool',b'{pop 1 2 lt not {1 0 0}{0 1 0} ifelse}',(0,255,0)),('ps_shift',b'{pop -1 -1 bitshift 2147483647 eq {0 1 0}{1 0 0} ifelse}',(0,255,0)),('ps_shl',b'{pop 1 31 bitshift 0 lt {0 1 0}{1 0 0} ifelse}',(0,255,0)),('ps_not_mix',b'{pop 7 3 and not -4 eq true false xor and {0 1 0}{1 0 0} ifelse}',(0,255,0))):
+    t(n,[(250,250,c)],b'/CS cs .5 scn '+F,b'/ColorSpace<</CS[/Separation/X/DeviceRGB 9 0 R]>>',{9:sep(ps,1)})
+# Type 3
+def t3(name,exp,proc,fm,txt,extra={}):
+    t(name,exp,txt,b'/Font<</F 5 0 R>>',{5:b'<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[%s]/FirstChar 97/LastChar 97/Widths[1000]/Encoding<</Differences[97/a]>>/CharProcs<</a 6 0 R>>/Resources<<>>>>'%fm,6:S(proc)})
+W3=(255,255,255)
+t3('t3_d1',[(150,350,(0,0,255))],b'1000 0 0 0 1000 1000 d1 1 0 0 rg 0 0 1000 1000 re f',b'.001 0 0 .001 0 0',b'0 0 1 rg BT /F 100 Tf 100 100 Td (a) Tj ET')
+t3('t3_rot',[(50,450,(0,0,255)),(150,450,W3),(50,350,(0,0,255)),(150,350,W3)],b'1000 0 d0 0 0 500 1000 re f',b'0 .001 -.001 0 0 0',b'0 0 1 rg BT /F 100 Tf 100 0 Td 0 1 -1 0 100 25 Tm (a) Tj ET'.replace(b'0 1 -1 0 100 25 Tm',b'1 0 0 1 100 25 Tm')+b' 0 0 1 rg 25 100 50 100 re f')
+t3('t3_tr3',[(150,350,W3)],b'1000 0 d0 0 0 1000 1000 re f',b'.001 0 0 .001 0 0',b'0 0 1 rg BT 3 Tr /F 100 Tf 100 100 Td (a) Tj ET')
+# nested forms, 28 levels
+o={5+i:S(b'/X Do' if i<27 else b'0 1 0 rg '+F,b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<<%s>>'%(b'/XObject<</X %d 0 R>>'%(6+i) if i<27 else b'')) for i in range(28)}
+t('form28',[(250,250,(0,255,0))],b'/X Do',b'/XObject<</X 5 0 R>>',o)
+o2={k:v.replace(b'/Resources',b'/Group<</S/Transparency/I true>>/Resources') for k,v in o.items()}
+t('group28',[(250,250,(0,255,0))],b'/X Do',b'/XObject<</X 5 0 R>>',o2)
+# mesh: named space, BBox
+v=b''.join(bytes([0])+struct.pack('>HH',x,y)+b'\x80' for x,y in((0,0),(65535,0),(0,65535),(65535,0),(0,65535),(65535,65535)))
+t('mesh_cs',[(250,250,(255,0,0)),(20,250,W3)],b'/S sh',b'/ColorSpace<</C1 8 0 R>>/Shading<</S 5 0 R>>',{5:S(v,b'/ShadingType 4/ColorSpace 8 0 R/BBox[100 0 400 500]/BitsPerCoordinate 16/BitsPerComponent 8/BitsPerFlag 8/Decode[0 500 0 500 0 1]'),8:dn(1),9:sep(b'{pop 1 0 0}',1)})
+t('sh_bg',[(20,20,(0,255,0))],b'/Pattern cs /P scn '+F,b'/Pattern<</P<</PatternType 2/Shading<</ShadingType 2/ColorSpace/DeviceRGB/Background[0 1 0]/Coords[200 0 300 0]/Function<</FunctionType 2/Domain[0 1]/N 1/C0[1 0 0]/C1[1 0 0]>>>>>>>>')
+# pattern with a string in marked content, uncoloured with two colours
+t('pat_str',[(250,250,(255,0,0))],b'/Pattern cs /P scn '+F,b'/Pattern<</P 5 0 R>>',{5:S(b'1 0 0 rg (q) pop /A <</B (0 1 0 rg)>> BDC 0 0 50 50 re f EMC',b'/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Resources<<>>')})
+t('pat_unc',[(100,250,(255,0,0)),(400,250,(0,0,255))],b'/PC cs 1 0 0 /P scn 0 0 250 500 re f 0 0 1 /P scn 250 0 250 500 re f',b'/ColorSpace<</PC[/Pattern/DeviceRGB]>>/Pattern<</P 5 0 R>>',{5:S(b'0 0 50 50 re f',b'/PatternType 1/PaintType 2/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Resources<<>>')})
+# CCITT
+def g4(name,align,eob,rows=64):
+    H='001'+'00011011'+'000001101010';bits='';out=b''
+    L=[H]+['11']*(rows-1)
+    if align:s=''.join(r+'0'*(-len(r)%8) for r in L)
+    else:s=''.join(L)
+    if eob:s+='000000000001'*2
+    s+='0'*(-len(s)%8);d=int(s,2).to_bytes(len(s)//8,'big')
+    t(name,[(100,250,(0,0,0)),(400,250,W3),(100,490,(0,0,0))][:3],b'q 500 0 0 500 0 0 cm /I Do Q',b'/XObject<</I 5 0 R>>',{5:S(d,b'/Subtype/Image/Width 64/Height %d/BitsPerComponent 1/ColorSpace/DeviceGray/Filter/CCITTFaxDecode/DecodeParms<</K -1/Columns 64/Rows %d/BlackIs1 true/EncodedByteAlign %s/EndOfBlock %s>>'%(rows,rows,b'true' if align else b'false',b'true' if eob else b'false'))})
+g4('g4',0,1);g4('g4_noeob',0,0);g4('g4_align',1,1);g4('g4_align_noeob',1,0)
+# forms
+def acro(name,exp,widget,more={},af=b''):
+    d={3:b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 500 500]/Contents 4 0 R/Resources<<>>/Annots[6 0 R]>>',1:b'<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[6 0 R]%s>>>>'%af,6:widget};d.update(more);t(name,exp,b'',b'',d)
+G=S(b'0 1 0 rg 0 0 300 300 re f',b'/Subtype/Form/BBox[0 0 300 300]');Rr=S(b'1 0 0 rg 0 0 300 300 re f',b'/Subtype/Form/BBox[0 0 300 300]')
+acro('btn_as',[(250,250,(0,255,0))],b'<</Subtype/Widget/FT/Btn/T(a)/Rect[100 100 400 400]/F 4/V/On/AS/On/AP<</N<</On 7 0 R/Off 8 0 R>>>>>>',{7:G,8:Rr})
+acro('btn_noas',[(250,250,(0,255,0))],b'<</Subtype/Widget/FT/Btn/T(a)/Rect[100 100 400 400]/F 4/V/On/AP<</N<</On 7 0 R/Off 8 0 R>>>>>>',{7:G,8:Rr})
+acro('btn_mk',[(250,250,(0,255,0))],b'<</Subtype/Widget/FT/Btn/Ff 65536/T(a)/Rect[100 100 400 400]/F 4/MK<</BG[0 1 0]>>>>',{},b'/NeedAppearances true')
+acro('annot_ca',[(250,250,(127,255,127))],b'<</Subtype/Square/Rect[100 100 400 400]/F 4/CA .5/IC[0 1 0]/C[0 1 0]/BS<</W 0>>>>')
+# xref stream, LZW / none; object stream with /Extends
+def lzw(d):
+    bits=[];o='';
+    for i,b in enumerate(d):
+        if i%200==0:o+='100000000'
+        o+=format(b,'09b')
+    o+=format(257,'09b');o+='0'*(-len(o)%8);return int(o,2).to_bytes(len(o)//8,'big')
+def xs(name,filt,enc):
+    base=[(1,b'<</Type/Catalog/Pages 2 0 R>>'),(2,b'<</Type/Pages/Kids[3 0 R]/Count 1>>'),(3,b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 500 500]/Contents 4 0 R/Resources<<>>>>')]
+    def objstm(L,x=b''):
+        h=b'';b=b''
+        for n,v in L:h+=b'%d %d '%(n,len(b));b+=v+b' '
+        return S(enc(h+b),b'/Type/ObjStm/N %d/First %d%s%s'%(len(L),len(h),filt,x))
+    o=b'%PDF-1.7\n';off={}
+    for n,v in((4,S(b'0 1 0 rg '+F)),(5,objstm(base[:1])),(6,objstm(base[1:],b'/Extends 5 0 R'))):off[n]=len(o);o+=b'%d 0 obj\n'%n+v+b'\nendobj\n'
+    x=len(o);rows=[(0,0,255),(2,5,0),(2,6,0),(2,6,1),(1,off[4],0),(1,off[5],0),(1,off[6],0),(1,x,0)]
+    o+=b'7 0 obj\n'+S(enc(b''.join(bytes([a])+struct.pack('>I',b_)+bytes([c]) for a,b_,c in rows)),b'/Type/XRef/Size 8/W[1 4 1]/Root 1 0 R'+filt)+b'\nendobj\nstartxref\n%d\n%%%%EOF\n'%x
+    open(os.path.join(D,name+'.pdf'),'wb').write(o);E[name]=[(250,250,(0,255,0))]
+xs('xs_lzw',b'/Filter/LZWDecode',lzw);xs('xs_hex',b'/Filter/ASCIIHexDecode',lambda d:d.hex().encode()+b'>');xs('xs_chain',b'/Filter[/ASCIIHexDecode/FlateDecode]',lambda d:zlib.compress(d).hex().encode()+b'>');xs('xs_raw',b'',lambda d:d)
+# named crypt filter
+def rc4(k,d):
+    s=list(range(256));j=0
+    for i in range(256):j=(j+s[i]+k[i%len(k)])&255;s[i],s[j]=s[j],s[i]
+    i=j=0;o=bytearray()
+    for b in d:i=(i+1)&255;j=(j+s[i])&255;s[i],s[j]=s[j],s[i];o.append(b^s[(s[i]+s[j])&255])
+    return bytes(o)
+PAD=bytes.fromhex('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A');ID=b'0123456789abcdef'
+md=lambda x:hashlib.md5(x).digest()
+k=md(PAD)
+for _ in range(50):k=md(k)
+O=PAD
+for i in range(20):O=rc4(bytes(b^i for b in k),O)
+key=md(PAD+O+struct.pack('<i',-4)+ID)
+for _ in range(50):key=md(key)
+U=md(PAD+ID)
+for i in range(20):U=rc4(bytes(b^i for b in key),U)
+U+=bytes(16);ok=lambda n:md(key+struct.pack('<I',n)[:3]+b'\0\0')
+def cr(name,stmf,data,x):
+    t(name,[(250,250,(0,255,0))],b'',b'',{4:S(data,x),9:b'<</Filter/Standard/V 4/R 4/Length 128/P -4/O<%s>/U<%s>/CF<</StdCF<</CFM/V2/Length 16/AuthEvent/DocOpen>>>>/StmF/%s/StrF/%s>>'%(O.hex().encode(),U.hex().encode(),stmf,stmf)},trail=b'/Encrypt 9 0 R/ID[<%s><%s>]'%(ID.hex().encode(),ID.hex().encode()))
+c=b'0 1 0 rg '+F
+cr('cr_std',b'StdCF',rc4(ok(4),c),b'');cr('cr_named',b'Identity',rc4(ok(4),c),b'/Filter[/Crypt]/DecodeParms[<</Name/StdCF>>]');cr('cr_ident',b'StdCF',c,b'/Filter/Crypt/DecodeParms<</Name/Identity>>');cr('cr_named_fl',b'Identity',rc4(ok(4),zlib.compress(c)),b'/Filter[/Crypt/FlateDecode]/DecodeParms[<</Name/StdCF>> null]')
+
+
+def pixels(path):
+    data = open(path, 'rb').read()
+    head = data.split(None, 4)
+    w, h = int(head[1]), int(head[2])
+    return w, data[len(data) - 3 * w * h:]
+
+
+bad = 0
+for name, wanted in E.items():
+    for threads in ('1', '4'):
+        out = os.path.join(D, 'o')
+        if os.path.exists(out + '_p1.ppm'):
+            os.unlink(out + '_p1.ppm')
+        r = subprocess.run([EXE, os.path.join(D, name + '.pdf'), '500', out, '1'], env=dict(os.environ, PGB_THREADS=threads),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        try:
+            w, px = pixels(out + '_p1.ppm')
+        except (OSError, IndexError, ValueError):
+            print(name, threads, 'threads: no picture, exit', r.returncode)
+            bad += 1
+            continue
+        for x, y, rgb in wanted:
+            got = px[3 * (y * w + x):3 * (y * w + x) + 3]
+            if max(abs(a - b) for a, b in zip(got, rgb)) > 24:
+                print(name, threads, 'threads:', (x, y), 'wanted', rgb, 'got', tuple(got))
+                bad += 1
+print(len(E), 'rules,', bad, 'failed')
+sys.exit(bad != 0)

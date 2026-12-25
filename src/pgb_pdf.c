@@ -2182,6 +2182,8 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                 pgb_obj *cname = cdp ? pgb_dict_get(cdp, "Name") : NULL;
                 if (!cname || (cname->type == PGB_OBJ_NAME && strcmp(cname->u.name, "Identity") == 0)) {
                     skip_dec = true;
+                } else if (cname->type == PGB_OBJ_NAME) {
+                    for (int i = 0; i < doc->crypt->n_cf; i++) if (!strcmp(doc->crypt->cf[i].name, cname->u.name)) cfm = doc->crypt->cf[i].cfm;
                 }
                 if (dp0_own) pgb_obj_free(dp0);
             }
@@ -3631,6 +3633,11 @@ static void pgb_init_crypt(pgb_doc *doc, const pgb_trailer_crypt *tc) {
             c->key_bits = 256;
             if (c->str_cfm == PGB_CFM_NONE && strcmp(strf_name, "Identity") != 0) c->str_cfm = PGB_CFM_AESV3;
             if (c->stm_cfm == PGB_CFM_NONE && strcmp(stmf_name, "Identity") != 0) c->stm_cfm = PGB_CFM_AESV3;
+        }
+        for (size_t i = 0; cf && cf->type == PGB_OBJ_DICT && i < cf->u.dict.len && c->n_cf < 8; i++) {
+            int unused = 0;
+            snprintf(c->cf[c->n_cf].name, sizeof(c->cf[0].name), "%s", cf->u.dict.items[i].key);
+            crypt_lookup_cf(doc, cf, cf->u.dict.items[i].key, &c->cf[c->n_cf++].cfm, &unused);
         }
         if (cf_own) pgb_obj_free(cf);
     }

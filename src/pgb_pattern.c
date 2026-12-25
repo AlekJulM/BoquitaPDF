@@ -410,6 +410,12 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
     bool pd_owned = false;
     pat_dict = pgb_resolve(dag->doc, pat_dict, &pd_owned);
 
+    for (int n = 1; n <= 4 && res; n += n == 1 ? 2 : 1) { /* default colour spaces are not followed here */
+        pgb_cs *def = pgb_cs_default_of(dag->doc, res, n);
+        if (def) dag->unsupported = true;
+        pgb_cs_free(dag->doc, def);
+    }
+
     uint8_t *stream = NULL;
     size_t slen = 0;
     if (pgb_decode_stream(dag->doc, pobj, 1, &stream, &slen) != 0) {

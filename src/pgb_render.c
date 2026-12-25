@@ -544,6 +544,8 @@ typedef struct render_ctx {
     pgb_doc *doc;
     pgb_surface *surf;
     const pgb_obj *resources;
+    const pgb_obj *def_for; /* the resources that `def` comes from */
+    pgb_cs *def[3];         /* what stands for gray, RGB and CMYK there; NULL: themselves */
     pgb_mat page_to_dev;
     int nthreads;
     int depth;
@@ -1252,7 +1254,25 @@ static inline void gs_stack_init(render_ctx *rc) {
     rc->stk = rc->stk_small;
     rc->stk_cap = (int)(sizeof(rc->stk_small) / sizeof(rc->stk_small[0]));
 }
+static void def_drop(render_ctx *rc) {
+    for (int i = 0; i < 3; i++) if (rc->def[i]) { pgb_cs_free(rc->doc, rc->def[i]); rc->def[i] = NULL; }
+    rc->def_for = NULL;
+}
+/* The default spaces of the current resources, by gray, RGB and CMYK */
+static inline pgb_cs *const *def_spaces(render_ctx *rc) {
+    if (PGB_UNLIKELY(rc->def_for != rc->resources)) {
+        def_drop(rc);
+        for (int i = 0; i < 3; i++) rc->def[i] = pgb_cs_default_of(rc->doc, rc->resources, i == 0 ? 1 : i + 2);
+        rc->def_for = rc->resources;
+    }
+    return rc->def;
+}
+static pgb_cs *rc_load_cs(render_ctx *rc, const pgb_obj *raw) {
+    pgb_cs *const *def = def_spaces(rc);
+    return def[0] || def[1] || def[2] ? pgb_cs_load_default(rc->doc, rc->resources, raw) : pgb_cs_load(rc->doc, rc->resources, raw);
+}
 static inline void gs_stack_free(render_ctx *rc) {
+    def_drop(rc);
     for (int i = 0; i <= rc->sp; i++) gs_cleanup(&rc->stk[i]);
     if (rc->stk != rc->stk_small) free(rc->stk);
     free(rc->arr_nums);
@@ -1887,6 +1907,16 @@ static bool eval_named_cs_rgb(render_ctx *rc, const char *cs_name,
                               const double *comps, int n_comps,
                               float *or_, float *og_, float *ob_) {
     if (!cs_name || !cs_name[0]) return false;
+    if (strncmp(cs_name, "Device", 6) == 0) {
+        const int n = cs_name[6] == 'G' ? 1 : cs_name[6] == 'R' ? 3 : 4;
+        const pgb_cs *const def = def_spaces(rc)[n == 1 ? 0 : n - 2];
+        if (def && n_comps >= n) {
+            float rgb[3];
+            pgb_cs_to_rgb(def, comps, rgb);
+            *or_ = rgb[0]; *og_ = rgb[1]; *ob_ = rgb[2];
+            return true;
+        }
+    }
     if (strcmp(cs_name, "DeviceRGB") == 0) {
         if (n_comps >= 3) {
             *or_ = (float)pgb_clampd(comps[0], 0.0, 1.0);
@@ -2196,7 +2226,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     uint8_t *dec = NULL; size_t dlen = 0;
     pgb_image_info info = { false, 0, 0, 0, NULL };
     int ncomp = 1;
-    pgb_cs *cs = is_image_mask ? NULL : pgb_cs_load(rc->doc, rc->resources, pgb_dict_get(img_obj, "ColorSpace"));
+    pgb_cs *cs = is_image_mask ? NULL : rc_load_cs(rc, pgb_dict_get(img_obj, "ColorSpace"));
     if (cs && pgb_cs_is_none(cs)) { pgb_cs_free(rc->doc, cs); return 0; }
     if (!is_image_mask) ncomp = cs ? pgb_cs_components(cs) : 3;
     if (!is_image_mask && pgb_image_self_described(rc->doc, img_obj)) {
@@ -2790,7 +2820,7 @@ typedef struct shading_lut { int n; float c[][3]; } shading_lut;
 static shading_lut *shading_lut_build(render_ctx *rc, const pgb_obj *sh, double t0, double t1,
                                       double px_len, double u0, double u1) {
     int n = !(px_len < 1024.0) ? 4096 : (px_len < 64.0 ? 256 : (int)(px_len * 4.0));
-    pgb_cs *cs = pgb_cs_load(rc->doc, rc->resources, pgb_dict_get(sh, "ColorSpace"));
+    pgb_cs *cs = rc_load_cs(rc, pgb_dict_get(sh, "ColorSpace"));
     pgb_fn *fn = pgb_fn_load(rc->doc, pgb_dict_get(sh, "Function"));
     shading_lut *lut = NULL;
     if (cs && fn && pgb_fn_inputs(fn) == 1 && pgb_cs_components(cs) >= 1) {
@@ -2836,7 +2866,7 @@ static bool clip_px_box(const pgb_surface *surf, px_box *b) {
 
 /* True when a single exponential function writes straight into gray or RGB, the closed form the band tasks use. */
 static bool shading_is_plain(render_ctx *rc, const pgb_obj *sh, const pdf_func_t2 *f2) {
-    pgb_cs *cs = pgb_cs_load(rc->doc, rc->resources, pgb_dict_get(sh, "ColorSpace"));
+    pgb_cs *cs = rc_load_cs(rc, pgb_dict_get(sh, "ColorSpace"));
     bool ok = cs && !pgb_cs_profile(cs) && ((pgb_cs_get_kind(cs) == PGB_CS_RGB && f2->n_out == 3) ||
                      (pgb_cs_get_kind(cs) == PGB_CS_GRAY && f2->n_out == 1));
     pgb_cs_free(rc->doc, cs);
@@ -3117,7 +3147,7 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
             pgb_obj *fobj = pgb_dict_get(sh, "Function");
             bool f_owned = false;
             fobj = pgb_resolve(rc->doc, fobj, &f_owned);
-            pgb_cs *cs = pgb_cs_load(rc->doc, rc->resources, pgb_dict_get(sh, "ColorSpace"));
+            pgb_cs *cs = rc_load_cs(rc, pgb_dict_get(sh, "ColorSpace"));
             int64_t ftype = 0;
             if (fobj) pgb_obj_as_int(pgb_dict_val(rc->doc, fobj, "FunctionType"), &ftype);
             bool ps_direct = ftype == 4 && (!cs || (!pgb_cs_profile(cs) && (pgb_cs_get_kind(cs) == PGB_CS_RGB || pgb_cs_get_kind(cs) == PGB_CS_GRAY)));
@@ -4070,7 +4100,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                                   pgb_mat ctm, pgb_surface *dst, pgb_group_plane *parent_grp,
                                   double alpha, pgb_blend_mode bm, const uint8_t *smask,
                                   int nthreads, int depth, bool force_isolated, const render_ctx *from) {
-    if (!form_obj || form_obj->type != PGB_OBJ_STREAM || depth > 32) return -1;
+    if (!form_obj || form_obj->type != PGB_OBJ_STREAM || depth > 64) return -1;
 
     double bbox[4];
     pgb_mat fmat;
@@ -4956,7 +4986,7 @@ static void render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
 static bool shading_background(render_ctx *rc, const pgb_obj *sh, float rgb[3]) {
     bool own = false;
     pgb_obj *a = pgb_resolve(rc->doc, pgb_dict_get(sh, "Background"), &own);
-    pgb_cs *cs = a && a->type == PGB_OBJ_ARRAY ? pgb_cs_load(rc->doc, rc->resources, pgb_dict_get(sh, "ColorSpace")) : NULL;
+    pgb_cs *cs = a && a->type == PGB_OBJ_ARRAY ? rc_load_cs(rc, pgb_dict_get(sh, "ColorSpace")) : NULL;
     bool ok = cs && (int)a->u.arr.len >= pgb_cs_components(cs);
     if (ok) {
         double v[PGB_FN_MAX_OUT] = {0};
@@ -5534,7 +5564,9 @@ static bool form_goes_in_place(render_ctx *rc, const pgb_obj *form_obj) {
 }
 
 /* Whether it can be told what a form inherits from here, and it leaves the same marks over anything */
-static bool form_look_of(const render_ctx *rc, pgb_form_look *k) {
+static bool form_look_of(render_ctx *rc, pgb_form_look *k) {
+    pgb_cs *const *def = def_spaces(rc);
+    if (def[0] || def[1] || def[2]) return false; /* the form may take them from here */
     const gs_state *g = &rc->stk[rc->sp];
     if (rc->depth > 0 || rc->grp || rc->uncolored || rc->in_text || rc->clip_pending || rc->font_name[0] || rc->surf->clip ||
         pgb_clip_lt_is_active(rc->lt) || g->bm != PGB_BM_NORMAL || g->ca < 0.999f || g->CA < 0.999f || g->smask || g->fill_is_pat ||
@@ -5663,7 +5695,7 @@ static bool show_kept_form(render_ctx *rc, int num, const pgb_obj *form_obj, con
 /* Inline a non-group Form XObject directly onto caller's render_ctx (preserves rc->lt & CoW clip!) */
 static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
                                 const double bbox[4], pgb_mat full_ctm, bool bbox_covers_dst) {
-    if (rc->depth > 32) return;
+    if (rc->depth > 64) return;
     /* Save outer streaming tail & state */
     uint8_t *saved_tail = rc->tail;
     size_t saved_tail_len = rc->tail_len, saved_tail_cap = rc->tail_cap;
@@ -5706,7 +5738,7 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
 
     bool r_owned = false;
     pgb_obj *fres = pgb_resolve(rc->doc, pgb_dict_get(form_obj, "Resources"), &r_owned);
-    if (fres) rc->resources = fres;
+    if (fres) { def_drop(rc); rc->resources = fres; }
 
     /* Clip to Form /BBox unless it already provably covers the entire destination */
     if (!bbox_covers_dst) {
@@ -5766,6 +5798,7 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
         rc->sp--;
     }
 
+    if (rc->resources != saved_res) def_drop(rc);
     rc->resources = saved_res;
     rc->page_to_dev = saved_p2d;
     rc->depth = saved_depth;
@@ -5793,7 +5826,12 @@ static bool set_color_by_count(render_ctx *rc, bool stroke, int n) {
     const double *v = rc->nums + rc->n_nums - n;
     gs_state *g = &rc->stk[rc->sp];
     if (rc->n_nums < n) return false;
-    if (n == 1) {
+    const pgb_cs *const def = def_spaces(rc)[n == 1 ? 0 : n - 2];
+    if (PGB_UNLIKELY(def != NULL)) {
+        float rgb[3];
+        pgb_cs_to_rgb(def, v, rgb);
+        set_rgb(g, stroke, rgb[0], rgb[1], rgb[2]);
+    } else if (n == 1) {
         float y = (float)pgb_clampd(v[0], 0.0, 1.0);
         set_rgb(g, stroke, y, y, y);
     } else if (n == 3) {
@@ -5817,7 +5855,7 @@ static pgb_cs *load_named_cs(render_ctx *rc, const char *name) {
     memset(&nm, 0, sizeof(nm));
     nm.type = PGB_OBJ_NAME;
     nm.u.name = (char *)name;
-    return pgb_cs_load(rc->doc, rc->resources, &nm);
+    return rc_load_cs(rc, &nm);
 }
 static void set_color_space(render_ctx *rc, bool stroke) {
     if (rc->uncolored) return;
@@ -6883,7 +6921,7 @@ static pgb_obj *parse_inline_image(render_ctx *rc, const uint8_t *buf, size_t pa
         if (im && im->type == PGB_OBJ_BOOL && im->u.b) {
             bpc = 1;
         } else {
-            pgb_cs *cs = pgb_cs_load(rc->doc, rc->resources, pgb_dict_get(dict, "ColorSpace"));
+            pgb_cs *cs = rc_load_cs(rc, pgb_dict_get(dict, "ColorSpace"));
             if (cs) nc = pgb_cs_components(cs);
             pgb_cs_free(rc->doc, cs);
         }
@@ -7344,7 +7382,9 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                 rc->n_nums = 0;
                 continue;
             case (('r' << 8) | 'g'):
-                if (nn >= 3 && !rc->uncolored) {
+                if (PGB_UNLIKELY(def_spaces(rc)[1] != NULL)) {
+                    set_device_color(rc, false, 3);
+                } else if (nn >= 3 && !rc->uncolored) {
                     gs_state *g = &rc->stk[rc->sp];
                     g->fr = (float)pgb_clampd(rc->nums[nn - 3], 0.0, 1.0);
                     g->fg = (float)pgb_clampd(rc->nums[nn - 2], 0.0, 1.0);
@@ -7355,7 +7395,9 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                 rc->n_nums = 0;
                 continue;
             case (('R' << 8) | 'G'):
-                if (nn >= 3 && !rc->uncolored) {
+                if (PGB_UNLIKELY(def_spaces(rc)[1] != NULL)) {
+                    set_device_color(rc, true, 3);
+                } else if (nn >= 3 && !rc->uncolored) {
                     gs_state *g = &rc->stk[rc->sp];
                     g->stroke_is_pat = false;
                     g->sr = (float)pgb_clampd(rc->nums[nn - 3], 0.0, 1.0);
@@ -7580,6 +7622,7 @@ typedef struct ir_wave_ctx {
     float clip_x0, clip_y0, clip_x1, clip_y1;
     char neutral_gs[8][32];
     int n_neutral_gs;
+    pgb_cs *const *def; /* the default spaces, see def_spaces */
     bool keep_tiny; /* some font has its scale in /FontMatrix, or text also clips: its size alone says nothing */
     double tz;
     int n_slices, most_slices;
@@ -8716,6 +8759,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             if (oc == 'g' && n_nums >= 1) {
                 float gv = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
                 fr = fg = fb = gv;
+                if (PGB_UNLIKELY(ctx->def[0] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[0], nums + n_nums - 1, rgb); fr = rgb[0]; fg = rgb[1]; fb = rgb[2]; }
                 has_own_frgb = true;
                 frgb_dirty = true;
                 fill_cs_devrgb = false;
@@ -8724,7 +8768,8 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             }
             if (oc == 'k' && n_nums >= 4) {
                 float rgb[3];
-                pgb_icc_cmyk(NULL, nums + n_nums - 4, rgb);
+                if (PGB_UNLIKELY(ctx->def[2] != NULL)) pgb_cs_to_rgb(ctx->def[2], nums + n_nums - 4, rgb);
+                else pgb_icc_cmyk(NULL, nums + n_nums - 4, rgb);
                 fr = rgb[0]; fg = rgb[1]; fb = rgb[2];
                 has_own_frgb = true;
                 frgb_dirty = true;
@@ -8840,12 +8885,14 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if (op2 == (('c' << 8) | 's') && is_devrgb_name) {
+                if (ctx->def[1]) { ok = false; break; }
                 fr = fg = fb = 0.0f; /* the initial colour of the space */
                 has_own_frgb = true;
                 frgb_dirty = true;
                 fill_cs_devrgb = true; is_devrgb_name = false; n_nums = 0; continue;
             }
             if (op2 == (('C' << 8) | 'S') && is_devrgb_name) {
+                if (ctx->def[1]) { ok = false; break; }
                 if (sl->has_dots) { ok = false; break; }
                 cur_sr = cur_sg = cur_sb = 0.0f;
                 has_own_srgb = true;
@@ -8856,6 +8903,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 fr = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
                 fg = (float)pgb_clampd(nums[n_nums - 2], 0.0, 1.0);
                 fb = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
+                if (PGB_UNLIKELY(ctx->def[1] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[1], nums + n_nums - 3, rgb); fr = rgb[0]; fg = rgb[1]; fb = rgb[2]; }
                 has_own_frgb = true;
                 frgb_dirty = true;
                 fill_cs_devrgb = true;
@@ -8867,6 +8915,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 cur_sr = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
                 cur_sg = (float)pgb_clampd(nums[n_nums - 2], 0.0, 1.0);
                 cur_sb = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
+                if (PGB_UNLIKELY(ctx->def[1] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[1], nums + n_nums - 3, rgb); cur_sr = rgb[0]; cur_sg = rgb[1]; cur_sb = rgb[2]; }
                 has_own_srgb = true;
                 stroke_cs_devrgb = true;
                 if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb)) { ok = false; break; }
@@ -8908,6 +8957,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 fr = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
                 fg = (float)pgb_clampd(nums[n_nums - 2], 0.0, 1.0);
                 fb = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
+                if (PGB_UNLIKELY(ctx->def[1] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[1], nums + n_nums - 3, rgb); fr = rgb[0]; fg = rgb[1]; fb = rgb[2]; }
                 has_own_frgb = true;
                 frgb_dirty = true;
                 n_nums = 0;
@@ -8918,6 +8968,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 cur_sr = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
                 cur_sg = (float)pgb_clampd(nums[n_nums - 2], 0.0, 1.0);
                 cur_sb = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
+                if (PGB_UNLIKELY(ctx->def[1] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[1], nums + n_nums - 3, rgb); cur_sr = rgb[0]; cur_sg = rgb[1]; cur_sb = rgb[2]; }
                 has_own_srgb = true;
                 if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb)) { ok = false; break; }
                 n_nums = 0;
@@ -9249,6 +9300,7 @@ static void wave_ctx_of(render_ctx *rc, ir_wave_ctx *w, ir_slice *slices, speck_
     memset(w, 0, sizeof(*w));
     w->slices = slices;
     w->ctm = g0->ctm;
+    w->def = def_spaces(rc);
     w->keep_tiny = resources_have_type3(rc) || g0->text_render_mode >= 4;
     w->tz = g0->tz;
     w->ctm_scale = g0->ctm_scale;
@@ -10524,7 +10576,9 @@ static bool draw_form_field(render_ctx *rc, const pgb_obj *ann, const double rec
     size_t n = 0;
     char *s = field_string(v && v->type == PGB_OBJ_ARRAY && v->u.arr.len ? v->u.arr.items[0] : v, &n);
     const bool combo = (ff & (1 << 17)) != 0, list = choice && !combo && opt;
-    if ((!text && !choice) || (has_ap && (!rebuild || (n == 0 && !list)))) goto out;
+    /* A push button shows its caption, and a check box its mark when it is on; round radio buttons are left */
+    const bool push = (ff & (1 << 16)) != 0, button = strcmp(type, "Btn") == 0 && !has_ap && (push || !(ff & (1 << 15)));
+    if ((!text && !choice && !button) || (has_ap && (!rebuild || (n == 0 && !list)))) goto out;
     done = true;
 
     f.dr = f.form ? pgb_resolve(doc, pgb_dict_get(f.form, "DR"), &f.dr_own) : NULL;
@@ -10537,6 +10591,19 @@ static bool draw_form_field(render_ctx *rc, const pgb_obj *ann, const double rec
     pgb_obj *mk = pgb_resolve(doc, pgb_dict_get(ann, "MK"), &mo);
     pgb_obj *bs = pgb_resolve(doc, pgb_dict_get(ann, "BS"), &bso);
     if (bs) pgb_obj_as_num(pgb_dict_val(doc, bs, "W"), &bw);
+    bool mark = false;
+    if (button) {
+        bool aso = false;
+        pgb_obj *as = pgb_resolve(doc, pgb_dict_get(ann, "AS"), &aso);
+        const pgb_obj *state = as ? as : v;
+        const bool on = state && state->type == PGB_OBJ_NAME && strcmp(state->u.name, "Off") != 0;
+        free(s);
+        n = 0;
+        s = (push || on) && mk && mk->type == PGB_OBJ_DICT ? field_string(pgb_dict_val(doc, mk, "CA"), &n) : NULL;
+        mark = !push && on && (n == 0 || !f.font);
+        if (!push && !on) n = 0;
+        if (aso) pgb_obj_free(as);
+    }
     int64_t turn = 0;
     if (mk) pgb_obj_as_int(pgb_dict_val(doc, mk, "R"), &turn);
     turn = ((turn % 360) + 360) % 360;
@@ -10558,7 +10625,12 @@ static bool draw_form_field(render_ctx *rc, const pgb_obj *ann, const double rec
     const bool multi = text && (ff & (1 << 12)) != 0;
     int64_t quad = field_int(doc, ann, "Q", 0);
     if (quad == 0 && f.form) pgb_obj_as_int(pgb_dict_val(doc, f.form, "Q"), &quad);
-    if (list) {
+    if (button) quad = 1;
+    if (mark) {
+        const double u = fmin(w, h);
+        txt_add(&b, "0 G %.4f w 1 J 1 j %.4f %.4f m %.4f %.4f l %.4f %.4f l S\n", u * 0.1, w * 0.5 - u * 0.25, h * 0.5,
+                w * 0.5 - u * 0.07, h * 0.5 - u * 0.2, w * 0.5 + u * 0.27, h * 0.5 + u * 0.25);
+    } else if (list) {
         const double size = f.size > 0.0 ? f.size : 12.0, lead = size * 1.15;
         const double top = h - bw;
         int64_t first = field_int(doc, ann, "TI", 0);
@@ -10817,11 +10889,16 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
                                     } else if (n_obj && n_obj->type == PGB_OBJ_DICT) {
                                         bool aso = false;
                                         pgb_obj *as_obj = pgb_resolve(doc, pgb_dict_get(ann, "AS"), &aso);
-                                        if (as_obj && as_obj->type == PGB_OBJ_NAME) {
-                                            pgb_obj *sref = pgb_dict_get(n_obj, as_obj->u.name);
+                                        bool vo = false;
+                                        pgb_obj *v = as_obj ? NULL : field_entry(doc, ann, "V", &vo); /* without /AS the value says it */
+                                        if (!as_obj || as_obj->type == PGB_OBJ_NAME) {
+                                            pgb_obj *sref = as_obj ? pgb_dict_get(n_obj, as_obj->u.name)
+                                                : v && v->type == PGB_OBJ_NAME ? pgb_dict_get(n_obj, v->u.name) : NULL;
+                                            if (!as_obj && !sref) sref = pgb_dict_get(n_obj, "Off");
                                             ap_num = (sref && sref->type == PGB_OBJ_REF) ? sref->u.ref.num : 0;
                                             ap_stm = pgb_resolve(doc, sref, &sub_no);
                                         }
+                                        if (vo) pgb_obj_free(v);
                                         if (aso) pgb_obj_free(as_obj);
                                     }
                                     if (ap_stm && ap_stm->type == PGB_OBJ_STREAM) {

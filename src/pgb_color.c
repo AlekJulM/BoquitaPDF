@@ -471,6 +471,8 @@ void pgb_cs_free(pgb_doc *doc, pgb_cs *cs) {
     if (cs && !cache_owns(doc, cs)) cs_destroy(doc, cs);
 }
 
+enum { CS_DEFAULTS = 256 }; /* added to the depth */
+
 static bool cs_set_device(pgb_cs *cs, const char *nm) {
     if (!strcmp(nm, "DeviceGray") || !strcmp(nm, "G") || !strcmp(nm, "CalGray")) { cs->kind = PGB_CS_GRAY; cs->n = 1; }
     else if (!strcmp(nm, "DeviceRGB") || !strcmp(nm, "RGB") || !strcmp(nm, "CalRGB")) { cs->kind = PGB_CS_RGB; cs->n = 3; }
@@ -619,8 +621,9 @@ static bool cs_load_array(pgb_doc *doc, const pgb_obj *res, const pgb_obj *a, pg
 }
 
 static pgb_cs *cs_load(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw, int depth) {
-    if (!raw || depth > 8) return NULL;
-    int num = raw->type == PGB_OBJ_REF ? raw->u.ref.num : 0;
+    if (!raw || (depth & 255) > 8) return NULL;
+    /* With default spaces it depends on the resources too, so it is not kept under its number */
+    int num = raw->type == PGB_OBJ_REF && !(depth & CS_DEFAULTS) ? raw->u.ref.num : 0;
     if (num > 0) {
         pgb_cs *hit = (pgb_cs *)cache_find(doc, num, false);
         if (hit) return hit;
@@ -632,6 +635,10 @@ static pgb_cs *cs_load(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw, int
     bool ok = false;
     if (cs && o->type == PGB_OBJ_NAME) {
         ok = cs_set_device(cs, o->u.name);
+        if (ok && res && (depth & CS_DEFAULTS) && cs->n > 0) {
+            pgb_cs *other = pgb_cs_default_of(doc, res, cs->n);
+            if (other) { cs_destroy(doc, cs); cs = other; }
+        }
         if (!ok && res) {
             bool ro = false;
             pgb_obj *csd = pgb_resolve(doc, pgb_dict_get(res, "ColorSpace"), &ro);
@@ -659,3 +666,19 @@ pgb_cs *pgb_cs_device(int ncomp) {
     return ncomp == 1 || ncomp == 3 || ncomp == 4 ? cs_load(NULL, NULL, &name, 0) : NULL;
 }
 pgb_cs *pgb_cs_load(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw) { return cs_load(doc, res, raw, 0); }
+pgb_cs *pgb_cs_load_default(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw) { return cs_load(doc, res, raw, CS_DEFAULTS); }
+
+pgb_cs *pgb_cs_default_of(pgb_doc *doc, const pgb_obj *res, int n) {
+    bool own = false;
+    pgb_obj *spaces = res ? pgb_resolve(doc, pgb_dict_get(res, "ColorSpace"), &own) : NULL;
+    const pgb_obj *o = spaces && spaces->type == PGB_OBJ_DICT
+        ? pgb_dict_get(spaces, n == 1 ? "DefaultGray" : n == 3 ? "DefaultRGB" : "DefaultCMYK") : NULL;
+    pgb_cs *cs = o ? cs_load(doc, NULL, o, 0) : NULL; /* a device space in there is the device's */
+    const bool same = cs && !cs->icc && (cs->kind == PGB_CS_GRAY || cs->kind == PGB_CS_RGB || cs->kind == PGB_CS_CMYK);
+    if (cs && (same || cs->n != n || cs->kind == PGB_CS_PATTERN || cs->kind == PGB_CS_INDEXED || cs->kind == PGB_CS_LAB)) {
+        pgb_cs_free(doc, cs);
+        cs = NULL;
+    }
+    if (own) pgb_obj_free(spaces);
+    return cs;
+}

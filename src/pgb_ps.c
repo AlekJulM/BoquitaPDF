@@ -280,6 +280,133 @@ static ps_tok *lex_ps(const uint8_t *code, size_t len, int *out_n) {
     return toks;
 }
 
+/* `not` turns over a boolean or every bit of an integer (Table 42), and by the time it runs both are numbers. So the kinds
+ * of the operands are followed first, and one on an integer becomes `-1 xor`. */
+enum { NOT_STACK = 128 };
+typedef struct ps_kind { bool is_bool, unsure; double val; } ps_kind; /* val: NAN unless it is written there */
+
+static int find_matching_brace(const ps_tok *toks, int n, int open_idx);
+
+/* Follows toks[a..b); returns how many operands are left, or -1 if it cannot be told */
+static int follow_kinds(ps_tok *toks, int a, int b, ps_kind *stk, int sp, int depth) {
+    if (depth > 24) return -1;
+    const ps_kind number = { false, false, NAN }, truth = { true, false, NAN };
+    for (int i = a; i < b; i++) {
+        ps_tok *t = &toks[i];
+        if (sp >= NOT_STACK - 1) return -1;
+        if (t->kind == 1) {
+            stk[sp++] = (ps_kind){ t->s[0] == 't' || t->s[0] == 'f', false, t->num };
+            continue;
+        }
+        if (t->kind == 2) {
+            const int c = find_matching_brace(toks, b, i);
+            if (c < 0 || c + 1 >= b || sp < 1) return -1;
+            int c2 = -1;
+            if (toks[c + 1].kind == 2) {
+                c2 = find_matching_brace(toks, b, c + 1);
+                if (c2 < 0 || c2 + 1 >= b || toks[c2 + 1].kind != 0 || toks[c2 + 1].op != PS_IFELSE) return -1;
+            } else if (toks[c + 1].kind != 0 || toks[c + 1].op != PS_IF) {
+                return -1;
+            }
+            sp--;
+            ps_kind other[NOT_STACK];
+            memcpy(other, stk, (size_t)sp * sizeof(*stk));
+            int n1 = follow_kinds(toks, i + 1, c, stk, sp, depth + 1);
+            int n2 = c2 >= 0 ? follow_kinds(toks, c + 2, c2, other, sp, depth + 1) : sp;
+            if (n1 < 0 || n1 != n2) return -1;
+            for (int k = 0; k < n1; k++) {
+                if (stk[k].is_bool != other[k].is_bool) stk[k].unsure = true;
+                if (other[k].unsure) stk[k].unsure = true;
+                if (!(stk[k].val == other[k].val)) stk[k].val = NAN;
+            }
+            sp = n1;
+            i = (c2 >= 0 ? c2 : c) + 1;
+            continue;
+        }
+        if (t->kind != 0) return -1;
+        switch (t->op) {
+        case PS_POP: if (sp < 1) return -1; sp--; break;
+        case PS_DUP: if (sp < 1) return -1; stk[sp] = stk[sp - 1]; sp++; break;
+        case PS_EXCH: { if (sp < 2) return -1; ps_kind x = stk[sp - 1]; stk[sp - 1] = stk[sp - 2]; stk[sp - 2] = x; } break;
+        case PS_INDEX: case PS_COPY: {
+            if (sp < 1) return -1;
+            const double v = stk[--sp].val;
+            const bool copy = t->op == PS_COPY;
+            if (!(v >= 0.0 && v < sp + (copy ? 1 : 0)) || sp + (int)v >= NOT_STACK - 1) return -1;
+            const int k = (int)v;
+            if (copy) { for (int j = 0; j < k; j++) stk[sp + j] = stk[sp - k + j]; sp += k; }
+            else { stk[sp] = stk[sp - 1 - k]; sp++; }
+            break;
+        }
+        case PS_ROLL: {
+            if (sp < 2) return -1;
+            const double jd = stk[--sp].val, nd = stk[--sp].val;
+            if (!(nd >= 0.0 && nd <= sp && fabs(jd) < 1e9)) return -1;
+            const int n = (int)nd;
+            if (n == 0) break;
+            const int j = (((int)jd % n) + n) % n;
+            ps_kind x[NOT_STACK];
+            for (int k = 0; k < n; k++) x[(k + j) % n] = stk[sp - n + k];
+            memcpy(stk + sp - n, x, (size_t)n * sizeof(*stk));
+            break;
+        }
+        case PS_EQ: case PS_NE: case PS_GT: case PS_GE: case PS_LT: case PS_LE:
+            if (sp < 2) return -1;
+            stk[--sp - 1] = truth;
+            break;
+        case PS_AND: case PS_OR: case PS_XOR: {
+            if (sp < 2) return -1;
+            const ps_kind x = stk[--sp], y = stk[sp - 1];
+            stk[sp - 1] = (ps_kind){ x.is_bool, x.unsure && y.unsure, NAN };
+            if (x.unsure && !y.unsure) stk[sp - 1].is_bool = y.is_bool;
+            break;
+        }
+        case PS_NOT:
+            if (sp < 1) return -1;
+            if (!stk[sp - 1].is_bool && !stk[sp - 1].unsure) t->num = 1.0;
+            stk[sp - 1].val = NAN;
+            break;
+        case PS_ADD: case PS_SUB: case PS_MUL: case PS_DIV: case PS_IDIV: case PS_MOD: case PS_ATAN: case PS_EXP: case PS_BITSHIFT:
+            if (sp < 2) return -1;
+            stk[--sp - 1] = number;
+            break;
+        case PS_NEG: case PS_ABS: case PS_CEIL: case PS_FLOOR: case PS_ROUND: case PS_TRUNC: case PS_SQRT: case PS_SIN:
+        case PS_COS: case PS_LN: case PS_LOG: case PS_CVI: case PS_CVR:
+            if (sp < 1) return -1;
+            stk[sp - 1] = number;
+            break;
+        default: return -1;
+        }
+    }
+    return sp;
+}
+
+static ps_tok *split_integer_nots(ps_tok *toks, int *n_toks, int n_in) {
+    const int n = *n_toks;
+    int nots = 0, ints = 0;
+    for (int i = 0; i < n; i++) nots += toks[i].kind == 0 && toks[i].op == PS_NOT;
+    if (nots == 0 || n < 2) return toks;
+    const bool braces = toks[0].kind == 2 && toks[n - 1].kind == 3;
+    ps_kind stk[NOT_STACK];
+    for (int i = 0; i < n_in; i++) stk[i] = (ps_kind){ false, false, NAN };
+    follow_kinds(toks, braces, n - braces, stk, n_in, 0);
+    for (int i = 0; i < n; i++) ints += toks[i].kind == 0 && toks[i].op == PS_NOT && toks[i].num == 1.0;
+    ps_tok *out = ints ? (ps_tok *)malloc(((size_t)n + (size_t)ints) * sizeof(*out)) : NULL;
+    if (!out) return toks;
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        if (toks[i].kind == 0 && toks[i].op == PS_NOT && toks[i].num == 1.0) {
+            out[m++] = (ps_tok){ toks[i].s, toks[i].len, 1, -1.0, PS_PUSH };
+            out[m++] = (ps_tok){ toks[i].s, toks[i].len, 0, 0.0, PS_XOR };
+        } else {
+            out[m++] = toks[i];
+        }
+    }
+    free(toks);
+    *n_toks = m;
+    return out;
+}
+
 /* ============================================================================
  * Typed Canonical Symbolic Stack-to-SSA Builder + Bounded E-Graph + DCE
  * ============================================================================ */
@@ -2634,6 +2761,7 @@ pgb_ps_func *pgb_ps_compile(const uint8_t *code, size_t len,
     int ntoks = 0;
     ps_tok *toks = lex_ps(code, len, &ntoks);
     if (!toks || ntoks < 2) { free(toks); return NULL; }
+    toks = split_integer_nots(toks, &ntoks, n_in);
     int a = 0, b = ntoks;
     if (toks[a].kind == 2 && toks[b - 1].kind == 3) { a++; b--; }
 
@@ -2790,7 +2918,13 @@ static int run_code(const pgb_ps_func *fn, int pc, int stop, double *stk, int sp
         case PS_XOR:   stk[sp - 2] = (double)((int64_t)stk[sp - 2] ^ (int64_t)stk[sp - 1]); sp--; break;
         case PS_NOT:   stk[sp - 1] = (stk[sp - 1] == 0.0) ? 1.0 : 0.0; break;
         case PS_BITSHIFT:
-            { int sh = (int)stk[sp-1]; uint64_t v = (uint64_t)(int64_t)stk[sp-2]; stk[sp-2] = sh > 63 || sh < -63 ? 0.0 : (double)(int64_t)(sh >= 0 ? (v<<sh) : (v>>(-sh))); sp--; } break;
+            { /* on integers of 32 bits (Table 42) */
+                const double by = stk[sp - 1];
+                const int sh = fabs(by) < 32.0 ? (int)by : 32;
+                const uint32_t v = (uint32_t)(int64_t)stk[sp - 2];
+                stk[sp - 2] = sh == 32 ? 0.0 : (double)(int32_t)(sh >= 0 ? v << sh : v >> -sh);
+                sp--;
+            } break;
         case PS_DUP:   stk[sp] = stk[sp - 1]; sp++; break;
         case PS_POP:   sp--; break;
         case PS_EXCH:  { double t = stk[sp - 1]; stk[sp - 1] = stk[sp - 2]; stk[sp - 2] = t; } break;
@@ -4824,7 +4958,7 @@ static int32_t col_op(col_build *b, ps_op op, int32_t x, int32_t y) {
     }
     if (op == PS_BITSHIFT && p.is_int && p.lo >= 0.0 && q.op == COL_CONST && q.is_int && fabs(q.lo) <= 52.0) {
         const bool left = q.lo >= 0.0;
-        if (!left || p.hi * ldexp(1.0, (int)q.lo) <= 9007199254740992.0)
+        if (left ? p.hi * ldexp(1.0, (int)q.lo) <= 2147483647.0 : p.hi <= 4294967295.0)
             return col_op(b, left ? PS_MUL : PS_IDIV, x, col_const(b, ldexp(1.0, (int)fabs(q.lo))));
     }
     int32_t i = col_add(b, (uint8_t)op, x, y, -1);
