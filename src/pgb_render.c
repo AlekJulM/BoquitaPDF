@@ -254,6 +254,23 @@ static pgb_group_plane *group_plane_create(int x0, int y0, int w, int h,
                     gp->P0[di * 3 + 2] = p_b;
                 }
             }
+        } else if (parent_dst && parent_dst->rgba16 && parent_dst->hi_state == 1) {
+            const float inv16 = 1.0f / 65535.0f;
+            for (int y = 0; y < h; y++) {
+                int dy = y0 + y;
+                if (dy < 0 || dy >= parent_dst->h) continue;
+                const uint16_t *srow = parent_dst->rgba16 + (size_t)dy * (size_t)parent_dst->w * 4u;
+                for (int x = 0; x < w; x++) {
+                    int dx = x0 + x;
+                    if (dx < 0 || dx >= parent_dst->w) continue;
+                    size_t di = (size_t)y * (size_t)w + (size_t)x;
+                    const uint16_t *sp = srow + (size_t)dx * 4u;
+                    gp->P0[di * 3 + 0] = (float)sp[0] * inv16;
+                    gp->P0[di * 3 + 1] = (float)sp[1] * inv16;
+                    gp->P0[di * 3 + 2] = (float)sp[2] * inv16;
+                    gp->alpha0[di]     = (float)sp[3] * inv16;
+                }
+            }
         } else if (parent_dst && parent_dst->rgba) {
             for (int y = 0; y < h; y++) {
                 int dy = y0 + y;
@@ -422,10 +439,12 @@ static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *d
         return;
     }
     if (!dst || !dst->rgba) return;
+    const bool dst_hi = (dst->rgba16 != NULL && dst->hi_state == 1);
     int W = dst->w, H = dst->h;
     for (int y = 0; y < gp->h; y++) {
         int dy = gp->y0 + y;
         if (dy < 0 || dy >= H) continue;
+        uint16_t *d16row = dst_hi ? (dst->rgba16 + (size_t)dy * (size_t)W * 4u) : NULL;
         uint8_t *drow = dst->rgba + (size_t)dy * (size_t)W * 4u;
         const uint8_t *crow = dst->clip ? (dst->clip + (size_t)dy * (size_t)W) : NULL;
         const uint8_t *srow = smask ? (smask + (size_t)dy * (size_t)W) : NULL;
@@ -440,11 +459,21 @@ static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *d
             if (srow) q *= (float)srow[dx] * (1.0f / 255.0f);
             if (q <= 1e-6f) continue;
 
-            uint8_t *dp = drow + (size_t)dx * 4u;
-            float d_r = (float)dp[0] * (1.0f / 255.0f);
-            float d_g = (float)dp[1] * (1.0f / 255.0f);
-            float d_b = (float)dp[2] * (1.0f / 255.0f);
-            float d_a = (float)dp[3] * (1.0f / 255.0f);
+            float d_r, d_g, d_b, d_a;
+            if (dst_hi) {
+                const uint16_t *dp16 = d16row + (size_t)dx * 4u;
+                const float inv16 = 1.0f / 65535.0f;
+                d_r = (float)dp16[0] * inv16;
+                d_g = (float)dp16[1] * inv16;
+                d_b = (float)dp16[2] * inv16;
+                d_a = (float)dp16[3] * inv16;
+            } else {
+                const uint8_t *dp = drow + (size_t)dx * 4u;
+                d_r = (float)dp[0] * (1.0f / 255.0f);
+                d_g = (float)dp[1] * (1.0f / 255.0f);
+                d_b = (float)dp[2] * (1.0f / 255.0f);
+                d_a = (float)dp[3] * (1.0f / 255.0f);
+            }
 
             float a_eff = pgb_clampf(A * q, 0.0f, 1.0f);
             float out_a = a_eff + (1.0f - a_eff) * d_a;
@@ -475,10 +504,19 @@ static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *d
                 out_g = a_eff * hg + inv * d_g;
                 out_b = a_eff * hb + inv * d_b;
             }
-            dp[0] = pgb_f2u8(out_r);
-            dp[1] = pgb_f2u8(out_g);
-            dp[2] = pgb_f2u8(out_b);
-            dp[3] = pgb_f2u8(out_a);
+            if (dst_hi) {
+                uint16_t *dp16 = d16row + (size_t)dx * 4u;
+                dp16[0] = (uint16_t)(pgb_clampf(out_r, 0.0f, 1.0f) * 65535.0f + 0.5f);
+                dp16[1] = (uint16_t)(pgb_clampf(out_g, 0.0f, 1.0f) * 65535.0f + 0.5f);
+                dp16[2] = (uint16_t)(pgb_clampf(out_b, 0.0f, 1.0f) * 65535.0f + 0.5f);
+                dp16[3] = (uint16_t)(pgb_clampf(out_a, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            } else {
+                uint8_t *dp = drow + (size_t)dx * 4u;
+                dp[0] = pgb_f2u8(out_r);
+                dp[1] = pgb_f2u8(out_g);
+                dp[2] = pgb_f2u8(out_b);
+                dp[3] = pgb_f2u8(out_a);
+            }
         }
     }
 }
@@ -7267,8 +7305,10 @@ static void exec_content_chunk(render_ctx *rc, const uint8_t *chunk, size_t chun
             }
         }
         free(held);
-        chunk += from - n;
-        chunk_len -= from - n;
+        if (from > n) {
+            chunk += from - n;
+            chunk_len -= from - n;
+        }
     }
     if (chunk_len == 0) return;
     if (PGB_UNLIKELY(rc->bi_len > 0)) {
@@ -7294,6 +7334,7 @@ static bool op_lets_wait(const uint8_t *op, size_t len) {
 }
 
 static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t stop_at, bool is_final) {
+    if (!buf || len == 0) return 0;
     const uint8_t *p = buf;
     const uint8_t *const end = buf + len, *const stop = buf + stop_at;
     const uint8_t *near = end; /* where the name, number or operator that touches the end starts */
@@ -9815,6 +9856,7 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                     } else {
                         if (rc->stroke_len > 0 || rc->dot_active) flush_stroke_batch(rc);
                         rc->bg_pending = false;
+                        pgb_surface_begin_u8_write(rc->surf);
                         uint8_t px[4] = { pgb_f2u8(g->fr), pgb_f2u8(g->fg), pgb_f2u8(g->fb), 255 };
                         uint32_t v; memcpy(&v, px, 4);
                         size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;

@@ -122,6 +122,17 @@ t('page_bm_hue',[(250,250,(204,51,102))],b'/H gs .8 .2 .4 rg '+F,b'/ExtGState<</
 t('page_bm_form',[(100,250,(153,77,153)),(400,250,(102,204,51))],
   b'1 .5 .8 rg 0 0 250 500 re f /X Do',b'/XObject<</X 5 0 R>>',
   {5:S(b'/D gs .4 .8 .2 rg '+F,b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<</ExtGState<</D<</BM/Difference>>>>>>')})
+# Alternating nested isolated, knockout, and non-isolated transparency groups (ISO 32000-1 11.4.5 / 11.4.6)
+# Outer /I true (16-bit surface) -> child /K true /I false -> grandchild /I true; must preserve backdrop and shapes
+t('grp_iso_ko_nest',[(100,250,(255,102,102)),(250,250,(102,102,255)),(400,250,(102,102,255))],
+  b'/G0 Do',b'/XObject<</G0 5 0 R>>',
+  {5:S(b'/A gs /G1 Do',b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/I true/CS/DeviceRGB>>/Resources<</ExtGState<</A<</ca .6>>>>/XObject<</G1 6 0 R>>>>'),
+   6:S(b'1 0 0 rg 0 0 350 500 re f /G2 Do',b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/I false/K true/CS/DeviceRGB>>/Resources<</XObject<</G2 7 0 R>>>>'),
+   7:S(b'0 0 1 rg 150 0 350 500 re f',b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/I true/CS/DeviceRGB>>/Resources<<>>')})
+t('grp_iso_noniso_nest',[(250,250,(128,128,0))],
+  b'/G0 Do',b'/XObject<</G0 5 0 R>>',
+  {5:S(b'1 1 0 rg '+F+b' /G1 Do',b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/I true/CS/DeviceRGB>>/Resources<</XObject<</G1 6 0 R>>>>'),
+   6:S(b'/M gs .5 .5 1 rg '+F,b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/I false/CS/DeviceRGB>>/Resources<</ExtGState<</M<</BM/Multiply>>>>>>')})
 
 
 def pixels(path):
