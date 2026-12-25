@@ -724,6 +724,9 @@ typedef struct pgb_raw_seg {
 } pgb_raw_seg;
 
 #define PGB_MAX_BENDS 64
+/* Farther than this from the origin, in pixels, there is no page */
+#define PGB_FAR 4194304.0
+
 typedef struct pgb_path {
     pgb_pt *pts;
     size_t pts_len, pts_cap;

@@ -714,6 +714,12 @@ static inline double curve_tol(const pgb_path *p, double span) {
     return tol < p->px_tol ? p->px_tol : tol;
 }
 
+/* All to one side of any page: whatever goes between its ends covers the same of it */
+static inline bool cubic_is_far(double a, double b, double c, double d) {
+    return (a > PGB_FAR && b > PGB_FAR && c > PGB_FAR && d > PGB_FAR) ||
+           (a < -PGB_FAR && b < -PGB_FAR && c < -PGB_FAR && d < -PGB_FAR);
+}
+
 static void flatten_cubic(pgb_path *p,
                           double x0, double y0, double x1, double y1,
                           double x2, double y2, double x3, double y3,
@@ -722,7 +728,8 @@ static void flatten_cubic(pgb_path *p,
     double d1 = fabs((x1 - x3) * dy - (y1 - y3) * dx);
     double d2 = fabs((x2 - x3) * dy - (y2 - y3) * dx);
     double len2 = dx * dx + dy * dy;
-    if (depth >= 9 || (d1 + d2) * (d1 + d2) <= tol2 * (len2 + 1e-6)) {
+    if (depth >= 9 || (d1 + d2) * (d1 + d2) <= tol2 * (len2 + 1e-6) ||
+        (p->px_tol != 0.0 && (cubic_is_far(x0, x1, x2, x3) || cubic_is_far(y0, y1, y2, y3)))) { /* px_tol: it is in pixels */
         pgb_path_lineto(p, x3, y3);
         return;
     }

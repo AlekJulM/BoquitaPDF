@@ -1361,7 +1361,9 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
             pgb_mat g2t = { scale * th, 0.0, 0.0, scale,
                             pen_x + items[i].off_x, pen_y + items[i].off_y + trise };
             pgb_mat g2d = pgb_mat_mul(g2t, t2d);
-            ttf_build_glyph_path(tf, items[i].gid, g2d, dev_path);
+            /* A coordinate of a font has 16 bits; four times that leaves room for composites */
+            const double far_x = PGB_FAR + 131072.0 * (fabs(g2d.a) + fabs(g2d.c)), far_y = PGB_FAR + 131072.0 * (fabs(g2d.b) + fabs(g2d.d));
+            if (!(fabs(g2d.e) > far_x || fabs(g2d.f) > far_y)) ttf_build_glyph_path(tf, items[i].gid, g2d, dev_path);
             if (apart && dev_path->subs_len > first_sub) {
                 int sign = ttf_glyph_simple_sign(slot, tf, items[i].gid);
                 if (line_sign == 0) line_sign = sign;
