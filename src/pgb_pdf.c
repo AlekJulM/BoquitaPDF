@@ -2049,9 +2049,9 @@ static bool load_uncompressed_array_nums(pgb_doc *doc, int obj_num, double *out,
     if (!doc || obj_num <= 0 || doc->load_depth >= 16) return false;
     pgb_xref_entry e = pgb_xref_lookup(doc, obj_num);
     if (e.type != 1) return false;
-    const uint8_t *buf = doc->data;
-    size_t len = doc->size, pos = (size_t)e.f1;
-    if (pos >= len) return false;
+    const uint8_t *buf = doc->map;
+    size_t len = doc->file_size, pos = (size_t)e.f1;
+    if (!buf || pos >= len) return false;
     skip_ws_comments(buf, len, &pos);
     uint64_t parsed_num = 0;
     bool has_num = false;
