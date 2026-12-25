@@ -58,7 +58,7 @@ jobs:
           wait $P1 $P2 $P3
 
           /tmp/venv/bin/python3 - <<'PY'
-          import glob, os, re, subprocess, sys
+          import glob, os, re, subprocess, sys, time
           import numpy as np
 
           sys.path.insert(0, "/tmp/pdf-arena")
@@ -83,8 +83,9 @@ jobs:
                   return np.frombuffer(f.read(w * h * 3), dtype=np.uint8).reshape(h, w, 3)
 
           def run_one(exe, pdf, s, page, pref):
+              t0 = time.perf_counter()
               subprocess.check_call([exe, pdf, str(s), pref, str(page)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-              return load_ppm(f"{pref}_p{page}.ppm")
+              return load_ppm(f"{pref}_p{page}.ppm"), (time.perf_counter() - t0) * 1000.0
 
           def fit_common(a, b):
               if a.shape != b.shape and all(abs(x - y) <= 1 for x, y in zip(a.shape, b.shape)):
@@ -102,20 +103,20 @@ jobs:
           assert len(ref_files) == 14, f"expected 14 references, found {len(ref_files)}: {ref_files}"
 
           print(f"\n=== 14-page Fidelity (seed={seed}, side={side}) ===", flush=True)
-          print(f"{'Page':<20} {'v3.2.1':>8} {'v5-wip':>8} {'delta':>8} {'bias(R,G,B)':>24}", flush=True)
+          print(f"{'Page':<20} {'v3.2.1':>8} {'v5-wip':>8} {'delta':>8} {'ms':>7} {'bias(R,G,B)':>24}", flush=True)
           scores_old, scores_now = [], []
           for rf in ref_files:
               m = re.match(r"referencia_(.+)_p(\d+)\.ppm$", os.path.basename(rf))
               pdf, pg = m.group(1), int(m.group(2))
               pfile = f"{out_dir}/singularidad_{pdf}.pdf"
               ref = load_ppm(rf)
-              im_old = run_one(exe_old, pfile, side, pg, f"/tmp/o_{pdf}_{pg}")
-              im_now = run_one(exe_now, pfile, side, pg, f"/tmp/n_{pdf}_{pg}")
+              im_old, _ = run_one(exe_old, pfile, side, pg, f"/tmp/o_{pdf}_{pg}")
+              im_now, ms_now = run_one(exe_now, pfile, side, pg, f"/tmp/n_{pdf}_{pg}")
               d_old, _ = mae_and_bias(im_old, ref)
               d_now, bias = mae_and_bias(im_now, ref)
               scores_old.append(max(0.0, 1.0 - d_old / 16.0))
               scores_now.append(max(0.0, 1.0 - d_now / 16.0))
-              print(f"{pdf + ' p' + str(pg):<20} {d_old:8.3f} {d_now:8.3f} {d_now - d_old:+8.3f}   ({bias[0]:+6.2f},{bias[1]:+6.2f},{bias[2]:+6.2f})", flush=True)
+              print(f"{pdf + ' p' + str(pg):<20} {d_old:8.3f} {d_now:8.3f} {d_now - d_old:+8.3f} {ms_now:7.1f}   ({bias[0]:+6.2f},{bias[1]:+6.2f},{bias[2]:+6.2f})", flush=True)
           print(f"\nFIDELITY (14 pages, seed={seed}): v3.2.1={100*np.mean(scores_old):.2f}%  v5-wip={100*np.mean(scores_now):.2f}%", flush=True)
 
           # Validate guiones & oraculo across 5 OTHER independent seeds
@@ -128,8 +129,8 @@ jobs:
               for mon in ("guiones", "oraculo"):
                   pfile = f"{out_dir}/singularidad_{mon}.pdf"
                   ref = load_ppm(f"{out_dir}/medidas/referencias/{s2}/referencia_{mon}_p1.ppm")
-                  im_old = run_one(exe_old, pfile, sd2, 1, f"/tmp/o_{mon}_{s2}")
-                  im_now = run_one(exe_now, pfile, sd2, 1, f"/tmp/n_{mon}_{s2}")
+                  im_old, _ = run_one(exe_old, pfile, sd2, 1, f"/tmp/o_{mon}_{s2}")
+                  im_now, _ = run_one(exe_now, pfile, sd2, 1, f"/tmp/n_{mon}_{s2}")
                   d_old, _ = mae_and_bias(im_old, ref)
                   d_now, bias = mae_and_bias(im_now, ref)
                   forma = generar.oraculo_params(s2).get("forma", "-") if mon == "oraculo" else "-"
