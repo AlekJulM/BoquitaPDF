@@ -3,6 +3,7 @@ name: Cloud Fast CI & Verify
 on:
   push:
     branches: [ main, v5-wip ]
+    paths-ignore: [ .github/workflows/mac-variants.yml, .github/workflows/arm-profile.yml ]
   workflow_dispatch:
 
 jobs:
