@@ -118,6 +118,7 @@ typedef struct pgb_async {
 } pgb_async;
 void pgb_async_go(pgb_async *a);
 void pgb_async_wait(pgb_async *a);
+void pgb_async_help(pgb_async *a); /* does what nobody has started, and does not wait for the rest */
 void pgb_async_drop(pgb_async *a); /* what nobody has started is not done */
 
 /* ========================== 2D Affine Matrix ========================== */
@@ -222,9 +223,25 @@ int pgb_inflate_zlib_parallel_stream_par(const uint8_t *src, size_t src_len,
 /* Ordered wave-batch callback: delivers ALL resolved/clean segments of one decoded wave
  * at once in exact stream order so content-stream IR parses the entire ~12-17 MB wave
  * in ONE parallel pass (10x fewer thread-pool barriers, zero nested-pool stalls!).
- * `spare`, if there is one, is work for when the callback has no more use for the other cores: pgb_async_go */
+ * `spare`, if there is one, is work for when the callback has no more use for the other cores: pgb_async_go.
+ * `ahead` is who was reading this wave before its turn, or NULL. If there is one, there is only the text it has read */
 typedef int (*pgb_inflate_wave_cb)(const uint8_t *const *bufs, const size_t *lens,
-                                   int n_bufs, pgb_async *spare, void *ctx);
+                                   int n_bufs, pgb_async *spare, void *ahead, void *ctx);
+
+/* Text of a wave: bytes in their place, or, if there are symbols, what these are with the 32 KB that come before */
+typedef struct pgb_text { uint8_t *at; const uint16_t *sym; const uint8_t *before; size_t len; } pgb_text;
+void pgb_text_read(const pgb_text *t, size_t from, size_t to, uint8_t *dst);
+
+/* Who reads a wave before its turn, while the one before is being used. `chunk` gets the text chunk by chunk, in order and one
+ * call at a time, but in any thread: each as soon as it is known what comes before. `left` is how many chunks come after.
+ * In the end the callback of the wave gets `ahead`, or it is not to be and `drop` does */
+typedef struct pgb_wave_reader {
+    void (*chunk)(void *ahead, const pgb_text *t, int n, int left);
+    void (*drop)(void *ahead);
+    void *ahead;
+} pgb_wave_reader;
+/* Hands out the `spare` of a callback, to be read by that one. False if it cannot be, and nothing is done */
+bool pgb_wave_read_ahead(pgb_async *spare, const pgb_wave_reader *reader);
 
 int pgb_inflate_zlib_parallel_stream_wave(const uint8_t *src, size_t src_len,
                                           int nthreads,

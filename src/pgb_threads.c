@@ -130,6 +130,10 @@ void pgb_async_wait(pgb_async *a) {
     a->handle = NULL;
 }
 
+void pgb_async_help(pgb_async *a) {
+    if (a->handle) async_run(a);
+}
+
 void pgb_async_drop(pgb_async *a) {
     a->gone = true;
     atomic_store_explicit(&a->next_idx, a->count, memory_order_relaxed);
@@ -143,7 +147,7 @@ void pgb_async_drop(pgb_async *a) {
 #define PGB_POOL_MAX_WORKERS 63
 
 /* Several jobs can be alive at once, one per thread that asks: a program may render two documents at the same time */
-#define PGB_POOL_JOBS 8
+#define PGB_POOL_JOBS 72
 
 typedef struct pgb_job {
     pgb_parallel_fn fn;
@@ -324,6 +328,13 @@ void pgb_async_go(pgb_async *a) {
     if (!a || a->gone) return;
     a->gone = true;
     a->handle = job_open(a->count, a->max_threads, a->count, true, a->fn, a->ctx);
+}
+
+void pgb_async_help(pgb_async *a) {
+    if (!a->handle) return;
+    tls_in_pool = 1;
+    job_run((pgb_job *)a->handle, 0);
+    tls_in_pool = 0;
 }
 
 void pgb_async_drop(pgb_async *a) {
