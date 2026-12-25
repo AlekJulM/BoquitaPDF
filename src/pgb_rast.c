@@ -4075,6 +4075,7 @@ typedef struct hair_ctx {
     pgb_blend_mode bm;
     const uint8_t *smask;
     atomic_size_t taken; /* subpaths */
+    bool measured;
 } hair_ctx;
 
 static inline void hair_add(uint32_t *at, float len) {
@@ -4107,6 +4108,7 @@ static void hair_walk(uint32_t *plane, int W, int H, float x0, float y0, float x
 }
 
 static bool hair_clip(float *x0, float *y0, float *x1, float *y1, float W, float H) {
+    if (!isfinite(*x0) || !isfinite(*y0) || !isfinite(*x1) || !isfinite(*y1)) return false;
     const float dx = *x1 - *x0, dy = *y1 - *y0;
     const float p[4] = { -dx, dx, -dy, dy }, q[4] = { *x0, W - *x0, *y0, H - *y0 };
     float a = 0.0f, b = 1.0f;
@@ -4166,7 +4168,8 @@ static void hair_paint_task(int idx, int wid, void *v) {
     pgb_surface *surf = c->surf;
     const size_t W = (size_t)surf->w, plane = W * (size_t)c->rows;
     const int a = idx * 64, b = a + 64 < c->rows ? a + 64 : c->rows;
-    const bool measure = c->width == 0.0f;
+    /* Where no pixel can have too much, each band is painted as soon as it is added up: there is nothing to go back on */
+    const bool measure = !c->measured, paint = c->measured || c->most == UINT32_MAX;
     if (measure) { /* all the planes into the first one */
         uint32_t *sum = c->len, most = 0;
         for (size_t i = (size_t)a * W; i < (size_t)b * W; i++) {
@@ -4179,8 +4182,8 @@ static void hair_paint_task(int idx, int wid, void *v) {
             if (t > most) most = t;
         }
         if (most > c->most) __atomic_store_n(&c->over, 1, __ATOMIC_RELAXED);
-        return;
     }
+    if (!paint) return;
     for (int y = a; y < b; y++) {
         const size_t row = (size_t)y * W;
         const uint32_t *len = c->len + (size_t)y * W;
@@ -4204,14 +4207,14 @@ bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, 
     while (n > 0 && area * (size_t)n > ((size_t)1 << 26)) n--;
     if (n == 0) return false;
     hair_ctx c = { surf, path, (float)ctm.a, (float)ctm.b, (float)ctm.c, (float)ctm.d, (float)ctm.e, (float)ctm.f,
-                   malloc(area * (size_t)n * sizeof(uint32_t)), surf->h, n, 0, 0, 0.0f, r, g, b, alpha, bm, smask, 0 };
+                   malloc(area * (size_t)n * sizeof(uint32_t)), surf->h, n, 0, 0, (float)width, r, g, b, alpha, bm, smask, 0, false };
     if (!c.len) return false;
     c.most = any ? UINT32_MAX : (uint32_t)fmin(HAIR_MOST / width * (double)HAIR_ONE, 4294967294.0);
     pgb_parallel_for(n, nthreads, hair_length_task, &c);
     const int bands = (surf->h + 63) / 64;
     pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
-    if (!c.over) {
-        c.width = (float)width;
+    if (!c.over && !any) {
+        c.measured = true;
         pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
     }
     free(c.len);

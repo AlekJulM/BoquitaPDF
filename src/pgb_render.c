@@ -7703,9 +7703,9 @@ static PGB_ALWAYS_INLINE int ir_emit_subpx_poly(ir_slice *sl, const float *tx, c
     float pix_cov[4];
     int np = subpx_poly_to_pixels(tx, ty, n, minx, miny, maxx, maxy, W, H, pix_x, pix_y, pix_cov);
     if (np < 0) return -1;
+    for (int k = 0; k < np; k++) if (pix_x[k] >= 65536 || pix_y[k] >= 65536) return -1; /* before any is given out */
     if (!ir_push_no_ink(sl)) return -2;
     for (int k = 0; k < np; k++) {
-        if (pix_x[k] >= 65536 || pix_y[k] >= 65536) return -1;
         uint32_t sa = (uint32_t)(pix_cov[k] * 255.0f + 0.5f);
         if (sa > 0) {
             if (!ir_push_dot(sl, (uint16_t)pix_x[k], (uint16_t)pix_y[k],
