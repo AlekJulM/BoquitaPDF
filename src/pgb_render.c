@@ -768,6 +768,12 @@ static inline bool path_is_axis_aligned_rect(const pgb_path *path, pgb_mat ctm,
     return true;
 }
 
+/* An upright rectangle that leaves nothing of a w x h surface out: as a clip it does nothing */
+static bool rect_covers_all(const pgb_path *path, pgb_mat ctm, int w, int h) {
+    float x0, y0, x1, y1;
+    return path_is_axis_aligned_rect(path, ctm, &x0, &y0, &x1, &y1) && x0 <= 0.0f && y0 <= 0.0f && x1 >= (float)w && y1 >= (float)h;
+}
+
 static inline void dot_4x4_clip_bounds(int W, int H, bool has_rect_clip,
                                        float rx0, float ry0, float rx1, float ry1,
                                        int *ogx0, int *ogx1, int *ogy0, int *ogy1) {
@@ -4291,14 +4297,14 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         if (window) {
             const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)wx0, -(double)wy0 };
             form_to_tex = pgb_mat_mul(full_ctm, shift);
-            tex.clip = (uint8_t *)calloc((size_t)cw * (size_t)ch, 1);
-            if (tex.clip) {
-                pgb_path box;
-                pgb_path_init(&box);
-                pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
-                pgb_raster_clip_mask(&box, form_to_tex, false, cw, ch, tex.clip, false);
-                pgb_path_free(&box);
+            pgb_path box;
+            pgb_path_init(&box);
+            pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
+            if (!rect_covers_all(&box, form_to_tex, cw, ch)) {
+                tex.clip = (uint8_t *)calloc((size_t)cw * (size_t)ch, 1);
+                if (tex.clip) pgb_raster_clip_mask(&box, form_to_tex, false, cw, ch, tex.clip, false);
             }
+            pgb_path_free(&box);
         }
         uint8_t *box_clip = tex.clip;
 
@@ -4712,6 +4718,7 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
     bool had = (rc->surf->clip != NULL);
     float rx0 = 0.0f, ry0 = 0.0f, rx1 = 0.0f, ry1 = 0.0f;
     bool is_rect = check_rect && path_is_axis_aligned_rect(cpath, ctm, &rx0, &ry0, &rx1, &ry1);
+    if (is_rect && rx0 <= 0.0f && ry0 <= 0.0f && rx1 >= (float)rc->surf->w && ry1 >= (float)rc->surf->h) return; /* the whole surface: nothing */
     const gs_state *cur = &rc->stk[rc->sp];
     if (had && is_rect && cur->clip_is_rect && rx0 <= cur->clip_x0 && ry0 <= cur->clip_y0 &&
         rx1 >= cur->clip_x1 && ry1 >= cur->clip_y1) return; /* contains the current clip: cuts nothing */
