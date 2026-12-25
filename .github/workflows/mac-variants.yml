@@ -15,18 +15,18 @@ jobs:
         run: |
           F="-O3 -mcpu=apple-m1 -fno-math-errno -fno-trapping-math -DNDEBUG -std=gnu11 -Iinclude -Isrc -DPGB_HAVE_ZLIB=1"
           clang $F src/*.c cli/main.c -lz -lm -o /tmp/now
-          git fetch -q --depth 1 origin tag v3.2.1 && git worktree add -q --detach /tmp/old v3.2.1
+          git fetch -q --depth 1 origin 87cd484 2>/dev/null || git fetch -q --unshallow; git worktree add -q --detach /tmp/old 87cd484
           cd /tmp/old && clang $F src/*.c cli/main.c -lz -lm -o /tmp/before
       - name: Make the documents
         run: |
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q numpy
           git clone -q --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
-          for m in abismo cebolla ovillo enigma helipuerto malla; do /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py $m --out /tmp/pdfs --semilla 4242 > /dev/null; done; ls -l /tmp/pdfs
+          for m in abismo pergamino oraculo; do /tmp/venv/bin/python3 /tmp/pdf-arena/generar.py $m --out /tmp/pdfs --semilla 4242 > /dev/null; done; ls -l /tmp/pdfs
       - name: Times
         run: |
           cat > /tmp/t.py <<'P'
           import json, os, resource, statistics as st, subprocess
-          for m in 'abismo', 'cebolla', 'ovillo', 'enigma', 'helipuerto', 'malla':
+          for m in 'abismo', 'pergamino', 'oraculo':
               R = {v: [] for v in ('before', 'now')}
               for _ in range(7):
                   for v in R:
