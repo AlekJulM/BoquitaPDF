@@ -133,6 +133,13 @@ t('grp_iso_noniso_nest',[(250,250,(128,128,0))],
   b'/G0 Do',b'/XObject<</G0 5 0 R>>',
   {5:S(b'1 1 0 rg '+F+b' /G1 Do',b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/I true/CS/DeviceRGB>>/Resources<</XObject<</G1 6 0 R>>>>'),
    6:S(b'/M gs .5 .5 1 rg '+F,b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/I false/CS/DeviceRGB>>/Resources<</ExtGState<</M<</BM/Multiply>>>>>>')})
+# Repeated axis-aligned rectangular clip cache + CoW isolation under nested clips + near-full-page clip
+t('clip_rect_repeat',[(150,250,(0,0,255)),(80,80,(0,255,0)),(400,250,(255,0,0))],
+  b'0.0005 0.0005 499.999 499.999 re W n 1 0 0 rg '+F+
+  b' q 50 50 200 400 re W n 0 1 0 rg '+F+b' Q'+
+  b' q 50 50 200 400 re W n 0 1 0 rg '+F+b' Q'+
+  b' q 50 50 200 400 re W n q 100 100 100 200 re W n 0 0 1 rg '+F+b' Q Q'+
+  b' q 50 50 200 400 re W n 0 1 0 rg 50 50 60 60 re f Q')
 
 
 def pixels(path):

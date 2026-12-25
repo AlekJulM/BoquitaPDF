@@ -278,29 +278,41 @@ static void jpeg_init_cos_tab(void) {
     }
 }
 
+/* Whole rows at a time: the same sums in the same order, with a DC-only shortcut */
 static void jpeg_idct8x8(const int32_t coef[64], uint8_t out[64]) {
-    double tmp[64];
-    for (int y = 0; y < 8; y++) {
-        for (int x = 0; x < 8; x++) {
-            double s = 0.0;
-            for (int u = 0; u < 8; u++) {
-                int32_t c = coef[y * 8 + u];
-                if (c) s += (double)c * g_jpeg_cos_tab[u][x];
-            }
-            tmp[y * 8 + x] = s;
-        }
+    uint32_t ac_or = 0;
+    for (int i = 1; i < 64; i++) ac_or |= (uint32_t)coef[i];
+    if (ac_or == 0u) {
+        double v = 0.125 * (double)coef[0] + 128.5;
+        v = v < 0.0 ? 0.0 : v > 255.0 ? 255.0 : v;
+        memset(out, (uint8_t)(int)v, 64);
+        return;
     }
-    for (int x = 0; x < 8; x++) {
-        for (int y = 0; y < 8; y++) {
-            double s = 0.0;
-            for (int v = 0; v < 8; v++) {
-                s += tmp[v * 8 + x] * g_jpeg_cos_tab[v][y];
-            }
-            int val = (int)llround(0.25 * s + 128.0);
-            if (val < 0) val = 0;
-            else if (val > 255) val = 255;
-            out[y * 8 + x] = (uint8_t)val;
+    double tmp[64], sum[64];
+    unsigned used = 0;
+    for (int y = 0; y < 8; y++) {
+        double r[8] = { 0 };
+        for (int u = 0; u < 8; u++) {
+            const double c = (double)coef[y * 8 + u];
+            if (c == 0.0) continue;
+            used |= 1u << y;
+            for (int x = 0; x < 8; x++) r[x] += c * g_jpeg_cos_tab[u][x];
         }
+        memcpy(tmp + y * 8, r, sizeof r);
+    }
+    for (int y = 0; y < 8; y++) {
+        double r[8] = { 0 };
+        for (int v = 0; v < 8; v++) {
+            if (!(used >> v & 1u)) continue;
+            const double k = g_jpeg_cos_tab[v][y];
+            for (int x = 0; x < 8; x++) r[x] += tmp[v * 8 + x] * k;
+        }
+        memcpy(sum + y * 8, r, sizeof r);
+    }
+    for (int i = 0; i < 64; i++) {
+        double v = 0.25 * sum[i] + 128.5;
+        v = v < 0.0 ? 0.0 : v > 255.0 ? 255.0 : v;
+        out[i] = (uint8_t)(int)v;
     }
 }
 
@@ -494,52 +506,51 @@ static bool jpeg_alloc_coeffs(int w, int h, int ncomp, int max_h, int max_v,
     return true;
 }
 
+static int32_t g_jpeg_r[256], g_jpeg_b[256], g_jpeg_gb[256], g_jpeg_gr[256];
+static pthread_once_t g_jpeg_ycc_once = PTHREAD_ONCE_INIT;
+
+static void jpeg_init_ycc(void) {
+    for (int i = 0; i < 256; i++) {
+        g_jpeg_r[i]  = (int32_t)llround(1.402 * (i - 128.0));
+        g_jpeg_b[i]  = (int32_t)llround(1.772 * (i - 128.0));
+        g_jpeg_gb[i] = (int32_t)llround(0.344136 * (i - 128.0) * 65536.0);
+        g_jpeg_gr[i] = (int32_t)llround(0.714136 * (i - 128.0) * 65536.0);
+    }
+}
+
+static inline uint8_t jpeg_u8(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+
 static void jpeg_write_mcu(uint8_t *out, int w, int h, int ncomp,
                            int max_h, int max_v, int mcu_w, int mcu_h,
                            int mx, int my, const jpeg_comp comps[4],
                            const uint8_t comp_mcu[4][32 * 32], int transform_mode) {
-    for (int py = 0; py < mcu_h; py++) {
-        int iy = my * mcu_h + py;
-        if (iy >= h) break;
-        for (int px = 0; px < mcu_w; px++) {
-            int ix = mx * mcu_w + px;
-            if (ix >= w) break;
-            uint8_t sv[4];
-            for (int c = 0; c < ncomp; c++) {
-                int sx = (px * comps[c].hsamp) / max_h;
-                int sy = (py * comps[c].vsamp) / max_v;
-                sv[c] = comp_mcu[c][sy * (comps[c].hsamp * 8) + sx];
+    pthread_once(&g_jpeg_ycc_once, jpeg_init_ycc);
+    const int nx = PGB_MIN(mcu_w, w - mx * mcu_w), ny = PGB_MIN(mcu_h, h - my * mcu_h);
+    for (int py = 0; py < ny; py++) {
+        uint8_t wide[4][32];
+        const uint8_t *sv[4];
+        for (int c = 0; c < ncomp; c++) {
+            const uint8_t *row = comp_mcu[c] + (py * comps[c].vsamp / max_v) * (comps[c].hsamp * 8);
+            if (comps[c].hsamp == max_h) { sv[c] = row; continue; }
+            for (int px = 0; px < nx; px++) wide[c][px] = row[px * comps[c].hsamp / max_h];
+            sv[c] = wide[c];
+        }
+        uint8_t *dst = out + ((size_t)(my * mcu_h + py) * (size_t)w + (size_t)(mx * mcu_w)) * (size_t)ncomp;
+        if (transform_mode == 1 || transform_mode == 2) {
+            const int inv = transform_mode == 2 ? 255 : 0;
+            for (int px = 0; px < nx; px++, dst += ncomp) {
+                const int Y = sv[0][px], cb = sv[1][px], cr = sv[2][px];
+                const uint32_t gfix = ((uint32_t)(Y + 512) << 16) - (uint32_t)g_jpeg_gb[cb] - (uint32_t)g_jpeg_gr[cr] + 32768u;
+                dst[0] = (uint8_t)(jpeg_u8(Y + g_jpeg_r[cr]) ^ inv);
+                dst[1] = (uint8_t)(jpeg_u8((int)(gfix >> 16) - 512) ^ inv);
+                dst[2] = (uint8_t)(jpeg_u8(Y + g_jpeg_b[cb]) ^ inv);
+                if (inv) dst[3] = sv[3][px];
             }
-            uint8_t *dst = out + ((size_t)iy * (size_t)w + (size_t)ix) * (size_t)ncomp;
-            if (ncomp == 1) {
-                dst[0] = sv[0];
-            } else if (transform_mode == 1) {
-                /* 3-component YCbCr -> RGB */
-                double Y = sv[0], Cb = sv[1] - 128.0, Cr = sv[2] - 128.0;
-                int R = (int)llround(Y + 1.402 * Cr);
-                int G = (int)llround(Y - 0.344136 * Cb - 0.714136 * Cr);
-                int B = (int)llround(Y + 1.772 * Cb);
-                dst[0] = (uint8_t)(R < 0 ? 0 : (R > 255 ? 255 : R));
-                dst[1] = (uint8_t)(G < 0 ? 0 : (G > 255 ? 255 : G));
-                dst[2] = (uint8_t)(B < 0 ? 0 : (B > 255 ? 255 : B));
-            } else if (transform_mode == 2) {
-                /* 4-component Adobe YCCK -> CMYK (ISO 32000-1 §7.4.8 / libjpeg):
-                 * Invert YCbCr->RGB back to the encoded CMYK channel values (255-R, 255-G, 255-B, K).
-                 * Any PDF Adobe inversion is handled by the image's /Decode array! */
-                double Y = sv[0], Cb = sv[1] - 128.0, Cr = sv[2] - 128.0;
-                int R = (int)llround(Y + 1.402 * Cr);
-                int G = (int)llround(Y - 0.344136 * Cb - 0.714136 * Cr);
-                int B = (int)llround(Y + 1.772 * Cb);
-                R = R < 0 ? 0 : (R > 255 ? 255 : R);
-                G = G < 0 ? 0 : (G > 255 ? 255 : G);
-                B = B < 0 ? 0 : (B > 255 ? 255 : B);
-                dst[0] = (uint8_t)(255 - R);
-                dst[1] = (uint8_t)(255 - G);
-                dst[2] = (uint8_t)(255 - B);
-                dst[3] = sv[3];
-            } else {
-                for (int c = 0; c < ncomp; c++) dst[c] = sv[c];
-            }
+        } else if (ncomp == 1) {
+            memcpy(dst, sv[0], (size_t)nx);
+        } else {
+            for (int px = 0; px < nx; px++, dst += ncomp)
+                for (int c = 0; c < ncomp; c++) dst[c] = sv[c][px];
         }
     }
 }

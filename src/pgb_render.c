@@ -596,6 +596,10 @@ typedef struct render_ctx {
     bool uncolored;         /* PaintType 2 cells and d1 glyphs ignore colour operators (§8.7.3.3) */
 
     pgb_mask_ref *clip_ref; /* owned CoW clip mask (surf->clip == clip_ref ? clip_ref->data : ext_clip) */
+    pgb_mask_ref *seen_mask[4]; /* cached masks for repeated axis-aligned rectangular clips */
+    float seen_box[4][4];
+    bool seen_valid[4];
+    unsigned seen_next;
     uint8_t *ext_clip;      /* optional read-only inherited clip from caller */
 
     pgb_path path;
@@ -1316,6 +1320,10 @@ static pgb_cs *rc_load_cs(render_ctx *rc, const pgb_obj *raw) {
 }
 static inline void gs_stack_free(render_ctx *rc) {
     def_drop(rc);
+    for (int i = 0; i < 4; i++) {
+        mask_ref_release(rc->seen_mask[i]);
+        rc->seen_mask[i] = NULL;
+    }
     for (int i = 0; i <= rc->sp; i++) gs_cleanup(&rc->stk[i]);
     if (rc->stk != rc->stk_small) free(rc->stk);
     free(rc->arr_nums);
@@ -5716,6 +5724,48 @@ static void end_path(render_ctx *rc, path_end_op op) {
             if (!rc->clip_pending && rc->path.pts_cap > 262144) { /* a path that large is rarely followed by another */
                 pgb_path_free(&rc->path);
                 pgb_path_init(&rc->path);
+            }
+        }
+    }
+
+    /* An upright rectangle that leaves out less than half an 8-bit level of the edge cuts nothing;
+     * one seen before over an unclipped surface reuses its CoW mask instead of redrawing it */
+    if (rc->clip_pending) {
+        float b[4];
+        if (path_is_axis_aligned_rect(&rc->path, g->ctm, &b[0], &b[1], &b[2], &b[3])) {
+            const float e = 1.0f / 512.0f, W = (float)rc->surf->w, H = (float)rc->surf->h;
+            if (b[0] <= e && b[1] <= e && b[2] >= W - e && b[3] >= H - e) {
+                rc->clip_pending = false;
+            } else if (!rc->surf->clip && !rc->clip_ref && !rc->grp && !pgb_clip_lt_is_active(rc->lt)) {
+                const size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
+                const int cap = npx <= (4u << 20) ? 4 : npx <= (16u << 20) ? 2 : npx <= (32u << 20) ? 1 : 0;
+                int k = 0;
+                while (k < cap && !(rc->seen_valid[k] &&
+                                    rc->seen_box[k][0] == b[0] && rc->seen_box[k][1] == b[1] &&
+                                    rc->seen_box[k][2] == b[2] && rc->seen_box[k][3] == b[3])) k++;
+                if (k < cap) {
+                    later_settle(rc);
+                    if (rc->dot_active || rc->stroke_len > 0) flush_stroke_batch(rc);
+                    if (rc->seen_mask[k]) {
+                        rc->clip_ref = mask_ref_retain(rc->seen_mask[k]);
+                        rc->surf->clip = rc->clip_ref->data;
+                        gs_state *t = &rc->stk[rc->sp];
+                        t->clip_is_rect = true;
+                        t->clip_x0 = b[0]; t->clip_y0 = b[1]; t->clip_x1 = b[2]; t->clip_y1 = b[3];
+                        rc->surf_is_uniform = false;
+                    } else {
+                        pgb_path_ensure_flat(&rc->path);
+                        commit_clip_path_cow(rc, &rc->path, g->ctm, rc->clip_eo, true);
+                        if (rc->clip_ref) rc->seen_mask[k] = mask_ref_retain(rc->clip_ref);
+                    }
+                    rc->clip_pending = false;
+                } else if (cap > 0) {
+                    k = (int)(rc->seen_next++ % (unsigned)cap);
+                    mask_ref_release(rc->seen_mask[k]);
+                    rc->seen_mask[k] = NULL;
+                    memcpy(rc->seen_box[k], b, sizeof b);
+                    rc->seen_valid[k] = true;
+                }
             }
         }
     }

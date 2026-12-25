@@ -16,6 +16,105 @@
  * Zero third-party dependencies, 100% bounds-checked against hostile inputs.
  * ============================================================================ */
 
+/* Refcounted cache of decoded embedded font programs (read-only across text runs and threads). */
+typedef struct pgb_font_buf {
+    atomic_int refs;
+    uint8_t *data;
+    size_t len;
+} pgb_font_buf;
+
+enum { KEPT_PROGRAMS = 64, KEPT_ROOM = 32 << 20 };
+static struct {
+    uint64_t doc;
+    uint32_t num;
+    pgb_font_buf *buf;
+} g_kept[KEPT_PROGRAMS];
+static size_t g_kept_room;
+static unsigned g_kept_next;
+static pthread_mutex_t g_kept_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static inline void kept_buf_put(pgb_font_buf *b) {
+    if (!b) return;
+    if (atomic_fetch_sub_explicit(&b->refs, 1, memory_order_acq_rel) == 1) {
+        free(b->data);
+        free(b);
+    }
+}
+
+static pgb_font_buf *kept_program_get(pgb_doc *doc, const pgb_obj *stm) {
+    if (!stm || stm->type != PGB_OBJ_STREAM) return NULL;
+    const uint32_t num = stm->u.stm.obj_num > 0 ? (uint32_t)stm->u.stm.obj_num : 0u;
+    if (num) {
+        pthread_mutex_lock(&g_kept_mu);
+        for (int i = 0; i < KEPT_PROGRAMS; i++) {
+            pgb_font_buf *b = g_kept[i].buf;
+            if (b && g_kept[i].doc == (uint64_t)doc->uid && g_kept[i].num == num) {
+                atomic_fetch_add_explicit(&b->refs, 1, memory_order_relaxed);
+                pthread_mutex_unlock(&g_kept_mu);
+                return b;
+            }
+        }
+        pthread_mutex_unlock(&g_kept_mu);
+    }
+    uint8_t *raw = NULL;
+    size_t len = 0;
+    if (pgb_decode_stream(doc, stm, 1, &raw, &len) != 0) return NULL;
+    pgb_font_buf *b = (pgb_font_buf *)malloc(sizeof(*b));
+    if (!b) { free(raw); return NULL; }
+    atomic_init(&b->refs, 1);
+    b->data = raw;
+    b->len = len;
+    if (num && raw && len > 0 && len <= KEPT_ROOM / 4) {
+        pgb_font_buf *evicted[KEPT_PROGRAMS];
+        int n_ev = 0;
+        pthread_mutex_lock(&g_kept_mu);
+        bool dup = false;
+        for (int i = 0; i < KEPT_PROGRAMS; i++) {
+            if (g_kept[i].buf && g_kept[i].doc == (uint64_t)doc->uid && g_kept[i].num == num) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            bool stored = false;
+            for (int tries = 0; tries < KEPT_PROGRAMS && !stored; tries++) {
+                const unsigned idx = g_kept_next++ % KEPT_PROGRAMS;
+                if (g_kept[idx].buf) {
+                    g_kept_room -= g_kept[idx].buf->len;
+                    evicted[n_ev++] = g_kept[idx].buf;
+                    g_kept[idx].buf = NULL;
+                }
+                if (g_kept_room + len <= KEPT_ROOM) {
+                    atomic_fetch_add_explicit(&b->refs, 1, memory_order_relaxed);
+                    g_kept[idx].doc = (uint64_t)doc->uid;
+                    g_kept[idx].num = num;
+                    g_kept[idx].buf = b;
+                    g_kept_room += len;
+                    stored = true;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_kept_mu);
+        for (int i = 0; i < n_ev; i++) kept_buf_put(evicted[i]);
+    }
+    return b;
+}
+
+void pgb_font_cache_drop_doc(uint64_t doc_uid) {
+    pgb_font_buf *dropped[KEPT_PROGRAMS];
+    int n_drop = 0;
+    pthread_mutex_lock(&g_kept_mu);
+    for (int i = 0; i < KEPT_PROGRAMS; i++) {
+        if (g_kept[i].buf && g_kept[i].doc == doc_uid) {
+            g_kept_room -= g_kept[i].buf->len;
+            dropped[n_drop++] = g_kept[i].buf;
+            g_kept[i].buf = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_kept_mu);
+    for (int i = 0; i < n_drop; i++) kept_buf_put(dropped[i]);
+}
+
 static inline uint16_t rd_u16be(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
@@ -752,7 +851,8 @@ typedef struct ttf_font {
 typedef struct ttf_cache_slot {
     uint64_t doc_uid;
     int stm_obj_num;
-    uint8_t *data;
+    pgb_font_buf *buf;
+    const uint8_t *data;
     size_t len;
     ttf_font tf;
     bool valid;
@@ -779,7 +879,7 @@ enum { TTF_CACHE_SLOTS = 8 };
 static _Thread_local uint64_t g_ttf_cache_clock = 0;
 
 static void ttf_cache_slot_clear(ttf_cache_slot *s) {
-    free(s->data);
+    kept_buf_put(s->buf);
     free(s->glyph_sign);
     free(s->glyph_box);
     memset(s, 0, sizeof(*s));
@@ -848,17 +948,17 @@ static ttf_cache_slot *ttf_cache_get(pgb_doc *doc, const pgb_obj *ff2_stm) {
     text_settle(); /* it may hold the font of some of it */
     ttf_cache_slot_clear(slot);
 
-    uint8_t *ttf_data = NULL;
-    size_t ttf_len = 0;
-    if (pgb_decode_stream(doc, ff2_stm, 1, &ttf_data, &ttf_len) != 0) return NULL;
-    if (!ttf_init(&slot->tf, ttf_data, ttf_len)) {
-        free(ttf_data);
+    pgb_font_buf *fb = kept_program_get(doc, ff2_stm);
+    if (!fb) return NULL;
+    if (!ttf_init(&slot->tf, fb->data, fb->len)) {
+        kept_buf_put(fb);
         return NULL;
     }
     slot->doc_uid = doc->uid;
     slot->stm_obj_num = onum;
-    slot->data = ttf_data;
-    slot->len = ttf_len;
+    slot->buf = fb;
+    slot->data = fb->data;
+    slot->len = fb->len;
     slot->valid = true;
     slot->stamp = ++g_ttf_cache_clock;
     return slot;
@@ -4512,19 +4612,19 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
                                                          r, g, b, alpha, bm, smask,
                                                          render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
                 } else {
-                    uint8_t *ttf_data = NULL; size_t ttf_len = 0;
-                    if (pgb_decode_stream(doc, ff2, 1, &ttf_data, &ttf_len) == 0) {
-                        handled = render_truetype_run(ttf_data, ttf_len, items, ng,
+                    pgb_font_buf *fb = kept_program_get(doc, ff2);
+                    if (fb) {
+                        handled = render_truetype_run(fb->data, fb->len, items, ng,
                                                       font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                       r, g, b, alpha, bm, smask,
                                                       render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
-                        if (!handled && ttf_len > 4 && memcmp(ttf_data, "OTTO", 4) == 0) {
-                            handled = render_cff_run(ttf_data, ttf_len, items, ng, (c2g == NULL),
+                        if (!handled && fb->len > 4 && memcmp(fb->data, "OTTO", 4) == 0) {
+                            handled = render_cff_run(fb->data, fb->len, items, ng, (c2g == NULL),
                                                      font_size, tz, trise, tm, ctm, surf,
                                                      r, g, b, alpha, bm, smask,
                                                      render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
                         }
-                        free(ttf_data);
+                        kept_buf_put(fb);
                     }
                 }
             }
@@ -4534,26 +4634,26 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
         if (!handled && ff3) {
             bool ff3o = false; ff3 = pgb_resolve_kept(doc, ff3, &ff3o);
             if (ff3 && ff3->type == PGB_OBJ_STREAM) {
-                uint8_t *cff_data = NULL; size_t cff_len = 0;
-                if (pgb_decode_stream(doc, ff3, 1, &cff_data, &cff_len) == 0) {
-                    font_program kind = font_program_kind(cff_data, cff_len);
+                pgb_font_buf *fb = kept_program_get(doc, ff3);
+                if (fb) {
+                    font_program kind = font_program_kind(fb->data, fb->len);
                     if (kind == PROGRAM_TRUETYPE) {
-                        handled = render_truetype_run(cff_data, cff_len, items, ng,
+                        handled = render_truetype_run(fb->data, fb->len, items, ng,
                                                       font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                       r, g, b, alpha, bm, smask,
                                                       render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
                     } else if (kind == PROGRAM_TYPE1) {
-                        handled = render_type1_text(doc, font_dict, ff3, cff_data, cff_len, items, str, ng,
+                        handled = render_type1_text(doc, font_dict, ff3, fb->data, fb->len, items, str, ng,
                                                     font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                     r, g, b, alpha, bm, smask,
                                                     render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
                     } else {
-                        handled = render_cff_run(cff_data, cff_len, items, ng, (c2g == NULL),
+                        handled = render_cff_run(fb->data, fb->len, items, ng, (c2g == NULL),
                                                  font_size, tz, trise, tm, ctm, surf,
                                                  r, g, b, alpha, bm, smask,
                                                  render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
                     }
-                    free(cff_data);
+                    kept_buf_put(fb);
                 }
             }
             if (ff3o) pgb_obj_free(ff3);
@@ -4650,8 +4750,7 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
     if (len == 0 || len > 1048576u) return false;
     bool handled = false;
     ttf_cache_slot *cslot = ttf_cache_get(doc, stm);
-    uint8_t *owned_ttf = NULL;
-    size_t owned_len = 0;
+    pgb_font_buf *owned_fb = NULL;
     ttf_font tf_local;
     const ttf_font *tf_p = NULL;
     const uint8_t *ttf_data = NULL;
@@ -4660,11 +4759,11 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
         tf_p = &cslot->tf;
         ttf_data = cslot->data;
         ttf_len = cslot->len;
-    } else if (pgb_decode_stream(doc, stm, 1, &owned_ttf, &owned_len) == 0) {
-        if (ttf_init(&tf_local, owned_ttf, owned_len)) {
+    } else if ((owned_fb = kept_program_get(doc, stm)) != NULL) {
+        if (ttf_init(&tf_local, owned_fb->data, owned_fb->len)) {
             tf_p = &tf_local;
-            ttf_data = owned_ttf;
-            ttf_len = owned_len;
+            ttf_data = owned_fb->data;
+            ttf_len = owned_fb->len;
         }
     }
     if (tf_p) {
@@ -4774,7 +4873,7 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
             if (items != stk) free(items);
         }
     }
-    free(owned_ttf);
+    kept_buf_put(owned_fb);
     return handled;
 }
 
@@ -4832,9 +4931,9 @@ static bool render_font_dict_impl(pgb_doc *doc, const pgb_obj *page_res, const p
                                                        fr, fg, fb, fa, bm, smask,
                                                        render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
                 }
-                uint8_t *data = NULL; size_t dlen = 0;
-                if (!handled && pgb_decode_stream(doc, stm, 1, &data, &dlen) == 0) {
-                    font_program kind = font_program_kind(data, dlen);
+                pgb_font_buf *fbuf = !handled ? kept_program_get(doc, stm) : NULL;
+                if (fbuf) {
+                    font_program kind = font_program_kind(fbuf->data, fbuf->len);
                     if (kind == PROGRAM_UNKNOWN) kind = ff2 ? PROGRAM_TRUETYPE : ff3 ? PROGRAM_CFF : PROGRAM_TYPE1;
                     if (kind == PROGRAM_TRUETYPE && !ff2) {
                         handled = render_truetype_text(doc, font, stm, str, len,
@@ -4842,17 +4941,17 @@ static bool render_font_dict_impl(pgb_doc *doc, const pgb_obj *page_res, const p
                                                        fr, fg, fb, fa, bm, smask,
                                                        render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
                     } else if (kind == PROGRAM_CFF) {
-                        handled = render_cff_text(doc, font, data, dlen, str, len,
+                        handled = render_cff_text(doc, font, fbuf->data, fbuf->len, str, len,
                                                        font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                        fr, fg, fb, fa, bm, smask,
                                                        render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
                     } else if (kind == PROGRAM_TYPE1) {
-                        handled = render_type1_text(doc, font, stm, data, dlen, NULL, str, len,
+                        handled = render_type1_text(doc, font, stm, fbuf->data, fbuf->len, NULL, str, len,
                                                        font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                        fr, fg, fb, fa, bm, smask,
                                                        render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
                     }
-                    free(data);
+                    kept_buf_put(fbuf);
                 }
             }
             if (so) pgb_obj_free(stm);

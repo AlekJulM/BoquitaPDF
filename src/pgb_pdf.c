@@ -3415,35 +3415,34 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
                 if (fa->has_mb) { memcpy(inh_mb, fa->mb, sizeof(inh_mb)); has_mb = true; }
                 if (fa->has_cb) { memcpy(inh_cb, fa->cb, sizeof(inh_cb)); has_cb = true; }
                 if (fa->has_rot) inh_rot = fa->rotate;
-                if (fa->res_ref > 0) { inh_res_ref = fa->res_ref; inh_res_inline = NULL; }
-            }
-
-            if (fn->next_node == 0) {
-                if (rem == 0) { target_page_num = fn->page_kid; break; }
-                return -1;
-            }
-            /* Zero-extra-cache-miss mathematical identity: if count(k1) == fn->count - 1 and rem > 0,
-             * then k0 MUST have count 1 (single leaf page), so skip k0 without probing k0! */
-            int k0 = fn->page_kid;
-            int k1 = fn->next_node;
-            const pgb_pnode_fast *n1 = (rem > 0) ? fast_node_get(doc, k1) : NULL;
-            if (rem > 0 && n1 && n1->attr_idx != 0 && n1->count + 1 == fn->count) {
-                rem -= 1;
-                cur_num = k1;
-            } else {
-                const pgb_pnode_fast *n0 = fast_node_get(doc, k0);
-                bool k0_is_pages = (n0 && n0->attr_idx != 0);
-                int k0_cnt = k0_is_pages ? n0->count : 1;
-                if (rem < k0_cnt) {
-                    if (!k0_is_pages) { target_page_num = k0; break; }
-                    cur_num = k0;
-                } else {
-                    rem -= k0_cnt;
-                    cur_num = k1;
+                if (fa->res_ref > 0) {
+                    inh_res_ref = fa->res_ref;
+                    pgb_obj_free(inh_res_inline);
+                    inh_res_inline = NULL;
                 }
             }
-            depth++;
-            continue;
+
+            /* The first kid is a single page if the second holds all the others, or its own count is known.
+             * One missing from the index may be a node with many kids: that is for the loader below to say */
+            const int k0 = fn->page_kid, k1 = fn->next_node;
+            const pgb_pnode_fast *n1 = (rem > 0 && k1 > 0) ? fast_node_get(doc, k1) : NULL;
+            const pgb_pnode_fast *n0 = (k0 > 0) ? fast_node_get(doc, k0) : NULL;
+            const bool known = n0 && n0->attr_idx != 0 && n0->count > 0;
+            int next = 0;
+            if (n1 && n1->attr_idx != 0 && n1->count > 0 && fn->count > 1 && n1->count == fn->count - 1) {
+                rem -= 1;
+                next = k1;
+            } else if (known && rem < n0->count) {
+                next = k0;
+            } else if (known && k1 > 0) {
+                rem -= n0->count;
+                next = k1;
+            }
+            if (next) {
+                cur_num = next;
+                depth++;
+                continue;
+            }
         }
 
         /* General iterative walk via normal PDF object loader */
@@ -3507,7 +3506,7 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
             int knum = kref->u.ref.num;
             if (knum <= 0 || knum == cur_num) continue;
             const pgb_pnode_fast *kfn = fast_node_get(doc, knum);
-            if (kfn && kfn->attr_idx != 0) {
+            if (kfn && kfn->attr_idx != 0 && kfn->count > 0) {
                 int kc = kfn->count;
                 if (rem < kc) { next_num = knum; break; }
                 rem -= kc;
@@ -4424,6 +4423,7 @@ bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj) {
 
 void pgb_close(pgb_doc *doc) {
     if (!doc) return;
+    pgb_font_cache_drop_doc((uint64_t)doc->uid);
     pgb_color_cache_clear(doc);
     free(doc->page_list);
     free(doc->crypt);
