@@ -9379,8 +9379,18 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
             }
         }
     }
-    if (most_pts > 65536u && rc->path.pts_len + most_pts > rc->path.pts_cap) pgb_path_grow_pts(&rc->path, rc->path.pts_len + most_pts);
-    if (most_subs > 16384u) pgb_path_room_subs(&rc->path, rc->path.subs_len + most_subs);
+    /* A path that comes to this may go on for many waves. What is not used never gets to be memory */
+    enum { AMPLE = 8, AMPLE_MOST = 8 * 1024 * 1024 };
+    if (most_pts > 65536u && rc->path.pts_len + most_pts > rc->path.pts_cap) {
+        const size_t need = rc->path.pts_len + most_pts;
+        pgb_path_grow_pts(&rc->path, PGB_MIN(need * AMPLE, need + AMPLE_MOST));
+        if (need > rc->path.pts_cap) pgb_path_grow_pts(&rc->path, need);
+    }
+    if (most_subs > 16384u && rc->path.subs_len + most_subs > rc->path.subs_cap) {
+        const size_t need = rc->path.subs_len + most_subs;
+        pgb_path_room_subs(&rc->path, PGB_MIN(need * AMPLE, need + AMPLE_MOST / 4));
+        pgb_path_room_subs(&rc->path, need);
+    }
     for (int ii = 0; ii < n_items; ii++) {
         if (!items[ii].is_slice) {
             ir_owed_pay(rc, &owed);

@@ -1065,6 +1065,10 @@ static bool find_dynamic_block(const uint8_t *raw, size_t raw_len,
 
 /* Room for `cap` symbols and, before them, the markers of the window that comes before the chunk: a match that goes back past
  * the start of the chunk copies them like any other. NULL if there is no memory: the one there was stays */
+/* How many times what comes in is what is expected to come out. Contents pack this well, and room that is not used never gets
+ * to be memory, while growing copies all there is */
+enum { ROOM_RATIO = 9 };
+
 static uint16_t *pre_grow(uint16_t *pre, size_t cap) {
     uint16_t *b = (uint16_t *)realloc(pre ? pre - 32768 : NULL, (32768u + cap) * sizeof(uint16_t));
     if (!b) return NULL;
@@ -1585,9 +1589,9 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
     bool in_pre = !has_known_window;
     if (in_pre) {
         size_t est_pre = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX
-                                    ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 65536);
+                                    ? (stop_bit - start_bit) : 65536) >> 3) * ROOM_RATIO + 65536);
         if (est_pre < 131072) est_pre = 131072;
-        if (est_pre > 2 * 1024 * 1024) est_pre = 2 * 1024 * 1024;
+        if (est_pre > 4 * 1024 * 1024) est_pre = 4 * 1024 * 1024;
         if (pre_cap < est_pre) {
             uint16_t *np = pre_grow(pre, est_pre);
             if (!np) return;
@@ -1602,7 +1606,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
         /* Lazy clean alloc: speculative chunks only need 32 KiB window + 32 KiB until taint clears! */
         est_clean = 32768;
     } else {
-        est_clean = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX ? (stop_bit - start_bit) : 65536) >> 3) * 3 + 65536);
+        est_clean = (size_t)(((stop_bit > start_bit && stop_bit != UINT64_MAX ? (stop_bit - start_bit) : 65536) >> 3) * ROOM_RATIO + 65536);
         if (est_clean < 262144) est_clean = 262144;
         if (est_clean > 4 * 1024 * 1024) est_clean = 4 * 1024 * 1024;
     }
