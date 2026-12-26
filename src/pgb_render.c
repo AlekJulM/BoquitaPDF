@@ -2823,20 +2823,74 @@ static bool image_matte(pgb_doc *doc, const pgb_obj *mask, const pgb_cs *cs, int
     return ok;
 }
 
-static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, int num, bool stroke, uint8_t *mask);
+static void paint_pattern_mask_box(render_ctx *rc, const pgb_obj *po, int num, bool stroke,
+                                   uint8_t *mask, int mx0, int my0, int mw, int mh);
 static pgb_obj *find_pattern(render_ctx *rc, bool stroke, int *num, bool *own);
 
-/* Takes what was painted on `obj` as the shape for the current fill pattern */
-static void paint_alpha_with_pattern(render_ctx *rc, const pgb_surface *obj) {
-    size_t n = (size_t)obj->w * (size_t)obj->h;
-    uint8_t *mask = (uint8_t *)malloc(n);
+/* Takes what was painted on `obj` (placed at (ox, oy) on rc->surf) as the shape for the current fill pattern,
+ * trimming to its non-zero alpha bounding box so small ImageMasks and glyphs avoid full-page buffers. */
+static void paint_alpha_with_pattern_box(render_ctx *rc, const pgb_surface *obj, int ox, int oy, bool apply_surf_clip) {
+    if (!obj || !obj->rgba || obj->w <= 0 || obj->h <= 0) return;
+    int ow = obj->w, oh = obj->h;
+    int y0 = oh, y1 = 0, x0 = ow, x1 = 0;
+    const bool use_clip = apply_surf_clip && rc->surf->clip != NULL;
+    static const uint8_t zero64[64] = {0};
+    for (int y = 0; y < oh; y++) {
+        int rcx0 = 0, rcx1 = rc->surf->w;
+        const uint8_t *crow = use_clip ? pgb_surf_clip_row(rc->surf, oy + y, &rcx0, &rcx1) : NULL;
+        if (use_clip && !crow) continue;
+        int sx0 = crow ? PGB_MAX(0, rcx0 - ox) : 0;
+        int sx1 = crow ? PGB_MIN(ow, rcx1 - ox) : ow;
+        if (sx0 >= sx1) continue;
+        const uint8_t *row = obj->rgba + (size_t)y * (size_t)ow * 4u;
+        int a = sx0, e = sx1;
+        while (a + 16 <= e && memcmp(row + (size_t)a * 4u, zero64, 64) == 0) a += 16;
+        while (a < e && (row[(size_t)a * 4u + 3u] == 0u || (crow && crow[ox + a - rcx0] == 0u))) a++;
+        if (a == e) continue;
+        while (e - 16 >= a && memcmp(row + (size_t)(e - 16) * 4u, zero64, 64) == 0) e -= 16;
+        while (e > a && (row[(size_t)(e - 1) * 4u + 3u] == 0u || (crow && crow[ox + e - 1 - rcx0] == 0u))) e--;
+        if (a < x0) x0 = a;
+        if (e > x1) x1 = e;
+        if (y < y0) y0 = y;
+        y1 = y + 1;
+    }
+    if (y1 <= y0 || x1 <= x0) return;
+    int mw = x1 - x0, mh = y1 - y0;
     int num = 0;
     bool own = false;
-    pgb_obj *po = mask ? find_pattern(rc, false, &num, &own) : NULL;
-    for (size_t i = 0; po && i < n; i++) mask[i] = obj->rgba[i * 4u + 3u];
-    if (po) paint_pattern_mask(rc, po, num, false, mask);
+    pgb_obj *po = find_pattern(rc, false, &num, &own);
+    if (!po) return;
+    uint8_t *mask = (uint8_t *)malloc((size_t)mw * (size_t)mh);
+    if (mask) {
+        for (int y = y0; y < y1; y++) {
+            int rcx0 = 0, rcx1 = rc->surf->w;
+            const uint8_t *crow = use_clip ? pgb_surf_clip_row(rc->surf, oy + y, &rcx0, &rcx1) : NULL;
+            const uint8_t *srow = obj->rgba + ((size_t)y * (size_t)ow + (size_t)x0) * 4u;
+            uint8_t *drow = mask + (size_t)(y - y0) * (size_t)mw;
+            if (!use_clip) {
+                for (int x = 0; x < mw; x++) drow[x] = srow[(size_t)x * 4u + 3u];
+            } else if (!crow) {
+                memset(drow, 0, (size_t)mw);
+            } else {
+                for (int x = 0; x < mw; x++) {
+                    int gx = ox + x0 + x;
+                    if (gx < rcx0 || gx >= rcx1) { drow[x] = 0u; continue; }
+                    uint32_t cv = crow[gx - rcx0];
+                    uint32_t a = srow[(size_t)x * 4u + 3u];
+                    if (cv == 255u) drow[x] = (uint8_t)a;
+                    else if (cv == 0u || a == 0u) drow[x] = 0u;
+                    else { uint32_t t = a * cv + 128u; drow[x] = (uint8_t)((t + (t >> 8)) >> 8); }
+                }
+            }
+        }
+        paint_pattern_mask_box(rc, po, num, false, mask, ox + x0, oy + y0, mw, mh);
+        free(mask);
+    }
     if (own) pgb_obj_free(po);
-    free(mask);
+}
+
+static void paint_alpha_with_pattern(render_ctx *rc, const pgb_surface *obj) {
+    paint_alpha_with_pattern_box(rc, obj, 0, 0, false);
 }
 
 /* By how much a soft mask has to be reduced to stay under 16 million samples */
@@ -3593,13 +3647,23 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             }
         }
     } else if (with_pattern) {
-        pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
-        if (obj.rgba) {
-            pgb_surf_restore_clip(&obj, pgb_surf_save_clip(rc->surf));
-            pgb_composite_surface(&obj, &src, src_to_dst, 1.0, PGB_BM_NORMAL, NULL, rc->nthreads);
-            pgb_surf_clear_clip(&obj);
-            paint_alpha_with_pattern(rc, &obj);
-            pgb_surface_free(&obj);
+        int cx0, cy0, cx1, cy1;
+        pgb_surf_clip_bounds(rc->surf, &cx0, &cy0, &cx1, &cy1);
+        int ix0 = cx0, iy0 = cy0, ix1 = cx1, iy1 = cy1;
+        if (isfinite(bx0) && isfinite(bx1) && isfinite(by0) && isfinite(by1)) {
+            ix0 = PGB_MAX(cx0, (int)pgb_clampd(floor(bx0) - 2.0, 0.0, rc->surf->w));
+            iy0 = PGB_MAX(cy0, (int)pgb_clampd(floor(by0) - 2.0, 0.0, rc->surf->h));
+            ix1 = PGB_MIN(cx1, (int)pgb_clampd(ceil(bx1) + 2.0, 0.0, rc->surf->w));
+            iy1 = PGB_MIN(cy1, (int)pgb_clampd(ceil(by1) + 2.0, 0.0, rc->surf->h));
+        }
+        if (ix1 > ix0 && iy1 > iy0) {
+            pgb_surface obj = pgb_surface_create(ix1 - ix0, iy1 - iy0, 0);
+            if (obj.rgba) {
+                pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ix0, -(double)iy0 };
+                pgb_composite_surface(&obj, &src, pgb_mat_mul(src_to_dst, shift), 1.0, PGB_BM_NORMAL, NULL, rc->nthreads);
+                paint_alpha_with_pattern_box(rc, &obj, ix0, iy0, true);
+                pgb_surface_free(&obj);
+            }
         }
     } else {
         pgb_composite_surface(rc->surf, &src, src_to_dst, g->ca, g->bm, g->smask, rc->nthreads);
@@ -6019,7 +6083,7 @@ typedef struct tile_sample_ctx {
     const pgb_surface *tex;
     pgb_surface *dst;
     const uint8_t *mask;
-    int mask_w;
+    int mask_x0, mask_y0, mask_w;
     bool direct_over;
     uint32_t alpha_u8;
     pgb_mat dev_to_tex;
@@ -6117,15 +6181,16 @@ static void tile_sample_task(int band, int wid, void *v) {
         uint16_t *v1 = v_buf ? (v_buf + (size_t)W * 4u) : NULL;
         const bool direct_opaque = c->direct_over && c->alpha_u8 == 255u;
 
+        const int mx0 = c->mask_x0;
         for (int y = c->box.y0 + band * 16; y < y1; y++) {
-            const uint8_t *mrow = c->mask ? (c->mask + (size_t)y * (size_t)c->mask_w) : NULL;
+            const uint8_t *mrow = c->mask ? (c->mask + (size_t)(y - c->mask_y0) * (size_t)c->mask_w) : NULL;
             int rx0 = c->box.x0, rx1 = c->box.x1;
             if (mrow) {
-                while (rx0 + 8 <= rx1 && tile_u64_zero(mrow + rx0)) rx0 += 8;
-                while (rx0 < rx1 && mrow[rx0] == 0u) rx0++;
+                while (rx0 + 8 <= rx1 && tile_u64_zero(mrow + (rx0 - mx0))) rx0 += 8;
+                while (rx0 < rx1 && mrow[rx0 - mx0] == 0u) rx0++;
                 if (rx0 >= rx1) continue;
-                while (rx1 - 8 >= rx0 && tile_u64_zero(mrow + rx1 - 8)) rx1 -= 8;
-                while (rx1 > rx0 && mrow[rx1 - 1] == 0u) rx1--;
+                while (rx1 - 8 >= rx0 && tile_u64_zero(mrow + (rx1 - 8 - mx0))) rx1 -= 8;
+                while (rx1 > rx0 && mrow[rx1 - 1 - mx0] == 0u) rx1--;
                 if (rx0 >= rx1) continue;
             }
             uint8_t *dst_row = c->dst->rgba + (size_t)y * (size_t)c->dst->w * 4u;
@@ -6182,7 +6247,7 @@ static void tile_sample_task(int band, int wid, void *v) {
                         for (int x = rx0; x < rx1; x++, out += 4) memcpy(out, px4, 4);
                     } else {
                         for (int x = rx0; x < rx1; x++, out += 4) {
-                            uint32_t mv = mrow ? mrow[x] : 255u;
+                            uint32_t mv = mrow ? mrow[x - mx0] : 255u;
                             if (mv == 0u) continue;
                             tile_write_rgba(out, sr, sg, sb, sa, c->direct_over, mv, c->alpha_u8);
                         }
@@ -6194,10 +6259,10 @@ static void tile_sample_task(int band, int wid, void *v) {
                 uint8_t *out = dst_row + (size_t)rx0 * 4u;
                 for (int x = rx0; x < rx1;) {
                     if (mrow) {
-                        if (mrow[x] == 0u) {
+                        if (mrow[x - mx0] == 0u) {
                             int x0 = x;
-                            while (x + 8 <= rx1 && tile_u64_zero(mrow + x)) x += 8;
-                            while (x < rx1 && mrow[x] == 0u) x++;
+                            while (x + 8 <= rx1 && tile_u64_zero(mrow + (x - mx0))) x += 8;
+                            while (x < rx1 && mrow[x - mx0] == 0u) x++;
                             int skip = x - x0;
                             taps += skip;
                             out += (size_t)skip * 4u;
@@ -6251,7 +6316,7 @@ static void tile_sample_task(int band, int wid, void *v) {
                         px[k] = (s + 2u) >> 2;
                     }
 #endif
-                    uint32_t mv = mrow ? mrow[x] : 255u;
+                    uint32_t mv = mrow ? mrow[x - mx0] : 255u;
                     if (direct_opaque && mv == 255u && px[3] == 255u) {
                         out[0] = (uint8_t)px[0]; out[1] = (uint8_t)px[1]; out[2] = (uint8_t)px[2]; out[3] = 255u;
                     } else {
@@ -6267,7 +6332,7 @@ static void tile_sample_task(int band, int wid, void *v) {
             bool have_u = false;
             double u0 = 0.0, u1 = 0.0;
             for (int x = rx0; x < rx1; x++, out += 4) {
-                uint32_t mv = mrow ? mrow[x] : 255u;
+                uint32_t mv = mrow ? mrow[x - mx0] : 255u;
                 if (mv == 0u) { have_u = false; continue; }
                 int ix0, jx0, ix1, jx1;
                 uint32_t fx0, fx1;
@@ -6305,13 +6370,14 @@ static void tile_sample_task(int band, int wid, void *v) {
 
     static const double sx[4] = { 0.25, 0.75, 0.25, 0.75 };
     static const double sy[4] = { 0.25, 0.25, 0.75, 0.75 };
+    const int mx0 = c->mask_x0;
     for (int y = c->box.y0 + band * 16; y < y1; y++) {
-        const uint8_t *mrow = c->mask ? (c->mask + (size_t)y * (size_t)c->mask_w) : NULL;
+        const uint8_t *mrow = c->mask ? (c->mask + (size_t)(y - c->mask_y0) * (size_t)c->mask_w) : NULL;
         uint8_t *out = c->dst->rgba + ((size_t)y * (size_t)c->dst->w + (size_t)c->box.x0) * 4u;
         bool have_uv = false;
         double su[4] = {0}, sv[4] = {0};
         for (int x = c->box.x0; x < c->box.x1; x++, out += 4) {
-            uint32_t mv = mrow ? mrow[x] : 255u;
+            uint32_t mv = mrow ? mrow[x - mx0] : 255u;
             if (mv == 0u) { have_uv = false; continue; }
             uint32_t acc[4] = { 0, 0, 0, 0 };
             for (int s = 0; s < 4; s++) {
@@ -6345,7 +6411,8 @@ static void tile_sample_task(int band, int wid, void *v) {
 /* Tiling pattern whose cell needs the whole interpreter (text, images, shadings, clips...).
  * When direct_dst is non-NULL and the tiled texture path is chosen, composites directly onto direct_dst
  * through mask (avoiding a full-page intermediate surface) and returns true. */
-static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pgb_mat base, const uint8_t *mask,
+static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pgb_mat base,
+                                  const uint8_t *mask, int mx0, int my0, int mw, int mh,
                                   float r, float g, float b, pgb_surface *obj,
                                   pgb_surface *direct_dst, float direct_alpha) {
     /* The patterns being drawn, each within the one before: one that comes back to itself has no picture */
@@ -6371,7 +6438,10 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
     if (t.ys < 1e-9) t.ys = t.bbox[3] - t.bbox[1];
     pgb_mat p2d = pgb_mat_mul(dict_matrix(rc->doc, po), base), d2p;
     pgb_surface probe = *ref_surf;
-    pgb_surf_set_clip_full(&probe, (uint8_t *)mask);
+    if (mx0 == 0 && my0 == 0 && mw == ref_surf->w && mh == ref_surf->h)
+        pgb_surf_set_clip_full(&probe, (uint8_t *)mask);
+    else
+        pgb_surf_set_clip_box(&probe, (uint8_t *)mask, mx0, my0, mw, mh);
     px_box box;
     if (!(t.xs > 1e-9) || !(t.ys > 1e-9) || !pgb_mat_invert(p2d, &d2p) || !clip_px_box(&probe, &box)) return true;
     if (pgb_decode_stream(rc->doc, po, rc->nthreads, &t.code, &t.clen) != 0) return true;
@@ -6455,7 +6525,7 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
                 }
             }
             tile_sample_ctx sc = {
-                &tex, direct_dst ? direct_dst : obj, mask, ref_surf->w,
+                &tex, direct_dst ? direct_dst : obj, mask, mx0, my0, mw,
                 direct_dst != NULL, au8, d2t, box, x_taps
             };
             pgb_parallel_for((box.y1 - box.y0 + 15) / 16, rc->nthreads, tile_sample_task, &sc);
@@ -6487,15 +6557,17 @@ static bool shading_background(render_ctx *rc, const pgb_obj *sh, float rgb[3]) 
     return ok;
 }
 
-/* Paints the current fill or stroke pattern through `mask` (coverage, already combined with the clip) */
-static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, int num, bool stroke, uint8_t *mask) {
+/* Paints the current fill or stroke pattern through `mask` (mw x mh coverage at (mx0, my0), already combined with clip) */
+static void paint_pattern_mask_box(render_ctx *rc, const pgb_obj *po, int num, bool stroke,
+                                   uint8_t *mask, int mx0, int my0, int mw, int mh) {
+    if (mw <= 0 || mh <= 0) return;
     gs_state *g = &rc->stk[rc->sp];
     pgb_mat base = stroke ? g->stroke_pat_base : g->fill_pat_base;
     float alpha = stroke ? g->CA : g->ca;
     int64_t ptype = 1;
     pgb_obj_as_int(pgb_dict_val(rc->doc, po, "PatternType"), &ptype);
     int w = rc->surf->w, h = rc->surf->h;
-    size_t npx = (size_t)w * (size_t)h;
+    bool full_box = (mx0 == 0 && my0 == 0 && mw == w && mh == h);
     bool sh_o = false;
     pgb_obj *sh_ref = pgb_dict_get(po, "Shading");
     pgb_obj *sh = ptype == 2 ? pgb_resolve(rc->doc, sh_ref, &sh_o) : NULL;
@@ -6508,50 +6580,62 @@ static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, int num, bool 
     pgb_surface *surf = rc->surf;
     pgb_surface_begin_u8_write(surf);
     if (sh && !rc->grp && !has_bg) {
-        /* Straight onto the page, with the shape as the clip */
+        /* Straight onto the page, with the bounded shape as the clip */
         pgb_clip_state old = pgb_surf_save_clip(surf);
-        pgb_surf_set_clip_full(surf, mask);
+        if (full_box) pgb_surf_set_clip_full(surf, mask);
+        else pgb_surf_set_clip_box(surf, mask, mx0, my0, mw, mh);
         g->ca = alpha;
         render_shading_obj(rc, sh, sh_num, m);
         g->ca = saved.ca;
         pgb_surf_restore_clip(surf, old);
     } else if (!sh && ptype == 1 && !rc->grp && g->bm == PGB_BM_NORMAL && !g->smask &&
-               render_tiling_general(rc, po, num, base, mask, stroke ? g->sr : g->fr, stroke ? g->sg : g->fg,
+               render_tiling_general(rc, po, num, base, mask, mx0, my0, mw, mh,
+                                     stroke ? g->sr : g->fr, stroke ? g->sg : g->fg,
                                      stroke ? g->sb : g->fb, NULL, surf, alpha)) {
-        /* Composited directly onto surf through mask without full-page intermediate surface */
+        /* Composited directly onto surf through mask without intermediate surface */
     } else if (sh || ptype == 1) {
-        pgb_surface obj = pgb_surface_create(w, h, 0);
+        pgb_surface obj = pgb_surface_create(mw, mh, 0);
         if (obj.rgba) {
+            size_t box_px = (size_t)mw * (size_t)mh;
+            pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)mx0, -(double)my0 };
+            pgb_mat m_box = full_box ? m : pgb_mat_mul(m, shift);
+            pgb_mat base_box = full_box ? base : pgb_mat_mul(base, shift);
             if (sh) {
                 if (has_bg) {
                     uint8_t px[4] = { pgb_f2u8(bg[0]), pgb_f2u8(bg[1]), pgb_f2u8(bg[2]), 255 };
-                    for (size_t i = 0; i < npx; i++) memcpy(obj.rgba + i * 4u, px, 4);
+                    for (size_t i = 0; i < box_px; i++) memcpy(obj.rgba + i * 4u, px, 4);
                 }
                 rc->surf = &obj;
                 g->ca = 1.0f;
                 g->bm = PGB_BM_NORMAL;
                 g->smask = NULL;
-                render_shading_obj(rc, sh, sh_num, m);
+                render_shading_obj(rc, sh, sh_num, m_box);
                 rc->surf = surf;
                 g->ca = saved.ca;
                 g->bm = saved.bm;
                 g->smask = saved.smask;
             } else {
-                render_tiling_general(rc, po, num, base, mask, stroke ? g->sr : g->fr, stroke ? g->sg : g->fg,
+                render_tiling_general(rc, po, num, base_box, mask, 0, 0, mw, mh,
+                                      stroke ? g->sr : g->fr, stroke ? g->sg : g->fg,
                                       stroke ? g->sb : g->fb, &obj, NULL, 1.0f);
             }
-            for (size_t i = 0; i < npx; i++) {
+            for (size_t i = 0; i < box_px; i++) {
                 uint32_t a = mask[i];
+                if (a == 255u) continue;
                 uint8_t *px = obj.rgba + i * 4u;
-                if (a == 255) continue;
-                for (int k = 0; k < 4; k++) px[k] = (uint8_t)((px[k] * a + 127u) / 255u);
+                if (a == 0u) { px[0] = px[1] = px[2] = px[3] = 0u; continue; }
+                for (int k = 0; k < 4; k++) {
+                    uint32_t t = (uint32_t)px[k] * a + 128u;
+                    px[k] = (uint8_t)((t + (t >> 8)) >> 8);
+                }
             }
             if (rc->grp) {
-                group_commit_object(rc->grp, &obj, false, 0, 0, 0, alpha, g->bm, g->smask);
+                group_commit_object_box(rc->grp, &obj, mx0, my0, NULL, false, 0, 0, 0, alpha, g->bm, g->smask);
             } else {
                 pgb_clip_state old = pgb_surf_save_clip(surf);
                 pgb_surf_clear_clip(surf);
-                pgb_composite_surface(surf, &obj, pgb_mat_ident(), alpha, g->bm, g->smask, rc->nthreads);
+                pgb_mat back = { 1.0, 0.0, 0.0, 1.0, (double)mx0, (double)my0 };
+                pgb_composite_surface(surf, &obj, back, alpha, g->bm, g->smask, rc->nthreads);
                 pgb_surf_restore_clip(surf, old);
             }
         }
@@ -6559,6 +6643,8 @@ static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, int num, bool 
     }
     if (sh_o) pgb_obj_free(sh);
 }
+
+static bool stroke_box(const render_ctx *rc, const pgb_path *path, pgb_mat m, int box[4]);
 
 static pgb_obj *find_pattern(render_ctx *rc, bool stroke, int *num, bool *own) {
     const gs_state *g = &rc->stk[rc->sp];
@@ -6580,17 +6666,37 @@ static pgb_obj *find_pattern(render_ctx *rc, bool stroke, int *num, bool *own) {
     return po;
 }
 
-/* Coverage of a stroke, from drawing it opaque on an empty surface */
-static bool stroke_mask(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, uint8_t *mask) {
+/* Coverage of a stroke inside [mx0..mx0+mw) x [my0..my0+mh), combined with rc->surf's clip */
+static bool stroke_mask_box(render_ctx *rc, const pgb_path *path, pgb_mat path_mat,
+                            int mx0, int my0, int mw, int mh, uint8_t *mask) {
     const gs_state *g = &rc->stk[rc->sp];
-    pgb_surface tmp = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
+    pgb_surface tmp = pgb_surface_create(mw, mh, 0);
     if (!tmp.rgba) return false;
-    pgb_surf_restore_clip(&tmp, pgb_surf_save_clip(rc->surf));
-    pgb_raster_stroke(&tmp, path, path_mat, g->lw, g->line_cap, g->line_join, g->miter_limit,
+    pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)mx0, -(double)my0 };
+    pgb_mat sm = (mx0 == 0 && my0 == 0) ? path_mat : pgb_mat_mul(path_mat, shift);
+    pgb_raster_stroke(&tmp, path, sm, g->lw, g->line_cap, g->line_join, g->miter_limit,
                       gs_dash(g), g->dash_len, g->dash_phase, 0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
-    size_t n = (size_t)tmp.w * (size_t)tmp.h;
-    for (size_t i = 0; i < n; i++) mask[i] = tmp.rgba[i * 4u + 3u];
-    pgb_surf_clear_clip(&tmp);
+    const bool has_clip = rc->surf->clip != NULL;
+    for (int y = 0; y < mh; y++) {
+        const uint8_t *srow = tmp.rgba + (size_t)y * (size_t)mw * 4u;
+        uint8_t *drow = mask + (size_t)y * (size_t)mw;
+        if (!has_clip) {
+            for (int x = 0; x < mw; x++) drow[x] = srow[(size_t)x * 4u + 3u];
+        } else {
+            int rcx0 = 0, rcx1 = rc->surf->w;
+            const uint8_t *crow = pgb_surf_clip_row(rc->surf, my0 + y, &rcx0, &rcx1);
+            if (!crow) { memset(drow, 0, (size_t)mw); continue; }
+            for (int x = 0; x < mw; x++) {
+                int gx = mx0 + x;
+                if (gx < rcx0 || gx >= rcx1) { drow[x] = 0u; continue; }
+                uint32_t cv = crow[gx - rcx0];
+                uint32_t a = srow[(size_t)x * 4u + 3u];
+                if (cv == 255u) drow[x] = (uint8_t)a;
+                else if (cv == 0u || a == 0u) drow[x] = 0u;
+                else { uint32_t t = a * cv + 128u; drow[x] = (uint8_t)((t + (t >> 8)) >> 8); }
+            }
+        }
+    }
     pgb_surface_free(&tmp);
     return true;
 }
@@ -6619,17 +6725,29 @@ static void paint_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_ma
         pgb_surface_free(&obj);
     }
     if (!done) {
-        size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
-        uint8_t *mask = (uint8_t *)calloc(npx, 1);
-        bool ok = mask != NULL;
-        if (ok && stroke) {
-            ok = stroke_mask(rc, path, path_mat, mask);
-        } else if (ok) {
-            if (rc->surf->clip) surf_copy_clip_to_full(rc->surf, mask);
-            pgb_raster_clip_mask_mt(path, path_mat, eo, rc->surf->w, rc->surf->h, mask, rc->surf->clip != NULL, rc->nthreads);
+        int box[4], cx0, cy0, cx1, cy1;
+        pgb_surf_clip_bounds(rc->surf, &cx0, &cy0, &cx1, &cy1);
+        bool has_box = stroke ? stroke_box(rc, path, path_mat, box)
+                              : path_dev_box_pad(path, path_mat, 2.0, rc->surf->w, rc->surf->h, box);
+        int mx0 = has_box ? PGB_MAX(box[0], cx0) : cx0;
+        int my0 = has_box ? PGB_MAX(box[1], cy0) : cy0;
+        int mx1 = has_box ? PGB_MIN(box[2], cx1) : cx1;
+        int my1 = has_box ? PGB_MIN(box[3], cy1) : cy1;
+        int mw = mx1 - mx0, mh = my1 - my0;
+        if (mw > 0 && mh > 0) {
+            uint8_t *mask = (uint8_t *)calloc((size_t)mw * (size_t)mh, 1);
+            bool ok = mask != NULL;
+            if (ok && stroke) {
+                ok = stroke_mask_box(rc, path, path_mat, mx0, my0, mw, mh, mask);
+            } else if (ok) {
+                if (rc->surf->clip) surf_copy_clip_subrect(rc->surf, mx0, my0, mw, mh, mask);
+                pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)mx0, -(double)my0 };
+                pgb_mat sm = (mx0 == 0 && my0 == 0) ? path_mat : pgb_mat_mul(path_mat, shift);
+                pgb_raster_clip_mask_mt(path, sm, eo, mw, mh, mask, rc->surf->clip != NULL, rc->nthreads);
+            }
+            if (ok) paint_pattern_mask_box(rc, po, num, stroke, mask, mx0, my0, mw, mh);
+            free(mask);
         }
-        if (ok) paint_pattern_mask(rc, po, num, stroke, mask);
-        free(mask);
     }
     if (own) pgb_obj_free(po);
 }
