@@ -1031,6 +1031,7 @@ typedef struct ttf_font {
     uint32_t prep_off, prep_len;
     uint32_t cvt_off, cvt_len;
     uint32_t maxp_off, maxp_len;
+    bool needs_vm;
 } ttf_font;
 
 typedef struct ttf_cache_slot {
@@ -1175,6 +1176,109 @@ static bool ttf_find_table(const uint8_t *data, size_t len, const char tag[4],
     return false;
 }
 
+static bool ttf_bytes_contain(const uint8_t *hay, size_t hlen, const uint8_t *ndl, size_t nlen) {
+    if (nlen == 0 || nlen > hlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (memcmp(hay + i, ndl, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static bool ttf_ascii_icontain(const char *hay, size_t hlen, const char *ndl) {
+    size_t nlen = strlen(ndl);
+    if (nlen == 0 || nlen > hlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        for (; j < nlen; j++) {
+            unsigned char a = (unsigned char)hay[i + j];
+            unsigned char b = (unsigned char)ndl[j];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+            if (a != b) break;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+/* Families whose outlines rely on TrueType instructions to assemble strokes (same list as FreeType). */
+static bool ttf_name_is_tricky_ascii(const char *s, size_t n) {
+    if (!s || n == 0) return false;
+    static const char *const k_tricky[] = {
+        "DFKai-SB", "DFKaiSho-SB", "DFKaiShu", "BiauKai",
+        "HuaTianKaiTi", "HuaTianSongTi",
+        "Ming(for ISO10646)", "MingLiU", "MingLi43",
+        "DLCLiShu", "DLCHayBold", "DLCHayMedium", "DLCFongSung",
+        "DLCMingBold", "DLCMingMedium", "DLCKaiMedium", "DLCRoundBold", "DLCSong",
+    };
+    for (size_t i = 0; i < sizeof(k_tricky) / sizeof(k_tricky[0]); i++) {
+        if (ttf_ascii_icontain(s, n, k_tricky[i])) return true;
+    }
+    /* UTF-8 and Big5 names for DFKai-SB and MingLiU / PMingLiU */
+    static const uint8_t k_dfkai_utf8[]  = { 0xE6, 0xA8, 0x99, 0xE6, 0xA5, 0xB7, 0xE9, 0xAB, 0x94 };
+    static const uint8_t k_dfkai_big5[]  = { 0xBC, 0xD0, 0xB7, 0xA2, 0xC5, 0xE9 };
+    static const uint8_t k_ming_utf8[]   = { 0xE7, 0xB4, 0xB0, 0xE6, 0x98, 0x8E, 0xE9, 0xAB, 0x94 };
+    static const uint8_t k_ming_big5[]   = { 0xB2, 0xD3, 0xA9, 0xFA, 0xC5, 0xE9 };
+    const uint8_t *u = (const uint8_t *)s;
+    return ttf_bytes_contain(u, n, k_dfkai_utf8, sizeof(k_dfkai_utf8)) ||
+           ttf_bytes_contain(u, n, k_dfkai_big5, sizeof(k_dfkai_big5)) ||
+           ttf_bytes_contain(u, n, k_ming_utf8,  sizeof(k_ming_utf8))  ||
+           ttf_bytes_contain(u, n, k_ming_big5,  sizeof(k_ming_big5));
+}
+
+static bool ttf_name_is_tricky_utf16be(const uint8_t *s, size_t n) {
+    if (!s || n < 2) return false;
+    static const uint8_t k_dfkai_u16[] = { 0x6A, 0x19, 0x69, 0x77, 0x9A, 0xD4 };
+    static const uint8_t k_ming_u16[]  = { 0x7D, 0x30, 0x66, 0x0E, 0x9A, 0xD4 };
+    if (ttf_bytes_contain(s, n, k_dfkai_u16, sizeof(k_dfkai_u16)) ||
+        ttf_bytes_contain(s, n, k_ming_u16,  sizeof(k_ming_u16))) return true;
+    char asc[128];
+    size_t len = 0;
+    for (size_t i = 0; i + 1 < n && len < sizeof(asc); i += 2) {
+        asc[len++] = (s[i] == 0 && s[i + 1] >= 0x20 && s[i + 1] < 0x7F) ? (char)s[i + 1] : '?';
+    }
+    return ttf_name_is_tricky_ascii(asc, len);
+}
+
+static bool ttf_scan_name_tricky(const uint8_t *data, size_t len) {
+    uint32_t no = 0, nl = 0;
+    if (!ttf_find_table(data, len, "name", &no, &nl) || nl < 6) return false;
+    const uint8_t *nt = data + no;
+    uint16_t count = rd_u16be(nt + 2);
+    uint16_t str_off = rd_u16be(nt + 4);
+    if (str_off > nl) return false;
+    for (uint16_t i = 0; i < count && 6u + ((size_t)i + 1u) * 12u <= nl; i++) {
+        const uint8_t *r = nt + 6u + (size_t)i * 12u;
+        uint16_t pid = rd_u16be(r), eid = rd_u16be(r + 2), nid = rd_u16be(r + 6);
+        uint16_t slen = rd_u16be(r + 8), soff = rd_u16be(r + 10);
+        if (nid != 1 && nid != 4 && nid != 6 && nid != 16) continue;
+        if ((size_t)str_off + (size_t)soff + (size_t)slen > nl) continue;
+        const uint8_t *sv = nt + str_off + soff;
+        bool hit = (pid == 0 || (pid == 3 && (eid == 1 || eid == 10)))
+            ? ttf_name_is_tricky_utf16be(sv, slen)
+            : ttf_name_is_tricky_ascii((const char *)sv, slen);
+        if (hit) return true;
+    }
+    return false;
+}
+
+static bool ttf_obj_name_tricky(const pgb_obj *o) {
+    if (!o) return false;
+    if (o->type == PGB_OBJ_NAME && o->u.name) return ttf_name_is_tricky_ascii(o->u.name, strlen(o->u.name));
+    if (o->type == PGB_OBJ_STRING && o->u.str.bytes) return ttf_name_is_tricky_ascii((const char *)o->u.str.bytes, o->u.str.len);
+    return false;
+}
+
+static bool ttf_pdf_font_tricky(pgb_doc *doc, const pgb_obj *font, const pgb_obj *cidf, const pgb_obj *fd) {
+    if (font && ttf_obj_name_tricky(pgb_dict_val(doc, font, "BaseFont"))) return true;
+    if (cidf && ttf_obj_name_tricky(pgb_dict_val(doc, cidf, "BaseFont"))) return true;
+    if (fd) {
+        if (ttf_obj_name_tricky(pgb_dict_val(doc, fd, "FontName"))) return true;
+        if (ttf_obj_name_tricky(pgb_dict_val(doc, fd, "FontFamily"))) return true;
+    }
+    return false;
+}
+
 static bool ttf_init(ttf_font *tf, const uint8_t *data, size_t len) {
     memset(tf, 0, sizeof(*tf));
     tf->data = data; tf->len = len;
@@ -1192,6 +1296,7 @@ static bool ttf_init(ttf_font *tf, const uint8_t *data, size_t len) {
     ttf_find_table(data, len, "fpgm", &tf->fpgm_off, &tf->fpgm_len);
     ttf_find_table(data, len, "prep", &tf->prep_off, &tf->prep_len);
     ttf_find_table(data, len, "cvt ", &tf->cvt_off, &tf->cvt_len);
+    tf->needs_vm = ttf_scan_name_tricky(data, len);
     ttf_find_table(data, len, "cmap", &tf->cmap_off, &tf->cmap_len);
     if (tf->cmap_len >= 4) {
         const uint8_t *cm = data + tf->cmap_off;
@@ -1501,7 +1606,10 @@ typedef struct ttf_pts_buf {
     int ncont, cap_cont;
 } ttf_pts_buf;
 
-static bool ttf_pts_append_simple(const ttf_font *tf, uint16_t gid, pgb_mat cm, ttf_pts_buf *b, int depth, int *left) {
+static double ttf_advance_width(const ttf_font *tf, uint16_t gid);
+
+static bool ttf_pts_append_vm(const ttf_font *tf, pgb_ttvm *vm, int ppem, uint16_t gid,
+                              pgb_mat cm, ttf_pts_buf *b, int depth, int *left) {
     const uint8_t *g, *gend;
     if (depth > 8 || (*left -= 32) < 0 || !ttf_glyph_data(tf, gid, &g, &gend)) return false;
     int16_t ncontours = rd_i16be(g);
@@ -1527,12 +1635,18 @@ static bool ttf_pts_append_simple(const ttf_font *tf, uint16_t gid, pgb_mat cm, 
             b->end_pts = ne; b->cap_cont = nc;
         }
         int base_pt = b->npts;
+        uint16_t end_stk[64];
+        uint16_t *comp_end = ncontours <= 64 ? end_stk : (uint16_t *)malloc((size_t)ncontours * sizeof(uint16_t));
+        if (!comp_end) return false;
         for (int i = 0; i < ncontours; i++) {
-            b->end_pts[b->ncont + i] = (uint16_t)(base_pt + rd_u16be(p));
+            uint16_t ep = rd_u16be(p);
             p += 2;
+            comp_end[i] = ep;
+            b->end_pts[b->ncont + i] = (uint16_t)(base_pt + ep);
         }
         uint16_t ilen = rd_u16be(p); p += 2;
-        if (p + ilen > gend) return false;
+        if (p + ilen > gend) { if (comp_end != end_stk) free(comp_end); return false; }
+        const uint8_t *ip = p;
         p += ilen;
         uint8_t *fl = b->flags + base_pt;
         int fi = 0;
@@ -1545,7 +1659,7 @@ static bool ttf_pts_append_simple(const ttf_font *tf, uint16_t gid, pgb_mat cm, 
                 while (rep-- > 0 && fi < npts) fl[fi++] = f;
             }
         }
-        if (fi < npts) return false;
+        if (fi < npts) { if (comp_end != end_stk) free(comp_end); return false; }
         double *xs = b->xs + base_pt, *ys = b->ys + base_pt;
         memset(xs, 0, (size_t)npts * sizeof(double));
         memset(ys, 0, (size_t)npts * sizeof(double));
@@ -1563,6 +1677,13 @@ static bool ttf_pts_append_simple(const ttf_font *tf, uint16_t gid, pgb_mat cm, 
             else if (!(f & 0x20u)) { if (p + 2 > gend) break; cy += rd_i16be(p); p += 2; }
             ys[i] = (double)cy;
         }
+        /* Run this part's own instructions in its local design space before positioning it in the parent. */
+        if (vm && ilen > 0) {
+            double sub_lsb = ttf_left_shift(tf, gid, 0);
+            double sub_adv = ttf_advance_width(tf, gid);
+            pgb_ttvm_run_glyph(vm, ppem, xs, ys, fl, npts, comp_end, ncontours, -sub_lsb, sub_adv, ip, ilen);
+        }
+        if (comp_end != end_stk) free(comp_end);
         for (int i = 0; i < npts; i++) {
             double tx, ty;
             pgb_mat_apply(cm, xs[i], ys[i], &tx, &ty);
@@ -1572,14 +1693,22 @@ static bool ttf_pts_append_simple(const ttf_font *tf, uint16_t gid, pgb_mat cm, 
         b->ncont += ncontours;
         return true;
     } else if (ncontours < 0) {
-        bool any = false;
+        int start_pt = b->npts, start_cont = b->ncont;
+        bool any = false, has_instr = false;
         for (int comp = 0; comp < 64 && p + 4 <= gend; comp++) {
             uint16_t fl = rd_u16be(p); p += 2;
             uint16_t sub_gid = rd_u16be(p); p += 2;
-            double dx = 0, dy = 0;
-            if (fl & 0x0001u) { if (p + 4 > gend) break; dx = (double)rd_i16be(p); dy = (double)rd_i16be(p + 2); p += 4; }
-            else { if (p + 2 > gend) break; dx = (double)(int8_t)p[0]; dy = (double)(int8_t)p[1]; p += 2; }
-            pgb_mat scm = { 1, 0, 0, 1, (fl & 0x0002u) ? dx : 0.0, (fl & 0x0002u) ? dy : 0.0 };
+            int32_t arg1 = 0, arg2 = 0;
+            if (fl & 0x0001u) { if (p + 4 > gend) break; arg1 = rd_i16be(p); arg2 = rd_i16be(p + 2); p += 4; }
+            else { if (p + 2 > gend) break; arg1 = (fl & 0x0002u) ? (int8_t)p[0] : (int32_t)p[0]; arg2 = (fl & 0x0002u) ? (int8_t)p[1] : (int32_t)p[1]; p += 2; }
+            double dx = (fl & 0x0002u) ? (double)arg1 : 0.0;
+            double dy = (fl & 0x0002u) ? (double)arg2 : 0.0;
+            if ((fl & 0x0006u) == 0x0006u && ppem > 0) {
+                double sc = (double)ppem / (double)tf->units_per_em;
+                dx = round(dx * sc) / sc;
+                dy = round(dy * sc) / sc;
+            }
+            pgb_mat scm = { 1, 0, 0, 1, dx, dy };
             if (fl & 0x0008u) { if (p + 2 > gend) break; scm.a = scm.d = (double)rd_i16be(p) / 16384.0; p += 2; }
             else if (fl & 0x0040u) { if (p + 4 > gend) break; scm.a = (double)rd_i16be(p) / 16384.0; scm.d = (double)rd_i16be(p + 2) / 16384.0; p += 4; }
             else if (fl & 0x0080u) {
@@ -1587,8 +1716,38 @@ static bool ttf_pts_append_simple(const ttf_font *tf, uint16_t gid, pgb_mat cm, 
                 scm.a = (double)rd_i16be(p) / 16384.0; scm.b = (double)rd_i16be(p + 2) / 16384.0;
                 scm.c = (double)rd_i16be(p + 4) / 16384.0; scm.d = (double)rd_i16be(p + 6) / 16384.0; p += 8;
             }
-            if (ttf_pts_append_simple(tf, sub_gid, pgb_mat_mul(scm, cm), b, depth + 1, left)) any = true;
+            int child_pt = b->npts;
+            if (ttf_pts_append_vm(tf, vm, ppem, sub_gid, scm, b, depth + 1, left)) {
+                any = true;
+                if (!(fl & 0x0002u) && arg1 >= 0 && start_pt + arg1 < child_pt && arg2 >= 0 && child_pt + arg2 < b->npts) {
+                    double adx = b->xs[start_pt + arg1] - b->xs[child_pt + arg2];
+                    double ady = b->ys[start_pt + arg1] - b->ys[child_pt + arg2];
+                    for (int i = child_pt; i < b->npts; i++) { b->xs[i] += adx; b->ys[i] += ady; }
+                }
+            }
+            if (fl & 0x0100u) has_instr = true;
             if (!(fl & 0x0020u)) break;
+        }
+        if (any && vm && has_instr && p + 2 <= gend) {
+            uint16_t ilen = rd_u16be(p); p += 2;
+            int npts = b->npts - start_pt, ncont = b->ncont - start_cont;
+            if (ilen > 0 && p + ilen <= gend && npts > 0 && ncont > 0) {
+                uint16_t end_stk[64];
+                uint16_t *comp_end = ncont <= 64 ? end_stk : (uint16_t *)malloc((size_t)ncont * sizeof(uint16_t));
+                if (comp_end) {
+                    for (int i = 0; i < ncont; i++) comp_end[i] = (uint16_t)(b->end_pts[start_cont + i] - start_pt);
+                    pgb_ttvm_run_glyph(vm, ppem, b->xs + start_pt, b->ys + start_pt, b->flags + start_pt, npts,
+                                       comp_end, ncont, -ttf_left_shift(tf, gid, 0), ttf_advance_width(tf, gid), p, ilen);
+                    if (comp_end != end_stk) free(comp_end);
+                }
+            }
+        }
+        if (any && depth > 0) {
+            for (int i = start_pt; i < b->npts; i++) {
+                double tx, ty;
+                pgb_mat_apply(cm, b->xs[i], b->ys[i], &tx, &ty);
+                b->xs[i] = tx; b->ys[i] = ty;
+            }
         }
         return any;
     }
@@ -1599,19 +1758,18 @@ static pthread_mutex_t g_ttvm_init_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static pgb_ttvm *ttf_get_vm(ttf_cache_slot *slot, const ttf_font *tf, bool *owned) {
     *owned = false;
-    if (tf->fpgm_len == 0 && tf->prep_len == 0) return NULL;
+    if (!tf->needs_vm) return NULL;
     if (slot) {
+        pthread_mutex_lock(&g_ttvm_init_mu);
         if (!slot->vm_tried) {
-            pthread_mutex_lock(&g_ttvm_init_mu);
-            if (!slot->vm_tried) {
-                slot->vm = pgb_ttvm_create(tf->data, tf->len, tf->units_per_em,
-                                           tf->fpgm_off, tf->fpgm_len, tf->prep_off, tf->prep_len,
-                                           tf->cvt_off, tf->cvt_len, tf->maxp_off, tf->maxp_len);
-                slot->vm_tried = true;
-            }
-            pthread_mutex_unlock(&g_ttvm_init_mu);
+            slot->vm = pgb_ttvm_create(tf->data, tf->len, tf->units_per_em,
+                                       tf->fpgm_off, tf->fpgm_len, tf->prep_off, tf->prep_len,
+                                       tf->cvt_off, tf->cvt_len, tf->maxp_off, tf->maxp_len);
+            slot->vm_tried = true;
         }
-        return slot->vm;
+        pgb_ttvm *vm = slot->vm;
+        pthread_mutex_unlock(&g_ttvm_init_mu);
+        return vm;
     }
     pgb_ttvm *vm = pgb_ttvm_create(tf->data, tf->len, tf->units_per_em,
                                    tf->fpgm_off, tf->fpgm_len, tf->prep_off, tf->prep_len,
@@ -1619,8 +1777,6 @@ static pgb_ttvm *ttf_get_vm(ttf_cache_slot *slot, const ttf_font *tf, bool *owne
     *owned = (vm != NULL);
     return vm;
 }
-
-static double ttf_advance_width(const ttf_font *tf, uint16_t gid);
 
 static bool ttf_glyph_part_vm(ttf_cache_slot *slot, const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path, int depth, int *left) {
     const uint8_t *g, *gend;
@@ -1651,6 +1807,7 @@ static bool ttf_glyph_part_vm(ttf_cache_slot *slot, const ttf_font *tf, uint16_t
         for (int i = 0; i < ncontours; i++) { end_pts[i] = rd_u16be(p); p += 2; }
         uint16_t ilen = rd_u16be(p); p += 2;
         if (p + ilen > gend) { if (room != few) free(room); return false; }
+        const uint8_t *ip = p;
         p += ilen;
 
         int fi = 0;
@@ -1693,45 +1850,38 @@ static bool ttf_glyph_part_vm(ttf_cache_slot *slot, const ttf_font *tf, uint16_t
             ys[i] = (double)cy;
         }
 
+        if (depth == 0 && tf->needs_vm && ilen > 0) {
+            bool vm_owned = false;
+            pgb_ttvm *vm = ttf_get_vm(slot, tf, &vm_owned);
+            if (vm) {
+                int ppem = (int)llround(pgb_clampd(hypot(m.a, m.b) * (double)tf->units_per_em, 8.0, 2048.0));
+                pgb_ttvm_run_glyph(vm, ppem, xs, ys, flags, npts, end_pts, ncontours,
+                                   -lsb_shift, ttf_advance_width(tf, gid), ip, ilen);
+                if (vm_owned) pgb_ttvm_free(vm);
+            }
+        }
+
         ttf_emit_contours(xs, ys, flags, npts, end_pts, ncontours, m, path);
         if (room != few) free(room);
         return true;
     } else if (ncontours < 0) {
-        /* Check if this top-level composite glyph carries TrueType assembly bytecode (0x0100 WE_HAVE_INSTRUCTIONS). */
-        if (depth == 0 && (tf->fpgm_len > 0 || tf->prep_len > 0)) {
-            const uint8_t *sp = p;
-            bool has_instr = false;
-            for (int comp = 0; comp < 64 && sp + 4 <= gend; comp++) {
-                uint16_t fl = rd_u16be(sp); sp += 4;
-                if (fl & 0x0100u) has_instr = true;
-                size_t skip = ((fl & 0x0001u) ? 4u : 2u) + ((fl & 0x0008u) ? 2u : (fl & 0x0040u) ? 4u : (fl & 0x0080u) ? 8u : 0u);
-                if (sp + skip > gend) { has_instr = false; break; }
-                sp += skip;
-                if (!(fl & 0x0020u)) break;
-            }
-            if (has_instr && sp + 2 <= gend) {
-                uint16_t ilen = rd_u16be(sp); sp += 2;
-                if (ilen > 0 && sp + ilen <= gend) {
-                    bool vm_owned = false;
-                    pgb_ttvm *vm = ttf_get_vm(slot, tf, &vm_owned);
-                    if (vm) {
-                        ttf_pts_buf b;
-                        memset(&b, 0, sizeof(b));
-                        bool ok = ttf_pts_append_simple(tf, gid, pgb_mat_ident(), &b, 0, left);
-                        if (ok && b.npts > 0 && b.ncont > 0) {
-                            int ppem = (int)llround(pgb_clampd(hypot(m.a, m.b) * (double)tf->units_per_em, 8.0, 2048.0));
-                            double adv_w = ttf_advance_width(tf, gid);
-                            pgb_ttvm_run_glyph(vm, ppem, b.xs, b.ys, b.flags, b.npts, b.end_pts, b.ncont,
-                                               -lsb_shift, adv_w, sp, ilen);
-                            ttf_emit_contours(b.xs, b.ys, b.flags, b.npts, b.end_pts, b.ncont, m, path);
-                            free(b.xs); free(b.ys); free(b.flags); free(b.end_pts);
-                            if (vm_owned) pgb_ttvm_free(vm);
-                            return true;
-                        }
-                        free(b.xs); free(b.ys); free(b.flags); free(b.end_pts);
-                        if (vm_owned) pgb_ttvm_free(vm);
-                    }
+        /* For tricky families, assemble parts with their own instructions before composite instructions. */
+        if (depth == 0 && tf->needs_vm) {
+            bool vm_owned = false;
+            pgb_ttvm *vm = ttf_get_vm(slot, tf, &vm_owned);
+            if (vm) {
+                int ppem = (int)llround(pgb_clampd(hypot(m.a, m.b) * (double)tf->units_per_em, 8.0, 2048.0));
+                ttf_pts_buf b;
+                memset(&b, 0, sizeof(b));
+                bool ok = ttf_pts_append_vm(tf, vm, ppem, gid, pgb_mat_ident(), &b, 0, left);
+                if (ok && b.npts > 0 && b.ncont > 0) {
+                    ttf_emit_contours(b.xs, b.ys, b.flags, b.npts, b.end_pts, b.ncont, m, path);
+                    free(b.xs); free(b.ys); free(b.flags); free(b.end_pts);
+                    if (vm_owned) pgb_ttvm_free(vm);
+                    return true;
                 }
+                free(b.xs); free(b.ys); free(b.flags); free(b.end_pts);
+                if (vm_owned) pgb_ttvm_free(vm);
             }
         }
         bool any = false;
@@ -2476,6 +2626,7 @@ static bool later_add_glyph_path(pgb_path *dev_path, pgb_surface *surf,
 }
 
 static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_data, size_t ttf_len,
+                                       bool force_vm,
                                        const glyph_run_item *items, size_t n_glyphs,
                                        double font_size, double tc, double tw, double tz, double trise,
                                        pgb_mat tm, pgb_mat ctm, pgb_surface *surf,
@@ -2485,8 +2636,17 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
                                        double *out_adv_x, double *out_adv_y, int nthreads) {
     (void)tc; (void)tw;
     ttf_font tf_local;
+    if (slot) {
+        if (force_vm && !slot->tf.needs_vm) {
+            text_settle();
+            if (slot->glyph_sign) memset(slot->glyph_sign, 0, (size_t)slot->tf.num_glyphs);
+            slot->tf.needs_vm = true;
+        }
+    } else {
+        if (!ttf_init(&tf_local, ttf_data, ttf_len)) return false;
+        if (force_vm) tf_local.needs_vm = true;
+    }
     const ttf_font *tf = slot ? &slot->tf : &tf_local;
-    if (!slot && !ttf_init(&tf_local, ttf_data, ttf_len)) return false;
 
     double th = tz * 0.01;
     double scale = font_size / (double)tf->units_per_em;
@@ -2522,7 +2682,7 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
     return true;
 }
 
-static bool render_truetype_run(const uint8_t *ttf_data, size_t ttf_len,
+static bool render_truetype_run(const uint8_t *ttf_data, size_t ttf_len, bool force_vm,
                                 const glyph_run_item *items, size_t n_glyphs,
                                 double font_size, double tc, double tw, double tz, double trise,
                                 pgb_mat tm, pgb_mat ctm, pgb_surface *surf,
@@ -2530,7 +2690,7 @@ static bool render_truetype_run(const uint8_t *ttf_data, size_t ttf_len,
                                 pgb_blend_mode bm, const uint8_t *smask,
                                 int render_mode, pgb_path *clip_out,
                                 double *out_adv_x, double *out_adv_y, int nthreads) {
-    return render_truetype_run_cached(NULL, ttf_data, ttf_len, items, n_glyphs,
+    return render_truetype_run_cached(NULL, ttf_data, ttf_len, force_vm, items, n_glyphs,
                                       font_size, tc, tw, tz, trise, tm, ctm, surf,
                                       r, g, b, alpha, bm, smask,
                                       render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
@@ -5768,6 +5928,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
 
     /* 4. Dispatch to FontFile2 (TrueType) or FontFile3 (CFF / CIDFontType0) */
     bool handled = false;
+    const bool force_vm = ttf_pdf_font_tricky(doc, font_dict, cidf, fd);
     if (slot->embedded && items && ng > 0) {
         pgb_obj *ff2 = pgb_dict_get(fd, "FontFile2");
         pgb_obj *ff3 = pgb_dict_get(fd, "FontFile3");
@@ -5781,14 +5942,14 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
                         uint16_t gid = ttf_cmap_lookup(&cslot->tf, items[i].uni);
                         if (gid) items[i].gid = gid;
                     }
-                    handled = render_truetype_run_cached(cslot, cslot->data, cslot->len, items, ng,
+                    handled = render_truetype_run_cached(cslot, cslot->data, cslot->len, force_vm, items, ng,
                                                          font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                          r, g, b, alpha, bm, smask,
                                                          render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
                 } else {
                     pgb_font_buf *fb = kept_program_get(doc, ff2);
                     if (fb) {
-                        handled = render_truetype_run(fb->data, fb->len, items, ng,
+                        handled = render_truetype_run(fb->data, fb->len, force_vm, items, ng,
                                                       font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                       r, g, b, alpha, bm, smask,
                                                       render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
@@ -5812,7 +5973,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
                 if (fb) {
                     font_program kind = font_program_kind(fb->data, fb->len);
                     if (kind == PROGRAM_TRUETYPE) {
-                        handled = render_truetype_run(fb->data, fb->len, items, ng,
+                        handled = render_truetype_run(fb->data, fb->len, force_vm, items, ng,
                                                       font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                       r, g, b, alpha, bm, smask,
                                                       render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
@@ -5911,7 +6072,7 @@ static bool render_gbk_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *fd
 }
 
 /* Simple font with a TrueType program. False when the stream holds something else */
-static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *stm, int64_t fd_flags,
+static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *fd, const pgb_obj *stm, int64_t fd_flags,
                                  const uint8_t *str, size_t len,
                                  double font_size, double tc, double tw, double tz, double trise,
                                  pgb_mat tm, pgb_mat ctm, pgb_surface *surf,
@@ -6077,7 +6238,8 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
                 items[i].has_adv = true;
             }
             if (wo) pgb_obj_free(warr);
-            handled = render_truetype_run_cached(cslot, ttf_data, ttf_len, items, len,
+            const bool force_vm = ttf_pdf_font_tricky(doc, font, NULL, fd);
+            handled = render_truetype_run_cached(cslot, ttf_data, ttf_len, force_vm, items, len,
                                                  font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                  fr, fg, fb, fa, bm, smask,
                                                  render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
@@ -6139,7 +6301,7 @@ static bool render_font_dict_impl(pgb_doc *doc, const pgb_obj *page_res, const p
             pgb_obj_as_int(pgb_dict_val(doc, fd, "Flags"), &fd_flags);
             if (stm && stm->type == PGB_OBJ_STREAM) {
                 if (ff2) {
-                    handled = render_truetype_text(doc, font, stm, fd_flags, str, len,
+                    handled = render_truetype_text(doc, font, fd, stm, fd_flags, str, len,
                                                        font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                        fr, fg, fb, fa, bm, smask,
                                                        render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
@@ -6149,7 +6311,7 @@ static bool render_font_dict_impl(pgb_doc *doc, const pgb_obj *page_res, const p
                     font_program kind = font_program_kind(fbuf->data, fbuf->len);
                     if (kind == PROGRAM_UNKNOWN) kind = ff2 ? PROGRAM_TRUETYPE : ff3 ? PROGRAM_CFF : PROGRAM_TYPE1;
                     if (kind == PROGRAM_TRUETYPE && !ff2) {
-                        handled = render_truetype_text(doc, font, stm, fd_flags, str, len,
+                        handled = render_truetype_text(doc, font, fd, stm, fd_flags, str, len,
                                                        font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                        fr, fg, fb, fa, bm, smask,
                                                        render_mode, clip_out, out_adv_x, out_adv_y, nthreads);

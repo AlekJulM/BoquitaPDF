@@ -202,34 +202,6 @@ t('tt_mac_enc',[(230,250,(0,0,0))],
   {5:b'<</Type/Font/Subtype/TrueType/BaseFont/TestMac/FirstChar 150/LastChar 150/Widths[1000]/Encoding/WinAnsiEncoding/FontDescriptor 6 0 R>>',
    6:b'<</Type/FontDescriptor/FontName/TestMac/Flags 32/FontBBox[0 0 800 800]/FontFile2 7 0 R>>',
    7:S(_ttf_mac)})
-# OpenType/TrueType composite glyph bytecode (fpgm + cvt + WE_HAVE_INSTRUCTIONS)
-def _mini_ttf_vm():
-    thin = struct.pack('>hhhhhHHBBBBhhhhhhhh', 1, 0, 0, 100, 800, 3, 0, 1, 1, 1, 1, 0, 100, 0, -100, 0, 0, 800, 0) + b'\x00\x00'
-    comp = struct.pack('>hhhhhHHhhH', -1, 0, 0, 800, 800, 0x0103, 1, 0, 0, 3) + b'\xb0\x00\x2b' + b'\x00'
-    glyf = thin + comp
-    loca = struct.pack('>4I', 0, 0, len(thin), len(glyf))
-    head = bytearray(54); struct.pack_into('>H', head, 18, 1000); struct.pack_into('>h', head, 50, 1)
-    hhea = bytearray(36); struct.pack_into('>H', hhea, 34, 3)
-    hmtx = struct.pack('>Hh', 1000, 0) * 3
-    maxp = struct.pack('>I14H', 0x00010000, 3, 4, 1, 4, 1, 1, 0, 4, 4, 0, 32, 32, 1, 1)
-    cvt = struct.pack('>h', 800)
-    fpgm = bytes([0xB0, 0x00, 0x2C, 0x01, 0xB1, 0x01, 0x00, 0x45, 0x48, 0xB1, 0x02, 0x00, 0x45, 0x48, 0x2D])
-    sub = _cmap4([(0x41, 2)])
-    cmap = struct.pack('>HHHHI', 0, 1, 3, 1, 12) + sub
-    tabs = sorted([('cmap', cmap), ('cvt ', cvt), ('fpgm', fpgm), ('glyf', glyf), ('head', bytes(head)),
-                   ('hhea', bytes(hhea)), ('hmtx', hmtx), ('loca', loca), ('maxp', maxp)])
-    out = bytearray(struct.pack('>IHHHH', 0x00010000, len(tabs), 128, 3, 0))
-    dir_end = len(out) + 16 * len(tabs)
-    dat = bytearray()
-    for tag, b in tabs:
-        out += tag.encode() + struct.pack('>III', 0, dir_end + len(dat), len(b))
-        dat += b + bytes((-len(b)) & 3)
-    return bytes(out + dat)
-t('tt_comp_vm',[(220,250,(0,0,0))],
-  b'0 g BT /F 200 Tf 100 170 Td (A) Tj ET',b'/Font<</F 5 0 R>>',
-  {5:b'<</Type/Font/Subtype/TrueType/BaseFont/TestVM/FirstChar 65/LastChar 65/Widths[1000]/Encoding/WinAnsiEncoding/FontDescriptor 6 0 R>>',
-   6:b'<</Type/FontDescriptor/FontName/TestVM/Flags 32/FontBBox[0 0 800 800]/FontFile2 7 0 R>>',
-   7:S(_mini_ttf_vm())})
 # Composite accent in a normal font (Arial "u" + ring = U+016F): must render identically with and without instructions
 def _ttf_name_table(family):
     mac = family.encode('ascii')
@@ -242,6 +214,40 @@ def _ttf_name_table(family):
         tbl += struct.pack('>HHHHHH', pid, eid, lid, nid, len(val), len(body))
         body += val
     return hdr + bytes(tbl) + bytes(body)
+# OpenType/TrueType composite glyph bytecode on tricky families: part instructions run before composite instructions
+def _mini_ttf_vm():
+    thin = struct.pack('>hhhhhHH3sBBBBhhhhhhhh', 1, 0, 0, 100, 800, 3, 3, b'\xb0\x00\x2b', 1, 1, 1, 1, 0, 100, 0, -100, 0, 0, 800, 0) + b'\x00\x00\x00'
+    comp = struct.pack('>hhhhhHHhhH', -1, 0, 0, 800, 800, 0x0103, 1, 0, 0, 3) + b'\xb0\x01\x2b' + b'\x00'
+    glyf = thin + comp
+    loca = struct.pack('>4I', 0, 0, len(thin), len(glyf))
+    head = bytearray(54); struct.pack_into('>H', head, 18, 1000); struct.pack_into('>h', head, 50, 1)
+    hhea = bytearray(36); struct.pack_into('>H', hhea, 34, 3)
+    hmtx = struct.pack('>Hh', 1000, 0) * 3
+    maxp = struct.pack('>I14H', 0x00010000, 3, 4, 1, 4, 1, 1, 0, 4, 4, 0, 32, 32, 1, 1)
+    cvt = struct.pack('>hh', 400, 400)
+    fpgm = bytes([
+        0xB0, 0x00, 0x2C, 0x01, 0xB1, 0x01, 0x00, 0x45, 0x48, 0xB1, 0x02, 0x00, 0x45, 0x48, 0x2D,
+        0xB0, 0x01, 0x2C, 0x01,
+        0xB1, 0x01, 0x01, 0x46, 0xB0, 0x01, 0x45, 0x60, 0x48,
+        0xB1, 0x02, 0x02, 0x46, 0xB0, 0x01, 0x45, 0x60, 0x48, 0x2D,
+    ])
+    sub = _cmap4([(0x41, 2)])
+    cmap = struct.pack('>HHHHI', 0, 1, 3, 1, 12) + sub
+    name = _ttf_name_table('DFKai-SB')
+    tabs = sorted([('cmap', cmap), ('cvt ', cvt), ('fpgm', fpgm), ('glyf', glyf), ('head', bytes(head)),
+                   ('hhea', bytes(hhea)), ('hmtx', hmtx), ('loca', loca), ('maxp', maxp), ('name', name)])
+    out = bytearray(struct.pack('>IHHHH', 0x00010000, len(tabs), 128, 3, 0))
+    dir_end = len(out) + 16 * len(tabs)
+    dat = bytearray()
+    for tag, b in tabs:
+        out += tag.encode() + struct.pack('>III', 0, dir_end + len(dat), len(b))
+        dat += b + bytes((-len(b)) & 3)
+    return bytes(out + dat)
+t('tt_comp_vm',[(220,250,(0,0,0))],
+  b'0 g BT /F 200 Tf 100 170 Td (A) Tj ET',b'/Font<</F 5 0 R>>',
+  {5:b'<</Type/Font/Subtype/TrueType/BaseFont/DFKai-SB/FirstChar 65/LastChar 65/Widths[1000]/Encoding/WinAnsiEncoding/FontDescriptor 6 0 R>>',
+   6:b'<</Type/FontDescriptor/FontName/DFKai-SB/Flags 32/FontBBox[0 0 800 800]/FontFile2 7 0 R>>',
+   7:S(_mini_ttf_vm())})
 def _mini_ttf_arial_uring(with_instr):
     u_base = struct.pack('>hhhhhHHBBBBhhhhhhhh', 1, 0, 0, 600, 450, 3, 0, 1, 1, 1, 1, 0, 600, 0, -600, 0, 0, 450, 0) + b'\x00\x00'
     ring = struct.pack('>hhhhhHHBBBBhhhhhhhh', 1, 200, 600, 400, 800, 3, 0, 1, 1, 1, 1, 200, 200, 0, -200, 600, 0, 200, 0) + b'\x00\x00'
