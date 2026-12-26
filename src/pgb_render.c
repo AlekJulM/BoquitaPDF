@@ -298,77 +298,98 @@ static void group_plane_free(pgb_group_plane *gp) {
     free(gp);
 }
 
-/* Commit an atomic object (rendered into obj_surf at alpha=1, BM_NORMAL, no smask) into gp.
- * If const_rgb is true, uses (cr, cg, cb) as unpremultiplied C_s and obj_surf alpha as shape f_j.
- * Otherwise extracts C_s = premul / a_j and f_j = a_j from obj_surf. */
+/* Commit an atomic object rendered over [ox0,ox0+w)x[oy0,oy0+h) (at alpha=1, BM_NORMAL, no smask) into gp.
+ * If clip_mask is non-NULL, modulates shape f_j by clip_mask[gy * gp->w + gx].
+ * If const_rgb is true, uses (cr, cg, cb) as unpremultiplied C_s and obj_surf alpha as shape f_j. */
+static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_surf,
+                                    int ox0, int oy0, const uint8_t *clip_mask,
+                                    bool const_rgb, float cr, float cg, float cb,
+                                    float q_const, pgb_blend_mode bm, const uint8_t *smask) {
+    if (!gp || !obj_surf || !obj_surf->rgba) return;
+    int ow = obj_surf->w, oh = obj_surf->h;
+    int y0 = (oy0 < 0) ? -oy0 : 0;
+    int x0 = (ox0 < 0) ? -ox0 : 0;
+    int y1 = (oy0 + oh > gp->h) ? (gp->h - oy0) : oh;
+    int x1 = (ox0 + ow > gp->w) ? (gp->w - ox0) : ow;
+    if (x0 >= x1 || y0 >= y1) return;
+    bool ko = gp->knockout;
+    for (int y = y0; y < y1; y++) {
+        size_t grow = (size_t)(oy0 + y) * (size_t)gp->w;
+        size_t orow = (size_t)y * (size_t)ow;
+        for (int x = x0; x < x1; x++) {
+            size_t oi = orow + (size_t)x;
+            uint8_t oa = obj_surf->rgba[oi * 4u + 3u];
+            if (oa == 0) continue;
+            size_t i = grow + (size_t)(ox0 + x);
+            uint8_t cv = clip_mask ? clip_mask[i] : 255u;
+            if (cv == 0) continue;
+            float f = (float)oa * (1.0f / 255.0f);
+            if (cv < 255u) f *= (float)cv * (1.0f / 255.0f);
+            float sr, sg, sb;
+            if (const_rgb) {
+                sr = cr; sg = cg; sb = cb;
+            } else {
+                float inv = 1.0f / (float)oa;
+                sr = pgb_clampf((float)obj_surf->rgba[oi * 4u + 0u] * inv, 0.0f, 1.0f);
+                sg = pgb_clampf((float)obj_surf->rgba[oi * 4u + 1u] * inv, 0.0f, 1.0f);
+                sb = pgb_clampf((float)obj_surf->rgba[oi * 4u + 2u] * inv, 0.0f, 1.0f);
+            }
+            if (gp->gray) sr = sg = sb = gray_of(sr, sg, sb);
+            float q = q_const;
+            if (smask) q *= (float)smask[i] * (1.0f / 255.0f);
+            float a = f * q;
+
+            float cur_F = gp->F[i];
+            float cur_A = gp->A[i];
+            float cur_Rr = gp->R[i * 3u + 0u];
+            float cur_Rg = gp->R[i * 3u + 1u];
+            float cur_Rb = gp->R[i * 3u + 2u];
+
+            float A_b, R_br, R_bg, R_bb, alpha_b, P_br, P_bg, P_bb;
+            if (ko) {
+                A_b = 0.0f; R_br = R_bg = R_bb = 0.0f;
+                alpha_b = gp->alpha0[i];
+                P_br = gp->P0[i * 3u + 0u];
+                P_bg = gp->P0[i * 3u + 1u];
+                P_bb = gp->P0[i * 3u + 2u];
+            } else {
+                A_b = cur_A; R_br = cur_Rr; R_bg = cur_Rg; R_bb = cur_Rb;
+                float invA = 1.0f - cur_A;
+                alpha_b = cur_A + invA * gp->alpha0[i];
+                P_br = cur_Rr + invA * gp->P0[i * 3u + 0u];
+                P_bg = cur_Rg + invA * gp->P0[i * 3u + 1u];
+                P_bb = cur_Rb + invA * gp->P0[i * 3u + 2u];
+            }
+
+            float hr = sr, hg = sg, hb = sb;
+            if (a > 0.0f && alpha_b > 1e-6f && bm != PGB_BM_NORMAL) {
+                float inv_ab = 1.0f / alpha_b;
+                float b_r = pgb_clampf(P_br * inv_ab, 0.0f, 1.0f);
+                float b_g = pgb_clampf(P_bg * inv_ab, 0.0f, 1.0f);
+                float b_b = pgb_clampf(P_bb * inv_ab, 0.0f, 1.0f);
+                float blr, blg, blb;
+                pgb_blend_rgb_f(bm, b_r, b_g, b_b, sr, sg, sb, &blr, &blg, &blb);
+                float inv_a_b = 1.0f - alpha_b;
+                hr = inv_a_b * sr + alpha_b * blr;
+                hg = inv_a_b * sg + alpha_b * blg;
+                hb = inv_a_b * sb + alpha_b * blb;
+            }
+
+            float inv_f = 1.0f - f;
+            float f_m_a = f - a;
+            gp->F[i] = f + inv_f * cur_F;
+            gp->A[i] = inv_f * cur_A + f_m_a * A_b + a;
+            gp->R[i * 3u + 0u] = inv_f * cur_Rr + f_m_a * R_br + a * hr;
+            gp->R[i * 3u + 1u] = inv_f * cur_Rg + f_m_a * R_bg + a * hg;
+            gp->R[i * 3u + 2u] = inv_f * cur_Rb + f_m_a * R_bb + a * hb;
+        }
+    }
+}
+
 static void group_commit_object(pgb_group_plane *gp, const pgb_surface *obj_surf,
                                 bool const_rgb, float cr, float cg, float cb,
                                 float q_const, pgb_blend_mode bm, const uint8_t *smask) {
-    if (!gp || !obj_surf || !obj_surf->rgba) return;
-    size_t npx = (size_t)gp->w * (size_t)gp->h;
-    bool ko = gp->knockout;
-    for (size_t i = 0; i < npx; i++) {
-        uint8_t oa = obj_surf->rgba[i * 4u + 3u];
-        if (oa == 0) continue;
-        float f = (float)oa * (1.0f / 255.0f);
-        float sr, sg, sb;
-        if (const_rgb) {
-            sr = cr; sg = cg; sb = cb;
-        } else {
-            float inv = 1.0f / (float)oa;
-            sr = pgb_clampf((float)obj_surf->rgba[i * 4u + 0u] * inv, 0.0f, 1.0f);
-            sg = pgb_clampf((float)obj_surf->rgba[i * 4u + 1u] * inv, 0.0f, 1.0f);
-            sb = pgb_clampf((float)obj_surf->rgba[i * 4u + 2u] * inv, 0.0f, 1.0f);
-        }
-        if (gp->gray) sr = sg = sb = gray_of(sr, sg, sb);
-        float q = q_const;
-        if (smask) q *= (float)smask[i] * (1.0f / 255.0f);
-        float a = f * q;
-
-        float cur_F = gp->F[i];
-        float cur_A = gp->A[i];
-        float cur_Rr = gp->R[i * 3u + 0u];
-        float cur_Rg = gp->R[i * 3u + 1u];
-        float cur_Rb = gp->R[i * 3u + 2u];
-
-        float A_b, R_br, R_bg, R_bb, alpha_b, P_br, P_bg, P_bb;
-        if (ko) {
-            A_b = 0.0f; R_br = R_bg = R_bb = 0.0f;
-            alpha_b = gp->alpha0[i];
-            P_br = gp->P0[i * 3u + 0u];
-            P_bg = gp->P0[i * 3u + 1u];
-            P_bb = gp->P0[i * 3u + 2u];
-        } else {
-            A_b = cur_A; R_br = cur_Rr; R_bg = cur_Rg; R_bb = cur_Rb;
-            float invA = 1.0f - cur_A;
-            alpha_b = cur_A + invA * gp->alpha0[i];
-            P_br = cur_Rr + invA * gp->P0[i * 3u + 0u];
-            P_bg = cur_Rg + invA * gp->P0[i * 3u + 1u];
-            P_bb = cur_Rb + invA * gp->P0[i * 3u + 2u];
-        }
-
-        float hr = sr, hg = sg, hb = sb;
-        if (a > 0.0f && alpha_b > 1e-6f && bm != PGB_BM_NORMAL) {
-            float inv_ab = 1.0f / alpha_b;
-            float b_r = pgb_clampf(P_br * inv_ab, 0.0f, 1.0f);
-            float b_g = pgb_clampf(P_bg * inv_ab, 0.0f, 1.0f);
-            float b_b = pgb_clampf(P_bb * inv_ab, 0.0f, 1.0f);
-            float blr, blg, blb;
-            pgb_blend_rgb_f(bm, b_r, b_g, b_b, sr, sg, sb, &blr, &blg, &blb);
-            float inv_a_b = 1.0f - alpha_b;
-            hr = inv_a_b * sr + alpha_b * blr;
-            hg = inv_a_b * sg + alpha_b * blg;
-            hb = inv_a_b * sb + alpha_b * blb;
-        }
-
-        float inv_f = 1.0f - f;
-        float f_m_a = f - a;
-        gp->F[i] = f + inv_f * cur_F;
-        gp->A[i] = inv_f * cur_A + f_m_a * A_b + a;
-        gp->R[i * 3u + 0u] = inv_f * cur_Rr + f_m_a * R_br + a * hr;
-        gp->R[i * 3u + 1u] = inv_f * cur_Rg + f_m_a * R_bg + a * hg;
-        gp->R[i * 3u + 2u] = inv_f * cur_Rb + f_m_a * R_bb + a * hb;
-    }
+    group_commit_object_box(gp, obj_surf, 0, 0, NULL, const_rgb, cr, cg, cb, q_const, bm, smask);
 }
 
 /* Composite completed group plane back onto parent destination surface or enclosing group plane. */
@@ -2914,14 +2935,30 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     pgb_mat img_to_unit = { 1.0 / (double)iw, 0.0, 0.0, -1.0 / (double)ih, 0.0, 1.0 };
     pgb_mat src_to_dst = pgb_mat_mul(img_to_unit, ctm);
     bool with_pattern = is_image_mask && g->fill_is_pat;
-    if (rc->grp || with_pattern) {
+    if (rc->grp && !with_pattern) {
+        int ix0 = 0, iy0 = 0, ix1 = rc->surf->w, iy1 = rc->surf->h;
+        if (isfinite(bx0) && isfinite(bx1) && isfinite(by0) && isfinite(by1)) {
+            ix0 = (int)pgb_clampd(floor(bx0) - 2.0, 0.0, rc->surf->w);
+            iy0 = (int)pgb_clampd(floor(by0) - 2.0, 0.0, rc->surf->h);
+            ix1 = (int)pgb_clampd(ceil(bx1) + 2.0, 0.0, rc->surf->w);
+            iy1 = (int)pgb_clampd(ceil(by1) + 2.0, 0.0, rc->surf->h);
+        }
+        if (ix1 > ix0 && iy1 > iy0) {
+            pgb_surface obj = pgb_surface_create(ix1 - ix0, iy1 - iy0, 0);
+            if (obj.rgba) {
+                pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ix0, -(double)iy0 };
+                pgb_composite_surface(&obj, &src, pgb_mat_mul(src_to_dst, shift), 1.0, PGB_BM_NORMAL, NULL, rc->nthreads);
+                group_commit_object_box(rc->grp, &obj, ix0, iy0, rc->surf->clip, false, 0, 0, 0, g->ca, g->bm, g->smask);
+                pgb_surface_free(&obj);
+            }
+        }
+    } else if (with_pattern) {
         pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
         if (obj.rgba) {
             obj.clip = rc->surf->clip;
             pgb_composite_surface(&obj, &src, src_to_dst, 1.0, PGB_BM_NORMAL, NULL, rc->nthreads);
             obj.clip = NULL;
-            if (with_pattern) paint_alpha_with_pattern(rc, &obj);
-            else group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
+            paint_alpha_with_pattern(rc, &obj);
             pgb_surface_free(&obj);
         }
     } else {
@@ -5113,55 +5150,180 @@ static void tile_cell_draw(const tile_cell *t, pgb_surface *surf, pgb_mat m, uin
 typedef struct tile_sample_ctx {
     const pgb_surface *tex;
     pgb_surface *dst;
+    const uint8_t *mask;
+    int mask_w;
+    bool direct_over;
+    uint32_t alpha_u8;
     pgb_mat dev_to_tex;
     px_box box;
 } tile_sample_ctx;
+
+static inline double tile_wrap(double u, double period, double inv_period) {
+    u -= floor(u * inv_period) * period;
+    if (u < 0.0) u += period;
+    if (u >= period) u -= period;
+    return u;
+}
+
+static inline void tile_bilinear_tap(const uint8_t *r0, const uint8_t *r1,
+                                     int ix, int jx, uint32_t fx, uint32_t fy,
+                                     uint32_t acc[4]) {
+    uint32_t ifx = 256u - fx, ify = 256u - fy;
+    const uint8_t *p00 = r0 + (size_t)ix * 4u, *p10 = r0 + (size_t)jx * 4u;
+    const uint8_t *p01 = r1 + (size_t)ix * 4u, *p11 = r1 + (size_t)jx * 4u;
+    for (int k = 0; k < 4; k++) {
+        uint32_t a = (uint32_t)p00[k] * ifx + (uint32_t)p10[k] * fx;
+        uint32_t b = (uint32_t)p01[k] * ifx + (uint32_t)p11[k] * fx;
+        acc[k] += (a * ify + b * fy + 32768u) >> 16;
+    }
+}
+
+static inline void tile_write_px(uint8_t *out, const uint32_t acc[4],
+                                 bool direct_over, uint32_t m, uint32_t alpha_u8) {
+    uint32_t sr = (acc[0] + 2u) >> 2;
+    uint32_t sg = (acc[1] + 2u) >> 2;
+    uint32_t sb = (acc[2] + 2u) >> 2;
+    uint32_t sa = (acc[3] + 2u) >> 2;
+    if (!direct_over) {
+        out[0] = (uint8_t)sr; out[1] = (uint8_t)sg; out[2] = (uint8_t)sb; out[3] = (uint8_t)sa;
+        return;
+    }
+    if (sa == 0u) return;
+    uint32_t eff = (m == 255u) ? alpha_u8 : ((m * alpha_u8 + 127u) / 255u);
+    if (eff == 0u) return;
+    if (eff < 255u) {
+        sr = (sr * eff + 127u) / 255u;
+        sg = (sg * eff + 127u) / 255u;
+        sb = (sb * eff + 127u) / 255u;
+        sa = (sa * eff + 127u) / 255u;
+    }
+    if (sa == 255u) {
+        out[0] = (uint8_t)sr; out[1] = (uint8_t)sg; out[2] = (uint8_t)sb; out[3] = 255u;
+    } else if (sa > 0u) {
+        uint32_t inv = 255u - sa;
+        uint32_t dr = sr + ((uint32_t)out[0] * inv + 127u) / 255u;
+        uint32_t dg = sg + ((uint32_t)out[1] * inv + 127u) / 255u;
+        uint32_t db = sb + ((uint32_t)out[2] * inv + 127u) / 255u;
+        uint32_t da = sa + ((uint32_t)out[3] * inv + 127u) / 255u;
+        out[0] = (uint8_t)(dr > 255u ? 255u : dr);
+        out[1] = (uint8_t)(dg > 255u ? 255u : dg);
+        out[2] = (uint8_t)(db > 255u ? 255u : db);
+        out[3] = (uint8_t)(da > 255u ? 255u : da);
+    }
+}
 
 static void tile_sample_task(int band, int wid, void *v) {
     (void)wid;
     const tile_sample_ctx *c = (const tile_sample_ctx *)v;
     int y1 = c->box.y0 + (band + 1) * 16;
     if (y1 > c->box.y1) y1 = c->box.y1;
-    int W = c->tex->w, H = c->tex->h;
+    const int W = c->tex->w, H = c->tex->h;
+    const double dW = (double)W, dH = (double)H;
+    const double invW = 1.0 / dW, invH = 1.0 / dH;
+    const pgb_mat m = c->dev_to_tex;
+    const bool aa = (fabs(m.b) < 1e-9 && fabs(m.c) < 1e-9);
+    const bool inc_u = (fabs(m.a) < dW);
+    const bool inc_uv = (fabs(m.a) < dW && fabs(m.b) < dH);
+
+    if (aa) {
+        for (int y = c->box.y0 + band * 16; y < y1; y++) {
+            const uint8_t *mrow = c->mask ? (c->mask + (size_t)y * (size_t)c->mask_w) : NULL;
+            uint8_t *out = c->dst->rgba + ((size_t)y * (size_t)c->dst->w + (size_t)c->box.x0) * 4u;
+            double v0 = tile_wrap(m.d * (y + 0.25) + m.f - 0.5, dH, invH);
+            double v1 = tile_wrap(m.d * (y + 0.75) + m.f - 0.5, dH, invH);
+            int iy0 = (int)v0; if (iy0 >= H) iy0 = 0;
+            int iy1 = (int)v1; if (iy1 >= H) iy1 = 0;
+            int jy0 = (iy0 + 1 < H) ? (iy0 + 1) : 0;
+            int jy1 = (iy1 + 1 < H) ? (iy1 + 1) : 0;
+            uint32_t fy0 = (uint32_t)((v0 - iy0) * 256.0 + 0.5); if (fy0 > 256u) fy0 = 256u;
+            uint32_t fy1 = (uint32_t)((v1 - iy1) * 256.0 + 0.5); if (fy1 > 256u) fy1 = 256u;
+            const uint8_t *r00 = c->tex->rgba + (size_t)iy0 * (size_t)W * 4u;
+            const uint8_t *r01 = c->tex->rgba + (size_t)jy0 * (size_t)W * 4u;
+            const uint8_t *r10 = c->tex->rgba + (size_t)iy1 * (size_t)W * 4u;
+            const uint8_t *r11 = c->tex->rgba + (size_t)jy1 * (size_t)W * 4u;
+            bool have_u = false;
+            double u0 = 0.0, u1 = 0.0;
+            for (int x = c->box.x0; x < c->box.x1; x++, out += 4) {
+                uint32_t mv = mrow ? mrow[x] : 255u;
+                if (mv == 0u) { have_u = false; continue; }
+                if (!have_u || !inc_u) {
+                    u0 = tile_wrap(m.a * (x + 0.25) + m.e - 0.5, dW, invW);
+                    u1 = tile_wrap(m.a * (x + 0.75) + m.e - 0.5, dW, invW);
+                    have_u = true;
+                } else {
+                    u0 += m.a; if (u0 >= dW) u0 -= dW; else if (u0 < 0.0) u0 += dW;
+                    u1 += m.a; if (u1 >= dW) u1 -= dW; else if (u1 < 0.0) u1 += dW;
+                }
+                int ix0 = (int)u0; if (ix0 >= W) ix0 = 0;
+                int ix1 = (int)u1; if (ix1 >= W) ix1 = 0;
+                int jx0 = (ix0 + 1 < W) ? (ix0 + 1) : 0;
+                int jx1 = (ix1 + 1 < W) ? (ix1 + 1) : 0;
+                uint32_t fx0 = (uint32_t)((u0 - ix0) * 256.0 + 0.5); if (fx0 > 256u) fx0 = 256u;
+                uint32_t fx1 = (uint32_t)((u1 - ix1) * 256.0 + 0.5); if (fx1 > 256u) fx1 = 256u;
+                uint32_t acc[4] = { 0, 0, 0, 0 };
+                tile_bilinear_tap(r00, r01, ix0, jx0, fx0, fy0, acc);
+                tile_bilinear_tap(r00, r01, ix1, jx1, fx1, fy0, acc);
+                tile_bilinear_tap(r10, r11, ix0, jx0, fx0, fy1, acc);
+                tile_bilinear_tap(r10, r11, ix1, jx1, fx1, fy1, acc);
+                tile_write_px(out, acc, c->direct_over, mv, c->alpha_u8);
+            }
+        }
+        return;
+    }
+
+    static const double sx[4] = { 0.25, 0.75, 0.25, 0.75 };
+    static const double sy[4] = { 0.25, 0.25, 0.75, 0.75 };
     for (int y = c->box.y0 + band * 16; y < y1; y++) {
+        const uint8_t *mrow = c->mask ? (c->mask + (size_t)y * (size_t)c->mask_w) : NULL;
         uint8_t *out = c->dst->rgba + ((size_t)y * (size_t)c->dst->w + (size_t)c->box.x0) * 4u;
+        bool have_uv = false;
+        double su[4] = {0}, sv[4] = {0};
         for (int x = c->box.x0; x < c->box.x1; x++, out += 4) {
-            float acc[4] = {0};
+            uint32_t mv = mrow ? mrow[x] : 255u;
+            if (mv == 0u) { have_uv = false; continue; }
+            uint32_t acc[4] = { 0, 0, 0, 0 };
             for (int s = 0; s < 4; s++) {
                 double u, w;
-                pgb_mat_apply(c->dev_to_tex, x + ((s & 1) ? 0.75 : 0.25), y + ((s & 2) ? 0.75 : 0.25), &u, &w);
-                u -= 0.5;
-                w -= 0.5;
-                u -= floor(u / W) * W;
-                w -= floor(w / H) * H;
-                int ix = (int)u, iy = (int)w;
-                float fx = (float)(u - ix), fy = (float)(w - iy);
-                if (ix >= W) ix = 0;
-                if (iy >= H) iy = 0;
-                int jx = ix + 1 < W ? ix + 1 : 0, jy = iy + 1 < H ? iy + 1 : 0;
-                const uint8_t *r0 = c->tex->rgba + (size_t)iy * (size_t)W * 4u, *r1 = c->tex->rgba + (size_t)jy * (size_t)W * 4u;
-                for (int k = 0; k < 4; k++) {
-                    float a = r0[ix * 4 + k] * (1 - fx) + r0[jx * 4 + k] * fx;
-                    float b = r1[ix * 4 + k] * (1 - fx) + r1[jx * 4 + k] * fx;
-                    acc[k] += a * (1 - fy) + b * fy;
+                if (!have_uv || !inc_uv) {
+                    pgb_mat_apply(m, x + sx[s], y + sy[s], &u, &w);
+                    u = tile_wrap(u - 0.5, dW, invW);
+                    w = tile_wrap(w - 0.5, dH, invH);
+                    su[s] = u; sv[s] = w;
+                } else {
+                    u = su[s] + m.a; if (u >= dW) u -= dW; else if (u < 0.0) u += dW;
+                    w = sv[s] + m.b; if (w >= dH) w -= dH; else if (w < 0.0) w += dH;
+                    su[s] = u; sv[s] = w;
                 }
+                int ix = (int)u; if (ix >= W) ix = 0;
+                int iy = (int)w; if (iy >= H) iy = 0;
+                int jx = (ix + 1 < W) ? (ix + 1) : 0;
+                int jy = (iy + 1 < H) ? (iy + 1) : 0;
+                uint32_t fx = (uint32_t)((u - ix) * 256.0 + 0.5); if (fx > 256u) fx = 256u;
+                uint32_t fy = (uint32_t)((w - iy) * 256.0 + 0.5); if (fy > 256u) fy = 256u;
+                const uint8_t *r0 = c->tex->rgba + (size_t)iy * (size_t)W * 4u;
+                const uint8_t *r1 = c->tex->rgba + (size_t)jy * (size_t)W * 4u;
+                tile_bilinear_tap(r0, r1, ix, jx, fx, fy, acc);
             }
-            for (int k = 0; k < 4; k++) out[k] = (uint8_t)(acc[k] * 0.25f + 0.5f);
+            have_uv = true;
+            tile_write_px(out, acc, c->direct_over, mv, c->alpha_u8);
         }
     }
 }
 
-/* Tiling pattern whose cell needs the whole interpreter (text, images, shadings, clips...). Paints onto the
- * empty surface `obj`, at least wherever `mask` is not zero. */
-static void render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pgb_mat base, const uint8_t *mask,
-                                  float r, float g, float b, pgb_surface *obj) {
+/* Tiling pattern whose cell needs the whole interpreter (text, images, shadings, clips...).
+ * When direct_dst is non-NULL and the tiled texture path is chosen, composites directly onto direct_dst
+ * through mask (avoiding a full-page intermediate surface) and returns true. */
+static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pgb_mat base, const uint8_t *mask,
+                                  float r, float g, float b, pgb_surface *obj,
+                                  pgb_surface *direct_dst, float direct_alpha) {
     /* The patterns being drawn, each within the one before: one that comes back to itself has no picture */
     static _Thread_local int open[16], n_open;
-    if (rc->depth > 12 || n_open >= 16) return;
-    for (int i = 0; num > 0 && i < n_open; i++) if (open[i] == num) return;
+    if (rc->depth > 12 || n_open >= 16) return false;
+    for (int i = 0; num > 0 && i < n_open; i++) if (open[i] == num) return false;
+    pgb_surface *ref_surf = direct_dst ? direct_dst : obj;
     if (rc->depth > 2) {
-        rc->doc->nested_area += (uint64_t)obj->w * (uint64_t)obj->h;
-        if (++rc->doc->nested_cells > 4000 || rc->doc->nested_area > ((uint64_t)1 << 30)) return;
+        rc->doc->nested_area += (uint64_t)ref_surf->w * (uint64_t)ref_surf->h;
+        if (++rc->doc->nested_cells > 4000 || rc->doc->nested_area > ((uint64_t)1 << 30)) return false;
     }
     tile_cell t;
     memset(&t, 0, sizeof(t));
@@ -5176,11 +5338,11 @@ static void render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
     if (t.xs < 1e-9) t.xs = t.bbox[2] - t.bbox[0];
     if (t.ys < 1e-9) t.ys = t.bbox[3] - t.bbox[1];
     pgb_mat p2d = pgb_mat_mul(dict_matrix(rc->doc, po), base), d2p;
-    pgb_surface probe = *obj;
+    pgb_surface probe = *ref_surf;
     probe.clip = (uint8_t *)mask;
     px_box box;
-    if (!(t.xs > 1e-9) || !(t.ys > 1e-9) || !pgb_mat_invert(p2d, &d2p) || !clip_px_box(&probe, &box)) return;
-    if (pgb_decode_stream(rc->doc, po, rc->nthreads, &t.code, &t.clen) != 0) return;
+    if (!(t.xs > 1e-9) || !(t.ys > 1e-9) || !pgb_mat_invert(p2d, &d2p) || !clip_px_box(&probe, &box)) return true;
+    if (pgb_decode_stream(rc->doc, po, rc->nthreads, &t.code, &t.clen) != 0) return true;
     int64_t paint = 1;
     pgb_obj_as_int(pgb_dict_val(rc->doc, po, "PaintType"), &paint);
     t.rc = rc;
@@ -5201,19 +5363,22 @@ static void render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
     double ix0 = floor((u0 - t.bbox[2]) / t.xs) + 1, ix1 = ceil((u1 - t.bbox[0]) / t.xs) - 1;
     double iy0 = floor((v0 - t.bbox[3]) / t.ys) + 1, iy1 = ceil((v1 - t.bbox[1]) / t.ys) - 1;
     double nx = ix1 - ix0 + 1, ny = iy1 - iy0 + 1;
-    size_t npx = (size_t)obj->w * (size_t)obj->h;
+    size_t npx = (size_t)ref_surf->w * (size_t)ref_surf->h;
     double lx = hypot(p2d.a, p2d.b) * t.xs, ly = hypot(p2d.c, p2d.d) * t.ys;
+    bool did_direct = false;
     if (nx >= 1 && ny >= 1 && (nx * ny <= 24 || lx * ly * 8 > (double)npx) && nx * ny <= 4096) {
-        /* Few copies: each one straight at its place, with no resampling */
-        uint8_t *clip = (uint8_t *)malloc(npx);
-        /* Counted apart: adding 1 to a place far enough away leaves it as it was */
-        for (int j = 0; clip && j < (int)ny; j++) {
-            for (int i = 0; i < (int)nx; i++) {
-                pgb_mat shift = { 1, 0, 0, 1, (ix0 + i) * t.xs, (iy0 + j) * t.ys };
-                tile_cell_draw(&t, obj, pgb_mat_mul(shift, p2d), clip);
+        if (obj && obj->rgba) {
+            /* Few copies: each one straight at its place, with no resampling */
+            uint8_t *clip = (uint8_t *)malloc(npx);
+            /* Counted apart: adding 1 to a place far enough away leaves it as it was */
+            for (int j = 0; clip && j < (int)ny; j++) {
+                for (int i = 0; i < (int)nx; i++) {
+                    pgb_mat shift = { 1, 0, 0, 1, (ix0 + i) * t.xs, (iy0 + j) * t.ys };
+                    tile_cell_draw(&t, obj, pgb_mat_mul(shift, p2d), clip);
+                }
             }
+            free(clip);
         }
-        free(clip);
     } else if (nx >= 1 && ny >= 1) {
         /* Many copies: one period of the plane as a texture that wraps around */
         double ss = lx < 256 && ly < 256 ? 4.0 : 2.0;
@@ -5231,8 +5396,13 @@ static void render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
                     tile_cell_draw(&t, &tex, pgb_mat_mul(shift, to_tex), clip);
                 }
             }
-            tile_sample_ctx sc = { &tex, obj, pgb_mat_mul(d2p, to_tex), box };
+            uint32_t au8 = (uint32_t)pgb_f2u8(direct_alpha);
+            tile_sample_ctx sc = {
+                &tex, direct_dst ? direct_dst : obj, mask, ref_surf->w,
+                direct_dst != NULL, au8, pgb_mat_mul(d2p, to_tex), box
+            };
             pgb_parallel_for((box.y1 - box.y0 + 15) / 16, rc->nthreads, tile_sample_task, &sc);
+            did_direct = (direct_dst != NULL);
         }
         free(clip);
         pgb_surface_free(&tex);
@@ -5240,6 +5410,7 @@ static void render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
     n_open--;
     free(t.code);
     if (own) pgb_obj_free(res);
+    return did_direct;
 }
 
 /* /Background of a shading pattern: covers what the shading leaves unpainted (never applies to `sh`) */
@@ -5286,6 +5457,10 @@ static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, int num, bool 
         render_shading_obj(rc, sh, sh_num, m);
         g->ca = saved.ca;
         surf->clip = old;
+    } else if (!sh && ptype == 1 && !rc->grp && g->bm == PGB_BM_NORMAL && !g->smask &&
+               render_tiling_general(rc, po, num, base, mask, stroke ? g->sr : g->fr, stroke ? g->sg : g->fg,
+                                     stroke ? g->sb : g->fb, NULL, surf, alpha)) {
+        /* Composited directly onto surf through mask without full-page intermediate surface */
     } else if (sh || ptype == 1) {
         pgb_surface obj = pgb_surface_create(w, h, 0);
         if (obj.rgba) {
@@ -5305,7 +5480,7 @@ static void paint_pattern_mask(render_ctx *rc, const pgb_obj *po, int num, bool 
                 g->smask = saved.smask;
             } else {
                 render_tiling_general(rc, po, num, base, mask, stroke ? g->sr : g->fr, stroke ? g->sg : g->fg,
-                                      stroke ? g->sb : g->fb, &obj);
+                                      stroke ? g->sb : g->fb, &obj, NULL, 1.0f);
             }
             for (size_t i = 0; i < npx; i++) {
                 uint32_t a = mask[i];
@@ -5512,13 +5687,17 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
     if (g->fill_is_pat) {
         paint_path_with_pattern(rc, path, path_mat, eo, false);
     } else if (rc->grp) {
-        pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
-        if (obj.rgba) {
-            obj.clip = rc->surf->clip;
-            pgb_raster_fill(&obj, path, path_mat, eo, g->fr, g->fg, g->fb, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
-            obj.clip = NULL;
-            group_commit_object(rc->grp, &obj, true, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
-            pgb_surface_free(&obj);
+        int box[4];
+        if (path_dev_box_pad(path, path_mat, 2.0, rc->surf->w, rc->surf->h, box)) {
+            pgb_surface obj = pgb_surface_create(box[2] - box[0], box[3] - box[1], 0);
+            if (obj.rgba) {
+                pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)box[0], -(double)box[1] };
+                pgb_raster_fill(&obj, path, pgb_mat_mul(path_mat, shift), eo,
+                                g->fr, g->fg, g->fb, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
+                group_commit_object_box(rc->grp, &obj, box[0], box[1], rc->surf->clip,
+                                        true, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
+                pgb_surface_free(&obj);
+            }
         }
     } else if (keep_hi) {
         double bx0 = 1e30, by0 = 1e30, bx1 = -1e30, by1 = -1e30;
@@ -5611,26 +5790,30 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
                                   g->CA, g->bm, g->smask, rc->nthreads);
             }
         }
+    } else if (rc->grp) {
+        int box[4];
+        if (stroke_box(rc, path, g->ctm, box)) {
+            pgb_surface obj = pgb_surface_create(box[2] - box[0], box[3] - box[1], 0);
+            if (obj.rgba) {
+                pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)box[0], -(double)box[1] };
+                pgb_mat sm = pgb_mat_mul(g->ctm, shift);
+                if (!(g->dash_len == 0 && stroke_is_even(g) &&
+                      pgb_raster_hairlines(&obj, path, sm, g->lw * g->ctm_scale, g->sr, g->sg, g->sb, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads, &rc->hair_room))) {
+                    pgb_raster_stroke(&obj, path, sm, g->lw, g->line_cap, g->line_join, g->miter_limit,
+                                      gs_dash(g), g->dash_len, g->dash_phase, g->sr, g->sg, g->sb,
+                                      1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
+                }
+                group_commit_object_box(rc->grp, &obj, box[0], box[1], rc->surf->clip,
+                                        true, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask);
+                pgb_surface_free(&obj);
+            }
+        }
     } else {
-        pgb_surface obj = { 0, 0, NULL, NULL, false, NULL, NULL, 0 }, *dst = rc->surf;
-        if (rc->grp) {
-            obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
-            obj.clip = rc->surf->clip;
-            dst = &obj;
-        }
-        const float ink = rc->grp ? 1.0f : g->CA;
-        const pgb_blend_mode bm = rc->grp ? PGB_BM_NORMAL : g->bm;
-        const uint8_t *smask = rc->grp ? NULL : g->smask;
-        if (dst->rgba && !(g->dash_len == 0 && stroke_is_even(g) &&
-                           pgb_raster_hairlines(dst, path, g->ctm, g->lw * g->ctm_scale, g->sr, g->sg, g->sb, ink, bm, smask, rc->nthreads, &rc->hair_room))) {
-            pgb_raster_stroke(dst, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit,
+        if (rc->surf->rgba && !(g->dash_len == 0 && stroke_is_even(g) &&
+                           pgb_raster_hairlines(rc->surf, path, g->ctm, g->lw * g->ctm_scale, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, rc->nthreads, &rc->hair_room))) {
+            pgb_raster_stroke(rc->surf, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit,
                               gs_dash(g), g->dash_len, g->dash_phase, g->sr, g->sg, g->sb,
-                              ink, bm, smask, rc->nthreads);
-        }
-        if (rc->grp) {
-            obj.clip = NULL;
-            if (obj.rgba) group_commit_object(rc->grp, &obj, true, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask);
-            pgb_surface_free(&obj);
+                              g->CA, g->bm, g->smask, rc->nthreads);
         }
     }
     pgb_path_free(&user);
@@ -6750,7 +6933,21 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                         }
                         pgb_path_free(&glyphs);
                     } else if (font_obj) {
-                        if (rc->grp && paints) {
+                        if (rc->grp && paints && !is_type3 && (trm == 0 || trm == 4)) {
+                            pgb_path glyphs;
+                            pgb_path_init(&glyphs);
+                            handled = pgb_render_font_text_ex(rc->doc, font_obj, rc->str_buf, rc->str_len,
+                                                              rc->font_size, g->tc, g->tw, g->tz, g->trise,
+                                                              rc->tm, g->ctm, rc->surf,
+                                                              g->fr, g->fg, g->fb, g->ca, g->bm, g->smask,
+                                                              7, &glyphs, &adv_x, &adv_y);
+                            if (handled && glyphs.subs_len > 0) {
+                                pgb_path_ensure_flat(&glyphs);
+                                paint_fill(rc, &glyphs, pgb_mat_ident(), false);
+                                if (trm >= 4) path_append(&rc->text_clip_path, &glyphs);
+                            }
+                            pgb_path_free(&glyphs);
+                        } else if (rc->grp && paints) {
                             pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
                             if (obj.rgba) {
                                 obj.clip = rc->surf->clip;
