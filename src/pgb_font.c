@@ -1057,6 +1057,8 @@ typedef struct ttf_font {
     bool needs_vm;
 } ttf_font;
 
+enum { TTF_TOL_BUCKETS = 3 };
+
 typedef struct ttf_cache_slot {
     uint64_t doc_uid;
     int stm_obj_num;
@@ -1072,9 +1074,8 @@ typedef struct ttf_cache_slot {
     bool ascii_cached[128];
     uint8_t *glyph_sign; /* 0: not looked at yet; 1, 3: pgb_path_simple_sign + 2; 2: not simple */
     float (*glyph_box)[5]; /* of the simple ones: x0, y0, x1, y1 and signed area, in units of the font */
-    pgb_path *gpaths;    /* cached flattened font-unit outlines (only when !tf.needs_vm) */
-    float *gtol;         /* flattening tolerance in font units for gpaths[gid] */
-    uint8_t *gready;     /* 0: not built, 1: cached in gpaths[gid], 2: too large to cache */
+    pgb_path *gpaths[TTF_TOL_BUCKETS]; /* fixed-tolerance font-unit outlines (!tf.needs_vm) */
+    uint8_t *gready[TTF_TOL_BUCKETS];  /* 0: not built, 1: cached in gpaths[b][gid], 2: too large */
     /* Cached PDF /Widths array if same font_dict pointer */
     const pgb_obj *last_fdict;
     int first_char;
@@ -1099,12 +1100,13 @@ static void ttf_cache_slot_clear(ttf_cache_slot *s) {
     kept_buf_put(s->buf);
     free(s->glyph_sign);
     free(s->glyph_box);
-    if (s->gpaths) {
-        for (uint32_t i = 0; i < (uint32_t)s->tf.num_glyphs; i++) pgb_path_free(&s->gpaths[i]);
-        free(s->gpaths);
+    for (int b = 0; b < TTF_TOL_BUCKETS; b++) {
+        if (s->gpaths[b]) {
+            for (uint32_t i = 0; i < (uint32_t)s->tf.num_glyphs; i++) pgb_path_free(&s->gpaths[b][i]);
+            free(s->gpaths[b]);
+        }
+        free(s->gready[b]);
     }
-    free(s->gtol);
-    free(s->gready);
     memset(s, 0, sizeof(*s));
 }
 
@@ -2041,6 +2043,26 @@ static bool glyph_in_pixel(const float box[5], pgb_mat m, pgb_path *path) {
 
 static void append_transformed_path(pgb_path *dst, const pgb_path *src, pgb_mat m);
 
+/* Deterministic fixed tolerance bucket in font units (depends only on needed_tol_fu and upem, never on page order). */
+static inline double ttf_lin_scale(double scale, double th, pgb_mat t2d) {
+    const double la = scale * th * t2d.a, lb = scale * th * t2d.b;
+    const double lc = scale * t2d.c,      ld = scale * t2d.d;
+    const double s1 = hypot(la, lb), s2 = hypot(lc, ld);
+    return (fabs(la * lc + lb * ld) <= 1e-6 * s1 * s2) ? fmax(s1, s2) : hypot(s1, s2);
+}
+
+static inline int ttf_tol_bucket(const ttf_font *tf, double needed_tol_fu, double *out_tol) {
+    if (needed_tol_fu <= 0.0 || tf->units_per_em == 0) return -1;
+    const double u = (double)tf->units_per_em * 0.001;
+    const double t0 = u * 0.6;
+    const double t1 = u * (GLYPH_PX_TOL * 20.0);
+    const double t2 = u * 0.05;
+    if (needed_tol_fu >= t0) { if (out_tol) *out_tol = t0; return 0; }
+    if (needed_tol_fu >= t1) { if (out_tol) *out_tol = t1; return 1; }
+    if (needed_tol_fu >= t2) { if (out_tol) *out_tol = t2; return 2; }
+    return -1;
+}
+
 /* A line of glyphs as an outline of the page, and whether they are known not to overlap. If all that is wanted is to fill it
  * (`fill`), those that fall within a pixel may be less than their outline */
 static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_run_item *items, size_t n_glyphs,
@@ -2055,10 +2077,10 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
     float reach_prev = -1e30f, reach = -1e30f;
     const double ul = hypot(t2d.a, t2d.b);
     const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
-    const double lin_scale = hypot(hypot(scale * th * t2d.a, scale * th * t2d.b),
-                                   hypot(scale * t2d.c, scale * t2d.d));
+    const double lin_scale = ttf_lin_scale(scale, th, t2d);
     const double needed_tol_fu = (draw && dev_path && dev_path->px_tol > 0.0 && lin_scale > 1e-9)
                                  ? (dev_path->px_tol / lin_scale) : 0.0;
+    const int cache_b = (slot && !tf->needs_vm) ? ttf_tol_bucket(tf, needed_tol_fu, NULL) : -1;
     uint32_t piece_id = 1u;
     for (size_t i = 0; i < n_glyphs; i++) {
         if (draw) {
@@ -2082,16 +2104,11 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
                 }
                 if (whole) {
                     bool hit = false;
-                    if (slot && !tf->needs_vm && needed_tol_fu > 0.0 && gid < tf->num_glyphs &&
-                        slot->gready && slot->gready[gid] == 1) {
-                        const pgb_path *gp = &slot->gpaths[gid];
-                        if (gp->subs_len == 0) {
-                            hit = true;
-                        } else if ((double)slot->gtol[gid] <= needed_tol_fu &&
-                                   ((double)slot->gtol[gid] >= needed_tol_fu * 0.55 || gp->pts_len <= 64)) {
-                            append_transformed_path(dev_path, gp, g2d);
-                            hit = true;
-                        }
+                    if (cache_b >= 0 && gid < tf->num_glyphs &&
+                        slot->gready[cache_b] && slot->gready[cache_b][gid] == 1) {
+                        const pgb_path *gp = &slot->gpaths[cache_b][gid];
+                        if (gp->subs_len > 0) append_transformed_path(dev_path, gp, g2d);
+                        hit = true;
                     }
                     if (!hit) ttf_build_glyph_path_vm(slot, tf, gid, g2d, dev_path);
                 } else {
@@ -2690,32 +2707,25 @@ static bool later_add_glyph_path(pgb_path *dev_path, pgb_surface *surf,
     return ok;
 }
 
-/* Pre-populate per-glyph sign/box and flattened font-unit outline on the main thread (lock-free read in workers). */
-static void ttf_prepare_glyph(ttf_cache_slot *slot, const ttf_font *tf, uint16_t gid, double needed_tol_fu) {
+/* Pre-populate immutable per-glyph sign/box and fixed-bucket font-unit outline on main thread. */
+static void ttf_prepare_glyph(ttf_cache_slot *slot, const ttf_font *tf, uint16_t gid, int b, double build_tol) {
     if (!slot || gid >= tf->num_glyphs) return;
-    if (tf->needs_vm || needed_tol_fu <= 0.0) {
+    if (tf->needs_vm || b < 0) {
         ttf_glyph_simple_sign(slot, tf, gid);
         return;
     }
     if (!slot->glyph_sign) slot->glyph_sign = (uint8_t *)calloc((size_t)tf->num_glyphs, 1);
     if (!slot->glyph_box) slot->glyph_box = calloc((size_t)tf->num_glyphs, sizeof(*slot->glyph_box));
-    if (!slot->gpaths) {
+    if (!slot->gpaths[b]) {
         if (g_later && g_later->is_out) later_wait(g_later);
-        slot->gpaths = (pgb_path *)calloc((size_t)tf->num_glyphs, sizeof(pgb_path));
-        slot->gtol   = (float *)calloc((size_t)tf->num_glyphs, sizeof(float));
-        slot->gready = (uint8_t *)calloc((size_t)tf->num_glyphs, 1);
+        slot->gpaths[b] = (pgb_path *)calloc((size_t)tf->num_glyphs, sizeof(pgb_path));
+        slot->gready[b] = (uint8_t *)calloc((size_t)tf->num_glyphs, 1);
     }
-    if (!slot->gpaths || !slot->gtol || !slot->gready) {
+    if (!slot->gpaths[b] || !slot->gready[b]) {
         ttf_glyph_simple_sign(slot, tf, gid);
         return;
     }
-    double build_tol = needed_tol_fu * 0.90;
-    const double max_tol = (double)tf->units_per_em * 0.02;
-    if (build_tol < 0.05) build_tol = 0.05;
-    if (build_tol > max_tol) build_tol = max_tol;
-
-    uint8_t st = slot->gready[gid];
-    if (st == 0) {
+    if (slot->gready[b][gid] == 0) {
         pgb_path p;
         pgb_path_init(&p);
         p.raw_overflow = true;
@@ -2723,10 +2733,10 @@ static void ttf_prepare_glyph(ttf_cache_slot *slot, const ttf_font *tf, uint16_t
         bool ok = ttf_build_glyph_path_vm(slot, tf, gid, pgb_mat_ident(), &p);
         if (ok) pgb_path_ensure_flat(&p);
         if (slot->glyph_sign && slot->glyph_box && !slot->glyph_sign[gid]) {
-            const double sign_tol = GLYPH_PX_TOL * 20.0 * ((double)tf->units_per_em / 1000.0);
             if (!ok || p.subs_len == 0) {
                 slot->glyph_sign[gid] = 2;
-            } else if (build_tol <= sign_tol * 1.05) {
+            } else if (b == 1) {
+                /* Bucket 1 uses the exact same tolerance as ttf_glyph_simple_sign */
                 int sign = pgb_path_simple_sign(&p);
                 if (sign != 0) glyph_box_of(&p, 1.0, slot->glyph_box[gid]);
                 slot->glyph_sign[gid] = (uint8_t)(sign + 2);
@@ -2735,34 +2745,14 @@ static void ttf_prepare_glyph(ttf_cache_slot *slot, const ttf_font *tf, uint16_t
             }
         }
         if (ok && p.pts_len <= 4096u) {
-            slot->gpaths[gid] = p;
-            slot->gtol[gid] = (float)build_tol;
-            slot->gready[gid] = 1;
+            slot->gpaths[b][gid] = p;
+            slot->gready[b][gid] = 1;
         } else {
             pgb_path_free(&p);
-            slot->gready[gid] = ok ? 2 : 1;
-            slot->gtol[gid] = 0.0f;
+            slot->gready[b][gid] = ok ? 2 : 1;
         }
-    } else if (st == 1) {
-        if (slot->glyph_sign && !slot->glyph_sign[gid]) ttf_glyph_simple_sign(slot, tf, gid);
-        /* Only refine an existing entry when no background workers are reading slot->gpaths */
-        if (slot->gpaths[gid].subs_len > 0 && (double)slot->gtol[gid] > needed_tol_fu &&
-            !(g_later && g_later->is_out)) {
-            pgb_path p;
-            pgb_path_init(&p);
-            p.raw_overflow = true;
-            p.px_tol = build_tol;
-            if (ttf_build_glyph_path_vm(slot, tf, gid, pgb_mat_ident(), &p) && p.pts_len <= 4096u) {
-                pgb_path_ensure_flat(&p);
-                pgb_path_free(&slot->gpaths[gid]);
-                slot->gpaths[gid] = p;
-                slot->gtol[gid] = (float)build_tol;
-            } else {
-                pgb_path_free(&p);
-            }
-        }
-    } else {
-        if (slot->glyph_sign && !slot->glyph_sign[gid]) ttf_glyph_simple_sign(slot, tf, gid);
+    } else if (slot->glyph_sign && !slot->glyph_sign[gid]) {
+        ttf_glyph_simple_sign(slot, tf, gid);
     }
 }
 
@@ -2781,12 +2771,13 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
         if (force_vm && !slot->tf.needs_vm) {
             text_settle();
             if (slot->glyph_sign) memset(slot->glyph_sign, 0, (size_t)slot->tf.num_glyphs);
-            if (slot->gpaths) {
-                for (uint32_t i = 0; i < (uint32_t)slot->tf.num_glyphs; i++) pgb_path_free(&slot->gpaths[i]);
-                free(slot->gpaths); slot->gpaths = NULL;
+            for (int kb = 0; kb < TTF_TOL_BUCKETS; kb++) {
+                if (slot->gpaths[kb]) {
+                    for (uint32_t i = 0; i < (uint32_t)slot->tf.num_glyphs; i++) pgb_path_free(&slot->gpaths[kb][i]);
+                    free(slot->gpaths[kb]); slot->gpaths[kb] = NULL;
+                }
+                free(slot->gready[kb]); slot->gready[kb] = NULL;
             }
-            free(slot->gtol); slot->gtol = NULL;
-            free(slot->gready); slot->gready = NULL;
             slot->tf.needs_vm = true;
         }
     } else {
@@ -2800,13 +2791,14 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
     pgb_mat t2d = pgb_mat_mul(tm, ctm);
     double dev_scale = pgb_mat_scale(t2d);
     double dev_h = fabs(font_size) * dev_scale;
-    const double lin_scale = hypot(hypot(scale * th * t2d.a, scale * th * t2d.b),
-                                   hypot(scale * t2d.c, scale * t2d.d));
+    const double lin_scale = ttf_lin_scale(scale, th, t2d);
     const double needed_tol_fu = lin_scale > 1e-9 ? (GLYPH_PX_TOL / lin_scale) : 0.0;
+    double bucket_tol = 0.0;
+    const int cache_b = (slot && !tf->needs_vm) ? ttf_tol_bucket(tf, needed_tol_fu, &bucket_tol) : -1;
 
     if (g_later && slot && render_mode == 0 && surf && surf == g_later->surf && n_glyphs > 0) {
         ttf_run_path(slot, tf, items, n_glyphs, scale, th, trise, t2d, false, false, NULL, out_adv_x, out_adv_y);
-        for (size_t i = 0; i < n_glyphs; i++) ttf_prepare_glyph(slot, tf, items[i].gid, needed_tol_fu);
+        for (size_t i = 0; i < n_glyphs; i++) ttf_prepare_glyph(slot, tf, items[i].gid, cache_b, bucket_tol);
         later_job j;
         memset(&j, 0, sizeof(j));
         double h_wt = dev_h > 12.0 ? (dev_h * dev_h) / 144.0 : 1.0;
@@ -2819,7 +2811,7 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
     }
 
     if (slot && render_mode != 3 && n_glyphs > 0) {
-        for (size_t i = 0; i < n_glyphs; i++) ttf_prepare_glyph(slot, tf, items[i].gid, needed_tol_fu);
+        for (size_t i = 0; i < n_glyphs; i++) ttf_prepare_glyph(slot, tf, items[i].gid, cache_b, bucket_tol);
     }
 
     pgb_path dev_path;
