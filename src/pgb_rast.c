@@ -2574,11 +2574,56 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
     int bh = by1 - by0;
     if (bh <= 0) return;
 
+    const rast_edge *edges = c->edges;
+    size_t ne = c->ne, n_doubt = c->n_doubt;
+    if (c->band_off) {
+        const uint32_t *off = c->band_off + 2 * band_idx;
+        edges = c->band_edges + off[0];
+        n_doubt = off[1] - off[0];
+        ne = off[2] - off[0];
+    }
+
     int W = c->W;
+    if (ne == 0) {
+        if (c->out_mask) memset(c->out_mask + (size_t)by0 * (size_t)W, 0, (size_t)bh * (size_t)W);
+        return;
+    }
+
     int x0_b = c->x_min;
     int x1_b = c->x_max;
+    if (c->band_off && x1_b - x0_b > 64) {
+        float lx = 1e30f, hx = -1e30f;
+        const float fby0 = (float)by0, fby1 = (float)by1;
+        for (size_t ei = 0; ei < ne; ei++) {
+            const rast_edge *e = &edges[ei];
+            if (e->y1 <= fby0 || e->y0 >= fby1) continue;
+            float xa = (e->y0 < fby0) ? edge_x_at(e, fby0) : e->x0;
+            float xb = (e->y1 > fby1) ? edge_x_at(e, fby1) : e->x1;
+            float lo = xa < xb ? xa : xb;
+            float hi = xa < xb ? xb : xa;
+            if (lo < lx) lx = lo;
+            if (hi > hx) hx = hi;
+        }
+        if (lx <= hx) {
+            int bx0 = lx <= (float)x0_b ? x0_b : (lx >= (float)x1_b ? x1_b : pgb_ifloorf(lx) - 1);
+            int bx1 = hx >= (float)x1_b ? x1_b : (hx <= (float)x0_b ? x0_b : pgb_iceilf(hx) + 1);
+            if (bx0 > x0_b) x0_b = bx0;
+            if (bx1 < x1_b) x1_b = bx1;
+        } else {
+            x1_b = x0_b;
+        }
+    }
+    if (!c->out_mask && c->surf && c->surf->clip) {
+        int cx0_b, cy0_b, cx1_b, cy1_b;
+        pgb_surf_clip_bounds(c->surf, &cx0_b, &cy0_b, &cx1_b, &cy1_b);
+        if (cx0_b > x0_b) x0_b = cx0_b;
+        if (cx1_b < x1_b) x1_b = cx1_b;
+    }
     int bw = x1_b - x0_b;
-    if (bw <= 0) return;
+    if (bw <= 0) {
+        if (c->out_mask) memset(c->out_mask + (size_t)by0 * (size_t)W, 0, (size_t)bh * (size_t)W);
+        return;
+    }
 
     size_t stride = (size_t)(bw + 2);
     size_t nfloats = (size_t)bh * stride;
@@ -2606,15 +2651,6 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
         cov = (float *)calloc(nfloats, sizeof(float));
         area = (float *)calloc(nfloats, sizeof(float));
         if (!cov || !area) { free(cov); free(area); return; }
-    }
-
-    const rast_edge *edges = c->edges;
-    size_t ne = c->ne, n_doubt = c->n_doubt;
-    if (c->band_off) {
-        const uint32_t *off = c->band_off + 2 * band_idx;
-        edges = c->band_edges + off[0];
-        n_doubt = off[1] - off[0];
-        ne = off[2] - off[0];
     }
     float fH = (float)c->H;
     /* Rows where outlines may overlap, and the boxes that reach this band */
@@ -2694,6 +2730,21 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
             if (x0_b > 0) memset(mrow, 0, (size_t)x0_b);
             if (x1_b < W) memset(mrow + x1_b, 0, (size_t)(W - x1_b));
             for (int lx = 0; lx < bw; lx++) {
+                if (crow_b[lx] == 0.0f && arow_b[lx] == 0.0f) {
+                    const int to = next_edge(crow_b, arow_b, lx, bw);
+                    const double ac = c->even_odd ? cover_even_odd(wacc) : PGB_MIN(fabs(wacc), 1.0);
+                    const uint8_t m = (uint8_t)(ac * 255.0 + 0.5);
+                    if (!c->mask_intersect || m == 0u) {
+                        memset(mrow + x0_b + lx, m, (size_t)(to - lx));
+                    } else if (m < 255u) {
+                        for (int sx = lx; sx < to; sx++) {
+                            int x = x0_b + sx;
+                            mrow[x] = (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u);
+                        }
+                    }
+                    lx = to;
+                    if (lx >= bw) break;
+                }
                 int x = x0_b + lx;
                 wacc += (double)crow_b[lx];
                 double v = wacc + (double)arow_b[lx];
@@ -4608,10 +4659,15 @@ void pgb_raster_fill_plan_free(pgb_fill_plan *f) {
     if (f && f->apart) plan_release(f);
 }
 
+void pgb_raster_clip_mask_mt(const pgb_path *path, pgb_mat ctm, bool even_odd,
+                             int w, int h, uint8_t *mask, bool intersect, int nthreads) {
+    raster_fill_impl(NULL, mask, intersect, w, h, path, ctm, even_odd,
+                     0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL, nthreads > 0 ? nthreads : 1, 0, h, NULL, NULL);
+}
+
 void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
                           int w, int h, uint8_t *mask, bool intersect) {
-    raster_fill_impl(NULL, mask, intersect, w, h, path, ctm, even_odd,
-                     0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL, 1, 0, h, NULL, NULL);
+    pgb_raster_clip_mask_mt(path, ctm, even_odd, w, h, mask, intersect, 1);
 }
 
 /* ============================================================================

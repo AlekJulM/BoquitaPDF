@@ -3571,7 +3571,7 @@ static int render_shading_obj(render_ctx *rc, const pgb_obj *sh, int sh_num, pgb
     pgb_path_close(&box);
     pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)nx0, -(double)ny0 };
     pgb_mat sctm = (nx0 == 0 && ny0 == 0) ? sh_ctm : pgb_mat_mul(sh_ctm, shift);
-    pgb_raster_clip_mask(&box, sctm, false, nbw, nbh, clip, old.clip != NULL);
+    pgb_raster_clip_mask_mt(&box, sctm, false, nbw, nbh, clip, old.clip != NULL, rc->nthreads);
     pgb_path_free(&box);
     if (nx0 == 0 && ny0 == 0 && nbw == rc->surf->w && nbh == rc->surf->h)
         pgb_surf_set_clip_full(rc->surf, clip);
@@ -3639,7 +3639,7 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                     pgb_path quad;
                     pgb_path_init(&quad);
                     pgb_path_rect(&quad, dom[0], dom[2], dom[1] - dom[0], dom[3] - dom[2]);
-                    pgb_raster_clip_mask(&quad, dom_to_dev, false, rc->surf->w, rc->surf->h, dom_clip, old_clip.clip != NULL);
+                    pgb_raster_clip_mask_mt(&quad, dom_to_dev, false, rc->surf->w, rc->surf->h, dom_clip, old_clip.clip != NULL, rc->nthreads);
                     pgb_path_free(&quad);
                     pgb_surf_set_clip_full(rc->surf, dom_clip);
                     /* Border pixels are only partly inside: evaluate them just past the edge */
@@ -4899,7 +4899,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                     pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
                     pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)nx0, -(double)ny0 };
                     pgb_mat sctm = (nx0 == 0 && ny0 == 0) ? full_ctm : pgb_mat_mul(full_ctm, shift);
-                    pgb_raster_clip_mask(&box, sctm, false, nbw, nbh, box_clip, dst_clip.clip != NULL);
+                    pgb_raster_clip_mask_mt(&box, sctm, false, nbw, nbh, box_clip, dst_clip.clip != NULL, nthreads);
                     pgb_path_free(&box);
                     if (nx0 == 0 && ny0 == 0 && nbw == dst->w && nbh == dst->h)
                         pgb_surf_set_clip_full(dst, box_clip);
@@ -4968,7 +4968,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             if (!rect_covers_all(&box, form_to_tex, cw, ch)) {
                 uint8_t *wclip = (uint8_t *)calloc((size_t)cw * (size_t)ch, 1);
                 if (wclip) {
-                    pgb_raster_clip_mask(&box, form_to_tex, false, cw, ch, wclip, false);
+                    pgb_raster_clip_mask_mt(&box, form_to_tex, false, cw, ch, wclip, false, nthreads);
                     pgb_surf_set_clip_full(&tex, wclip);
                 }
             }
@@ -5503,13 +5503,13 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
         rc->clip_ref->x0 == nx0 && rc->clip_ref->y0 == ny0 &&
         rc->clip_ref->bw == nbw && rc->clip_ref->bh == nbh) {
         rc->clip_ref->has_box = false;
-        pgb_raster_clip_mask(cpath, sctm, eo, nbw, nbh, rc->clip_ref->data, had);
+        pgb_raster_clip_mask_mt(cpath, sctm, eo, nbw, nbh, rc->clip_ref->data, had, rc->nthreads);
         rc_apply_clip(rc);
     } else {
         pgb_mask_ref *nm = mask_ref_alloc_box(nx0, ny0, nbw, nbh);
         if (!nm) return;
         if (had) surf_copy_clip_subrect(rc->surf, nx0, ny0, nbw, nbh, nm->data);
-        pgb_raster_clip_mask(cpath, sctm, eo, nbw, nbh, nm->data, had);
+        pgb_raster_clip_mask_mt(cpath, sctm, eo, nbw, nbh, nm->data, had, rc->nthreads);
         if (rc->clip_ref &&
             rc->clip_ref->x0 == nx0 && rc->clip_ref->y0 == ny0 &&
             rc->clip_ref->bw == nbw && rc->clip_ref->bh == nbh &&
@@ -6021,7 +6021,7 @@ static void paint_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_ma
             ok = stroke_mask(rc, path, path_mat, mask);
         } else if (ok) {
             if (rc->surf->clip) surf_copy_clip_to_full(rc->surf, mask);
-            pgb_raster_clip_mask(path, path_mat, eo, rc->surf->w, rc->surf->h, mask, rc->surf->clip != NULL);
+            pgb_raster_clip_mask_mt(path, path_mat, eo, rc->surf->w, rc->surf->h, mask, rc->surf->clip != NULL, rc->nthreads);
         }
         if (ok) paint_pattern_mask(rc, po, num, stroke, mask);
         free(mask);
@@ -6272,7 +6272,7 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
             uint8_t *mask = (uint8_t *)calloc((size_t)bw * (size_t)bh, 1);
             if (mask) {
                 pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ix0, -(double)iy0 };
-                pgb_raster_clip_mask(path, pgb_mat_mul(path_mat, shift), eo, bw, bh, mask, false);
+                pgb_raster_clip_mask_mt(path, pgb_mat_mul(path_mat, shift), eo, bw, bh, mask, false, rc->nthreads);
                 composite_cov_to_rgba16(rc->surf, mask, bw, 1, 0, ix0, iy0, ix1, iy1,
                                         g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
                 free(mask);

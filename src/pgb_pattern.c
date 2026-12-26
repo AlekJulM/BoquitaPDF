@@ -1632,7 +1632,7 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
         }
         if (!covers_all) {
             fill_mask = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h, 1);
-            if (fill_mask) pgb_raster_clip_mask(clip_path, ctm, even_odd, dst->w, dst->h, fill_mask, false);
+            if (fill_mask) pgb_raster_clip_mask_mt(clip_path, ctm, even_odd, dst->w, dst->h, fill_mask, false, nthreads);
         }
     }
 

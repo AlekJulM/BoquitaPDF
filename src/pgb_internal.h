@@ -1012,6 +1012,8 @@ void pgb_raster_fill_plan_free(pgb_fill_plan *f);
 
 void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
                           int w, int h, uint8_t *mask, bool intersect);
+void pgb_raster_clip_mask_mt(const pgb_path *path, pgb_mat ctm, bool even_odd,
+                             int w, int h, uint8_t *mask, bool intersect, int nthreads);
 
 /* Batched device-space stroke segment for parallel band rasterization (guiones + abismo!) */
 typedef struct pgb_stroke_seg {
