@@ -69,19 +69,31 @@ static inline uint8_t u16_to_u8_exact(uint32_t v) {
     return (uint8_t)((t - (t >> 8)) >> 8);
 }
 
-void pgb_surface_16_to_8(pgb_surface *s) {
-    if (!s || !s->rgba || !s->rgba16) return;
-    size_t n = (size_t)s->w * (size_t)s->h * 4u;
-    const uint16_t *src = s->rgba16;
-    uint8_t *dst = s->rgba;
+typedef struct surf_conv_ctx {
+    const uint16_t *s16;
+    const uint8_t *s8;
+    uint16_t *d16;
+    uint8_t *d8;
+    int w, h;
+} surf_conv_ctx;
+
+static void surf_16_to_8_band(int band, int wid, void *v) {
+    (void)wid;
+    const surf_conv_ctx *c = (const surf_conv_ctx *)v;
+    int y0 = band * 64;
+    int y1 = PGB_MIN(y0 + 64, c->h);
+    size_t off = (size_t)y0 * (size_t)c->w * 4u;
+    size_t n = (size_t)(y1 - y0) * (size_t)c->w * 4u;
+    const uint16_t *src = c->s16 + off;
+    uint8_t *dst = c->d8 + off;
     size_t i = 0;
 #if defined(__SSE2__)
     const __m128i zero = _mm_setzero_si128();
     const __m128i c128 = _mm_set1_epi32(128);
     for (; i + 8u <= n; i += 8u) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
-        __m128i lo = _mm_add_epi32(_mm_unpacklo_epi16(v, zero), c128);
-        __m128i hi = _mm_add_epi32(_mm_unpackhi_epi16(v, zero), c128);
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(src + i));
+        __m128i lo = _mm_add_epi32(_mm_unpacklo_epi16(v0, zero), c128);
+        __m128i hi = _mm_add_epi32(_mm_unpackhi_epi16(v0, zero), c128);
         lo = _mm_srli_epi32(_mm_sub_epi32(lo, _mm_srli_epi32(lo, 8)), 8);
         hi = _mm_srli_epi32(_mm_sub_epi32(hi, _mm_srli_epi32(hi, 8)), 8);
         __m128i p16 = _mm_packs_epi32(lo, hi);
@@ -91,9 +103,9 @@ void pgb_surface_16_to_8(pgb_surface *s) {
 #elif PGB_ARM64
     const uint32x4_t c128 = vdupq_n_u32(128u);
     for (; i + 8u <= n; i += 8u) {
-        uint16x8_t v = vld1q_u16(src + i);
-        uint32x4_t lo = vaddw_u16(c128, vget_low_u16(v));
-        uint32x4_t hi = vaddw_u16(c128, vget_high_u16(v));
+        uint16x8_t v0 = vld1q_u16(src + i);
+        uint32x4_t lo = vaddw_u16(c128, vget_low_u16(v0));
+        uint32x4_t hi = vaddw_u16(c128, vget_high_u16(v0));
         lo = vsubq_u32(lo, vshrq_n_u32(lo, 8));
         hi = vsubq_u32(hi, vshrq_n_u32(hi, 8));
         uint16x8_t p16 = vcombine_u16(vshrn_n_u32(lo, 8), vshrn_n_u32(hi, 8));
@@ -106,27 +118,57 @@ void pgb_surface_16_to_8(pgb_surface *s) {
     }
 }
 
-void pgb_surface_8_to_16(pgb_surface *s) {
-    if (!s || !s->rgba || !s->rgba16) return;
-    size_t n = (size_t)s->w * (size_t)s->h * 4u;
-    const uint8_t *src = s->rgba;
-    uint16_t *dst = s->rgba16;
+void pgb_surface_16_to_8(pgb_surface *s) {
+    if (!s || !s->rgba || !s->rgba16 || s->w <= 0 || s->h <= 0) return;
+    surf_conv_ctx ctx = { .s16 = s->rgba16, .d8 = s->rgba, .w = s->w, .h = s->h };
+    int nb = (s->h + 63) / 64;
+    int nt = pgb_num_all_cpus();
+    if (nt > 4) nt = 4;
+    if (nb > 1 && nt > 1 && (size_t)s->w * (size_t)s->h >= 262144u && !pgb_in_parallel()) {
+        pgb_parallel_for(nb, nt, surf_16_to_8_band, &ctx);
+    } else {
+        for (int b = 0; b < nb; b++) surf_16_to_8_band(b, 0, &ctx);
+    }
+}
+
+static void surf_8_to_16_band(int band, int wid, void *v) {
+    (void)wid;
+    const surf_conv_ctx *c = (const surf_conv_ctx *)v;
+    int y0 = band * 64;
+    int y1 = PGB_MIN(y0 + 64, c->h);
+    size_t off = (size_t)y0 * (size_t)c->w * 4u;
+    size_t n = (size_t)(y1 - y0) * (size_t)c->w * 4u;
+    const uint8_t *src = c->s8 + off;
+    uint16_t *dst = c->d16 + off;
     size_t i = 0;
 #if defined(__SSE2__)
     for (; i + 16u <= n; i += 16u) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
-        _mm_storeu_si128((__m128i *)(dst + i),      _mm_unpacklo_epi8(v, v));
-        _mm_storeu_si128((__m128i *)(dst + i + 8u), _mm_unpackhi_epi8(v, v));
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(src + i));
+        _mm_storeu_si128((__m128i *)(dst + i),      _mm_unpacklo_epi8(v0, v0));
+        _mm_storeu_si128((__m128i *)(dst + i + 8u), _mm_unpackhi_epi8(v0, v0));
     }
 #elif PGB_ARM64
     for (; i + 16u <= n; i += 16u) {
-        uint8x16_t v = vld1q_u8(src + i);
-        vst1q_u16(dst + i,      vreinterpretq_u16_u8(vzip1q_u8(v, v)));
-        vst1q_u16(dst + i + 8u, vreinterpretq_u16_u8(vzip2q_u8(v, v)));
+        uint8x16_t v0 = vld1q_u8(src + i);
+        vst1q_u16(dst + i,      vreinterpretq_u16_u8(vzip1q_u8(v0, v0)));
+        vst1q_u16(dst + i + 8u, vreinterpretq_u16_u8(vzip2q_u8(v0, v0)));
     }
 #endif
     for (; i < n; i++) {
         dst[i] = (uint16_t)((uint32_t)src[i] * 257u);
+    }
+}
+
+void pgb_surface_8_to_16(pgb_surface *s) {
+    if (!s || !s->rgba || !s->rgba16 || s->w <= 0 || s->h <= 0) return;
+    surf_conv_ctx ctx = { .s8 = s->rgba, .d16 = s->rgba16, .w = s->w, .h = s->h };
+    int nb = (s->h + 63) / 64;
+    int nt = pgb_num_all_cpus();
+    if (nt > 4) nt = 4;
+    if (nb > 1 && nt > 1 && (size_t)s->w * (size_t)s->h >= 262144u && !pgb_in_parallel()) {
+        pgb_parallel_for(nb, nt, surf_8_to_16_band, &ctx);
+    } else {
+        for (int b = 0; b < nb; b++) surf_8_to_16_band(b, 0, &ctx);
     }
 }
 
@@ -451,8 +493,42 @@ static inline bool sample_bilinear(const uint8_t *src, int sw, int sh, bool clam
     const uint8_t *p11 = r1 && x + 1 < sw ? r1 + (size_t)(x + 1) * 4u : none;
     if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0) return false;
     uint32_t tx = (uint32_t)((fx >> 8) & 255), ty = (uint32_t)((fy >> 8) & 255);
-    uint32_t w00 = (256u - tx) * (256u - ty), w10 = tx * (256u - ty), w01 = (256u - tx) * ty, w11 = tx * ty;
+    uint32_t itx = 256u - tx, ity = 256u - ty;
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    uint32_t u00, u10, u01, u11;
+    memcpy(&u00, p00, 4); memcpy(&u10, p10, 4);
+    memcpy(&u01, p01, 4); memcpy(&u11, p11, 4);
+    __m128i t0 = _mm_unpacklo_epi8(_mm_set_epi32(0, 0, (int)u10, (int)u00), zero);
+    __m128i b0 = _mm_unpacklo_epi8(_mm_set_epi32(0, 0, (int)u11, (int)u01), zero);
+    __m128i vt = _mm_add_epi16(_mm_mullo_epi16(t0, _mm_set1_epi16((short)ity)),
+                               _mm_mullo_epi16(b0, _mm_set1_epi16((short)ty)));
+    __m128i res32;
+    if (tx == 0u) {
+        res32 = _mm_slli_epi32(_mm_unpacklo_epi16(vt, zero), 8);
+    } else {
+        __m128i v1 = _mm_srli_si128(vt, 8);
+        __m128i vitx = _mm_set1_epi16((short)itx), vtx = _mm_set1_epi16((short)tx);
+        __m128i p0_32 = _mm_unpacklo_epi16(_mm_mullo_epi16(vt, vitx), _mm_mulhi_epu16(vt, vitx));
+        __m128i p1_32 = _mm_unpacklo_epi16(_mm_mullo_epi16(v1, vtx),  _mm_mulhi_epu16(v1, vtx));
+        res32 = _mm_add_epi32(p0_32, p1_32);
+    }
+    _mm_storeu_si128((__m128i *)out, res32);
+#elif PGB_ARM64
+    uint32_t u00, u10, u01, u11;
+    memcpy(&u00, p00, 4); memcpy(&u10, p10, 4);
+    memcpy(&u01, p01, 4); memcpy(&u11, p11, 4);
+    uint64_t top64 = (uint64_t)u00 | ((uint64_t)u10 << 32);
+    uint64_t bot64 = (uint64_t)u01 | ((uint64_t)u11 << 32);
+    uint16x8_t top16 = vmovl_u8(vreinterpret_u8_u64(vdup_n_u64(top64)));
+    uint16x8_t bot16 = vmovl_u8(vreinterpret_u8_u64(vdup_n_u64(bot64)));
+    uint16x8_t vt = vmlaq_n_u16(vmulq_n_u16(top16, (uint16_t)ity), bot16, (uint16_t)ty);
+    uint32x4_t res32 = vmlal_n_u16(vmull_n_u16(vget_low_u16(vt), (uint16_t)itx), vget_high_u16(vt), (uint16_t)tx);
+    vst1q_u32(out, res32);
+#else
+    uint32_t w00 = itx * ity, w10 = tx * ity, w01 = itx * ty, w11 = tx * ty;
     for (int k = 0; k < 4; k++) out[k] = p00[k] * w00 + p10[k] * w10 + p01[k] * w01 + p11[k] * w11;
+#endif
     return true;
 }
 
@@ -987,41 +1063,90 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
                 const uint32_t ty = (uint32_t)((fy_c >> 8) & 255u);
                 const uint32_t ity = 256u - ty;
                 const int64_t mx = (int64_t)(sw - 1) << 16;
+                const bool fast_norm_nomask = (no_masks && bm == PGB_BM_NORMAL);
+#if defined(__SSE2__)
+                const __m128i zero = _mm_setzero_si128();
+                const __m128i v_ity = _mm_set1_epi16((short)ity);
+                const __m128i v_ty = _mm_set1_epi16((short)ty);
+                const __m128i c128 = _mm_set1_epi16(128);
+                const __m128i c32768 = _mm_set1_epi32(32768);
+#endif
                 for (int x = c->x0; x < c->x1; x++, fx_cur += fdx) {
+                    if (crow && crow[x - rcx0] == 0u) continue;
+                    if (mrow && mrow[x] == 0u) continue;
                     if (image && (fx_cur < -32768 || fx_cur >= x_end)) continue;
                     int64_t fx_c = fx_cur;
                     if (image) fx_c = fx_c < 0 ? 0 : fx_c > mx ? mx : fx_c;
                     int sx = (int)(fx_c >> 16);
-                    uint32_t px[4];
+                    uint32_t sr, sg, sb, sa;
                     if (PGB_LIKELY(sx >= 0 && sx + 1 < sw)) {
                         const uint8_t *p00 = r0 + (size_t)sx * 4u;
-                        const uint8_t *p10 = p00 + 4;
                         const uint8_t *p01 = r1 + (size_t)sx * 4u;
-                        const uint8_t *p11 = p01 + 4;
-                        if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) continue;
+                        uint32_t a00 = p00[3], a10 = p00[7], a01 = p01[3], a11 = p01[7];
+                        if ((a00 | a10 | a01 | a11) == 0u) continue;
                         uint32_t tx = (uint32_t)((fx_c >> 8) & 255u);
                         uint32_t itx = 256u - tx;
+                        uint32_t rgba_u32;
+#if defined(__SSE2__)
+                        __m128i top16 = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)p00), zero);
+                        __m128i bot16 = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)p01), zero);
+                        __m128i vt = _mm_add_epi16(_mm_mullo_epi16(top16, v_ity), _mm_mullo_epi16(bot16, v_ty));
+                        if (tx == 0u) {
+                            __m128i r16 = _mm_srli_epi16(_mm_add_epi16(vt, c128), 8);
+                            rgba_u32 = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(r16, zero));
+                        } else {
+                            __m128i v1 = _mm_srli_si128(vt, 8);
+                            __m128i vitx = _mm_set1_epi16((short)itx), vtx = _mm_set1_epi16((short)tx);
+                            __m128i p0_32 = _mm_unpacklo_epi16(_mm_mullo_epi16(vt, vitx), _mm_mulhi_epu16(vt, vitx));
+                            __m128i p1_32 = _mm_unpacklo_epi16(_mm_mullo_epi16(v1, vtx),  _mm_mulhi_epu16(v1, vtx));
+                            __m128i r32 = _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(p0_32, p1_32), c32768), 16);
+                            rgba_u32 = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(r32, zero), zero));
+                        }
+#elif PGB_ARM64
+                        uint16x8_t top16 = vmovl_u8(vld1_u8(p00));
+                        uint16x8_t bot16 = vmovl_u8(vld1_u8(p01));
+                        uint16x8_t vt = vmlaq_n_u16(vmulq_n_u16(top16, (uint16_t)ity), bot16, (uint16_t)ty);
+                        uint32x4_t acc = vmlal_n_u16(vmull_n_u16(vget_low_u16(vt), (uint16_t)itx), vget_high_u16(vt), (uint16_t)tx);
+                        uint16x4_t r16 = vrshrn_n_u32(acc, 16);
+                        uint8x8_t r8 = vmovn_u16(vcombine_u16(r16, r16));
+                        rgba_u32 = vget_lane_u32(vreinterpret_u32_u8(r8), 0);
+#else
                         uint32_t w00 = itx * ity, w10 = tx * ity, w01 = itx * ty, w11 = tx * ty;
-                        px[0] = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768u) >> 16;
-                        px[1] = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768u) >> 16;
-                        px[2] = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768u) >> 16;
-                        px[3] = (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11 + 32768u) >> 16;
+                        uint32_t r0v = (p00[0] * w00 + p00[4] * w10 + p01[0] * w01 + p01[4] * w11 + 32768u) >> 16;
+                        uint32_t g0v = (p00[1] * w00 + p00[5] * w10 + p01[1] * w01 + p01[5] * w11 + 32768u) >> 16;
+                        uint32_t b0v = (p00[2] * w00 + p00[6] * w10 + p01[2] * w01 + p01[6] * w11 + 32768u) >> 16;
+                        uint32_t a0v = (a00    * w00 + a10    * w10 + a01    * w01 + a11    * w11 + 32768u) >> 16;
+                        rgba_u32 = r0v | (g0v << 8) | (b0v << 16) | (a0v << 24);
+#endif
+                        if (fast_norm_nomask && (a00 & a10 & a01 & a11) == 255u) {
+                            memcpy(drow + (size_t)x * 4u, &rgba_u32, 4);
+                            continue;
+                        }
+                        sr = rgba_u32 & 255u;
+                        sg = (rgba_u32 >> 8) & 255u;
+                        sb = (rgba_u32 >> 16) & 255u;
+                        sa = rgba_u32 >> 24;
                     } else {
+                        uint32_t px[4];
                         if (!sample_bilinear(srgba, sw, sh, image, fx_cur, fy_cur, px)) continue;
-                        for (int k = 0; k < 4; k++) px[k] = (px[k] + 32768u) >> 16;
+                        sr = (px[0] + 32768u) >> 16;
+                        sg = (px[1] + 32768u) >> 16;
+                        sb = (px[2] + 32768u) >> 16;
+                        sa = (px[3] + 32768u) >> 16;
                     }
-                    uint32_t sr = px[0], sg = px[1], sb = px[2], sa = px[3];
                     if (sa == 0u) continue;
                     if (!no_masks) {
                         uint32_t scale = alpha_u8;
-                        if (crow) scale = (scale * crow[x - rcx0] + 127u) / 255u;
-                        if (mrow) scale = (scale * mrow[x] + 127u) / 255u;
+                        if (crow) { uint32_t t = scale * crow[x - rcx0] + 128u; scale = (t + (t >> 8)) >> 8; }
+                        if (mrow) { uint32_t t = scale * mrow[x] + 128u; scale = (t + (t >> 8)) >> 8; }
                         if (scale == 0u) continue;
-                        sr = (sr * scale + 127u) / 255u;
-                        sg = (sg * scale + 127u) / 255u;
-                        sb = (sb * scale + 127u) / 255u;
-                        sa = (sa * scale + 127u) / 255u;
-                        if (sa == 0u) continue;
+                        if (scale < 255u) {
+                            uint32_t tr = sr * scale + 128u; sr = (tr + (tr >> 8)) >> 8;
+                            uint32_t tg = sg * scale + 128u; sg = (tg + (tg >> 8)) >> 8;
+                            uint32_t tb = sb * scale + 128u; sb = (tb + (tb >> 8)) >> 8;
+                            uint32_t ta = sa * scale + 128u; sa = (ta + (ta >> 8)) >> 8;
+                            if (sa == 0u) continue;
+                        }
                     }
                     if (bm == PGB_BM_NORMAL) over_premul(drow + x * 4, (uint8_t)sr, (uint8_t)sg, (uint8_t)sb, (uint8_t)sa);
                     else pgb_composite_pixel_premul(drow + x * 4, (uint8_t)sr, (uint8_t)sg, (uint8_t)sb, (uint8_t)sa, bm);
@@ -1030,6 +1155,8 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
             }
         }
         for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
+            if (crow && crow[x - rcx0] == 0u) continue;
+            if (mrow && mrow[x] == 0u) continue;
             if (!boxes && image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
             uint32_t px[4];
             if (boxes) {
@@ -1503,6 +1630,8 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                     const float ityf = 1.0f - tyf;
                     const int64_t mx = (int64_t)(sw - 1) << 16;
                     for (int x = c->x0; x < c->x1; x++, fx_cur += fdx) {
+                        if (crow && crow[x - rcx0] == 0u) continue;
+                        if (mrow && mrow[x] == 0u) continue;
                         if (image && (fx_cur < -32768 || fx_cur >= x_end)) continue;
                         int64_t fx_c = fx_cur;
                         if (image) fx_c = fx_c < 0 ? 0 : fx_c > mx ? mx : fx_c;
@@ -1604,6 +1733,8 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                 }
             }
             for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
+                if (crow && crow[x - rcx0] == 0u) continue;
+                if (mrow && mrow[x] == 0u) continue;
                 if (!boxes && image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
                 uint32_t sr, sg, sb, sa;
                 if (boxes) {
@@ -1691,6 +1822,8 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
         if (boxes && row_span.to < row_span.from) continue;
 
         for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
+            if (crow && crow[x - rcx0] == 0u) continue;
+            if (mrow && mrow[x] == 0u) continue;
             if (!boxes && image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
             float sp[4];
             if (boxes) {
