@@ -1919,6 +1919,50 @@ static inline int next_edge(const float *a, const float *b, int lx, int n) {
     return lx;
 }
 
+/* Reusable per-thread scratch for wide band_scan_rows (avoids per-band calloc/mmap/page-faults at high DPI). */
+typedef struct band_tls_scratch {
+    float *mem;
+    size_t cap; /* floats per half (2 * cap allocated) */
+} band_tls_scratch;
+
+enum { BAND_TLS_MAX_FLOATS = 65536 };
+static pthread_key_t g_band_tls_key;
+static pthread_once_t g_band_tls_once = PTHREAD_ONCE_INIT;
+
+static void band_tls_dtor(void *ptr) {
+    band_tls_scratch *s = (band_tls_scratch *)ptr;
+    if (s) { free(s->mem); free(s); }
+}
+static void band_tls_init_key(void) { pthread_key_create(&g_band_tls_key, band_tls_dtor); }
+
+static float *band_tls_acquire(size_t nfloats) {
+    pthread_once(&g_band_tls_once, band_tls_init_key);
+    band_tls_scratch *s = (band_tls_scratch *)pthread_getspecific(g_band_tls_key);
+    if (!s) {
+        s = (band_tls_scratch *)calloc(1, sizeof(*s));
+        if (!s) return NULL;
+        pthread_setspecific(g_band_tls_key, s);
+    }
+    if (nfloats > s->cap) {
+        size_t ncap = nfloats < 16384u ? 16384u : nfloats;
+        if (ncap > BAND_TLS_MAX_FLOATS) ncap = BAND_TLS_MAX_FLOATS;
+        float *nb = (float *)realloc(s->mem, ncap * 2u * sizeof(float));
+        if (!nb) return NULL;
+        s->mem = nb;
+        s->cap = ncap;
+    }
+    return s->mem;
+}
+
+static void __attribute__((destructor)) band_tls_main_cleanup(void) {
+    pthread_once(&g_band_tls_once, band_tls_init_key);
+    band_tls_scratch *s = (band_tls_scratch *)pthread_getspecific(g_band_tls_key);
+    if (s) {
+        pthread_setspecific(g_band_tls_key, NULL);
+        band_tls_dtor(s);
+    }
+}
+
 /* The rows [r0, r1) of a band. Each comes out the same whatever others go with it */
 static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, int r_end) {
     const int by0 = PGB_MAX(c->y_min + band_idx * c->band_h, r_first);
@@ -1936,16 +1980,28 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
     size_t nfloats = (size_t)bh * stride;
     float cov_stk[8400], area_stk[8400];
     float *cov = NULL, *area = NULL;
-    bool on_heap = (nfloats > 8400);
-    if (on_heap) {
-        cov = (float *)calloc(nfloats, sizeof(float));
-        area = (float *)calloc(nfloats, sizeof(float));
-        if (!cov || !area) { free(cov); free(area); return; }
-    } else {
+    bool on_heap = false;
+    if (nfloats <= 8400u) {
         cov = cov_stk;
         area = area_stk;
         memset(cov, 0, nfloats * sizeof(float));
         memset(area, 0, nfloats * sizeof(float));
+    } else if (nfloats <= BAND_TLS_MAX_FLOATS) {
+        float *buf = band_tls_acquire(nfloats);
+        if (buf) {
+            cov = buf;
+            area = buf + nfloats;
+            memset(buf, 0, nfloats * 2u * sizeof(float));
+        } else {
+            on_heap = true;
+        }
+    } else {
+        on_heap = true;
+    }
+    if (on_heap) {
+        cov = (float *)calloc(nfloats, sizeof(float));
+        area = (float *)calloc(nfloats, sizeof(float));
+        if (!cov || !area) { free(cov); free(area); return; }
     }
 
     const rast_edge *edges = c->edges;
@@ -3801,7 +3857,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     }
     if (use_exact && n_bands > 1 && nt > 1) {
         pgb_parallel_for_all_cpus(n_bands, task_fn, &bctx);
-    } else if (n_bands > 1 && nt > 1 && (ne >= 512 || (ne >= 128 && (y_max - y_min) >= 64 && bw >= 64))) {
+    } else if (n_bands > 1 && nt > 1 &&
+               (ne >= 512 || (ne >= 128 && (y_max - y_min) >= 64 && bw >= 64) ||
+                ((uint64_t)(y_max - y_min) * (uint64_t)bw >= 131072u && (y_max - y_min) >= 32))) {
         pgb_parallel_for(n_bands, nt, task_fn, &bctx);
     } else {
         for (int bi = 0; bi < n_bands; bi++) task_fn(bi, 0, &bctx);

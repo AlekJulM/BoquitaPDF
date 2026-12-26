@@ -3919,6 +3919,7 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
 
         pgb_obj *sm = pgb_dict_val(rc->doc, gs, "SMask");
         if (sm) {
+            later_settle(rc);
             touched = true;
             bool sm_owned = false;
             sm = pgb_resolve(rc->doc, sm, &sm_owned);
@@ -6544,6 +6545,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
             }
         }
         if (!rc->grp && rc->lt && !skip_lt_small_hi && (!rc->surf->clip || over_mask || rc->lt_session > 0)) {
+            later_settle(rc);
             bool use_overlay = !rc->surf_is_uniform || rc->sp > 0 || over_mask;
             float q[4];
             const bool box = !rc->surf->clip && !over_mask && rc->lt_session == 0 && (!was_active || rc->lt_is_box) &&
@@ -8167,11 +8169,16 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
 }
 
 /* Operators before which what waits to be drawn need not be: they paint nothing, or what paints for them sees to it,
- * and the clip and the soft mask stay as they were (Q looks) */
+ * and the clip and the soft mask stay as they were (Q, gs, and clip commits look) */
 static bool op_lets_wait(const uint8_t *op, size_t len) {
-    static const char one[] = "mlcvyhSsfFBbqQgGkKwdiJjM'\"", two[] = "BTETTfTmTdTDT*TjTJTcTwTzTLTsTrcmrgRGref*B*b*csCSscSC";
+    static const char one[] = "mlcvyhSsfFBbqQgGkKwdiJjM'\"Wn";
+    static const char two[] = "BTETTfTmTdTDT*TjTJTcTwTzTLTsTrcmrgRGref*B*b*csCSscSCW*gs";
     if (len == 1) return memchr(one, *op, sizeof(one) - 1) != NULL;
     if (len == 2) for (size_t i = 0; i + 1 < sizeof(two); i += 2) if (op[0] == (uint8_t)two[i] && op[1] == (uint8_t)two[i + 1]) return true;
+    if (len == 3) {
+        return memcmp(op, "scn", 3) == 0 || memcmp(op, "SCN", 3) == 0 ||
+               memcmp(op, "BMC", 3) == 0 || memcmp(op, "BDC", 3) == 0 || memcmp(op, "EMC", 3) == 0;
+    }
     return false;
 }
 

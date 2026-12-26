@@ -646,6 +646,7 @@ typedef struct std14_cache_slot {
     uint8_t gl_real[256];
     uint8_t gl_have[256];
     uint8_t gl_done[256];
+    uint8_t gl_sign[256]; /* 0=unknown, sign+2=cached pgb_path_simple_sign */
     double width[256];
     bool valid;
     uint64_t stamp;
@@ -845,6 +846,12 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
     pgb_path dev_path;
     pgb_path_init(&dev_path);
     dev_path.px_tol = GLYPH_PX_TOL;
+    bool apart = (cs != NULL && render_mode != 3 && len > 0);
+    int line_sign = 0;
+    size_t prev_sub = 0;
+    float reach_prev = -1e30f, reach = -1e30f;
+    const double ul = hypot(t2d.a, t2d.b);
+    const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
     double pen_x = 0.0;
     for (size_t i = 0; i < len; i++) {
         uint8_t code = str[i];
@@ -891,8 +898,19 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
             }
         }
         if (render_mode != 3 && have_gl && gl.path) {
+            const size_t first_sub = dev_path.subs_len;
             sub_glyph_append(&dev_path, &gl, real ? STD14_HELV : sid, from_pdf && !twin ? w : 0.0,
                              (pgb_mat){ 0.001 * font_size * th, 0.0, 0.0, 0.001 * font_size, pen_x, trise }, t2d);
+            if (apart && dev_path.subs_len > first_sub) {
+                if (!cs->gl_sign[code]) {
+                    cs->gl_sign[code] = (uint8_t)(pgb_path_simple_sign(gl.path) + 2);
+                }
+                int sign = (int)cs->gl_sign[code] - 2;
+                if (line_sign == 0) line_sign = sign;
+                apart = sign != 0 && sign == line_sign &&
+                        pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                prev_sub = first_sub;
+            }
         }
         pen_x += ((w * 0.001 + tj_take(&tj, i + 1u)) * font_size + tc + (code == 0x20 ? tw : 0.0)) * th;
     }
@@ -901,6 +919,7 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
     if (out_adv_y) *out_adv_y = 0.0;
 
     if (dev_path.subs_len > 0) {
+        dev_path.simple = apart;
         emit_dev_glyph_path(&dev_path, surf, fr, fg, fb, fa, bm, smask,
                             render_mode, clip_out, dev_h * 0.04, nthreads);
     }
@@ -1373,6 +1392,53 @@ static double ttf_left_shift(const ttf_font *tf, uint16_t gid, int depth) {
 
 #define GLYPH_WORK (1 << 20) /* points and parts, or bytes of a charstring, that one glyph may take */
 
+/* Exact forward-differenced parabolic flattening of a TrueType quadratic Bezier (P0, Q, P2).
+ * Max curve-to-chord deviation on N uniform intervals is exactly |P0 - 2Q + P2| / (4 N^2). */
+static inline void ttf_quad_to(pgb_path *path, double qx, double qy, double p2x, double p2y) {
+    double x0 = path->cur_x, y0 = path->cur_y;
+    if (path->px_tol > 0.0) {
+        if ((fabs(x0) > PGB_FAR && fabs(qx) > PGB_FAR && fabs(p2x) > PGB_FAR &&
+             ((x0 > 0.0) == (qx > 0.0)) && ((x0 > 0.0) == (p2x > 0.0))) ||
+            (fabs(y0) > PGB_FAR && fabs(qy) > PGB_FAR && fabs(p2y) > PGB_FAR &&
+             ((y0 > 0.0) == (qy > 0.0)) && ((y0 > 0.0) == (p2y > 0.0)))) {
+            pgb_path_lineto(path, p2x, p2y);
+            return;
+        }
+        double ddx = x0 - 2.0 * qx + p2x;
+        double ddy = y0 - 2.0 * qy + p2y;
+        double err2 = ddx * ddx + ddy * ddy;
+        double thr = 1.6 * path->px_tol;
+        if (!(err2 > thr * thr)) {
+            pgb_path_lineto(path, p2x, p2y);
+            return;
+        }
+        double nf = ceil(sqrt(sqrt(err2) / thr));
+        int n = nf >= 64.0 ? 64 : (nf <= 1.0 ? 1 : (int)nf);
+        if (n <= 1) {
+            pgb_path_lineto(path, p2x, p2y);
+            return;
+        }
+        double dt = 1.0 / (double)n;
+        double dt2 = dt * dt;
+        double ax = ddx, ay = ddy;
+        double bx = 2.0 * (qx - x0), by = 2.0 * (qy - y0);
+        double d1x = ax * dt2 + bx * dt, d1y = ay * dt2 + by * dt;
+        double d2x = 2.0 * ax * dt2,     d2y = 2.0 * ay * dt2;
+        double cx = x0, cy = y0;
+        for (int s = 1; s < n; s++) {
+            cx += d1x; cy += d1y;
+            d1x += d2x; d1y += d2y;
+            pgb_path_lineto(path, cx, cy);
+        }
+        pgb_path_lineto(path, p2x, p2y);
+        return;
+    }
+    pgb_path_curveto(path,
+        x0  + (2.0 / 3.0) * (qx - x0),  y0  + (2.0 / 3.0) * (qy - y0),
+        p2x + (2.0 / 3.0) * (qx - p2x), p2y + (2.0 / 3.0) * (qy - p2y),
+        p2x, p2y);
+}
+
 static void ttf_emit_contours(const double *xs, const double *ys, const uint8_t *flags, int npts,
                               const uint16_t *end_pts, int ncontours, pgb_mat m, pgb_path *path) {
     int start = 0;
@@ -1406,11 +1472,7 @@ static void ttf_emit_contours(const double *xs, const double *ys, const uint8_t 
             bool on = (flags[idx] & 1u) != 0;
             if (on) {
                 if (has_off) {
-                    double c0x = path->cur_x, c0y = path->cur_y;
-                    pgb_path_curveto(path,
-                        c0x + (2.0 / 3.0) * (ox - c0x), c0y + (2.0 / 3.0) * (oy - c0y),
-                        px  + (2.0 / 3.0) * (ox - px),  py  + (2.0 / 3.0) * (oy - py),
-                        px, py);
+                    ttf_quad_to(path, ox, oy, px, py);
                     has_off = false;
                 } else {
                     pgb_path_lineto(path, px, py);
@@ -1418,21 +1480,13 @@ static void ttf_emit_contours(const double *xs, const double *ys, const uint8_t 
             } else {
                 if (has_off) {
                     double mx = 0.5 * (ox + px), my = 0.5 * (oy + py);
-                    double c0x = path->cur_x, c0y = path->cur_y;
-                    pgb_path_curveto(path,
-                        c0x + (2.0 / 3.0) * (ox - c0x), c0y + (2.0 / 3.0) * (oy - c0y),
-                        mx  + (2.0 / 3.0) * (ox - mx),  my  + (2.0 / 3.0) * (oy - my),
-                        mx, my);
+                    ttf_quad_to(path, ox, oy, mx, my);
                 }
                 ox = px; oy = py; has_off = true;
             }
         }
         if (has_off) {
-            double c0x = path->cur_x, c0y = path->cur_y;
-            pgb_path_curveto(path,
-                c0x + (2.0 / 3.0) * (ox - c0x), c0y + (2.0 / 3.0) * (oy - c0y),
-                sx  + (2.0 / 3.0) * (ox - sx),  sy  + (2.0 / 3.0) * (oy - sy),
-                sx, sy);
+            ttf_quad_to(path, ox, oy, sx, sy);
         }
         pgb_path_close(path);
         start = last + 1;
@@ -1873,7 +1927,7 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
  * goes in strips and each one takes what reaches it in the order it came, so it ends up as if drawn one by one */
 typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE } later_kind;
 
-enum { LATER_STRIP = 16, LATER_SPIN = 2000, LATER_JOBS = 4096, LATER_FEW = 512, LATER_PIECE = 2, LATER_LINES = 8, LATER_PTS = 16384, LATER_DASH = 4,
+enum { LATER_STRIP = 16, LATER_SPIN = 2000, LATER_JOBS = 4096, LATER_FEW = 128, LATER_PIECE = 2, LATER_LINES = 8, LATER_PTS = 16384, LATER_DASH = 4,
        LATER_ROWS = 32, LATER_BATCH = 1024, LATER_BEHIND = 16 };
 
 typedef struct later_job {
@@ -2445,7 +2499,9 @@ static bool render_truetype_run_cached(ttf_cache_slot *slot, const uint8_t *ttf_
         for (size_t i = 0; i < n_glyphs; i++) ttf_glyph_simple_sign(slot, tf, items[i].gid); /* kept in the slot, which is of this thread */
         later_job j;
         memset(&j, 0, sizeof(j));
-        j.kind = LATER_TEXT; j.work = (float)n_glyphs;
+        double h_wt = dev_h > 12.0 ? (dev_h * dev_h) / 144.0 : 1.0;
+        if (h_wt > 16.0) h_wt = 16.0;
+        j.kind = LATER_TEXT; j.work = (float)((double)n_glyphs * h_wt);
         j.slot = slot; j.n_items = n_glyphs; j.scale = scale; j.th = th; j.trise = trise; j.m = t2d;
         j.r = r; j.g = g; j.b = b; j.alpha = alpha; j.bm = bm; j.smask = smask;
         if (later_add_text(g_later, &j, items)) return true;
