@@ -705,6 +705,7 @@ typedef struct pgb_surface {
     uint8_t hi_state; /* 0 = no rgba16, 1 = rgba16 authoritative, 2 = rgba8 authoritative */
     bool clip_bounded; /* when true and clip != NULL, clip covers [clip_x0..+clip_w) x [clip_y0..+clip_h) */
     int clip_x0, clip_y0, clip_w, clip_h;
+    bool sharp_enlarge; /* image without /Interpolate: exact flat-texel box filter when enlarged */
 } pgb_surface;
 
 typedef struct pgb_clip_state {

@@ -3029,26 +3029,33 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     if (mk_owned) pgb_obj_free(img_mk);
     pgb_cs_free(rc->doc, cs);
 
-    /* Enlarged samples are flat boxes unless /Interpolate asks for smoothing (§8.9.5.3): repeat each one until
-     * it is no bigger than a device pixel, and the usual resampling only touches the borders */
+    /* Enlarged samples are flat boxes unless /Interpolate asks for smoothing (§8.9.5.3): axis-aligned
+     * images are sampled directly by exact box area in comp_surf_task with zero temporary allocation. */
     pgb_obj *ip = pgb_dict_val(rc->doc, img_obj, "Interpolate");
+    bool want_interp = (ip && ip->type == PGB_OBJ_BOOL && ip->u.b);
     double kx = hypot(ctm.a, ctm.b) / (double)iw, ky = hypot(ctm.c, ctm.d) / (double)ih;
-    if (!(ip && ip->type == PGB_OBJ_BOOL && ip->u.b) && (kx > 1.5 || ky > 1.5) && kx < 1e5 && ky < 1e5) {
-        int rx = kx > 1.0 ? pgb_iceil(kx) : 1, ry = ky > 1.0 ? pgb_iceil(ky) : 1;
-        if ((double)iw * rx * (double)ih * ry <= 3.2e7) {
-            pgb_surface big = pgb_surface_create((int)iw * rx, (int)ih * ry, 0);
-            if (big.rgba) {
-                size_t row = (size_t)big.w * 4u;
-                for (int64_t y = 0; y < ih; y++) {
-                    const uint8_t *s = src.rgba + (size_t)y * (size_t)iw * 4u;
-                    uint8_t *d = big.rgba + (size_t)y * (size_t)ry * row, *p = d;
-                    for (int64_t x = 0; x < iw; x++, s += 4) for (int k = 0; k < rx; k++, p += 4) memcpy(p, s, 4);
-                    for (int k = 1; k < ry; k++) memcpy(d + (size_t)k * row, d, row);
+    bool ctm_axis = (fabs(ctm.b) < 1e-6 * fabs(ctm.a) && fabs(ctm.c) < 1e-6 * fabs(ctm.d)) ||
+                    (fabs(ctm.a) < 1e-6 * fabs(ctm.b) && fabs(ctm.d) < 1e-6 * fabs(ctm.c));
+    if (!want_interp && (kx > 1.5 || ky > 1.5) && kx < 1e5 && ky < 1e5) {
+        if (ctm_axis) {
+            src.sharp_enlarge = true;
+        } else {
+            int rx = kx > 1.0 ? pgb_iceil(kx) : 1, ry = ky > 1.0 ? pgb_iceil(ky) : 1;
+            if ((double)iw * rx * (double)ih * ry <= 3.2e7) {
+                pgb_surface big = pgb_surface_create((int)iw * rx, (int)ih * ry, 0);
+                if (big.rgba) {
+                    size_t row = (size_t)big.w * 4u;
+                    for (int64_t y = 0; y < ih; y++) {
+                        const uint8_t *s = src.rgba + (size_t)y * (size_t)iw * 4u;
+                        uint8_t *d = big.rgba + (size_t)y * (size_t)ry * row, *p = d;
+                        for (int64_t x = 0; x < iw; x++, s += 4) for (int k = 0; k < rx; k++, p += 4) memcpy(p, s, 4);
+                        for (int k = 1; k < ry; k++) memcpy(d + (size_t)k * row, d, row);
+                    }
+                    pgb_surface_free(&src);
+                    src = big;
+                    iw = big.w;
+                    ih = big.h;
                 }
-                pgb_surface_free(&src);
-                src = big;
-                iw = big.w;
-                ih = big.h;
             }
         }
     }
@@ -3827,6 +3834,46 @@ static const char *blend_mode_name(pgb_doc *doc, const pgb_obj *bm) {
     return first;
 }
 
+static void parse_form_bbox_matrix(pgb_doc *doc, const pgb_obj *form_obj, double bbox[4], pgb_mat *fmat);
+
+typedef struct smask_extract_ctx {
+    const uint8_t *srgba;
+    uint8_t *mbuf;
+    int W, gx0, gy0, gw, gh;
+    bool is_lum, has_tr;
+    const uint8_t *tr_lut;
+} smask_extract_ctx;
+
+static void smask_extract_task(int band, int wid, void *v) {
+    (void)wid;
+    const smask_extract_ctx *c = (const smask_extract_ctx *)v;
+    int y0 = band * 32;
+    int y1 = y0 + 32;
+    if (y1 > c->gh) y1 = c->gh;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *sr = c->srgba + (size_t)y * (size_t)c->gw * 4u;
+        uint8_t *dr = c->mbuf + (size_t)(c->gy0 + y) * (size_t)c->W + (size_t)c->gx0;
+        if (c->is_lum) {
+            if (c->has_tr) {
+                for (int x = 0; x < c->gw; x++) {
+                    uint8_t mv = (uint8_t)((77u * sr[x * 4 + 0] + 151u * sr[x * 4 + 1] + 28u * sr[x * 4 + 2] + 128u) >> 8);
+                    dr[x] = c->tr_lut[mv];
+                }
+            } else {
+                for (int x = 0; x < c->gw; x++) {
+                    dr[x] = (uint8_t)((77u * sr[x * 4 + 0] + 151u * sr[x * 4 + 1] + 28u * sr[x * 4 + 2] + 128u) >> 8);
+                }
+            }
+        } else {
+            if (c->has_tr) {
+                for (int x = 0; x < c->gw; x++) dr[x] = c->tr_lut[sr[x * 4 + 3]];
+            } else {
+                for (int x = 0; x < c->gw; x++) dr[x] = sr[x * 4 + 3];
+            }
+        }
+    }
+}
+
 static void apply_extgstate(render_ctx *rc, const char *gs_name) {
     if (!rc->resources || !gs_name || !gs_name[0]) return;
     if (is_cached_neutral_gs(rc, gs_name)) return;
@@ -3972,24 +4019,57 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                         pgb_mask_ref *mref = can_cache ? NULL : mask_ref_alloc(npx);
                         uint8_t *mbuf = can_cache ? (uint8_t *)malloc(npx) : (mref ? mref->data : NULL);
                         if (mbuf) {
-                            pgb_surface msurf = pgb_surface_create(W, H, mbg);
-                            /* Per ISO §11.6.5.2, /G is ALWAYS rendered as an isolated group! */
-                            render_form_xobject_ex(rc->doc, gnum, gform, st->ctm, &msurf, NULL,
-                                                   1.0, PGB_BM_NORMAL, NULL, rc->nthreads,
-                                                   rc->depth + 1, true, NULL);
-                            for (size_t i = 0; i < npx; i++) {
-                                uint8_t mv;
-                                if (is_lum) {
-                                    uint32_t r = msurf.rgba[i * 4 + 0];
-                                    uint32_t gr = msurf.rgba[i * 4 + 1];
-                                    uint32_t b = msurf.rgba[i * 4 + 2];
-                                    mv = (uint8_t)((77u * r + 151u * gr + 28u * b + 128u) >> 8);
-                                } else {
-                                    mv = msurf.rgba[i * 4 + 3];
-                                }
-                                mbuf[i] = has_tr ? tr_lut[mv] : mv;
+                            uint8_t bg_mv = is_lum
+                                ? (uint8_t)((77u * ((mbg >> 24) & 0xFFu) + 151u * ((mbg >> 16) & 0xFFu) + 28u * ((mbg >> 8) & 0xFFu) + 128u) >> 8)
+                                : (uint8_t)(mbg & 0xFFu);
+                            if (has_tr) bg_mv = tr_lut[bg_mv];
+
+                            /* Bound /SMask /G rendering to its projected device /BBox (avoids 64 MB surface on small masks) */
+                            double sbb[4];
+                            pgb_mat sfmat;
+                            parse_form_bbox_matrix(rc->doc, gform, sbb, &sfmat);
+                            pgb_mat sfull = pgb_mat_mul(sfmat, st->ctm);
+                            double sminx = 1e30, sminy = 1e30, smaxx = -1e30, smaxy = -1e30;
+                            bool sfin = true;
+                            for (int ci = 0; ci < 4; ci++) {
+                                double dx, dy;
+                                pgb_mat_apply(sfull, (ci & 1) ? sbb[2] : sbb[0], (ci & 2) ? sbb[3] : sbb[1], &dx, &dy);
+                                if (!isfinite(dx) || !isfinite(dy)) { sfin = false; break; }
+                                if (dx < sminx) sminx = dx; if (dx > smaxx) smaxx = dx;
+                                if (dy < sminy) sminy = dy; if (dy > smaxy) smaxy = dy;
                             }
-                            pgb_surface_free(&msurf);
+                            int gx0 = 0, gy0 = 0, gx1 = W, gy1 = H;
+                            if (sfin && sminx <= smaxx && sminy <= smaxy) {
+                                gx0 = (int)pgb_clampd(floor(sminx) - 1.0, 0.0, (double)W);
+                                gy0 = (int)pgb_clampd(floor(sminy) - 1.0, 0.0, (double)H);
+                                gx1 = (int)pgb_clampd(ceil(smaxx) + 1.0, 0.0, (double)W);
+                                gy1 = (int)pgb_clampd(ceil(smaxy) + 1.0, 0.0, (double)H);
+                            }
+                            int gw = gx1 - gx0, gh = gy1 - gy0;
+                            if (gw <= 0 || gh <= 0) {
+                                memset(mbuf, bg_mv, npx);
+                            } else {
+                                if (gx0 > 0 || gy0 > 0 || gx1 < W || gy1 < H) memset(mbuf, bg_mv, npx);
+                                pgb_surface msurf = pgb_surface_create(gw, gh, mbg);
+                                if (msurf.rgba) {
+                                    pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)gx0, -(double)gy0 };
+                                    pgb_mat sm_ctm = (gx0 == 0 && gy0 == 0) ? st->ctm : pgb_mat_mul(st->ctm, shift);
+                                    /* Per ISO §11.6.5.2, /G is ALWAYS rendered as an isolated group! */
+                                    render_form_xobject_ex(rc->doc, gnum, gform, sm_ctm, &msurf, NULL,
+                                                           1.0, PGB_BM_NORMAL, NULL, rc->nthreads,
+                                                           rc->depth + 1, true, NULL);
+                                    smask_extract_ctx ectx = { msurf.rgba, mbuf, W, gx0, gy0, gw, gh, is_lum, has_tr, tr_lut };
+                                    int nb = (gh + 31) / 32;
+                                    if ((uint64_t)gw * (uint64_t)gh >= 65536ULL && rc->nthreads > 1 && nb > 1) {
+                                        pgb_parallel_for(nb, rc->nthreads, smask_extract_task, &ectx);
+                                    } else {
+                                        for (int b = 0; b < nb; b++) smask_extract_task(b, 0, &ectx);
+                                    }
+                                    pgb_surface_free(&msurf);
+                                } else {
+                                    memset(mbuf, bg_mv, npx);
+                                }
+                            }
                             if (can_cache) {
                                 pgb_smask_cache_entry *se = &rc->doc->smask_cache[rc->doc->smask_cache_len++];
                                 memset(se, 0, sizeof(*se));

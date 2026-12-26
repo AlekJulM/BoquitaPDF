@@ -486,6 +486,11 @@ static box_span box_span_at(double mid, double half, int n) {
 
 /* The mean of an upright image over a pixel, exactly */
 static inline void sample_box(const uint8_t *rgba, int w, const box_span *u, const box_span *v, uint32_t out[4]) {
+    if (u->from == u->to && v->from == v->to) {
+        const uint8_t *p = rgba + ((size_t)v->from * (size_t)w + (size_t)u->from) * 4u;
+        out[0] = p[0]; out[1] = p[1]; out[2] = p[2]; out[3] = p[3];
+        return;
+    }
     float all[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     for (int32_t y = v->from; y <= v->to; y++) {
         const uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)u->from) * 4u;
@@ -528,10 +533,12 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
     pgb_blend_mode bm = c->bm;
 
     bool image = c->src->is_image;
+    bool sharp = c->src->sharp_enlarge;
     double shrink = sqrt(fabs(m.a * m.d - m.b * m.c));
-    /* An upright image that gets smaller: no need to guess from a few points */
+    /* An upright image that gets smaller (or enlarged sharply without /Interpolate): exact pixel box area */
     const bool upright = fabs(m.b) < 1e-6 * fabs(m.a) && fabs(m.c) < 1e-6 * fabs(m.d), turned = !upright && fabs(m.a) < 1e-6 * fabs(m.b) && fabs(m.d) < 1e-6 * fabs(m.c);
-    const bool boxes = image && (upright ? fmax(fabs(m.a), fabs(m.d)) > 1.05 : turned && fmax(fabs(m.b), fabs(m.c)) > 1.05);
+    const bool boxes = image && (upright ? (fmax(fabs(m.a), fabs(m.d)) > 1.05 || (sharp && fmin(fabs(m.a), fabs(m.d)) < 0.67))
+                                         : turned && (fmax(fabs(m.b), fabs(m.c)) > 1.05 || (sharp && fmin(fabs(m.b), fabs(m.c)) < 0.67)));
     int nss = shrink <= 1.05 ? 1 : shrink >= 3.0 ? 4 : pgb_iceil(shrink);
 
     /* Fast path: 1:1 identity mapping (used heavily in malla SMask/Hue composite!) */
@@ -629,6 +636,35 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
         const box_span row_span = boxes ? (turned ? box_span_at(m.c * py + m.e, fabs(m.c) * 0.5, sw) : box_span_at(m.d * py + m.f, fabs(m.d) * 0.5, sh))
                                         : (box_span){ 0, 0, 0.0f, 0.0f, 0.0f };
         if (row_span.to < row_span.from) continue;
+        if (boxes && upright && row_span.from == row_span.to && no_masks && bm == PGB_BM_NORMAL && fabs(m.a) < 0.99) {
+            const uint8_t *srow = srgba + (size_t)row_span.from * (size_t)sw * 4u;
+            const double half_u = fabs(m.a) * 0.5;
+            const double dsw = (double)sw;
+            for (int x = c->x0; x < c->x1; x++) {
+                double mid = m.a * ((double)x + 0.5) + m.e;
+                if (!(mid > 0.0 && mid < dsw)) continue;
+                double a = mid - half_u, b = mid + half_u;
+                if (a < 0.0) a = 0.0;
+                if (b > dsw) b = dsw;
+                int32_t u0 = (int32_t)a;
+                int32_t u1 = (int32_t)b;
+                if (u1 == u0 || (b == (double)u1 && u1 == u0 + 1)) {
+                    const uint8_t *p = srow + (size_t)u0 * 4u;
+                    if (p[3] == 255u) {
+                        memcpy(drow + (size_t)x * 4u, p, 4);
+                    } else if (p[3] != 0u) {
+                        over_premul(drow + (size_t)x * 4u, p[0], p[1], p[2], p[3]);
+                    }
+                } else {
+                    const box_span at = box_span_at(mid, half_u, sw);
+                    if (at.to < at.from) continue;
+                    uint32_t px[4];
+                    sample_box(srgba, sw, &at, &row_span, px);
+                    if (px[3] != 0u) over_premul(drow + (size_t)x * 4u, (uint8_t)px[0], (uint8_t)px[1], (uint8_t)px[2], (uint8_t)px[3]);
+                }
+            }
+            continue;
+        }
         for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
             if (!boxes && image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
             uint32_t px[4];
@@ -880,10 +916,12 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
     pgb_blend_mode bm = c->bm;
 
     bool image = c->src->is_image;
+    bool sharp = c->src->sharp_enlarge;
     double shrink = sqrt(fabs(m.a * m.d - m.b * m.c));
     const bool upright = fabs(m.b) < 1e-6 * fabs(m.a) && fabs(m.c) < 1e-6 * fabs(m.d);
     const bool turned = !upright && fabs(m.a) < 1e-6 * fabs(m.b) && fabs(m.d) < 1e-6 * fabs(m.c);
-    const bool boxes = image && !src_hi && (upright ? fmax(fabs(m.a), fabs(m.d)) > 1.05 : turned && fmax(fabs(m.b), fabs(m.c)) > 1.05);
+    const bool boxes = image && !src_hi && (upright ? (fmax(fabs(m.a), fabs(m.d)) > 1.05 || (sharp && fmin(fabs(m.a), fabs(m.d)) < 0.67))
+                                                    : turned && (fmax(fabs(m.b), fabs(m.c)) > 1.05 || (sharp && fmin(fabs(m.b), fabs(m.c)) < 0.67)));
     int nss = shrink <= 1.05 ? 1 : shrink >= 3.0 ? 4 : pgb_iceil(shrink);
     const float inv_nss2 = 1.0f / (float)(nss * nss);
     const uint32_t alpha_u16 = (uint32_t)(alpha * 65535.0f + 0.5f);

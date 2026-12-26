@@ -284,6 +284,14 @@ t('clip_bounded_tight',
   b'/XObject<</I 5 0 R>>',
   {5:S(_j512, b'/Type/XObject/Subtype/Image/Width 512/Height 512/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode')})
 
+# Non-interpolated enlarged image must stay crisp to the texel edge (direct box sampling without big temp surface)
+_img4x4 = bytes([255,0,0, 0,255,0, 0,0,255, 255,255,0] * 4)
+t('sharp_enlarge_box',
+  [(145,100,(255,0,0)),(155,100,(0,255,0)),(245,250,(0,255,0)),(255,250,(0,0,255)),(355,400,(255,255,0)),(25,250,(255,255,255))],
+  b'q 400 0 0 400 50 50 cm /I Do Q',
+  b'/XObject<</I 5 0 R>>',
+  {5:S(_img4x4, b'/Type/XObject/Subtype/Image/Width 4/Height 4/ColorSpace/DeviceRGB/BitsPerComponent 8')})
+
 
 def pixels(path):
     data = open(path, 'rb').read()
