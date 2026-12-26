@@ -2017,6 +2017,7 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
 
     bool src_hi = (src->rgba16 != NULL && src->hi_state == 1);
     bool dst_hi = (dst->rgba16 != NULL);
+    if ((!src_hi && !src->rgba) || (!dst_hi && !dst->rgba)) return;
     if (dst_hi && dst->hi_state == 2) {
         pgb_surface_8_to_16(dst);
         dst->hi_state = 1;

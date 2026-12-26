@@ -603,7 +603,7 @@ static void group_exit_row_task(int idx, int wid, void *arg) {
 
     const bool dst_hi = c->dst_hi;
     uint16_t *d16row = dst_hi ? (dst->rgba16 + (size_t)dy * (size_t)W * 4u) : NULL;
-    uint8_t *drow = dst->rgba + (size_t)dy * (size_t)W * 4u;
+    uint8_t *drow = dst_hi ? NULL : (dst->rgba + (size_t)dy * (size_t)W * 4u);
     const uint8_t *srow = c->smask ? (c->smask + (size_t)dy * (size_t)W) : NULL;
     for (int x = sx0; x < sx1; x++) {
         int dx = gp->x0 + x;
@@ -682,7 +682,7 @@ static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *d
                                        float grp_alpha, pgb_blend_mode grp_bm,
                                        const uint8_t *smask, int nthreads) {
     if (!gp) return;
-    if (!parent_grp && (!dst || !dst->rgba)) return;
+    if (!parent_grp && (!dst || (!dst->rgba && !(dst->rgba16 && dst->hi_state == 1)))) return;
     int dy0 = gp->h, dy1 = 0;
     for (int y = 0; y < gp->h; y++) {
         if (gp->row_x0[y] < gp->row_x1[y]) {
