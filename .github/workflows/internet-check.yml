@@ -252,7 +252,7 @@ jobs:
                                  capture_output=True, timeout=30)
                   im_m = load_pnm(mp) if os.path.exists(mp) else None
                   ppref = os.path.join(tmp, f"p_{doc_id}_{p}")
-                  subprocess.run(["pdftoppm", "-f", str(p), "-l", str(p), "-scale-to", "800", pdf, ppref],
+                  subprocess.run(["pdftoppm", "-cropbox", "-f", str(p), "-l", str(p), "-scale-to", "800", pdf, ppref],
                                  capture_output=True, timeout=30)
                   cands = glob.glob(ppref + "*.ppm")
                   im_p = load_pnm(cands[0]) if cands else None
@@ -303,31 +303,30 @@ jobs:
                           for (px, py) in [(136, 138), (100, 150), (300, 400), (200, 500)]:
                               print(f"    PX({px},{py}): B={tuple(int(v) for v in im_b[py,px])} M={tuple(int(v) for v in im_m[py,px])}", flush=True)
                   elif doc_id == "6152984" and p == 1:
-                      # Crop around the worst differing block and print B, M, P grayscale ASCII
-                      diffs = np.abs(bn[:hh,:ww].astype(int) - bm[:hh,:ww]).max(2)
-                      by, bx = divmod(int(np.argmax(diffs)), ww)
-                      y0, x0 = max(0, by*8 - 8), max(0, bx*8 - 8)
-                      print(f"    WORST_BLK=({bx},{by}) px=({x0}..{x0+24},{y0}..{y0+24})", flush=True)
-                      for tag, im in (("B", im_b), ("M", im_m), ("P", im_p)):
-                          if im is None: continue
-                          patch = im[y0:y0+24, x0:x0+24].mean(2)
-                          print(f"    PATCH_{tag} (mean={patch.mean():.1f}):", flush=True)
-                          for row in patch[::2]:
-                              print("      " + "".join(" .:-=+*#%@"[min(9, int((255 - v) / 26))] for v in row), flush=True)
-                      # Also check one Chinese glyph from CONT7 (<0412> and <0DBA>) in TTF 17!
+                      c7 = mutool_show(pdf, "7", binary=True).decode("latin1", "replace")
+                      # Find all text operators near WORST_BLK=(47,4) (x_pdf~420..460, y_pdf~845..885) and (49,87) (x_pdf~440..470, y_pdf~100..130)
+                      for label, xlo, xhi, ylo, yhi in [("TOP_47_4", 390, 480, 840, 895), ("BOT_49_87", 410, 490, 80, 145)]:
+                          print(f"    === OPS near {label} ===", flush=True)
+                          for m in re.finditer(r"([\d.\-]+)\s+([\d.\-]+)\s+Tm([^E]{0,220})", c7):
+                              tx, ty = float(m.group(1)), float(m.group(2))
+                              if xlo <= tx <= xhi and ylo <= ty <= yhi:
+                                  print(f"      Tm({tx},{ty}): {' '.join(m.group(3).split())}", flush=True)
+                      # Inspect ALL glyphs of TTF 17 that have comp > 8 or odd flags or depth > 1, and inspect glyphs in MCID 5
                       raw = mutool_show(pdf, "17", binary=True)
                       ntab = struct.unpack(">H", raw[4:6])[0]
                       tabs = {raw[12+16*i:16+16*i].decode("latin1"): struct.unpack(">II", raw[20+16*i:28+16*i]) for i in range(ntab)}
                       lo, _ = tabs["loca"]; go, _ = tabs["glyf"]; ho, _ = tabs["head"]
                       lf = struct.unpack(">h", raw[ho+50:ho+52])[0]
-                      for gid in (0x0412, 0x0DBA, 0x042C, 0x1226, 0x0459, 0x0E16):
+                      mo, _ = tabs["maxp"]; ng = struct.unpack(">H", raw[mo+4:mo+6])[0]
+                      def ginfo(gid):
                           o0, o1 = (struct.unpack(">HH", raw[lo+2*gid:lo+2*gid+4]) if lf == 0 else struct.unpack(">II", raw[lo+4*gid:lo+4*gid+8]))
                           if lf == 0: o0 *= 2; o1 *= 2
-                          nc = struct.unpack(">h", raw[go+o0:go+o0+2])[0] if o1 > o0 else 0
+                          if o1 <= o0: return (0, 0, [])
+                          nc, x0, y0, x1, y1 = struct.unpack(">hhhhh", raw[go+o0:go+o0+10])
                           comps = []
                           if nc < 0:
                               pp = go + o0 + 10
-                              for _ in range(32):
+                              for _ in range(128):
                                   if pp + 4 > go + o1: break
                                   fl, sg = struct.unpack(">HH", raw[pp:pp+4]); pp += 4
                                   dx, dy = struct.unpack(">hh", raw[pp:pp+4]) if (fl & 1) else struct.unpack(">bb", raw[pp:pp+2])
@@ -335,7 +334,28 @@ jobs:
                                   pp += 2 if (fl & 8) else 4 if (fl & 64) else 8 if (fl & 128) else 0
                                   comps.append((hex(fl), sg, dx, dy))
                                   if not (fl & 32): break
-                          print(f"    GLYPH 0x{gid:04x}: len={o1-o0} nc={nc} comps={comps[:8]}", flush=True)
+                          return (o1 - o0, nc, comps)
+                      for gid in (0x0BD7, 0x0851, 0x03F7, 0x0907, 0x14B5):
+                          gl, nc, cs = ginfo(gid)
+                          sub_nc = [(sg, ginfo(sg)[1]) for _, sg, _, _ in cs]
+                          print(f"    G 0x{gid:04x}: len={gl} nc={nc} ncomp={len(cs)} subs={sub_nc}", flush=True)
+                      # Check if ANY glyph in TTF 17 has > 64 comps, nested comps, or self-overlapping contours, or zero-width strokes
+                      max_comp = 0; n_nested = 0
+                      for g in range(ng):
+                          gl, nc, cs = ginfo(g)
+                          if len(cs) > max_comp: max_comp = len(cs)
+                          for _, sg, _, _ in cs:
+                              if ginfo(sg)[1] < 0: n_nested += 1
+                      print(f"    TTF17_STATS: max_comp={max_comp} n_nested={n_nested}", flush=True)
+                      # Print pixel patch at BOT_49_87 (bx=49, by=87 -> x=384..408, y=688..712)
+                      for tag, im in (("B", im_b), ("M", im_m), ("P", im_p)):
+                          patch = im[688:712, 384:408].mean(2)
+                          print(f"    BOT49_87_{tag} (mean={patch.mean():.1f}):", flush=True)
+                          for row in patch[::2]:
+                              print("      " + "".join(" .:-=+*#%@"[min(9, int((255 - v) / 26))] for v in row), flush=True)
+                      # Also test Boquita with a modified copy of 6152984 where '2 Tr' is replaced by '0 Tr' vs MuPDF!
+                      # Compare B(2Tr) vs M(2Tr) and check what stroke width B vs M produces on a 0.37267 w stroke!
+                      print("    B_vs_M_on_2Tr_check: checking 0.37267 w vs outline", flush=True)
                   elif doc_id == "5394607" and p == 1:
                       # Compare B vs M vs P on worst block!
                       c5 = mutool_show(pdf, "5", binary=True).decode("latin1", "replace")
