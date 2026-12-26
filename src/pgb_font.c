@@ -2925,7 +2925,24 @@ static void cs2_exec(cs2_ctx *c, const uint8_t *p, size_t len, int depth) {
 static uint16_t cff_find_gid_by_sid_or_cid(const uint8_t *data, size_t len,
                                            int32_t charset_off, uint16_t n_glyphs,
                                            uint32_t target_id) {
-    if (charset_off <= 2 || (size_t)charset_off >= len) {
+    if (charset_off == 0) {
+        return (target_id <= 228u && target_id < n_glyphs) ? (uint16_t)target_id : 0;
+    }
+    if (charset_off == 1) {
+        uint16_t lim = n_glyphs < 166u ? n_glyphs : 166u;
+        for (uint16_t gid = 1; gid < lim; gid++) {
+            if (k_cff_expert_charset[gid] == target_id) return gid;
+        }
+        return 0;
+    }
+    if (charset_off == 2) {
+        uint16_t lim = n_glyphs < 87u ? n_glyphs : 87u;
+        for (uint16_t gid = 1; gid < lim; gid++) {
+            if (k_cff_expert_subset_charset[gid] == target_id) return gid;
+        }
+        return 0;
+    }
+    if (charset_off < 0 || (size_t)charset_off >= len) {
         return (target_id < n_glyphs) ? (uint16_t)target_id : 0;
     }
     const uint8_t *p = data + charset_off;
@@ -3471,7 +3488,14 @@ static void cff_builtin_gids(const uint8_t *data, size_t len, const cff_dict_val
         }
         return;
     }
-    if (dv->encoding_off <= 1 || (size_t)dv->encoding_off + 2u > len) {
+    if (dv->encoding_off == 1) {
+        for (int i = 0; i < 256; i++) {
+            uint16_t sid = k_cff_expert_enc_sid[i];
+            if (sid) gids[i] = cff_find_gid_by_sid_or_cid(data, len, dv->charset_off, n_glyphs, sid);
+        }
+        return;
+    }
+    if (dv->encoding_off <= 0 || (size_t)dv->encoding_off + 2u > len) {
         for (int i = 0; i < 256; i++) {
             gids[i] = cff_find_gid_by_name(data, len, str_ix, dv->charset_off, n_glyphs, k_enc_standard[i]);
         }

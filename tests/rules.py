@@ -292,6 +292,97 @@ t('sharp_enlarge_box',
   b'/XObject<</I 5 0 R>>',
   {5:S(_img4x4, b'/Type/XObject/Subtype/Image/Width 4/Height 4/ColorSpace/DeviceRGB/BitsPerComponent 8')})
 
+# Type 3 Tr 4 must not clip away later content (ISO 32000-1 9.3.6), and Type 3 inherits stroke state (9.6.5)
+t3('t3_tr4_noclip',[(150,350,(0,0,255)),(400,250,(0,255,0))],
+   b'1000 0 d0 0 0 1000 1000 re f',b'.001 0 0 .001 0 0',
+   b'0 0 1 rg BT 4 Tr /F 100 Tf 100 100 Td (a) Tj ET 0 1 0 rg 300 0 200 500 re f')
+t3('t3_inherit_lw',[(150,350,(0,255,0))],
+   b'1000 0 d0 0 500 m 1000 500 l S',b'.001 0 0 .001 0 0',
+   b'0 1 0 RG 500 w BT /F 100 Tf 100 100 Td (a) Tj ET')
+
+# ICC LUT profiles (lut8 Lab for RGB & Gray, lutAToB XYZ for RGB)
+def icc_wrap(cs_sig, pcs_sig, tag_sig, tag_data):
+    off = 128 + 4 + 12
+    pad = (-len(tag_data)) & 3
+    total = off + len(tag_data) + pad
+    hdr = bytearray(128)
+    struct.pack_into('>I', hdr, 0, total)
+    hdr[16:20] = cs_sig
+    hdr[20:24] = pcs_sig
+    hdr[36:40] = b'acsp'
+    return bytes(hdr) + struct.pack('>I4sII', 1, tag_sig, off, len(tag_data)) + tag_data + b'\0' * pad
+
+def icc_mft1(n_in, clut_pts):
+    # Identity 3x3 matrix + 256-entry identity input/output curves + 2^n_in CLUT
+    mat = struct.pack('>9i', 0x10000,0,0, 0,0x10000,0, 0,0,0x10000)
+    id256 = bytes(range(256))
+    return b'mft1\0\0\0\0' + bytes([n_in, 3, 2, 0]) + mat + id256 * n_in + bytes(clut_pts) + id256 * 3
+
+# Lab8: green=(224, 42, 211), blue=(82, 207, 20), red=(136, 208, 195), black=(0, 128, 128), white=(255, 128, 128)
+LAB_G, LAB_R, LAB_B, LAB_K = (224, 42, 211), (136, 208, 195), (82, 207, 20), (0, 128, 128)
+clut_rgb_swap = []
+for ir in (0, 1):
+    for ig in (0, 1):
+        for ib in (0, 1):
+            clut_rgb_swap.extend(LAB_G if (ir == 1 and ig == 0 and ib == 0) else LAB_K)
+prof_rgb_lut8 = icc_wrap(b'RGB ', b'Lab ', b'A2B0', icc_mft1(3, clut_rgb_swap))
+t('icc_rgb_lut8',[(250,250,(0,255,0))],b'/C cs 1 0 0 scn '+F,b'/ColorSpace<</C[/ICCBased 5 0 R]>>',
+  {5:S(prof_rgb_lut8,b'/N 3')})
+
+prof_gray_lut8 = icc_wrap(b'GRAY', b'Lab ', b'A2B0', icc_mft1(1, list(LAB_R) + list(LAB_B)))
+t('icc_gray_lut8',[(100,250,(255,0,0)),(400,250,(0,0,255))],
+  b'/C cs 0 scn 0 0 250 500 re f 1 scn 250 0 250 500 re f',b'/ColorSpace<</C[/ICCBased 5 0 R]>>',
+  {5:S(prof_gray_lut8,b'/N 1')})
+
+# ICC v4 mAB with XYZ PCS (u1Fixed15): D50 XYZ of pure sRGB blue ~(0.1431, 0.0606, 0.7141) -> (4688, 1986, 23400)
+def icc_mab_rgb_xyz():
+    curv_id = b'curv\0\0\0\0\0\0\0\0' # 12 bytes (gamma 1.0)
+    b_off = 32
+    a_off = b_off + 36
+    clut_off = a_off + 36
+    clut_hdr = bytes([2, 2, 2]) + b'\0' * 13 + bytes([2, 0, 0, 0])
+    pts = bytearray()
+    for ir in (0, 1):
+        for ig in (0, 1):
+            for ib in (0, 1):
+                xyz = (4688, 1986, 23400) if (ir == 1 and ig == 0 and ib == 0) else (0, 0, 0)
+                pts += struct.pack('>HHH', *xyz)
+    return b'mAB \0\0\0\0' + bytes([3, 3, 0, 0]) + struct.pack('>5I', b_off, 0, 0, clut_off, a_off) + curv_id * 3 + curv_id * 3 + clut_hdr + bytes(pts)
+prof_rgb_mab = icc_wrap(b'RGB ', b'XYZ ', b'A2B0', icc_mab_rgb_xyz())
+t('icc_rgb_mab_xyz',[(250,250,(0,0,255))],b'/C cs 1 0 0 scn '+F,b'/ColorSpace<</C[/ICCBased 5 0 R]>>',
+  {5:S(prof_rgb_mab,b'/N 3')})
+
+# CFF with predefined Expert charset (1) and predefined Expert encoding (1): code 33 ('!') -> SID 229 -> GID 2
+def cff_idx(items):
+    if not items: return b'\0\0'
+    offs, pos = [1], 1
+    for it in items: pos += len(it); offs.append(pos)
+    return struct.pack('>HB', len(items), 2) + b''.join(struct.pack('>H', o) for o in offs) + b''.join(items)
+def cff_int(v):
+    if -107 <= v <= 107: return bytes([v + 139])
+    return struct.pack('>Bh', 28, v)
+def make_expert_cff():
+    # GID 0=.notdef (empty), GID 1=space (empty), GID 2=exclamsmall (filled 1000x1000 square!)
+    sq = cff_int(0) + cff_int(0) + b'\x15' + cff_int(1000) + b'\x06' + cff_int(1000) + b'\x07' + cff_int(-1000) + b'\x06' + b'\x0e'
+    cs_idx = cff_idx([b'\x0e', b'\x0e', sq])
+    hdr = bytes([1, 0, 4, 1])
+    name_idx = cff_idx([b'ExpTest'])
+    str_idx = cff_idx([])
+    gsubr_idx = cff_idx([])
+    # Build top dict with fixed-size 3-byte integer placeholders for charstrings_off
+    def build_td(cs_off):
+        return (cff_int(1) + b'\x0f' + # charset = 1 (Expert)
+                cff_int(1) + b'\x10' + # encoding = 1 (Expert)
+                struct.pack('>Bh', 28, cs_off) + b'\x11') # CharStrings offset
+    td_probe = cff_idx([build_td(0)])
+    cs_off = len(hdr) + len(name_idx) + len(td_probe) + len(str_idx) + len(gsubr_idx)
+    return hdr + name_idx + cff_idx([build_td(cs_off)]) + str_idx + gsubr_idx + cs_idx
+cff_bin = make_expert_cff()
+t('cff_expert_cs',[(250,250,(0,255,0))],b'0 1 0 rg BT /F 500 Tf 0 0 Td (!) Tj ET',b'/Font<</F 5 0 R>>',
+  {5:b'<</Type/Font/Subtype/Type1/BaseFont/ExpTest/FirstChar 33/LastChar 33/Widths[1000]/FontDescriptor 6 0 R>>',
+   6:b'<</Type/FontDescriptor/FontName/ExpTest/Flags 4/FontBBox[0 0 1000 1000]/FontFile3 7 0 R>>',
+   7:S(cff_bin,b'/Subtype/Type1C')})
+
 
 def pixels(path):
     data = open(path, 'rb').read()

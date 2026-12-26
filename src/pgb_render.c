@@ -744,6 +744,12 @@ typedef struct render_ctx {
     int n_neutral_gs;
     const pgb_obj *neutral_gs_res;
 
+    /* Cached named thread-safe color spaces for parallel IR slices (CalRGB, CalGray, Lab, ICC, Indexed) */
+    const pgb_obj *ir_cs_for;
+    char ir_cs_names[16][32];
+    pgb_cs *ir_cs_objs[16];
+    int ir_n_cs;
+
     /* Optional Content Group (OCG) nesting state */
     uint8_t oc_stack[64];
     int oc_sp;
@@ -1532,8 +1538,16 @@ static pgb_cs *rc_load_cs(render_ctx *rc, const pgb_obj *raw) {
     pgb_cs *const *def = def_spaces(rc);
     return def[0] || def[1] || def[2] ? pgb_cs_load_default(rc->doc, rc->resources, raw) : pgb_cs_load(rc->doc, rc->resources, raw);
 }
+static void ir_cs_drop(render_ctx *rc) {
+    for (int i = 0; i < rc->ir_n_cs; i++) {
+        if (rc->ir_cs_objs[i]) { pgb_cs_free(rc->doc, rc->ir_cs_objs[i]); rc->ir_cs_objs[i] = NULL; }
+    }
+    rc->ir_n_cs = 0;
+    rc->ir_cs_for = NULL;
+}
 static inline void gs_stack_free(render_ctx *rc) {
     def_drop(rc);
+    ir_cs_drop(rc);
     for (int i = 0; i < 4; i++) {
         mask_ref_release(rc->seen_mask[i]);
         rc->seen_mask[i] = NULL;
@@ -4997,8 +5011,14 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
                                   alpha, bm, smask, nthreads, depth, false, NULL);
 }
 
-/* Stroke colour for the next Type 3 glyph, set by show_type3_text */
-static _Thread_local const float *g_t3_stroke, *g_t3_text_stroke;
+/* Inherited graphics state for the next Type 3 glyph, set by show_type3_text */
+typedef struct t3_gs_snap {
+    float sr, sg, sb, CA;
+    double lw, miter_limit, dash_phase;
+    int line_cap, line_join, dash_len;
+    double dash[32];
+} t3_gs_snap;
+static _Thread_local const t3_gs_snap *g_t3_gs, *g_t3_text_gs;
 
 /* Runs a self-contained content stream (Type 3 glyph, pattern cell) with a fresh graphics state */
 static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
@@ -5021,12 +5041,20 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     sub.stk[0].fr = sub.stk[0].sr = r;
     sub.stk[0].fg = sub.stk[0].sg = g;
     sub.stk[0].fb = sub.stk[0].sb = b;
-    if (g_t3_stroke) {
-        /* A glyph starts with the whole graphics state of the text, stroke colour included */
-        sub.stk[0].sr = g_t3_stroke[0]; sub.stk[0].sg = g_t3_stroke[1]; sub.stk[0].sb = g_t3_stroke[2];
-        g_t3_stroke = NULL;
-    }
     sub.stk[0].ca = sub.stk[0].CA = alpha;
+    if (g_t3_gs) {
+        /* A Type 3 glyph starts with the enclosing text graphics state (stroke colour, width, caps, dashes, CA) */
+        sub.stk[0].sr = g_t3_gs->sr; sub.stk[0].sg = g_t3_gs->sg; sub.stk[0].sb = g_t3_gs->sb;
+        sub.stk[0].CA = g_t3_gs->CA;
+        sub.stk[0].lw = g_t3_gs->lw;
+        sub.stk[0].line_cap = g_t3_gs->line_cap;
+        sub.stk[0].line_join = g_t3_gs->line_join;
+        sub.stk[0].miter_limit = g_t3_gs->miter_limit;
+        sub.stk[0].dash_len = g_t3_gs->dash_len;
+        sub.stk[0].dash_phase = g_t3_gs->dash_phase;
+        if (g_t3_gs->dash_len > 0) memcpy(sub.stk[0].dash, g_t3_gs->dash, (size_t)g_t3_gs->dash_len * sizeof(double));
+        g_t3_gs = NULL;
+    }
     sub.stk[0].bm = bm;
     sub.stk[0].smask = smask;
     sub.stk[0].smask_ref = NULL;
@@ -5053,7 +5081,7 @@ void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
                            const uint8_t *code, size_t clen, pgb_mat glyph_to_dev,
                            pgb_surface *surf, float r, float g, float b, float alpha,
                            pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth) {
-    g_t3_stroke = g_t3_text_stroke;
+    g_t3_gs = g_t3_text_gs;
     exec_cell(doc, resources, code, clen, glyph_to_dev, surf, r, g, b, alpha, bm, smask, nthreads, depth, false);
 }
 
@@ -6291,14 +6319,22 @@ static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *
         if (!obj.rgba) return false;
         pgb_surf_restore_clip(&obj, pgb_surf_save_clip(rc->surf));
     }
-    const float stroke[3] = { g->sr, g->sg, g->sb }, *outer = g_t3_text_stroke;
-    g_t3_text_stroke = stroke;
+    t3_gs_snap snap;
+    snap.sr = g->sr; snap.sg = g->sg; snap.sb = g->sb;
+    snap.CA = apart ? (g->ca > 1e-6f ? pgb_clampf(g->CA / g->ca, 0.0f, 1.0f) : g->CA) : g->CA;
+    snap.lw = g->lw; snap.miter_limit = g->miter_limit;
+    snap.line_cap = g->line_cap; snap.line_join = g->line_join;
+    snap.dash_len = PGB_MIN(g->dash_len, 32);
+    snap.dash_phase = g->dash_phase;
+    if (snap.dash_len > 0) memcpy(snap.dash, gs_dash(g), (size_t)snap.dash_len * sizeof(double));
+    const t3_gs_snap *outer = g_t3_text_gs;
+    g_t3_text_gs = &snap;
     bool ok = pgb_render_font_text(rc->doc, rc->resources, rc->font_name, rc->str_buf, rc->str_len,
                                    rc->font_size, g->tc, g->tw, g->tz, g->trise, rc->tm, g->ctm,
                                    apart ? &obj : rc->surf, g->fr, g->fg, g->fb, apart ? 1.0f : g->ca,
                                    apart ? PGB_BM_NORMAL : g->bm, apart ? NULL : g->smask,
                                    paints ? 0 : 3, adv_x, adv_y, rc->nthreads, rc->depth);
-    g_t3_text_stroke = outer;
+    g_t3_text_gs = outer;
     pgb_surf_clear_clip(&obj);
     if (ok && pat) {
         paint_alpha_with_pattern(rc, &obj);
@@ -7263,11 +7299,11 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                         flush_stroke_batch(rc);
                         rc->surf_is_uniform = false;
                     }
-                    if (trm >= 4) rc->has_text_clip = true;
-
                     /* Resolve font_dict from /Resources /Font via per-context O(1) cache */
                     bool is_type3 = false;
                     pgb_obj *font_obj = resolve_cached_font(rc, &is_type3);
+                    /* ISO 32000-1 §9.3.6: Type 3 glyphs do not contribute a text clipping path */
+                    if (trm >= 4 && !is_type3) rc->has_text_clip = true;
 
                     pgb_kv miss_items[2];
                     pgb_obj miss_type, miss_name, miss;
@@ -8598,6 +8634,8 @@ typedef struct ir_slice {
     bool has_end_cur;
     bool ok;
     bool read_inherited_frgb;
+    bool read_inherited_fcs;
+    bool read_inherited_scs;
     bool needs_empty_path_at_entry;
     bool has_cont;
     bool has_disk_clip;
@@ -8658,6 +8696,11 @@ typedef struct ir_wave_ctx {
     float clip_x0, clip_y0, clip_x1, clip_y1;
     char neutral_gs[8][32];
     int n_neutral_gs;
+    const char (*cs_names)[32];
+    pgb_cs *const *cs_objs;
+    int n_cs;
+    int init_fcs_id;
+    int init_scs_id;
     pgb_cs *const *def; /* the default spaces, see def_spaces */
     bool keep_tiny; /* some font has its scale in /FontMatrix, or text also clips: its size alone says nothing */
     double tz;
@@ -8703,10 +8746,116 @@ static inline bool ir_push_op(ir_slice *sl, ir_op op) {
     return true;
 }
 
-static inline bool ir_push_srgb(ir_slice *sl, float r, float g, float b) {
+enum { IR_CS_UNKNOWN = -1, IR_CS_DEVRGB = 0, IR_CS_DEVGRAY = 1, IR_CS_DEVCMYK = 2, IR_CS_RES_BASE = 3 };
+
+static void ir_collect_cs(render_ctx *rc) {
+    if (rc->ir_cs_for == rc->resources) return;
+    ir_cs_drop(rc);
+    rc->ir_cs_for = rc->resources;
+    if (!rc->resources) return;
+    bool cso = false;
+    pgb_obj *csd = pgb_resolve(rc->doc, pgb_dict_get(rc->resources, "ColorSpace"), &cso);
+    if (csd && csd->type == PGB_OBJ_DICT) {
+        for (size_t i = 0; i < csd->u.dict.len && rc->ir_n_cs < 16; i++) {
+            const char *nm = csd->u.dict.items[i].key;
+            if (!nm || !nm[0] || strlen(nm) >= 32) continue;
+            if (strcmp(nm, "DefaultGray") == 0 || strcmp(nm, "DefaultRGB") == 0 || strcmp(nm, "DefaultCMYK") == 0) continue;
+            pgb_cs *cs = rc_load_cs(rc, csd->u.dict.items[i].val);
+            if (!cs) continue;
+            pgb_cs_kind k = pgb_cs_get_kind(cs);
+            if (!pgb_cs_is_none(cs) && (k == PGB_CS_GRAY || k == PGB_CS_RGB || k == PGB_CS_CMYK ||
+                                        k == PGB_CS_CALGRAY || k == PGB_CS_CALRGB || k == PGB_CS_LAB ||
+                                        k == PGB_CS_INDEXED)) {
+                snprintf(rc->ir_cs_names[rc->ir_n_cs], sizeof(rc->ir_cs_names[0]), "%s", nm);
+                rc->ir_cs_objs[rc->ir_n_cs++] = cs;
+            } else {
+                pgb_cs_free(rc->doc, cs);
+            }
+        }
+    }
+    if (cso) pgb_obj_free(csd);
+}
+
+static int ir_lookup_cs_id(const char (*names)[32], int n_cs, const char *name) {
+    if (!name || !name[0] || strcmp(name, "DeviceRGB") == 0) return IR_CS_DEVRGB;
+    if (strcmp(name, "DeviceGray") == 0) return IR_CS_DEVGRAY;
+    if (strcmp(name, "DeviceCMYK") == 0) return IR_CS_DEVCMYK;
+    for (int i = 0; i < n_cs; i++) {
+        if (strcmp(names[i], name) == 0) return IR_CS_RES_BASE + i;
+    }
+    return IR_CS_UNKNOWN;
+}
+
+static void ir_apply_cs_name(const ir_wave_ctx *w, uint8_t id, char *dst, size_t cap) {
+    if (id == IR_CS_DEVRGB) dst[0] = '\0';
+    else if (id == IR_CS_DEVGRAY) snprintf(dst, cap, "DeviceGray");
+    else if (id == IR_CS_DEVCMYK) snprintf(dst, cap, "DeviceCMYK");
+    else if (id >= IR_CS_RES_BASE && (int)(id - IR_CS_RES_BASE) < w->n_cs) {
+        snprintf(dst, cap, "%s", w->cs_names[id - IR_CS_RES_BASE]);
+    } else {
+        dst[0] = '\0';
+    }
+}
+
+static bool ir_cs_eval(const ir_wave_ctx *ctx, int cs_id, const double *vals, int n_vals, float rgb[3]) {
+    if (cs_id == IR_CS_DEVRGB) {
+        if (n_vals == 1) {
+            if (PGB_UNLIKELY(ctx->def[0] != NULL)) pgb_cs_to_rgb(ctx->def[0], vals, rgb);
+            else rgb[0] = rgb[1] = rgb[2] = (float)pgb_clampd(vals[0], 0.0, 1.0);
+            return true;
+        }
+        if (n_vals == 3) {
+            if (PGB_UNLIKELY(ctx->def[1] != NULL)) pgb_cs_to_rgb(ctx->def[1], vals, rgb);
+            else { rgb[0] = (float)pgb_clampd(vals[0], 0.0, 1.0); rgb[1] = (float)pgb_clampd(vals[1], 0.0, 1.0); rgb[2] = (float)pgb_clampd(vals[2], 0.0, 1.0); }
+            return true;
+        }
+        if (n_vals == 4) {
+            if (PGB_UNLIKELY(ctx->def[2] != NULL)) pgb_cs_to_rgb(ctx->def[2], vals, rgb);
+            else pgb_icc_cmyk(NULL, vals, rgb);
+            return true;
+        }
+        return false;
+    }
+    if (cs_id == IR_CS_DEVGRAY) {
+        if (n_vals != 1) return false;
+        if (PGB_UNLIKELY(ctx->def[0] != NULL)) pgb_cs_to_rgb(ctx->def[0], vals, rgb);
+        else rgb[0] = rgb[1] = rgb[2] = (float)pgb_clampd(vals[0], 0.0, 1.0);
+        return true;
+    }
+    if (cs_id == IR_CS_DEVCMYK) {
+        if (n_vals != 4) return false;
+        if (PGB_UNLIKELY(ctx->def[2] != NULL)) pgb_cs_to_rgb(ctx->def[2], vals, rgb);
+        else pgb_icc_cmyk(NULL, vals, rgb);
+        return true;
+    }
+    if (cs_id >= IR_CS_RES_BASE && cs_id - IR_CS_RES_BASE < ctx->n_cs) {
+        const pgb_cs *cs = ctx->cs_objs[cs_id - IR_CS_RES_BASE];
+        if (n_vals != pgb_cs_components(cs)) return false;
+        pgb_cs_to_rgb(cs, vals, rgb);
+        return true;
+    }
+    return false;
+}
+
+static bool ir_cs_initial(const ir_wave_ctx *ctx, int cs_id, float rgb[3]) {
+    double v[4] = { 0.0, 0.0, 0.0, 0.0 };
+    if (cs_id == IR_CS_DEVRGB) return ir_cs_eval(ctx, IR_CS_DEVRGB, v, 3, rgb);
+    if (cs_id == IR_CS_DEVGRAY) return ir_cs_eval(ctx, IR_CS_DEVGRAY, v, 1, rgb);
+    if (cs_id == IR_CS_DEVCMYK) { v[3] = 1.0; return ir_cs_eval(ctx, IR_CS_DEVCMYK, v, 4, rgb); }
+    if (cs_id >= IR_CS_RES_BASE && cs_id - IR_CS_RES_BASE < ctx->n_cs) {
+        const pgb_cs *cs = ctx->cs_objs[cs_id - IR_CS_RES_BASE];
+        if (pgb_cs_get_kind(cs) == PGB_CS_CMYK) v[3] = 1.0;
+        pgb_cs_to_rgb(cs, v, rgb);
+        return true;
+    }
+    return false;
+}
+
+static inline bool ir_push_srgb(ir_slice *sl, float r, float g, float b, uint8_t cs_id) {
     ir_op op;
     memset(&op, 0, sizeof(op));
     op.kind = IR_SET_SRGB;
+    op.flags = cs_id;
     op.u.f3.a = r;
     op.u.f3.b = g;
     op.u.f3.c = b;
@@ -8980,17 +9129,18 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     double cur_lw = ctx->init_lw;
     bool has_own_frgb = false;
     bool has_own_srgb = false;
+    bool has_own_fcs = false;
+    bool has_own_scs = false;
     bool has_own_lw = false;
     bool frgb_dirty = false;
-    bool is_devrgb_name = false;
     bool cur_name_is_oc = false;
     bool prev_name_is_oc = false;
     char last_name[32];
     last_name[0] = '\0';
     int bmc_depth = 0;
     int q_depth = 0;
-    bool fill_cs_devrgb = true;
-    bool stroke_cs_devrgb = true;
+    int fill_cs = ctx->init_fcs_id;
+    int stroke_cs = ctx->init_scs_id;
     bool in_text = false, tiny_text = false;
     bool bt_has_visible = false, bt_saw_tf = false;
     size_t bt_start = 0, tname_off = 0;
@@ -9019,7 +9169,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     float dot_me4 = (float)(ctx->ctm.e * 4.0 - 0.5), dot_mf4 = (float)(ctx->ctm.f * 4.0 - 0.5);
     bool ok = true;
     /* Last point with nothing half done. An operator that needs the serial path goes back only to here */
-    struct { bool set; size_t off, ops_len, dots_len, specks_len, pts_len, subs_len; ir_op last; float fr, fg, fb; bool frgb_dirty; ir_text_state left_out; } ck;
+    struct { bool set; size_t off, ops_len, dots_len, specks_len, pts_len, subs_len; ir_op last; float fr, fg, fb; bool frgb_dirty; int fill_cs, stroke_cs; bool has_own_fcs, has_own_scs, read_inherited_fcs, read_inherited_scs; ir_text_state left_out; } ck;
     memset(&ck, 0, sizeof(ck));
     size_t next_ck_off = 0;
     bool name_pending = false;
@@ -9082,6 +9232,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 ck.ops_len = sl->ops_len; ck.dots_len = sl->dots_len; ck.pts_len = sl->pts_len; ck.subs_len = sl->subs_len;
                 if (sl->ops_len > 0) ck.last = sl->ops[sl->ops_len - 1];
                 ck.fr = fr; ck.fg = fg; ck.fb = fb; ck.frgb_dirty = frgb_dirty;
+                ck.fill_cs = fill_cs; ck.stroke_cs = stroke_cs;
+                ck.has_own_fcs = has_own_fcs; ck.has_own_scs = has_own_scs;
+                ck.read_inherited_fcs = sl->read_inherited_fcs; ck.read_inherited_scs = sl->read_inherited_scs;
                 ck.left_out = left_out;
                 next_ck_off = ck.off + 4096u;
             }
@@ -9129,6 +9282,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             ck.ops_len = sl->ops_len; ck.dots_len = sl->dots_len; ck.pts_len = sl->pts_len; ck.subs_len = sl->subs_len;
             if (sl->ops_len > 0) ck.last = sl->ops[sl->ops_len - 1];
             ck.fr = fr; ck.fg = fg; ck.fb = fb; ck.frgb_dirty = frgb_dirty;
+            ck.fill_cs = fill_cs; ck.stroke_cs = stroke_cs;
+            ck.has_own_fcs = has_own_fcs; ck.has_own_scs = has_own_scs;
+            ck.read_inherited_fcs = sl->read_inherited_fcs; ck.read_inherited_scs = sl->read_inherited_scs;
             ck.left_out = left_out;
             next_ck_off = ck.off + 4096u;
         }
@@ -9287,7 +9443,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         }
                         if (frgb_dirty) {
                             ir_op fop; memset(&fop, 0, sizeof(fop));
-                            fop.kind = IR_SET_FRGB; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
+                            fop.kind = IR_SET_FRGB; fop.flags = (uint8_t)fill_cs; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
                             if (!ir_push_op(sl, fop)) { ok = false; break; }
                             frgb_dirty = false;
                         }
@@ -9353,7 +9509,6 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
             size_t nl = (size_t)(p - ns);
             prev_name_is_oc = cur_name_is_oc;
             cur_name_is_oc = (nl == 2 && ns[0] == 'O' && ns[1] == 'C');
-            is_devrgb_name = (nl == 9 && memcmp(ns, "DeviceRGB", 9) == 0);
             size_t cl = nl < sizeof(last_name) - 1 ? nl : sizeof(last_name) - 1;
             memcpy(last_name, ns, cl);
             last_name[cl] = '\0';
@@ -9653,7 +9808,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                         if (fine_pen) {
                             if (frgb_dirty) {
                                 ir_op fop; memset(&fop, 0, sizeof(fop));
-                                fop.kind = IR_SET_FRGB; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
+                                fop.kind = IR_SET_FRGB; fop.flags = (uint8_t)fill_cs; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
                                 if (!ir_push_op(sl, fop)) { ok = false; break; }
                                 frgb_dirty = false;
                             }
@@ -9712,7 +9867,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     had_paint = true;
                     if (frgb_dirty) {
                         ir_op fop; memset(&fop, 0, sizeof(fop));
-                        fop.kind = IR_SET_FRGB; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
+                        fop.kind = IR_SET_FRGB; fop.flags = (uint8_t)fill_cs; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
                         if (!ir_push_op(sl, fop)) { ok = false; break; }
                         frgb_dirty = false;
                     }
@@ -9770,7 +9925,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 if (!ir_flush_lpath(sl, &lpath)) { ok = false; break; }
                 if (frgb_dirty) {
                     ir_op fop; memset(&fop, 0, sizeof(fop));
-                    fop.kind = IR_SET_FRGB; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
+                    fop.kind = IR_SET_FRGB; fop.flags = (uint8_t)fill_cs; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
                     if (!ir_push_op(sl, fop)) { ok = false; break; }
                     frgb_dirty = false;
                 }
@@ -9874,8 +10029,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 fr = fg = fb = gv;
                 if (PGB_UNLIKELY(ctx->def[0] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[0], nums + n_nums - 1, rgb); fr = rgb[0]; fg = rgb[1]; fb = rgb[2]; }
                 has_own_frgb = true;
+                has_own_fcs = true;
                 frgb_dirty = true;
-                fill_cs_devrgb = false;
+                fill_cs = IR_CS_DEVRGB;
                 n_nums = 0;
                 continue;
             }
@@ -9886,8 +10042,34 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 else pgb_icc_cmyk(NULL, nums + n_nums - 4, rgb);
                 fr = rgb[0]; fg = rgb[1]; fb = rgb[2];
                 has_own_frgb = true;
+                has_own_fcs = true;
                 frgb_dirty = true;
-                fill_cs_devrgb = false;
+                fill_cs = IR_CS_DEVRGB;
+                n_nums = 0;
+                continue;
+            }
+            case 'G': {
+                if (n_nums < 1 || sl->has_dots) { ok = false; break; }
+                float gv = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
+                cur_sr = cur_sg = cur_sb = gv;
+                if (PGB_UNLIKELY(ctx->def[0] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[0], nums + n_nums - 1, rgb); cur_sr = rgb[0]; cur_sg = rgb[1]; cur_sb = rgb[2]; }
+                has_own_srgb = true;
+                has_own_scs = true;
+                stroke_cs = IR_CS_DEVRGB;
+                if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb, (uint8_t)stroke_cs)) { ok = false; break; }
+                n_nums = 0;
+                continue;
+            }
+            case 'K': {
+                if (n_nums < 4 || sl->has_dots) { ok = false; break; }
+                float rgb[3];
+                if (PGB_UNLIKELY(ctx->def[2] != NULL)) pgb_cs_to_rgb(ctx->def[2], nums + n_nums - 4, rgb);
+                else pgb_icc_cmyk(NULL, nums + n_nums - 4, rgb);
+                cur_sr = rgb[0]; cur_sg = rgb[1]; cur_sb = rgb[2];
+                has_own_srgb = true;
+                has_own_scs = true;
+                stroke_cs = IR_CS_DEVRGB;
+                if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb, (uint8_t)stroke_cs)) { ok = false; break; }
                 n_nums = 0;
                 continue;
             }
@@ -9959,7 +10141,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                     has_non_dot_paint = true;
                     if (frgb_dirty) {
                         ir_op fop; memset(&fop, 0, sizeof(fop));
-                        fop.kind = IR_SET_FRGB; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
+                        fop.kind = IR_SET_FRGB; fop.flags = (uint8_t)fill_cs; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
                         if (!ir_push_op(sl, fop)) { ok = false; break; }
                         frgb_dirty = false;
                     }
@@ -9998,44 +10180,75 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 pgb_path_rect(&lpath, nums[n_nums - 4], nums[n_nums - 3], nums[n_nums - 2], nums[n_nums - 1]);
                 n_nums = 0;
                 continue;
-            case (('c' << 8) | 's'):
-                if (!is_devrgb_name || ctx->def[1]) { ok = false; break; }
-                fr = fg = fb = 0.0f; /* the initial colour of the space */
+            case (('c' << 8) | 's'): {
+                int cid = ir_lookup_cs_id(ctx->cs_names, ctx->n_cs, last_name);
+                float rgb[3];
+                if (cid < 0 || !ir_cs_initial(ctx, cid, rgb)) { ok = false; break; }
+                fr = rgb[0]; fg = rgb[1]; fb = rgb[2];
                 has_own_frgb = true;
+                has_own_fcs = true;
                 frgb_dirty = true;
-                fill_cs_devrgb = true; is_devrgb_name = false; n_nums = 0;
+                fill_cs = cid;
+                last_name[0] = '\0'; n_nums = 0;
                 continue;
-            case (('C' << 8) | 'S'):
-                if (!is_devrgb_name || ctx->def[1] || sl->has_dots) { ok = false; break; }
-                cur_sr = cur_sg = cur_sb = 0.0f;
+            }
+            case (('C' << 8) | 'S'): {
+                int cid = ir_lookup_cs_id(ctx->cs_names, ctx->n_cs, last_name);
+                float rgb[3];
+                if (cid < 0 || sl->has_dots || !ir_cs_initial(ctx, cid, rgb)) { ok = false; break; }
+                cur_sr = rgb[0]; cur_sg = rgb[1]; cur_sb = rgb[2];
                 has_own_srgb = true;
-                if (!ir_push_srgb(sl, 0.0f, 0.0f, 0.0f)) { ok = false; break; }
-                stroke_cs_devrgb = true; is_devrgb_name = false; n_nums = 0;
+                has_own_scs = true;
+                stroke_cs = cid;
+                if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb, (uint8_t)stroke_cs)) { ok = false; break; }
+                last_name[0] = '\0'; n_nums = 0;
                 continue;
+            }
             case (('r' << 8) | 'g'):
-            case (('s' << 8) | 'c'):
-                if ((op2 == (('s' << 8) | 'c') && (!fill_cs_devrgb || n_nums != 3)) || n_nums < 3) { ok = false; break; }
+                if (n_nums < 3) { ok = false; break; }
                 fr = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
                 fg = (float)pgb_clampd(nums[n_nums - 2], 0.0, 1.0);
                 fb = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
                 if (PGB_UNLIKELY(ctx->def[1] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[1], nums + n_nums - 3, rgb); fr = rgb[0]; fg = rgb[1]; fb = rgb[2]; }
                 has_own_frgb = true;
+                has_own_fcs = true;
                 frgb_dirty = true;
-                fill_cs_devrgb = true;
+                fill_cs = IR_CS_DEVRGB;
                 n_nums = 0;
                 continue;
+            case (('s' << 8) | 'c'): {
+                float rgb[3];
+                if (!has_own_fcs) sl->read_inherited_fcs = true;
+                if (!ir_cs_eval(ctx, fill_cs, nums, n_nums, rgb)) { ok = false; break; }
+                fr = rgb[0]; fg = rgb[1]; fb = rgb[2];
+                has_own_frgb = true;
+                frgb_dirty = true;
+                n_nums = 0;
+                continue;
+            }
             case (('R' << 8) | 'G'):
-            case (('S' << 8) | 'C'):
-                if ((op2 == (('S' << 8) | 'C') && (!stroke_cs_devrgb || n_nums != 3)) || n_nums < 3 || sl->has_dots) { ok = false; break; }
+                if (n_nums < 3 || sl->has_dots) { ok = false; break; }
                 cur_sr = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
                 cur_sg = (float)pgb_clampd(nums[n_nums - 2], 0.0, 1.0);
                 cur_sb = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
                 if (PGB_UNLIKELY(ctx->def[1] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[1], nums + n_nums - 3, rgb); cur_sr = rgb[0]; cur_sg = rgb[1]; cur_sb = rgb[2]; }
                 has_own_srgb = true;
-                stroke_cs_devrgb = true;
-                if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb)) { ok = false; break; }
+                has_own_scs = true;
+                stroke_cs = IR_CS_DEVRGB;
+                if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb, (uint8_t)stroke_cs)) { ok = false; break; }
                 n_nums = 0;
                 continue;
+            case (('S' << 8) | 'C'): {
+                float rgb[3];
+                if (sl->has_dots) { ok = false; break; }
+                if (!has_own_scs) sl->read_inherited_scs = true;
+                if (!ir_cs_eval(ctx, stroke_cs, nums, n_nums, rgb)) { ok = false; break; }
+                cur_sr = rgb[0]; cur_sg = rgb[1]; cur_sb = rgb[2];
+                has_own_srgb = true;
+                if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb, (uint8_t)stroke_cs)) { ok = false; break; }
+                n_nums = 0;
+                continue;
+            }
             case (('B' << 8) | 'T'):
                 in_text = true; tiny_text = false; bt_has_visible = false; bt_saw_tf = false;
                 bt_start = win_off + (size_t)(os - sbuf);
@@ -10069,24 +10282,24 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 continue;
             }
             if (PGB_UNLIKELY(q_depth > 0)) { ok = false; break; }
-            if (os[0] == 's' && os[1] == 'c' && os[2] == 'n' && fill_cs_devrgb && n_nums == 3) {
-                fr = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
-                fg = (float)pgb_clampd(nums[n_nums - 2], 0.0, 1.0);
-                fb = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
-                if (PGB_UNLIKELY(ctx->def[1] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[1], nums + n_nums - 3, rgb); fr = rgb[0]; fg = rgb[1]; fb = rgb[2]; }
+            if (os[0] == 's' && os[1] == 'c' && os[2] == 'n') {
+                float rgb[3];
+                if (!has_own_fcs) sl->read_inherited_fcs = true;
+                if (!ir_cs_eval(ctx, fill_cs, nums, n_nums, rgb)) { ok = false; break; }
+                fr = rgb[0]; fg = rgb[1]; fb = rgb[2];
                 has_own_frgb = true;
                 frgb_dirty = true;
                 n_nums = 0;
                 continue;
             }
-            if (os[0] == 'S' && os[1] == 'C' && os[2] == 'N' && stroke_cs_devrgb && n_nums == 3) {
+            if (os[0] == 'S' && os[1] == 'C' && os[2] == 'N') {
+                float rgb[3];
                 if (sl->has_dots) { ok = false; break; }
-                cur_sr = (float)pgb_clampd(nums[n_nums - 3], 0.0, 1.0);
-                cur_sg = (float)pgb_clampd(nums[n_nums - 2], 0.0, 1.0);
-                cur_sb = (float)pgb_clampd(nums[n_nums - 1], 0.0, 1.0);
-                if (PGB_UNLIKELY(ctx->def[1] != NULL)) { float rgb[3]; pgb_cs_to_rgb(ctx->def[1], nums + n_nums - 3, rgb); cur_sr = rgb[0]; cur_sg = rgb[1]; cur_sb = rgb[2]; }
+                if (!has_own_scs) sl->read_inherited_scs = true;
+                if (!ir_cs_eval(ctx, stroke_cs, nums, n_nums, rgb)) { ok = false; break; }
+                cur_sr = rgb[0]; cur_sg = rgb[1]; cur_sb = rgb[2];
                 has_own_srgb = true;
-                if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb)) { ok = false; break; }
+                if (!ir_push_srgb(sl, cur_sr, cur_sg, cur_sb, (uint8_t)stroke_cs)) { ok = false; break; }
                 n_nums = 0;
                 continue;
             }
@@ -10103,6 +10316,9 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
         sl->ops_len = ck.ops_len; sl->dots_len = ck.dots_len; sl->specks_len = ck.specks_len; sl->pts_len = ck.pts_len; sl->subs_len = ck.subs_len;
         if (ck.ops_len > 0) sl->ops[ck.ops_len - 1] = ck.last;
         fr = ck.fr; fg = ck.fg; fb = ck.fb; frgb_dirty = ck.frgb_dirty;
+        fill_cs = ck.fill_cs; stroke_cs = ck.stroke_cs;
+        has_own_fcs = ck.has_own_fcs; has_own_scs = ck.has_own_scs;
+        sl->read_inherited_fcs = ck.read_inherited_fcs; sl->read_inherited_scs = ck.read_inherited_scs;
         left_out = ck.left_out;
         sl->done_len = ck.off;
         sl->stop_off = cur_off;
@@ -10122,7 +10338,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
     if (ok && sp_active) ir_flush_sp(&lpath, spx, spy, &sp_n, &sp_active, &sp_closed);
     if (ok && frgb_dirty) {
         ir_op fop; memset(&fop, 0, sizeof(fop));
-        fop.kind = IR_SET_FRGB; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
+        fop.kind = IR_SET_FRGB; fop.flags = (uint8_t)fill_cs; fop.u.f3.a = fr; fop.u.f3.b = fg; fop.u.f3.c = fb;
         if (!ir_push_op(sl, fop)) ok = false;
     }
     if (ok && !ir_push_text_state(sl, &left_out, true)) ok = false;
@@ -10343,7 +10559,10 @@ static bool slice_fits(const render_ctx *rc, const ir_wave_ctx *w, const ir_slic
                   rc->oc_hidden_depth == 0 && !g->smask &&
                   g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->fill_is_pat && !g->stroke_is_pat &&
                   g->text_render_mode < 4 &&
-                  g->fill_cs_name[0] == '\0' && g->stroke_cs_name[0] == '\0' &&
+                  ir_lookup_cs_id(w->cs_names, w->n_cs, g->fill_cs_name) >= 0 &&
+                  ir_lookup_cs_id(w->cs_names, w->n_cs, g->stroke_cs_name) >= 0 &&
+                  (!sl->read_inherited_fcs || ir_lookup_cs_id(w->cs_names, w->n_cs, g->fill_cs_name) == w->init_fcs_id) &&
+                  (!sl->read_inherited_scs || ir_lookup_cs_id(w->cs_names, w->n_cs, g->stroke_cs_name) == w->init_scs_id) &&
                   memcmp(&g->ctm, &w->ctm, sizeof(pgb_mat)) == 0 &&
                   (!sl->has_disk_clip || (!rc->surf->clip && rc->lt != NULL &&
                                           (!pgb_clip_lt_is_active(rc->lt) || rc->sp <= rc->lt_base_sp))) &&
@@ -10469,11 +10688,14 @@ static void replay_slice_rest(render_ctx *rc, const uint8_t *p, size_t len, size
 enum { HALFWAY_MOST = 65536 };
 
 /* Whether slices can be reduced with the state there is, whatever object or token it is in the middle of */
-static bool wave_state_is_plain(const render_ctx *rc) {
+static bool wave_state_is_plain(render_ctx *rc) {
     const gs_state *g = &rc->stk[rc->sp];
+    ir_collect_cs(rc);
     return !rc->grp && rc->bi_len == 0 && (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt)) && rc->oc_hidden_depth == 0 &&
            !g->smask && g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->fill_is_pat &&
-           !g->stroke_is_pat && g->text_render_mode < 4 && g->fill_cs_name[0] == '\0' && g->stroke_cs_name[0] == '\0';
+           !g->stroke_is_pat && g->text_render_mode < 4 &&
+           ir_lookup_cs_id(rc->ir_cs_names, rc->ir_n_cs, g->fill_cs_name) >= 0 &&
+           ir_lookup_cs_id(rc->ir_cs_names, rc->ir_n_cs, g->stroke_cs_name) >= 0;
 }
 
 /* The state, for the slices of a wave. `tab` is where to have the shapes of the dots of its line width, or NULL to do without */
@@ -10483,10 +10705,18 @@ static void wave_ctx_of(render_ctx *rc, ir_wave_ctx *w, ir_slice *slices, speck_
     if (wpx0 <= 0.0) wpx0 = PGB_THINNEST_PX;
     /* The names of certified neutral ExtGStates, which the slices leave out */
     collect_neutral_gs_from_resources(rc);
+    ir_collect_cs(rc);
     memset(w, 0, sizeof(*w));
     w->slices = slices;
     w->ctm = g0->ctm;
     w->def = def_spaces(rc);
+    w->cs_names = rc->ir_cs_names;
+    w->cs_objs = rc->ir_cs_objs;
+    w->n_cs = rc->ir_n_cs;
+    w->init_fcs_id = ir_lookup_cs_id(rc->ir_cs_names, rc->ir_n_cs, g0->fill_cs_name);
+    w->init_scs_id = ir_lookup_cs_id(rc->ir_cs_names, rc->ir_n_cs, g0->stroke_cs_name);
+    if (w->init_fcs_id < 0) w->init_fcs_id = IR_CS_DEVRGB;
+    if (w->init_scs_id < 0) w->init_scs_id = IR_CS_DEVRGB;
     w->keep_tiny = resources_have_type3(rc) || g0->text_render_mode >= 4;
     w->tz = g0->tz;
     w->ctm_scale = g0->ctm_scale;
@@ -10530,7 +10760,8 @@ static void slice_reset(ir_slice *sl, int H) {
     sl->has_dots = false; sl->dot_has_own_rgb = false; sl->dot_has_own_lw = false;
     sl->used_stroke_cap = false; sl->dot_y0 = H; sl->dot_y1 = 0;
     sl->has_end_cur = false; sl->ok = false;
-    sl->read_inherited_frgb = false; sl->needs_empty_path_at_entry = false;
+    sl->read_inherited_frgb = false; sl->read_inherited_fcs = false; sl->read_inherited_scs = false;
+    sl->needs_empty_path_at_entry = false;
     sl->has_cont = false; sl->has_disk_clip = false;
     sl->specks_len = 0; sl->specks_open = sl->asked_pen = sl->asked_first_lw = false;
 }
@@ -10739,12 +10970,13 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                 }
                 case IR_SET_FRGB:
                     g->fr = op->u.f3.a; g->fg = op->u.f3.b; g->fb = op->u.f3.c;
-                    g->fill_is_pat = false; g->fill_cs_name[0] = '\0';
+                    g->fill_is_pat = false;
+                    ir_apply_cs_name(w, op->flags, g->fill_cs_name, sizeof(g->fill_cs_name));
                     break;
                 case IR_SET_SRGB:
                     g->stroke_is_pat = false;
                     g->sr = op->u.f3.a; g->sg = op->u.f3.b; g->sb = op->u.f3.c;
-                    g->stroke_cs_name[0] = '\0';
+                    ir_apply_cs_name(w, op->flags, g->stroke_cs_name, sizeof(g->stroke_cs_name));
                     break;
                 case IR_SET_LW:
                     g->lw = op->u.num;
@@ -11253,6 +11485,7 @@ static bool ahead_fits(render_ctx *rc, const ir_ahead *a) {
            now.stroke_cap == w->stroke_cap && now.allow_full_fill == w->allow_full_fill && now.allow_disk_clip == w->allow_disk_clip &&
            now.has_rect_clip == w->has_rect_clip && now.has_mask_clip == w->has_mask_clip && now.clip_x0 == w->clip_x0 && now.clip_y0 == w->clip_y0 &&
            now.clip_x1 == w->clip_x1 && now.clip_y1 == w->clip_y1 &&
+           now.n_cs == w->n_cs && now.init_fcs_id == w->init_fcs_id && now.init_scs_id == w->init_scs_id &&
            now.n_neutral_gs == w->n_neutral_gs && memcmp(now.neutral_gs, w->neutral_gs, sizeof(now.neutral_gs)) == 0;
 }
 

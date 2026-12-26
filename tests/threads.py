@@ -99,6 +99,29 @@ def forms_page(path, r):
     write(path, objects)
 
 
+def calrgb_wave_page(path, r):
+    """Large (> 300 KB) content stream using CalRGB, CalGray, and DeviceRGB across parallel IR slices."""
+    ops = ['/C1 cs /C1 CS 1.5 w']
+    for k in range(6000):
+        x = (k * 17) % 580 + 5
+        y = (k * 31) % 580 + 5
+        if k % 300 == 0:
+            ops.append('/C1 cs' if (k // 300) % 2 == 0 else '/C2 cs')
+        if (k // 300) % 2 == 0:
+            ops.append('%.3f %.3f %.3f scn %.1f %.1f 12 10 re f' % (r.random(), r.random(), r.random(), x, y))
+        else:
+            ops.append('%.3f scn %.1f %.1f 10 8 re f' % (r.random(), x, y))
+        if k % 15 == 0:
+            ops.append('%.3f %.3f %.3f SCN %.1f %.1f m %.1f %.1f l S' % (r.random(), r.random(), r.random(), x, y, x + 15, y + 12))
+    data = '\n'.join(ops).encode()
+    res = (b'/ColorSpace<</C1[/CalRGB<</WhitePoint[0.9505 1 1.089]/Gamma[2.2 2.2 2.2]'
+           b'/Matrix[0.1805 0.0722 0.9505 0.3576 0.7152 0.1192 0.4124 0.2126 0.0193]>>]'
+           b'/C2[/CalGray<</WhitePoint[0.9505 1 1.089]/Gamma 1.8>>]>>')
+    write(path, [b'<</Type/Catalog/Pages 2 0 R>>', b'<</Type/Pages/Kids[3 0 R]/Count 1>>',
+                 b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 600]/Contents 4 0 R/Resources<<' + res + b'>>>>',
+                 stream(b'', data)])
+
+
 def drawn(path, side, threads):
     out = path[:-4] + '_%d' % threads
     subprocess.run([exe, path, str(side), out, '1'], env={**os.environ, 'PGB_THREADS': str(threads)}, stdout=subprocess.DEVNULL)
@@ -113,7 +136,7 @@ def drawn(path, side, threads):
 bad = 0
 for i in range(pages):
     r, path = random.Random('%d %d' % (seed, i)), os.path.join('threads', 'p%03d.pdf' % i)
-    (forms_page if i % 4 == 3 else shapes_page)(path, r)
+    (calrgb_wave_page if i == 0 else forms_page if i % 4 == 3 else shapes_page)(path, r)
     side = r.choice([500, 700, 1000])
     one = drawn(path, side, 1)
     other = [n for n in (2, 3, 4, 8) if drawn(path, side, n) != one]

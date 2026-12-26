@@ -1,20 +1,22 @@
 #include "pgb_internal.h"
 #include "pgb_cmyk_profile.h"
 
-/* Colours to sRGB through ICC profiles (ICC.1:2010). CMYK uses the profile embedded in the document or, for DeviceCMYK,
- * that of a standard offset printing condition; only the direction from device to Lab matters, so only the AToB tables
- * are read. RGB and gray profiles are read when they are made of curves and a matrix. */
+/* Colours to sRGB through ICC profiles (ICC.1:2010). Supports AToB LUT tags (lut8, lut16, lutAToB)
+ * for Gray, RGB, and CMYK profiles with Lab or XYZ PCS, plus TRC/matrix profiles for Gray and RGB. */
 
 #define ICC_CURVE 1024
 
 struct pgb_icc {
-    int grid[4];            /* points of the table along each ink */
+    int n_in;               /* 1 (Gray), 3 (RGB), or 4 (CMYK) */
+    bool is_lut;            /* true: AToB LUT pipeline; false: TRC + optional 3x3 matrix */
+    bool pcs_xyz;           /* true: PCS is D50 XYZ (u1Fixed15); false: PCS is D50 Lab */
+    int grid[4];            /* points of the table along each input channel */
     float *in[4];           /* ICC_CURVE + 1 samples each */
     float *clut;            /* three values per point, 0..1 */
     float *mid[3];          /* curves before the matrix, or NULL */
     float *out[3];
     bool has_mat;
-    double mat[12];         /* in RGB and gray profiles, from device to linear sRGB */
+    double mat[12];         /* 3x3 matrix (+ 3 offsets for mAB); for RGB matrix profiles, device to linear sRGB */
     double l_max, ab_max;   /* what 1.0 means in L*, and in a* and b* (which start at -128) */
     float *fast;            /* PGB_CMYK_FAST^4 sRGB points, built for the first large image */
     pthread_mutex_t mu;
@@ -89,9 +91,9 @@ static bool curve_set(const uint8_t *p, size_t len, size_t at, int n, float **ou
     return true;
 }
 
-static bool clut_load(pgb_icc *f, const uint8_t *p, size_t len, int bytes) {
+static bool clut_load(pgb_icc *f, const uint8_t *p, size_t len, int bytes, int n_in) {
     size_t n = 3;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < n_in; i++) {
         if (f->grid[i] < 2) return false;
         n *= (size_t)f->grid[i];
         if (n > (size_t)1 << 26) return false;
@@ -105,48 +107,66 @@ static bool clut_load(pgb_icc *f, const uint8_t *p, size_t len, int bytes) {
 }
 
 /* lut8Type and lut16Type */
-static bool lut_load(pgb_icc *f, const uint8_t *p, size_t len) {
+static bool lut_load(pgb_icc *f, const uint8_t *p, size_t len, int n_in) {
     const int bytes = p[3] == '1' ? 1 : 2;
-    size_t at = bytes == 1 ? 48 : 52, n_in = 256, n_out = 256;
-    if (len < at || p[8] != 4 || p[9] != 3) return false;
+    size_t at = bytes == 1 ? 48 : 52, n_in_ent = 256, n_out_ent = 256;
+    if (len < at || p[8] != n_in || p[9] != 3 || p[10] < 2) return false;
     if (bytes == 2) {
-        n_in = be16(p + 48);
-        n_out = be16(p + 50);
-        if (n_in < 2 || n_in > 4096 || n_out < 2 || n_out > 4096) return false;
+        n_in_ent = be16(p + 48);
+        n_out_ent = be16(p + 50);
+        if (n_in_ent < 2 || n_in_ent > 4096 || n_out_ent < 2 || n_out_ent > 4096) return false;
     }
-    for (int i = 0; i < 4; i++) f->grid[i] = p[10];
     size_t cells = 3;
-    for (int i = 0; i < 4; i++) cells *= p[10];
+    for (int i = 0; i < n_in; i++) {
+        f->grid[i] = p[10];
+        cells *= (size_t)p[10];
+        if (cells > (size_t)1 << 26) return false;
+    }
     const size_t b = (size_t)bytes;
-    if (at + (4 * n_in + cells + 3 * n_out) * b > len) return false;
-    for (int i = 0; i < 4; i++) if (!(f->in[i] = curve_from_table(p + at + (size_t)i * n_in * b, n_in, bytes))) return false;
-    at += 4 * n_in * b;
-    if (!clut_load(f, p + at, len - at, bytes)) return false;
+    if (at + ((size_t)n_in * n_in_ent + cells + 3u * n_out_ent) * b > len) return false;
+    for (int i = 0; i < n_in; i++) {
+        if (!(f->in[i] = curve_from_table(p + at + (size_t)i * n_in_ent * b, n_in_ent, bytes))) return false;
+    }
+    at += (size_t)n_in * n_in_ent * b;
+    if (!clut_load(f, p + at, len - at, bytes, n_in)) return false;
     at += cells * b;
-    for (int i = 0; i < 3; i++) if (!(f->out[i] = curve_from_table(p + at + (size_t)i * n_out * b, n_out, bytes))) return false;
+    for (int i = 0; i < 3; i++) {
+        if (!(f->out[i] = curve_from_table(p + at + (size_t)i * n_out_ent * b, n_out_ent, bytes))) return false;
+    }
     /* The 16 bit tables keep the old encoding of Lab, where 100 is FF00 */
     f->l_max = bytes == 1 ? 100.0 : 100.0 * 65535.0 / 65280.0;
     f->ab_max = bytes == 1 ? 255.0 : 65535.0 / 256.0;
+    f->n_in = n_in;
+    f->is_lut = true;
     return true;
 }
 
 /* lutAToBType */
-static bool mab_load(pgb_icc *f, const uint8_t *p, size_t len) {
-    if (len < 32 || p[8] != 4 || p[9] != 3) return false;
+static bool mab_load(pgb_icc *f, const uint8_t *p, size_t len, int n_in) {
+    if (len < 32 || p[8] != n_in || p[9] != 3) return false;
     const size_t b = be32(p + 12), mat = be32(p + 16), m = be32(p + 20), clut = be32(p + 24), a = be32(p + 28);
-    if (!b || !clut || !a || clut > len || len - clut < 20) return false;
-    if (!curve_set(p, len, b, 3, f->out) || !curve_set(p, len, a, 4, f->in)) return false;
+    if (!b) return false;
+    if (!curve_set(p, len, b, 3, f->out)) return false;
+    if (clut) {
+        if (!a || clut > len || len - clut < 20) return false;
+        if (!curve_set(p, len, a, n_in, f->in)) return false;
+        for (int i = 0; i < n_in; i++) f->grid[i] = p[clut + (size_t)i];
+        if (p[clut + 16] != 1 && p[clut + 16] != 2) return false;
+        if (!clut_load(f, p + clut + 20, len - clut - 20, p[clut + 16], n_in)) return false;
+    } else if (a || (n_in != 1 && n_in != 3)) {
+        return false;
+    }
     if (m && !curve_set(p, len, m, 3, f->mid)) return false;
     if (mat) {
         if (mat > len || len - mat < 48) return false;
         for (int i = 0; i < 12; i++) f->mat[i] = s15f16(p + mat + 4 * (size_t)i);
         f->has_mat = true;
     }
-    for (int i = 0; i < 4; i++) f->grid[i] = p[clut + (size_t)i];
-    if (p[clut + 16] != 1 && p[clut + 16] != 2) return false;
     f->l_max = 100.0;
     f->ab_max = 255.0;
-    return clut_load(f, p + clut + 20, len - clut - 20, p[clut + 16]);
+    f->n_in = n_in;
+    f->is_lut = true;
+    return true;
 }
 
 void pgb_icc_free(pgb_icc *f) {
@@ -159,8 +179,10 @@ void pgb_icc_free(pgb_icc *f) {
     free(f);
 }
 
-pgb_icc *pgb_icc_load_cmyk(const uint8_t *d, size_t len) {
-    if (len < 132 || memcmp(d + 16, "CMYK", 4) != 0 || memcmp(d + 20, "Lab ", 4) != 0) return NULL;
+static bool load_a2b_lut(pgb_icc *f, const uint8_t *d, size_t len, int n_in) {
+    const bool pcs_lab = memcmp(d + 20, "Lab ", 4) == 0;
+    const bool pcs_xyz = memcmp(d + 20, "XYZ ", 4) == 0;
+    if (!pcs_lab && !pcs_xyz) return false;
     size_t n = be32(d + 128);
     const uint8_t *best = NULL;
     size_t best_len = 0;
@@ -171,17 +193,51 @@ pgb_icc *pgb_icc_load_cmyk(const uint8_t *d, size_t len) {
         /* AToB1 is the relative colorimetric one, the initial intent of a page */
         if (t[3] == '1' || (t[3] == '0' && !best)) { best = d + off; best_len = sz; }
     }
-    if (!best) return NULL;
+    if (!best) return false;
+    f->pcs_xyz = pcs_xyz;
+    return memcmp(best, "mAB ", 4) == 0 ? mab_load(f, best, best_len, n_in)
+         : (memcmp(best, "mft1", 4) == 0 || memcmp(best, "mft2", 4) == 0) && lut_load(f, best, best_len, n_in);
+}
+
+pgb_icc *pgb_icc_load_cmyk(const uint8_t *d, size_t len) {
+    if (len < 132 || memcmp(d + 16, "CMYK", 4) != 0) return NULL;
     pgb_icc *f = (pgb_icc *)calloc(1, sizeof(pgb_icc));
     if (!f) return NULL;
     pthread_mutex_init(&f->mu, NULL);
-    bool ok = memcmp(best, "mAB ", 4) == 0 ? mab_load(f, best, best_len)
-            : (memcmp(best, "mft1", 4) == 0 || memcmp(best, "mft2", 4) == 0) && lut_load(f, best, best_len);
-    if (!ok) { pgb_icc_free(f); return NULL; }
+    if (!load_a2b_lut(f, d, len, 4)) { pgb_icc_free(f); return NULL; }
     return f;
 }
 
-/* Interpolation in a table of four inputs and three outputs: straight along the first, tetrahedral in the other three */
+/* Interpolation in a table of 1, 3, or 4 inputs and 3 outputs (linear in 1D, tetrahedral in 3D, linear+tetrahedral in 4D) */
+static void clut_eval_1(const float *t, int g0, float x0, float out[3]) {
+    float v = (x0 > 0.0f ? (x0 < 1.0f ? x0 : 1.0f) : 0.0f) * (float)(g0 - 1);
+    int k = (int)v;
+    if (k >= g0 - 1) k = g0 - 2;
+    float fr = v - (float)k;
+    const float *p = t + (ptrdiff_t)k * 3;
+    for (int c = 0; c < 3; c++) out[c] = p[c] + fr * (p[c + 3] - p[c]);
+}
+
+static void clut_eval_3(const float *t, const int grid[3], const float x[3], float out[3]) {
+    const int step[3] = { grid[1] * grid[2] * 3, grid[2] * 3, 3 };
+    float fr[3];
+    const float *p = t;
+    for (int i = 0; i < 3; i++) {
+        float v = (x[i] > 0.0f ? (x[i] < 1.0f ? x[i] : 1.0f) : 0.0f) * (float)(grid[i] - 1);
+        int k = (int)v;
+        if (k >= grid[i] - 1) k = grid[i] - 2;
+        fr[i] = v - (float)k;
+        p += (ptrdiff_t)k * step[i];
+    }
+    int o[3] = { 0, 1, 2 };
+    if (fr[o[0]] < fr[o[1]]) { int s = o[0]; o[0] = o[1]; o[1] = s; }
+    if (fr[o[1]] < fr[o[2]]) { int s = o[1]; o[1] = o[2]; o[2] = s; }
+    if (fr[o[0]] < fr[o[1]]) { int s = o[0]; o[0] = o[1]; o[1] = s; }
+    const float w0 = 1.0f - fr[o[0]], w1 = fr[o[0]] - fr[o[1]], w2 = fr[o[1]] - fr[o[2]], w3 = fr[o[2]];
+    const int s1 = step[o[0]], s2 = s1 + step[o[1]], s3 = s2 + step[o[2]];
+    for (int c = 0; c < 3; c++) out[c] = w0 * p[c] + w1 * p[c + s1] + w2 * p[c + s2] + w3 * p[c + s3];
+}
+
 static void clut_eval(const float *t, const int grid[4], const float x[4], float out[3]) {
     const int step[4] = { grid[1] * grid[2] * grid[3] * 3, grid[2] * grid[3] * 3, grid[3] * 3, 3 };
     float fr[4];
@@ -221,7 +277,54 @@ static float srgb_curve(double l) {
     return l <= 0.0 ? 0.0f : l >= 1.0 ? 1.0f : (float)(l <= 0.0031308 ? 12.92 * l : 1.055 * pow(l, 1.0 / 2.4) - 0.055);
 }
 
+static double lab_inv(double f) { return f > 6.0 / 29.0 ? f * f * f : (108.0 / 841.0) * (f - 4.0 / 29.0); }
+
+static void icc_eval_lut(const pgb_icc *f, const double *c, float rgb[3]) {
+    float v[3];
+    if (f->clut) {
+        float x[4];
+        for (int i = 0; i < f->n_in; i++) x[i] = curve_at(f->in[i], (float)c[i]);
+        if (f->n_in == 4)      clut_eval(f->clut, f->grid, x, v);
+        else if (f->n_in == 3) clut_eval_3(f->clut, f->grid, x, v);
+        else                   clut_eval_1(f->clut, f->grid[0], x[0], v);
+    } else if (f->n_in == 3) {
+        for (int i = 0; i < 3; i++) v[i] = (float)pgb_clampd(c[i], 0.0, 1.0);
+    } else {
+        v[0] = v[1] = v[2] = (float)pgb_clampd(c[0], 0.0, 1.0);
+    }
+    if (f->mid[0]) for (int i = 0; i < 3; i++) v[i] = curve_at(f->mid[i], v[i]);
+    if (f->has_mat) {
+        const double *m = f->mat;
+        float w[3];
+        for (int i = 0; i < 3; i++) w[i] = (float)(m[i * 3] * v[0] + m[i * 3 + 1] * v[1] + m[i * 3 + 2] * v[2] + m[9 + i]);
+        memcpy(v, w, sizeof(v));
+    }
+    double X, Y, Z;
+    if (f->pcs_xyz) {
+        const double xyz_scale = 65535.0 / 32768.0;
+        X = curve_at(f->out[0], v[0]) * xyz_scale;
+        Y = curve_at(f->out[1], v[1]) * xyz_scale;
+        Z = curve_at(f->out[2], v[2]) * xyz_scale;
+    } else {
+        const double L = curve_at(f->out[0], v[0]) * f->l_max;
+        const double a = curve_at(f->out[1], v[1]) * f->ab_max - 128.0;
+        const double b = curve_at(f->out[2], v[2]) * f->ab_max - 128.0;
+        const double fy = (L + 16.0) / 116.0;
+        X = 0.9642 * lab_inv(fy + a / 500.0);
+        Y = lab_inv(fy);
+        Z = 0.8249 * lab_inv(fy - b / 200.0);
+    }
+    const double *M = k_d50_to_srgb;
+    for (int i = 0; i < 3; i++) {
+        rgb[i] = srgb_curve(M[i * 3] * X + M[i * 3 + 1] * Y + M[i * 3 + 2] * Z);
+    }
+}
+
 void pgb_icc_matrix(const pgb_icc *f, const double *c, float rgb[3]) {
+    if (f->is_lut) {
+        icc_eval_lut(f, c, rgb);
+        return;
+    }
     if (!f->has_mat) {
         rgb[0] = rgb[1] = rgb[2] = srgb_curve(curve_at(f->in[0], (float)c[0]));
         return;
@@ -244,29 +347,42 @@ static const uint8_t *tag_find(const uint8_t *d, size_t len, const char *name, s
 
 pgb_icc *pgb_icc_load_matrix(const uint8_t *d, size_t len, int n) {
     if (len < 132 || (n != 1 && n != 3) || memcmp(d + 16, n == 1 ? "GRAY" : "RGB ", 4) != 0) return NULL;
-    size_t sz = 0, used = 0;
-    if (n == 3 && (memcmp(d + 20, "XYZ ", 4) != 0 || tag_find(d, len, "A2B0", &sz))) return NULL;
     pgb_icc *f = (pgb_icc *)calloc(1, sizeof(pgb_icc));
     if (!f) return NULL;
     pthread_mutex_init(&f->mu, NULL);
-    static const char *const curve[3] = { "rTRC", "gTRC", "bTRC" }, *const column[3] = { "rXYZ", "gXYZ", "bXYZ" };
-    double m[9];
-    bool ok = true;
-    for (int i = 0; ok && i < n; i++) {
-        const uint8_t *t = tag_find(d, len, n == 1 ? "kTRC" : curve[i], &sz);
-        f->in[i] = t ? curve_element(t, sz, &used) : NULL;
-        ok = f->in[i] != NULL;
-        if (!ok || n == 1) continue;
-        t = tag_find(d, len, column[i], &sz);
-        ok = t && sz >= 20;
-        for (int k = 0; ok && k < 3; k++) m[k * 3 + i] = s15f16(t + 8 + 4 * k);
-    }
-    if (ok && n == 3) {
-        f->has_mat = true;
-        for (int i = 0; i < 9; i++) {
-            const int r = i / 3, c = i % 3;
-            f->mat[i] = k_d50_to_srgb[r * 3] * m[c] + k_d50_to_srgb[r * 3 + 1] * m[3 + c] + k_d50_to_srgb[r * 3 + 2] * m[6 + c];
+    bool ok = false;
+    size_t sz = 0, used = 0;
+    if (tag_find(d, len, "A2B1", &sz) || tag_find(d, len, "A2B0", &sz)) {
+        ok = load_a2b_lut(f, d, len, n);
+        if (!ok) {
+            pgb_icc_free(f);
+            f = (pgb_icc *)calloc(1, sizeof(pgb_icc));
+            if (!f) return NULL;
+            pthread_mutex_init(&f->mu, NULL);
         }
+    }
+    if (!ok) {
+        if (n == 3 && memcmp(d + 20, "XYZ ", 4) != 0) { pgb_icc_free(f); return NULL; }
+        static const char *const curve[3] = { "rTRC", "gTRC", "bTRC" }, *const column[3] = { "rXYZ", "gXYZ", "bXYZ" };
+        double m[9];
+        ok = true;
+        for (int i = 0; ok && i < n; i++) {
+            const uint8_t *t = tag_find(d, len, n == 1 ? "kTRC" : curve[i], &sz);
+            f->in[i] = t ? curve_element(t, sz, &used) : NULL;
+            ok = f->in[i] != NULL;
+            if (!ok || n == 1) continue;
+            t = tag_find(d, len, column[i], &sz);
+            ok = t && sz >= 20;
+            for (int k = 0; ok && k < 3; k++) m[k * 3 + i] = s15f16(t + 8 + 4 * k);
+        }
+        if (ok && n == 3) {
+            f->has_mat = true;
+            for (int i = 0; i < 9; i++) {
+                const int r = i / 3, c = i % 3;
+                f->mat[i] = k_d50_to_srgb[r * 3] * m[c] + k_d50_to_srgb[r * 3 + 1] * m[3 + c] + k_d50_to_srgb[r * 3 + 2] * m[6 + c];
+            }
+        }
+        f->n_in = n;
     }
     /* Almost every profile is that of sRGB: those are left to the direct path */
     bool same = true;
@@ -280,8 +396,6 @@ pgb_icc *pgb_icc_load_matrix(const uint8_t *d, size_t len, int n) {
     return f;
 }
 
-static double lab_inv(double f) { return f > 6.0 / 29.0 ? f * f * f : (108.0 / 841.0) * (f - 4.0 / 29.0); }
-
 void pgb_icc_cmyk(const pgb_icc *f, const double c[4], float rgb[3]) {
     if (!f) {
         pthread_once(&g_default_once, default_load);
@@ -291,24 +405,7 @@ void pgb_icc_cmyk(const pgb_icc *f, const double c[4], float rgb[3]) {
         for (int i = 0; i < 3; i++) rgb[i] = (float)pgb_clampd((1.0 - c[i]) * (1.0 - c[3]), 0.0, 1.0);
         return;
     }
-    float x[4], v[3];
-    for (int i = 0; i < 4; i++) x[i] = curve_at(f->in[i], (float)c[i]);
-    clut_eval(f->clut, f->grid, x, v);
-    if (f->mid[0]) for (int i = 0; i < 3; i++) v[i] = curve_at(f->mid[i], v[i]);
-    if (f->has_mat) {
-        const double *m = f->mat;
-        float w[3];
-        for (int i = 0; i < 3; i++) w[i] = (float)(m[i * 3] * v[0] + m[i * 3 + 1] * v[1] + m[i * 3 + 2] * v[2] + m[9 + i]);
-        memcpy(v, w, sizeof(v));
-    }
-    const double L = curve_at(f->out[0], v[0]) * f->l_max;
-    const double a = curve_at(f->out[1], v[1]) * f->ab_max - 128.0, b = curve_at(f->out[2], v[2]) * f->ab_max - 128.0;
-    const double fy = (L + 16.0) / 116.0;
-    const double X = 0.9642 * lab_inv(fy + a / 500.0), Y = lab_inv(fy), Z = 0.8249 * lab_inv(fy - b / 200.0);
-    const double *M = k_d50_to_srgb;
-    for (int i = 0; i < 3; i++) {
-        rgb[i] = srgb_curve(M[i * 3] * X + M[i * 3 + 1] * Y + M[i * 3 + 2] * Z);
-    }
+    icc_eval_lut(f, c, rgb);
 }
 
 const float *pgb_icc_fast_table(const pgb_icc *cf) {
