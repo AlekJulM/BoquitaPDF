@@ -97,9 +97,7 @@ jobs:
           import numpy as np
 
           cases = [
-              ("6972540", [1]),
               ("6152984", [1]),
-              ("5394607", [1]),
           ]
           exe_now = os.path.abspath("build/boquitapdf")
           tmp = tempfile.mkdtemp()
@@ -303,59 +301,74 @@ jobs:
                           for (px, py) in [(136, 138), (100, 150), (300, 400), (200, 500)]:
                               print(f"    PX({px},{py}): B={tuple(int(v) for v in im_b[py,px])} M={tuple(int(v) for v in im_m[py,px])}", flush=True)
                   elif doc_id == "6152984" and p == 1:
-                      c7 = mutool_show(pdf, "7", binary=True).decode("latin1", "replace")
-                      # Find all text operators near WORST_BLK=(47,4) (x_pdf~420..460, y_pdf~845..885) and (49,87) (x_pdf~440..470, y_pdf~100..130)
-                      for label, xlo, xhi, ylo, yhi in [("TOP_47_4", 390, 480, 840, 895), ("BOT_49_87", 410, 490, 80, 145)]:
-                          print(f"    === OPS near {label} ===", flush=True)
-                          for m in re.finditer(r"([\d.\-]+)\s+([\d.\-]+)\s+Tm([^E]{0,220})", c7):
-                              tx, ty = float(m.group(1)), float(m.group(2))
-                              if xlo <= tx <= xhi and ylo <= ty <= yhi:
-                                  print(f"      Tm({tx},{ty}): {' '.join(m.group(3).split())}", flush=True)
-                      # Inspect ALL glyphs of TTF 17 that have comp > 8 or odd flags or depth > 1, and inspect glyphs in MCID 5
-                      raw = mutool_show(pdf, "17", binary=True)
-                      ntab = struct.unpack(">H", raw[4:6])[0]
-                      tabs = {raw[12+16*i:16+16*i].decode("latin1"): struct.unpack(">II", raw[20+16*i:28+16*i]) for i in range(ntab)}
-                      lo, _ = tabs["loca"]; go, _ = tabs["glyf"]; ho, _ = tabs["head"]
-                      lf = struct.unpack(">h", raw[ho+50:ho+52])[0]
-                      mo, _ = tabs["maxp"]; ng = struct.unpack(">H", raw[mo+4:mo+6])[0]
-                      def ginfo(gid):
-                          o0, o1 = (struct.unpack(">HH", raw[lo+2*gid:lo+2*gid+4]) if lf == 0 else struct.unpack(">II", raw[lo+4*gid:lo+4*gid+8]))
-                          if lf == 0: o0 *= 2; o1 *= 2
-                          if o1 <= o0: return (0, 0, [])
-                          nc, x0, y0, x1, y1 = struct.unpack(">hhhhh", raw[go+o0:go+o0+10])
-                          comps = []
-                          if nc < 0:
-                              pp = go + o0 + 10
-                              for _ in range(128):
-                                  if pp + 4 > go + o1: break
-                                  fl, sg = struct.unpack(">HH", raw[pp:pp+4]); pp += 4
-                                  dx, dy = struct.unpack(">hh", raw[pp:pp+4]) if (fl & 1) else struct.unpack(">bb", raw[pp:pp+2])
-                                  pp += 4 if (fl & 1) else 2
-                                  pp += 2 if (fl & 8) else 4 if (fl & 64) else 8 if (fl & 128) else 0
-                                  comps.append((hex(fl), sg, dx, dy))
-                                  if not (fl & 32): break
-                          return (o1 - o0, nc, comps)
-                      for gid in (0x0BD7, 0x0851, 0x03F7, 0x0907, 0x14B5):
-                          gl, nc, cs = ginfo(gid)
-                          sub_nc = [(sg, ginfo(sg)[1]) for _, sg, _, _ in cs]
-                          print(f"    G 0x{gid:04x}: len={gl} nc={nc} ncomp={len(cs)} subs={sub_nc}", flush=True)
-                      # Check if ANY glyph in TTF 17 has > 64 comps, nested comps, or self-overlapping contours, or zero-width strokes
-                      max_comp = 0; n_nested = 0
-                      for g in range(ng):
-                          gl, nc, cs = ginfo(g)
-                          if len(cs) > max_comp: max_comp = len(cs)
-                          for _, sg, _, _ in cs:
-                              if ginfo(sg)[1] < 0: n_nested += 1
-                      print(f"    TTF17_STATS: max_comp={max_comp} n_nested={n_nested}", flush=True)
-                      # Print pixel patch at BOT_49_87 (bx=49, by=87 -> x=384..408, y=688..712)
-                      for tag, im in (("B", im_b), ("M", im_m), ("P", im_p)):
-                          patch = im[688:712, 384:408].mean(2)
-                          print(f"    BOT49_87_{tag} (mean={patch.mean():.1f}):", flush=True)
-                          for row in patch[::2]:
-                              print("      " + "".join(" .:-=+*#%@"[min(9, int((255 - v) / 26))] for v in row), flush=True)
-                      # Also test Boquita with a modified copy of 6152984 where '2 Tr' is replaced by '0 Tr' vs MuPDF!
-                      # Compare B(2Tr) vs M(2Tr) and check what stroke width B vs M produces on a 0.37267 w stroke!
-                      print("    B_vs_M_on_2Tr_check: checking 0.37267 w vs outline", flush=True)
+                      for objn in (17, 14):
+                          raw = mutool_show(pdf, str(objn), binary=True)
+                          ntab = struct.unpack(">H", raw[4:6])[0]
+                          tabs = {raw[12+16*i:16+16*i].decode("latin1"): struct.unpack(">II", raw[20+16*i:28+16*i]) for i in range(ntab)}
+                          print(f"    === TTF {objn} tables ===", {k: v[1] for k, v in tabs.items() if k in ("fpgm", "prep", "cvt ", "maxp", "head", "glyf")}, flush=True)
+                          mo, ml = tabs["maxp"]
+                          if ml >= 32:
+                              mx = struct.unpack(">13H", raw[mo+6:mo+32])
+                              print(f"      maxp: maxPts={mx[0]} maxCont={mx[1]} maxCompPts={mx[2]} maxCompCont={mx[3]} maxZones={mx[4]} maxTw={mx[5]} maxStor={mx[6]} maxFDefs={mx[7]} maxIDefs={mx[8]} maxStk={mx[9]} maxSzI={mx[10]} maxCompEl={mx[11]} maxCompDep={mx[12]}", flush=True)
+                          def scan_ops(buf):
+                              ops = set(); i = 0
+                              while i < len(buf):
+                                  op = buf[i]; ops.add(op); i += 1
+                                  if op == 0x40: i += 1 + (buf[i] if i < len(buf) else 0)
+                                  elif op == 0x41: i += 1 + 2 * (buf[i] if i < len(buf) else 0)
+                                  elif 0xB0 <= op <= 0xB7: i += (op - 0xB0) + 1
+                                  elif 0xB8 <= op <= 0xBF: i += 2 * ((op - 0xB8) + 1)
+                              return ops
+                          all_ops = set()
+                          for tn in ("fpgm", "prep"):
+                              if tn in tabs:
+                                  to, tl = tabs[tn]
+                                  ops = scan_ops(raw[to:to+tl])
+                                  all_ops |= ops
+                                  print(f"      {tn}(len={tl}) ops({len(ops)}):", sorted(hex(x) for x in ops), flush=True)
+                          lo, _ = tabs["loca"]; go, _ = tabs["glyf"]; ho, _ = tabs["head"]
+                          lf = struct.unpack(">h", raw[ho+50:ho+52])[0]
+                          ng = struct.unpack(">H", raw[mo+4:mo+6])[0]
+                          g_ops = set(); n_gi = 0; n_ci = 0; sample_ci = []
+                          for gid in range(ng):
+                              o0, o1 = (struct.unpack(">HH", raw[lo+2*gid:lo+2*gid+4]) if lf == 0 else struct.unpack(">II", raw[lo+4*gid:lo+4*gid+8]))
+                              if lf == 0: o0 *= 2; o1 *= 2
+                              if o1 <= o0 + 10: continue
+                              nc = struct.unpack(">h", raw[go+o0:go+o0+2])[0]
+                              if nc > 0:
+                                  ip = go + o0 + 10 + 2 * nc
+                                  if ip + 2 <= go + o1:
+                                      il = struct.unpack(">H", raw[ip:ip+2])[0]
+                                      if il > 0:
+                                          n_gi += 1
+                                          g_ops |= scan_ops(raw[ip+2:ip+2+il])
+                              elif nc < 0:
+                                  pp = go + o0 + 10
+                                  has_i = False
+                                  for _ in range(128):
+                                      if pp + 4 > go + o1: break
+                                      fl = struct.unpack(">H", raw[pp:pp+2])[0]; pp += 4
+                                      if fl & 0x100: has_i = True
+                                      pp += (4 if (fl & 1) else 2) + (2 if (fl & 8) else 4 if (fl & 64) else 8 if (fl & 128) else 0)
+                                      if not (fl & 32): break
+                                  if has_i and pp + 2 <= go + o1:
+                                      il = struct.unpack(">H", raw[pp:pp+2])[0]
+                                      if il > 0:
+                                          n_ci += 1
+                                          g_ops |= scan_ops(raw[pp+2:pp+2+il])
+                                          if len(sample_ci) < 3:
+                                              sample_ci.append((hex(gid), il, raw[pp+2:pp+2+min(il, 64)].hex()))
+                          print(f"      glyf instr: simp={n_gi} comp={n_ci} g_ops({len(g_ops)}):", sorted(hex(x) for x in g_ops), flush=True)
+                          print(f"      all_ops({len(all_ops | g_ops)}):", sorted(hex(x) for x in (all_ops | g_ops)), flush=True)
+                          print(f"      sample_ci:", sample_ci, flush=True)
+                          if objn == 17:
+                              for sg in (446, 397, 294, 403):
+                                  o0, o1 = (struct.unpack(">HH", raw[lo+2*sg:lo+2*sg+4]) if lf == 0 else struct.unpack(">II", raw[lo+4*sg:lo+4*sg+8]))
+                                  if lf == 0: o0 *= 2; o1 *= 2
+                                  nc, x0, y0, x1, y1 = struct.unpack(">hhhhh", raw[go+o0:go+o0+10])
+                                  ends = struct.unpack(f">{nc}H", raw[go+o0+10:go+o0+10+2*nc]) if nc > 0 else ()
+                                  il = struct.unpack(">H", raw[go+o0+10+2*nc:go+o0+12+2*nc])[0] if nc > 0 else 0
+                                  print(f"      sub_gid {sg}: nc={nc} box=({x0},{y0},{x1},{y1}) ends={ends} ilen={il}", flush=True)
                   elif doc_id == "5394607" and p == 1:
                       # Compare B vs M vs P on worst block!
                       c5 = mutool_show(pdf, "5", binary=True).decode("latin1", "replace")
