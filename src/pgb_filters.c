@@ -633,29 +633,219 @@ static void jpeg_init_ycc(void) {
 
 static inline uint8_t jpeg_u8(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
+static inline int jpeg_g_off(int cb, int cr) {
+    const uint32_t c_g = (512u << 16) - (uint32_t)g_jpeg_gb[cb] - (uint32_t)g_jpeg_gr[cr] + 32768u;
+    return (int)(c_g >> 16) - 512;
+}
+
+static inline int jpeg_scale_idx(int i, int samp, int max_s) {
+    if (samp == max_s) return i;
+    if (samp == 1) {
+        if (max_s == 2) return i >> 1;
+        if (max_s == 4) return i >> 2;
+    } else if (samp == 2 && max_s == 4) {
+        return i >> 1;
+    }
+    return i * samp / max_s;
+}
+
 static void jpeg_write_mcu(uint8_t *out, int w, int h, int ncomp,
                            int max_h, int max_v, int blk_dim, int mcu_w, int mcu_h,
                            int mx, int my, const jpeg_comp comps[4],
                            const uint8_t comp_mcu[4][32 * 32], int transform_mode) {
     const int nx = PGB_MIN(mcu_w, w - mx * mcu_w), ny = PGB_MIN(mcu_h, h - my * mcu_h);
     if (nx <= 0 || ny <= 0) return;
+    const size_t out_row = (size_t)w * (size_t)ncomp;
+    uint8_t *base = out + ((size_t)(my * mcu_h) * (size_t)w + (size_t)(mx * mcu_w)) * (size_t)ncomp;
+
+    if (ncomp == 1 && transform_mode == 0) {
+        const int y_stride = comps[0].hsamp * blk_dim;
+        const uint8_t *src0 = comp_mcu[0];
+        for (int py = 0; py < ny; py++, base += out_row, src0 += y_stride) {
+            memcpy(base, src0, (size_t)nx);
+        }
+        return;
+    }
+
+    if (transform_mode == 1 && ncomp == 3) {
+        if (max_h == 2 && max_v == 2 &&
+            comps[0].hsamp == 2 && comps[0].vsamp == 2 &&
+            comps[1].hsamp == 1 && comps[1].vsamp == 1 &&
+            comps[2].hsamp == 1 && comps[2].vsamp == 1) {
+            const int y_stride = 2 * blk_dim, c_stride = blk_dim;
+            for (int py = 0; py < ny; py += 2) {
+                const uint8_t *y0 = comp_mcu[0] + py * y_stride;
+                const uint8_t *y1 = (py + 1 < ny) ? (y0 + y_stride) : NULL;
+                const uint8_t *cbr = comp_mcu[1] + (py >> 1) * c_stride;
+                const uint8_t *crr = comp_mcu[2] + (py >> 1) * c_stride;
+                uint8_t *d0 = base + (size_t)py * out_row;
+                uint8_t *d1 = y1 ? (d0 + out_row) : NULL;
+                int px = 0;
+                for (; px + 1 < nx; px += 2, d0 += 6) {
+                    const int cb = cbr[px >> 1], cr = crr[px >> 1];
+                    const int dr = g_jpeg_r[cr], dg = jpeg_g_off(cb, cr), db = g_jpeg_b[cb];
+                    const int Y00 = y0[px], Y01 = y0[px + 1];
+                    d0[0] = jpeg_u8(Y00 + dr); d0[1] = jpeg_u8(Y00 + dg); d0[2] = jpeg_u8(Y00 + db);
+                    d0[3] = jpeg_u8(Y01 + dr); d0[4] = jpeg_u8(Y01 + dg); d0[5] = jpeg_u8(Y01 + db);
+                    if (d1) {
+                        const int Y10 = y1[px], Y11 = y1[px + 1];
+                        d1[0] = jpeg_u8(Y10 + dr); d1[1] = jpeg_u8(Y10 + dg); d1[2] = jpeg_u8(Y10 + db);
+                        d1[3] = jpeg_u8(Y11 + dr); d1[4] = jpeg_u8(Y11 + dg); d1[5] = jpeg_u8(Y11 + db);
+                        d1 += 6;
+                    }
+                }
+                if (px < nx) {
+                    const int cb = cbr[px >> 1], cr = crr[px >> 1];
+                    const int dr = g_jpeg_r[cr], dg = jpeg_g_off(cb, cr), db = g_jpeg_b[cb];
+                    const int Y00 = y0[px];
+                    d0[0] = jpeg_u8(Y00 + dr); d0[1] = jpeg_u8(Y00 + dg); d0[2] = jpeg_u8(Y00 + db);
+                    if (d1) {
+                        const int Y10 = y1[px];
+                        d1[0] = jpeg_u8(Y10 + dr); d1[1] = jpeg_u8(Y10 + dg); d1[2] = jpeg_u8(Y10 + db);
+                    }
+                }
+            }
+            return;
+        }
+        if (max_h == 2 && max_v == 1 &&
+            comps[0].hsamp == 2 && comps[0].vsamp == 1 &&
+            comps[1].hsamp == 1 && comps[1].vsamp == 1 &&
+            comps[2].hsamp == 1 && comps[2].vsamp == 1) {
+            const int y_stride = 2 * blk_dim, c_stride = blk_dim;
+            for (int py = 0; py < ny; py++) {
+                const uint8_t *y0 = comp_mcu[0] + py * y_stride;
+                const uint8_t *cbr = comp_mcu[1] + py * c_stride;
+                const uint8_t *crr = comp_mcu[2] + py * c_stride;
+                uint8_t *d0 = base + (size_t)py * out_row;
+                int px = 0;
+                for (; px + 1 < nx; px += 2, d0 += 6) {
+                    const int cb = cbr[px >> 1], cr = crr[px >> 1];
+                    const int dr = g_jpeg_r[cr], dg = jpeg_g_off(cb, cr), db = g_jpeg_b[cb];
+                    const int Y00 = y0[px], Y01 = y0[px + 1];
+                    d0[0] = jpeg_u8(Y00 + dr); d0[1] = jpeg_u8(Y00 + dg); d0[2] = jpeg_u8(Y00 + db);
+                    d0[3] = jpeg_u8(Y01 + dr); d0[4] = jpeg_u8(Y01 + dg); d0[5] = jpeg_u8(Y01 + db);
+                }
+                if (px < nx) {
+                    const int cb = cbr[px >> 1], cr = crr[px >> 1];
+                    const int Y00 = y0[px];
+                    d0[0] = jpeg_u8(Y00 + g_jpeg_r[cr]);
+                    d0[1] = jpeg_u8(Y00 + jpeg_g_off(cb, cr));
+                    d0[2] = jpeg_u8(Y00 + g_jpeg_b[cb]);
+                }
+            }
+            return;
+        }
+        if (max_h == 1 && max_v == 1) {
+            for (int py = 0; py < ny; py++) {
+                const uint8_t *y0 = comp_mcu[0] + py * blk_dim;
+                const uint8_t *cbr = comp_mcu[1] + py * blk_dim;
+                const uint8_t *crr = comp_mcu[2] + py * blk_dim;
+                uint8_t *d0 = base + (size_t)py * out_row;
+                for (int px = 0; px < nx; px++, d0 += 3) {
+                    const int Y = y0[px], cb = cbr[px], cr = crr[px];
+                    d0[0] = jpeg_u8(Y + g_jpeg_r[cr]);
+                    d0[1] = jpeg_u8(Y + jpeg_g_off(cb, cr));
+                    d0[2] = jpeg_u8(Y + g_jpeg_b[cb]);
+                }
+            }
+            return;
+        }
+    } else if (transform_mode == 2 && ncomp == 4) {
+        if (max_h == 2 && max_v == 2 &&
+            comps[0].hsamp == 2 && comps[0].vsamp == 2 &&
+            comps[1].hsamp == 1 && comps[1].vsamp == 1 &&
+            comps[2].hsamp == 1 && comps[2].vsamp == 1 &&
+            comps[3].hsamp == 2 && comps[3].vsamp == 2) {
+            const int y_stride = 2 * blk_dim, c_stride = blk_dim;
+            for (int py = 0; py < ny; py += 2) {
+                const uint8_t *y0 = comp_mcu[0] + py * y_stride;
+                const uint8_t *y1 = (py + 1 < ny) ? (y0 + y_stride) : NULL;
+                const uint8_t *cbr = comp_mcu[1] + (py >> 1) * c_stride;
+                const uint8_t *crr = comp_mcu[2] + (py >> 1) * c_stride;
+                const uint8_t *k0 = comp_mcu[3] + py * y_stride;
+                const uint8_t *k1 = y1 ? (k0 + y_stride) : NULL;
+                uint8_t *d0 = base + (size_t)py * out_row;
+                uint8_t *d1 = y1 ? (d0 + out_row) : NULL;
+                int px = 0;
+                for (; px + 1 < nx; px += 2, d0 += 8) {
+                    const int cb = cbr[px >> 1], cr = crr[px >> 1];
+                    const int dr = g_jpeg_r[cr], dg = jpeg_g_off(cb, cr), db = g_jpeg_b[cb];
+                    const int Y00 = y0[px], Y01 = y0[px + 1];
+                    d0[0] = (uint8_t)(jpeg_u8(Y00 + dr) ^ 255);
+                    d0[1] = (uint8_t)(jpeg_u8(Y00 + dg) ^ 255);
+                    d0[2] = (uint8_t)(jpeg_u8(Y00 + db) ^ 255);
+                    d0[3] = k0[px];
+                    d0[4] = (uint8_t)(jpeg_u8(Y01 + dr) ^ 255);
+                    d0[5] = (uint8_t)(jpeg_u8(Y01 + dg) ^ 255);
+                    d0[6] = (uint8_t)(jpeg_u8(Y01 + db) ^ 255);
+                    d0[7] = k0[px + 1];
+                    if (d1) {
+                        const int Y10 = y1[px], Y11 = y1[px + 1];
+                        d1[0] = (uint8_t)(jpeg_u8(Y10 + dr) ^ 255);
+                        d1[1] = (uint8_t)(jpeg_u8(Y10 + dg) ^ 255);
+                        d1[2] = (uint8_t)(jpeg_u8(Y10 + db) ^ 255);
+                        d1[3] = k1[px];
+                        d1[4] = (uint8_t)(jpeg_u8(Y11 + dr) ^ 255);
+                        d1[5] = (uint8_t)(jpeg_u8(Y11 + dg) ^ 255);
+                        d1[6] = (uint8_t)(jpeg_u8(Y11 + db) ^ 255);
+                        d1[7] = k1[px + 1];
+                        d1 += 8;
+                    }
+                }
+                if (px < nx) {
+                    const int cb = cbr[px >> 1], cr = crr[px >> 1];
+                    const int dr = g_jpeg_r[cr], dg = jpeg_g_off(cb, cr), db = g_jpeg_b[cb];
+                    const int Y00 = y0[px];
+                    d0[0] = (uint8_t)(jpeg_u8(Y00 + dr) ^ 255);
+                    d0[1] = (uint8_t)(jpeg_u8(Y00 + dg) ^ 255);
+                    d0[2] = (uint8_t)(jpeg_u8(Y00 + db) ^ 255);
+                    d0[3] = k0[px];
+                    if (d1) {
+                        const int Y10 = y1[px];
+                        d1[0] = (uint8_t)(jpeg_u8(Y10 + dr) ^ 255);
+                        d1[1] = (uint8_t)(jpeg_u8(Y10 + dg) ^ 255);
+                        d1[2] = (uint8_t)(jpeg_u8(Y10 + db) ^ 255);
+                        d1[3] = k1[px];
+                    }
+                }
+            }
+            return;
+        }
+        if (max_h == 1 && max_v == 1) {
+            for (int py = 0; py < ny; py++) {
+                const uint8_t *y0 = comp_mcu[0] + py * blk_dim;
+                const uint8_t *cbr = comp_mcu[1] + py * blk_dim;
+                const uint8_t *crr = comp_mcu[2] + py * blk_dim;
+                const uint8_t *k0 = comp_mcu[3] + py * blk_dim;
+                uint8_t *d0 = base + (size_t)py * out_row;
+                for (int px = 0; px < nx; px++, d0 += 4) {
+                    const int Y = y0[px], cb = cbr[px], cr = crr[px];
+                    d0[0] = (uint8_t)(jpeg_u8(Y + g_jpeg_r[cr]) ^ 255);
+                    d0[1] = (uint8_t)(jpeg_u8(Y + jpeg_g_off(cb, cr)) ^ 255);
+                    d0[2] = (uint8_t)(jpeg_u8(Y + g_jpeg_b[cb]) ^ 255);
+                    d0[3] = k0[px];
+                }
+            }
+            return;
+        }
+    }
+
     for (int py = 0; py < ny; py++) {
         uint8_t wide[4][32];
         const uint8_t *sv[4];
         for (int c = 0; c < ncomp; c++) {
-            const uint8_t *row = comp_mcu[c] + (py * comps[c].vsamp / max_v) * (comps[c].hsamp * blk_dim);
+            const uint8_t *row = comp_mcu[c] + jpeg_scale_idx(py, comps[c].vsamp, max_v) * (comps[c].hsamp * blk_dim);
             if (comps[c].hsamp == max_h) { sv[c] = row; continue; }
-            for (int px = 0; px < nx; px++) wide[c][px] = row[px * comps[c].hsamp / max_h];
+            for (int px = 0; px < nx; px++) wide[c][px] = row[jpeg_scale_idx(px, comps[c].hsamp, max_h)];
             sv[c] = wide[c];
         }
-        uint8_t *dst = out + ((size_t)(my * mcu_h + py) * (size_t)w + (size_t)(mx * mcu_w)) * (size_t)ncomp;
+        uint8_t *dst = base + (size_t)py * out_row;
         if (transform_mode == 1 || transform_mode == 2) {
             const int inv = transform_mode == 2 ? 255 : 0;
             for (int px = 0; px < nx; px++, dst += ncomp) {
                 const int Y = sv[0][px], cb = sv[1][px], cr = sv[2][px];
-                const uint32_t gfix = ((uint32_t)(Y + 512) << 16) - (uint32_t)g_jpeg_gb[cb] - (uint32_t)g_jpeg_gr[cr] + 32768u;
                 dst[0] = (uint8_t)(jpeg_u8(Y + g_jpeg_r[cr]) ^ inv);
-                dst[1] = (uint8_t)(jpeg_u8((int)(gfix >> 16) - 512) ^ inv);
+                dst[1] = (uint8_t)(jpeg_u8(Y + jpeg_g_off(cb, cr)) ^ inv);
                 dst[2] = (uint8_t)(jpeg_u8(Y + g_jpeg_b[cb]) ^ inv);
                 if (inv) dst[3] = sv[3][px];
             }
