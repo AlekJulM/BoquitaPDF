@@ -1824,6 +1824,11 @@ static void giant_write_dst_row(const giant_img_ctx *g, int dy, const giant_acc 
             r  = pgb_f2u8(giant_dec(g, 0, (double)a->r[x] * inv));
             gr = g->ncomp == 1 ? r : pgb_f2u8(giant_dec(g, 1, (double)a->g[x] * inv));
             b  = g->ncomp == 1 ? r : pgb_f2u8(giant_dec(g, 2, (double)a->b[x] * inv));
+        } else if (cnt <= 16777215u) {
+            uint32_t c32 = (uint32_t)cnt, h32 = c32 >> 1;
+            r  = (uint8_t)(((uint32_t)a->r[x] + h32) / c32);
+            gr = g->ncomp == 1 ? r : (uint8_t)(((uint32_t)a->g[x] + h32) / c32);
+            b  = g->ncomp == 1 ? r : (uint8_t)(((uint32_t)a->b[x] + h32) / c32);
         } else {
             uint64_t half = cnt >> 1;
             r  = (uint8_t)((a->r[x] + half) / cnt);
@@ -2080,6 +2085,318 @@ static int giant_img_par_cb(const uint8_t *data, size_t len,
         if (row_off == rb) { row_off = 0; sy++; }
     }
     return 0;
+}
+
+typedef struct giant_xbin {
+    int sx0, sx1;        /* first and last touched source pixel (inclusive); sx1 < sx0 if empty */
+    uint32_t w0, w1;     /* weights for sx0 and sx1 when sx1 > sx0, in 1..PGB_GIANT_ONE */
+    uint32_t wx_total;   /* ex1 - ex0 */
+    uint64_t recip38;    /* ceil(2^38 / wx_total) for 1 <= wx_total <= 32767, else 0 */
+} giant_xbin;
+
+typedef struct giant_mem_ctx {
+    const giant_img_ctx *g;
+    const uint8_t *dec;
+    const giant_xbin *xbins;
+    int nrows;
+    int n_chunks;
+    bool plain;
+    bool fast_rgb;
+} giant_mem_ctx;
+
+static inline void giant_put_px(const giant_img_ctx *g, int dy, int x, int across, int along,
+                                uint8_t r, uint8_t gr, uint8_t b, bool plain) {
+    int sw = g->dst->w;
+    int px_x = g->swap_xy ? across : along;
+    int px_y = g->swap_xy ? along : across;
+    size_t pidx = (size_t)px_y * (size_t)sw + (size_t)px_x;
+    uint8_t *dp = g->dst->rgba + pidx * 4u;
+    float cov = g->cov_x[x] * g->cov_y[dy];
+    if (plain && cov >= 1.0f) {
+        dp[0] = r; dp[1] = gr; dp[2] = b; dp[3] = 255;
+        return;
+    }
+    float eff = (float)g->alpha * cov;
+    if (g->dst->clip) eff *= pgb_surf_clip_px(g->dst, px_x, px_y) * (1.0f / 255.0f);
+    if (g->smask)     eff *= g->smask[pidx] * (1.0f / 255.0f);
+    uint8_t sa = (uint8_t)(eff * 255.0f + 0.5f);
+    pgb_composite_pixel_premul(dp,
+                               (uint8_t)((r * sa + 127u) / 255u),
+                               (uint8_t)((gr * sa + 127u) / 255u),
+                               (uint8_t)((b * sa + 127u) / 255u), sa, g->bm);
+}
+
+static void giant_add_row_xbins(const giant_img_ctx *g, const giant_xbin *xbins,
+                                const giant_acc *a, const uint8_t *srow, uint64_t wy) {
+    const int nc = g->ncomp, dw = g->bin_x_cnt;
+    const uint64_t w_full = wy * PGB_GIANT_ONE;
+    if (nc == 3) {
+        for (int dx = 0; dx < dw; dx++) {
+            const giant_xbin *xb = &xbins[dx];
+            if (xb->wx_total == 0) continue;
+            if (xb->sx0 == xb->sx1) {
+                uint64_t w = (uint64_t)xb->wx_total * wy;
+                const uint8_t *p = srow + (size_t)xb->sx0 * 3u;
+                a->r[dx] += w * p[0];
+                a->g[dx] += w * p[1];
+                a->b[dx] += w * p[2];
+                a->c[dx] += w;
+            } else {
+                uint64_t w0 = (uint64_t)xb->w0 * wy, w1 = (uint64_t)xb->w1 * wy;
+                const uint8_t *p0 = srow + (size_t)xb->sx0 * 3u;
+                const uint8_t *p1 = srow + (size_t)xb->sx1 * 3u;
+                uint64_t sr = w0 * p0[0] + w1 * p1[0];
+                uint64_t sg = w0 * p0[1] + w1 * p1[1];
+                uint64_t sb = w0 * p0[2] + w1 * p1[2];
+                int mid = xb->sx1 - xb->sx0 - 1;
+                if (mid > 0) {
+                    uint32_t sum[3];
+                    giant_sum_rgb(p0 + 3, mid, sum);
+                    sr += w_full * sum[0];
+                    sg += w_full * sum[1];
+                    sb += w_full * sum[2];
+                }
+                a->r[dx] += sr;
+                a->g[dx] += sg;
+                a->b[dx] += sb;
+                a->c[dx] += (uint64_t)xb->wx_total * wy;
+            }
+        }
+        return;
+    }
+    if (nc == 1) {
+        for (int dx = 0; dx < dw; dx++) {
+            const giant_xbin *xb = &xbins[dx];
+            if (xb->wx_total == 0) continue;
+            if (xb->sx0 == xb->sx1) {
+                uint64_t w = (uint64_t)xb->wx_total * wy;
+                a->r[dx] += w * srow[xb->sx0];
+                a->c[dx] += w;
+            } else {
+                uint64_t sr = (uint64_t)xb->w0 * wy * srow[xb->sx0] + (uint64_t)xb->w1 * wy * srow[xb->sx1];
+                int mid = xb->sx1 - xb->sx0 - 1;
+                if (mid > 0) {
+                    uint32_t sum = 0;
+                    const uint8_t *p = srow + xb->sx0 + 1;
+                    for (int i = 0; i < mid; i++) sum += p[i];
+                    sr += w_full * sum;
+                }
+                a->r[dx] += sr;
+                a->c[dx] += (uint64_t)xb->wx_total * wy;
+            }
+        }
+        return;
+    }
+    for (int dx = 0; dx < dw; dx++) {
+        const giant_xbin *xb = &xbins[dx];
+        if (xb->wx_total == 0) continue;
+        if (xb->sx0 == xb->sx1) {
+            uint64_t w = (uint64_t)xb->wx_total * wy;
+            const uint8_t *p = srow + (size_t)xb->sx0 * 4u;
+            a->r[dx] += w * p[0]; a->g[dx] += w * p[1];
+            a->b[dx] += w * p[2]; a->k[dx] += w * p[3];
+            a->c[dx] += w;
+        } else {
+            uint64_t w0 = (uint64_t)xb->w0 * wy, w1 = (uint64_t)xb->w1 * wy;
+            const uint8_t *p0 = srow + (size_t)xb->sx0 * 4u;
+            const uint8_t *p1 = srow + (size_t)xb->sx1 * 4u;
+            uint64_t s0 = w0 * p0[0] + w1 * p1[0], s1 = w0 * p0[1] + w1 * p1[1];
+            uint64_t s2 = w0 * p0[2] + w1 * p1[2], s3 = w0 * p0[3] + w1 * p1[3];
+            int mid = xb->sx1 - xb->sx0 - 1;
+            if (mid > 0) {
+                uint32_t sum[4] = { 0, 0, 0, 0 };
+                const uint8_t *p = p0 + 4;
+                for (int i = 0; i < mid; i++, p += 4) {
+                    sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2]; sum[3] += p[3];
+                }
+                s0 += w_full * sum[0]; s1 += w_full * sum[1];
+                s2 += w_full * sum[2]; s3 += w_full * sum[3];
+            }
+            a->r[dx] += s0; a->g[dx] += s1; a->b[dx] += s2; a->k[dx] += s3;
+            a->c[dx] += (uint64_t)xb->wx_total * wy;
+        }
+    }
+}
+
+static void giant_mem_chunk_task(int cidx, int wid, void *arg) {
+    (void)wid;
+    const giant_mem_ctx *mc = (const giant_mem_ctx *)arg;
+    const giant_img_ctx *g = mc->g;
+    const giant_xbin *xbins = mc->xbins;
+    const int bx_cnt = g->bin_x_cnt;
+    const int sw = g->dst->w, sh = g->dst->h;
+    const int along_lim = g->swap_xy ? sh : sw;
+    const int across_lim = g->swap_xy ? sw : sh;
+    const int along_base = g->swap_xy ? g->dst_y0 : g->dst_x0;
+    const bool direct_row = mc->plain && !g->swap_xy && !g->flip_x;
+    const int x_lo = direct_row ? PGB_MAX(0, -g->dst_x0) : 0;
+    const int x_hi = direct_row ? PGB_MIN(bx_cnt, sw - g->dst_x0) : bx_cnt;
+
+    int r0 = (int)((int64_t)cidx * mc->nrows / mc->n_chunks);
+    int r1 = (int)((int64_t)(cidx + 1) * mc->nrows / mc->n_chunks);
+    giant_acc acc = { NULL, NULL, NULL, NULL, NULL };
+
+    for (int ri = r0; ri < r1; ri++) {
+        int dy = g->vis_dy0 + ri;
+        int across = g->swap_xy ? g->dst_x0 + (g->flip_y ? (g->dst_w - 1 - dy) : dy)
+                                : g->dst_y0 + (g->flip_y ? (g->dst_h - 1 - dy) : dy);
+        if ((unsigned)across >= (unsigned)across_lim) continue;
+        int64_t ey0 = g->edge_y[dy], ey1 = g->edge_y[dy + 1];
+        if (ey1 <= ey0) continue;
+        int sy0 = (int)(ey0 / PGB_GIANT_ONE);
+        int sy1 = (int)((ey1 - 1) / PGB_GIANT_ONE);
+
+        if (mc->fast_rgb && sy0 == sy1) {
+            const uint8_t *srow = mc->dec + (size_t)sy0 * g->src_row_bytes;
+            const bool full_row = direct_row && g->cov_y[dy] >= 1.0f;
+            uint8_t *drow = full_row ? (g->dst->rgba + (size_t)across * (size_t)sw * 4u) : NULL;
+            for (int x = x_lo; x < x_hi; x++) {
+                int along = along_base + (g->flip_x ? (bx_cnt - 1 - x) : x);
+                if (!direct_row && (unsigned)along >= (unsigned)along_lim) continue;
+                const giant_xbin *xb = &xbins[x];
+                if (xb->wx_total == 0) continue;
+                uint8_t r, gr, b;
+                if (xb->sx0 == xb->sx1) {
+                    const uint8_t *p = srow + (size_t)xb->sx0 * 3u;
+                    r = p[0]; gr = p[1]; b = p[2];
+                } else if (xb->sx1 == xb->sx0 + 1) {
+                    const uint8_t *p = srow + (size_t)xb->sx0 * 3u;
+                    uint32_t w0 = xb->w0, w1 = xb->w1, h = xb->wx_total >> 1;
+                    uint64_t rec = xb->recip38;
+                    r  = (uint8_t)(((uint64_t)(p[0] * w0 + p[3] * w1 + h) * rec) >> 38);
+                    gr = (uint8_t)(((uint64_t)(p[1] * w0 + p[4] * w1 + h) * rec) >> 38);
+                    b  = (uint8_t)(((uint64_t)(p[2] * w0 + p[5] * w1 + h) * rec) >> 38);
+                } else {
+                    const uint8_t *p0 = srow + (size_t)xb->sx0 * 3u;
+                    const uint8_t *p1 = srow + (size_t)xb->sx1 * 3u;
+                    uint32_t mid[3];
+                    giant_sum_rgb(p0 + 3, xb->sx1 - xb->sx0 - 1, mid);
+                    uint64_t sr = (uint64_t)p0[0] * xb->w0 + (uint64_t)mid[0] * PGB_GIANT_ONE + (uint64_t)p1[0] * xb->w1;
+                    uint64_t sg = (uint64_t)p0[1] * xb->w0 + (uint64_t)mid[1] * PGB_GIANT_ONE + (uint64_t)p1[1] * xb->w1;
+                    uint64_t sb = (uint64_t)p0[2] * xb->w0 + (uint64_t)mid[2] * PGB_GIANT_ONE + (uint64_t)p1[2] * xb->w1;
+                    uint64_t wx = xb->wx_total, h = wx >> 1;
+                    if (xb->recip38) {
+                        r  = (uint8_t)(((sr + h) * xb->recip38) >> 38);
+                        gr = (uint8_t)(((sg + h) * xb->recip38) >> 38);
+                        b  = (uint8_t)(((sb + h) * xb->recip38) >> 38);
+                    } else {
+                        r  = (uint8_t)((sr + h) / wx);
+                        gr = (uint8_t)((sg + h) / wx);
+                        b  = (uint8_t)((sb + h) / wx);
+                    }
+                }
+                if (full_row && g->cov_x[x] >= 1.0f) {
+                    uint8_t *dp = drow + (size_t)along * 4u;
+                    dp[0] = r; dp[1] = gr; dp[2] = b; dp[3] = 255;
+                } else {
+                    giant_put_px(g, dy, x, across, along, r, gr, b, mc->plain);
+                }
+            }
+            continue;
+        }
+
+        if (mc->fast_rgb && sy1 == sy0 + 1) {
+            const uint32_t wy0 = (uint32_t)((int64_t)(sy0 + 1) * PGB_GIANT_ONE - ey0);
+            const uint32_t wy1 = (uint32_t)(ey1 - (int64_t)sy1 * PGB_GIANT_ONE);
+            const uint32_t wyt = wy0 + wy1;
+            const uint32_t hy = wyt >> 1;
+            const uint64_t rec_y = ((1ULL << 38) + wyt - 1u) / wyt;
+            const uint8_t *s0 = mc->dec + (size_t)sy0 * g->src_row_bytes;
+            const uint8_t *s1 = mc->dec + (size_t)sy1 * g->src_row_bytes;
+            const bool full_row = direct_row && g->cov_y[dy] >= 1.0f;
+            uint8_t *drow = full_row ? (g->dst->rgba + (size_t)across * (size_t)sw * 4u) : NULL;
+            for (int x = x_lo; x < x_hi; x++) {
+                int along = along_base + (g->flip_x ? (bx_cnt - 1 - x) : x);
+                if (!direct_row && (unsigned)along >= (unsigned)along_lim) continue;
+                const giant_xbin *xb = &xbins[x];
+                if (xb->wx_total == 0) continue;
+                uint8_t r, gr, b;
+                if (xb->sx0 == xb->sx1) {
+                    const uint8_t *pa = s0 + (size_t)xb->sx0 * 3u;
+                    const uint8_t *pb = s1 + (size_t)xb->sx0 * 3u;
+                    r  = (uint8_t)(((uint64_t)(pa[0] * wy0 + pb[0] * wy1 + hy) * rec_y) >> 38);
+                    gr = (uint8_t)(((uint64_t)(pa[1] * wy0 + pb[1] * wy1 + hy) * rec_y) >> 38);
+                    b  = (uint8_t)(((uint64_t)(pa[2] * wy0 + pb[2] * wy1 + hy) * rec_y) >> 38);
+                } else if (xb->sx1 == xb->sx0 + 1) {
+                    const uint8_t *pa = s0 + (size_t)xb->sx0 * 3u;
+                    const uint8_t *pb = s1 + (size_t)xb->sx0 * 3u;
+                    uint32_t w00 = wy0 * xb->w0, w10 = wy0 * xb->w1;
+                    uint32_t w01 = wy1 * xb->w0, w11 = wy1 * xb->w1;
+                    uint32_t cnt = wyt * xb->wx_total, h = cnt >> 1;
+                    r  = (uint8_t)((pa[0] * w00 + pa[3] * w10 + pb[0] * w01 + pb[3] * w11 + h) / cnt);
+                    gr = (uint8_t)((pa[1] * w00 + pa[4] * w10 + pb[1] * w01 + pb[4] * w11 + h) / cnt);
+                    b  = (uint8_t)((pa[2] * w00 + pa[5] * w10 + pb[2] * w01 + pb[5] * w11 + h) / cnt);
+                } else {
+                    const uint8_t *pa0 = s0 + (size_t)xb->sx0 * 3u, *pa1 = s0 + (size_t)xb->sx1 * 3u;
+                    const uint8_t *pb0 = s1 + (size_t)xb->sx0 * 3u, *pb1 = s1 + (size_t)xb->sx1 * 3u;
+                    uint32_t ma[3], mb[3];
+                    giant_sum_rgb(pa0 + 3, xb->sx1 - xb->sx0 - 1, ma);
+                    giant_sum_rgb(pb0 + 3, xb->sx1 - xb->sx0 - 1, mb);
+                    uint64_t sr = (uint64_t)wy0 * ((uint64_t)pa0[0] * xb->w0 + (uint64_t)ma[0] * PGB_GIANT_ONE + (uint64_t)pa1[0] * xb->w1)
+                                + (uint64_t)wy1 * ((uint64_t)pb0[0] * xb->w0 + (uint64_t)mb[0] * PGB_GIANT_ONE + (uint64_t)pb1[0] * xb->w1);
+                    uint64_t sg = (uint64_t)wy0 * ((uint64_t)pa0[1] * xb->w0 + (uint64_t)ma[1] * PGB_GIANT_ONE + (uint64_t)pa1[1] * xb->w1)
+                                + (uint64_t)wy1 * ((uint64_t)pb0[1] * xb->w0 + (uint64_t)mb[1] * PGB_GIANT_ONE + (uint64_t)pb1[1] * xb->w1);
+                    uint64_t sb = (uint64_t)wy0 * ((uint64_t)pa0[2] * xb->w0 + (uint64_t)ma[2] * PGB_GIANT_ONE + (uint64_t)pa1[2] * xb->w1)
+                                + (uint64_t)wy1 * ((uint64_t)pb0[2] * xb->w0 + (uint64_t)mb[2] * PGB_GIANT_ONE + (uint64_t)pb1[2] * xb->w1);
+                    uint64_t cnt = (uint64_t)wyt * (uint64_t)xb->wx_total, h = cnt >> 1;
+                    r  = (uint8_t)((sr + h) / cnt);
+                    gr = (uint8_t)((sg + h) / cnt);
+                    b  = (uint8_t)((sb + h) / cnt);
+                }
+                if (full_row && g->cov_x[x] >= 1.0f) {
+                    uint8_t *dp = drow + (size_t)along * 4u;
+                    dp[0] = r; dp[1] = gr; dp[2] = b; dp[3] = 255;
+                } else {
+                    giant_put_px(g, dy, x, across, along, r, gr, b, mc->plain);
+                }
+            }
+            continue;
+        }
+
+        if (!acc.r) {
+            if (!giant_acc_alloc(&acc, bx_cnt, g->ncomp == 4)) return;
+        } else {
+            giant_acc_clear(&acc, bx_cnt);
+        }
+        for (int sy = sy0; sy <= sy1; sy++) {
+            int64_t rlo = (int64_t)sy * PGB_GIANT_ONE, rhi = rlo + PGB_GIANT_ONE;
+            uint64_t wy = (uint64_t)((ey1 < rhi ? ey1 : rhi) - (ey0 > rlo ? ey0 : rlo));
+            giant_add_row_xbins(g, xbins, &acc, mc->dec + (size_t)sy * g->src_row_bytes, wy);
+        }
+        giant_write_dst_row(g, dy, &acc);
+    }
+    free(acc.r);
+}
+
+static bool giant_mem_render(const giant_img_ctx *g, const uint8_t *dec, int nthreads) {
+    int nrows = g->vis_dy1 - g->vis_dy0;
+    if (nrows <= 0 || g->bin_x_cnt <= 0) return true;
+    giant_xbin *xbins = (giant_xbin *)malloc((size_t)g->bin_x_cnt * sizeof(giant_xbin));
+    if (!xbins) return false;
+    for (int x = 0; x < g->bin_x_cnt; x++) {
+        int64_t ex0 = g->edge_x[x], ex1 = g->edge_x[x + 1];
+        if (ex1 <= ex0) {
+            xbins[x] = (giant_xbin){ 0, -1, 0, 0, 0, 0 };
+            continue;
+        }
+        int64_t first = ex0 / PGB_GIANT_ONE;
+        int64_t last = (ex1 - 1) / PGB_GIANT_ONE;
+        uint32_t wx = (uint32_t)(ex1 - ex0);
+        uint32_t w0 = (first == last) ? wx : (uint32_t)((first + 1) * PGB_GIANT_ONE - ex0);
+        uint32_t w1 = (first == last) ? 0u : (uint32_t)(ex1 - last * PGB_GIANT_ONE);
+        uint64_t rec = (wx >= 1u && wx <= 32767u) ? (((1ULL << 38) + wx - 1u) / wx) : 0ULL;
+        xbins[x] = (giant_xbin){ (int)first, (int)last, w0, w1, wx, rec };
+    }
+    int n_chunks = (nthreads > 1 && nrows >= 32) ? PGB_MIN(nrows, nthreads * 4) : 1;
+    giant_mem_ctx mc = {
+        .g = g, .dec = dec, .xbins = xbins, .nrows = nrows, .n_chunks = n_chunks,
+        .plain = (g->bm == PGB_BM_NORMAL && g->alpha >= 0.999 && !g->dst->clip && !g->smask),
+        .fast_rgb = (!g->icc && !g->has_decode && g->ncomp == 3)
+    };
+    if (n_chunks > 1) pgb_parallel_for(n_chunks, nthreads, giant_mem_chunk_task, &mc);
+    else giant_mem_chunk_task(0, 0, &mc);
+    free(xbins);
+    return true;
 }
 
 /* Undoes the predictor of an image as it is inflated. A row whose filter does not look at the one above starts afresh:
@@ -2896,7 +3213,9 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             }
         } else {
             if (dec || pgb_decode_stream(rc->doc, img_obj, rc->nthreads, &dec, &dlen) == 0) {
-                giant_img_par_cb(dec, dlen, 0, 0, &gi);
+                if (dlen < (size_t)gi.src_h * gi.src_row_bytes || !giant_mem_render(&gi, dec, rc->nthreads)) {
+                    giant_img_par_cb(dec, dlen, 0, 0, &gi);
+                }
                 free(dec);
             }
         }
