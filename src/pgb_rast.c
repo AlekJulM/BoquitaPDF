@@ -4186,8 +4186,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                     } else if (bm == PGB_BM_NORMAL && !smask && crow && cov_y >= 0.9999f) {
                         int rx_a = PGB_MAX(ix0, rcx0), rx_b = PGB_MIN(ix1, rcx1);
                         if (rx_a >= rx_b) continue;
-                        int mid0 = PGB_CLAMP(in_x0, rx_a, rx_b);
-                        int mid1 = PGB_CLAMP(in_x1, rx_a, rx_b);
+                        int mid0 = PGB_MIN(PGB_MAX(in_x0, rx_a), rx_b);
+                        int mid1 = PGB_MIN(PGB_MAX(in_x1, rx_a), rx_b);
                         if (mid0 > mid1) mid0 = mid1 = rx_a;
                         for (int x = rx_a; x < mid0; x++) {
                             uint8_t c8 = crow[x - rcx0];
