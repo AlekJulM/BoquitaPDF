@@ -847,6 +847,10 @@ typedef struct ttf_font {
     uint32_t cmap_uni_off, cmap_mac_off, cmap_sym_off, cmap_any_off;
     uint32_t hmtx_off, hmtx_len;
     uint32_t post_off, post_len;
+    uint32_t fpgm_off, fpgm_len;
+    uint32_t prep_off, prep_len;
+    uint32_t cvt_off, cvt_len;
+    uint32_t maxp_off, maxp_len;
 } ttf_font;
 
 typedef struct ttf_cache_slot {
@@ -856,6 +860,8 @@ typedef struct ttf_cache_slot {
     const uint8_t *data;
     size_t len;
     ttf_font tf;
+    pgb_ttvm *vm;
+    bool vm_tried;
     bool valid;
     /* Cmap lookup for ASCII */
     uint16_t ascii_gid[128];
@@ -880,6 +886,7 @@ enum { TTF_CACHE_SLOTS = 8 };
 static _Thread_local uint64_t g_ttf_cache_clock = 0;
 
 static void ttf_cache_slot_clear(ttf_cache_slot *s) {
+    pgb_ttvm_free(s->vm);
     kept_buf_put(s->buf);
     free(s->glyph_sign);
     free(s->glyph_box);
@@ -1001,6 +1008,10 @@ static bool ttf_init(ttf_font *tf, const uint8_t *data, size_t len) {
     if (tf->units_per_em == 0) return false;
     tf->loca_fmt = rd_i16be(data + head_o + 50);
     tf->num_glyphs = rd_u16be(data + maxp_o + 4);
+    tf->maxp_off = maxp_o; tf->maxp_len = maxp_l;
+    ttf_find_table(data, len, "fpgm", &tf->fpgm_off, &tf->fpgm_len);
+    ttf_find_table(data, len, "prep", &tf->prep_off, &tf->prep_len);
+    ttf_find_table(data, len, "cvt ", &tf->cvt_off, &tf->cvt_len);
     ttf_find_table(data, len, "cmap", &tf->cmap_off, &tf->cmap_len);
     if (tf->cmap_len >= 4) {
         const uint8_t *cm = data + tf->cmap_off;
@@ -1201,15 +1212,211 @@ static double ttf_left_shift(const ttf_font *tf, uint16_t gid, int depth) {
 
 #define GLYPH_WORK (1 << 20) /* points and parts, or bytes of a charstring, that one glyph may take */
 
-static bool ttf_glyph_part(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path, int depth, int *left) {
+static void ttf_emit_contours(const double *xs, const double *ys, const uint8_t *flags, int npts,
+                              const uint16_t *end_pts, int ncontours, pgb_mat m, pgb_path *path) {
+    int start = 0;
+    for (int c = 0; c < ncontours; c++) {
+        int last = end_pts[c];
+        if (last < start || last >= npts) break;
+        int cnt = last - start + 1;
+        if (cnt < 2) { start = last + 1; continue; }
+
+        double sx, sy;
+        int first_idx = start;
+        if (flags[start] & 1u) {
+            pgb_mat_apply(m, xs[start], ys[start], &sx, &sy);
+            first_idx = start + 1;
+        } else if (flags[last] & 1u) {
+            pgb_mat_apply(m, xs[last], ys[last], &sx, &sy);
+            first_idx = start;
+        } else {
+            double mx = 0.5 * (xs[last] + xs[start]), my = 0.5 * (ys[last] + ys[start]);
+            pgb_mat_apply(m, mx, my, &sx, &sy);
+            first_idx = start;
+        }
+        pgb_path_moveto(path, sx, sy);
+
+        bool has_off = false;
+        double ox = 0.0, oy = 0.0;
+        for (int k = 0; k < cnt; k++) {
+            int idx = start + ((first_idx - start + k) % cnt);
+            double px, py;
+            pgb_mat_apply(m, xs[idx], ys[idx], &px, &py);
+            bool on = (flags[idx] & 1u) != 0;
+            if (on) {
+                if (has_off) {
+                    double c0x = path->cur_x, c0y = path->cur_y;
+                    pgb_path_curveto(path,
+                        c0x + (2.0 / 3.0) * (ox - c0x), c0y + (2.0 / 3.0) * (oy - c0y),
+                        px  + (2.0 / 3.0) * (ox - px),  py  + (2.0 / 3.0) * (oy - py),
+                        px, py);
+                    has_off = false;
+                } else {
+                    pgb_path_lineto(path, px, py);
+                }
+            } else {
+                if (has_off) {
+                    double mx = 0.5 * (ox + px), my = 0.5 * (oy + py);
+                    double c0x = path->cur_x, c0y = path->cur_y;
+                    pgb_path_curveto(path,
+                        c0x + (2.0 / 3.0) * (ox - c0x), c0y + (2.0 / 3.0) * (oy - c0y),
+                        mx  + (2.0 / 3.0) * (ox - mx),  my  + (2.0 / 3.0) * (oy - my),
+                        mx, my);
+                }
+                ox = px; oy = py; has_off = true;
+            }
+        }
+        if (has_off) {
+            double c0x = path->cur_x, c0y = path->cur_y;
+            pgb_path_curveto(path,
+                c0x + (2.0 / 3.0) * (ox - c0x), c0y + (2.0 / 3.0) * (oy - c0y),
+                sx  + (2.0 / 3.0) * (ox - sx),  sy  + (2.0 / 3.0) * (oy - sy),
+                sx, sy);
+        }
+        pgb_path_close(path);
+        start = last + 1;
+    }
+}
+
+typedef struct ttf_pts_buf {
+    double *xs, *ys;
+    uint8_t *flags;
+    uint16_t *end_pts;
+    int npts, cap_pts;
+    int ncont, cap_cont;
+} ttf_pts_buf;
+
+static bool ttf_pts_append_simple(const ttf_font *tf, uint16_t gid, pgb_mat cm, ttf_pts_buf *b, int depth, int *left) {
     const uint8_t *g, *gend;
     if (depth > 8 || (*left -= 32) < 0 || !ttf_glyph_data(tf, gid, &g, &gend)) return false;
     int16_t ncontours = rd_i16be(g);
     const uint8_t *p = g + 10;
+    if (ncontours > 0) {
+        if (ncontours > 4096 || p + (size_t)ncontours * 2u + 2u > gend) return false;
+        int npts = (int)rd_u16be(p + ((size_t)ncontours - 1u) * 2u) + 1;
+        if ((*left -= npts) < 0 || b->npts + npts > 16384 || b->ncont + ncontours > 4096) return false;
+        if (b->npts + npts > b->cap_pts) {
+            int nc = b->cap_pts ? b->cap_pts * 2 : 256;
+            while (nc < b->npts + npts) nc *= 2;
+            double *nxs = (double *)realloc(b->xs, (size_t)nc * sizeof(double));
+            double *nys = (double *)realloc(b->ys, (size_t)nc * sizeof(double));
+            uint8_t *nfl = (uint8_t *)realloc(b->flags, (size_t)nc);
+            if (!nxs || !nys || !nfl) { if (nxs) b->xs = nxs; if (nys) b->ys = nys; if (nfl) b->flags = nfl; return false; }
+            b->xs = nxs; b->ys = nys; b->flags = nfl; b->cap_pts = nc;
+        }
+        if (b->ncont + ncontours > b->cap_cont) {
+            int nc = b->cap_cont ? b->cap_cont * 2 : 64;
+            while (nc < b->ncont + ncontours) nc *= 2;
+            uint16_t *ne = (uint16_t *)realloc(b->end_pts, (size_t)nc * sizeof(uint16_t));
+            if (!ne) return false;
+            b->end_pts = ne; b->cap_cont = nc;
+        }
+        int base_pt = b->npts;
+        for (int i = 0; i < ncontours; i++) {
+            b->end_pts[b->ncont + i] = (uint16_t)(base_pt + rd_u16be(p));
+            p += 2;
+        }
+        uint16_t ilen = rd_u16be(p); p += 2;
+        if (p + ilen > gend) return false;
+        p += ilen;
+        uint8_t *fl = b->flags + base_pt;
+        int fi = 0;
+        while (fi < npts && p < gend) {
+            uint8_t f = *p++;
+            fl[fi++] = f;
+            if (f & 0x08u) {
+                if (p >= gend) break;
+                int rep = *p++;
+                while (rep-- > 0 && fi < npts) fl[fi++] = f;
+            }
+        }
+        if (fi < npts) return false;
+        double *xs = b->xs + base_pt, *ys = b->ys + base_pt;
+        memset(xs, 0, (size_t)npts * sizeof(double));
+        memset(ys, 0, (size_t)npts * sizeof(double));
+        int32_t cx = 0;
+        for (int i = 0; i < npts; i++) {
+            uint8_t f = fl[i];
+            if (f & 0x02u) { if (p >= gend) break; int32_t dx = *p++; cx += (f & 0x10u) ? dx : -dx; }
+            else if (!(f & 0x10u)) { if (p + 2 > gend) break; cx += rd_i16be(p); p += 2; }
+            xs[i] = (double)cx;
+        }
+        int32_t cy = 0;
+        for (int i = 0; i < npts; i++) {
+            uint8_t f = fl[i];
+            if (f & 0x04u) { if (p >= gend) break; int32_t dy = *p++; cy += (f & 0x20u) ? dy : -dy; }
+            else if (!(f & 0x20u)) { if (p + 2 > gend) break; cy += rd_i16be(p); p += 2; }
+            ys[i] = (double)cy;
+        }
+        for (int i = 0; i < npts; i++) {
+            double tx, ty;
+            pgb_mat_apply(cm, xs[i], ys[i], &tx, &ty);
+            xs[i] = tx; ys[i] = ty;
+        }
+        b->npts += npts;
+        b->ncont += ncontours;
+        return true;
+    } else if (ncontours < 0) {
+        bool any = false;
+        for (int comp = 0; comp < 64 && p + 4 <= gend; comp++) {
+            uint16_t fl = rd_u16be(p); p += 2;
+            uint16_t sub_gid = rd_u16be(p); p += 2;
+            double dx = 0, dy = 0;
+            if (fl & 0x0001u) { if (p + 4 > gend) break; dx = (double)rd_i16be(p); dy = (double)rd_i16be(p + 2); p += 4; }
+            else { if (p + 2 > gend) break; dx = (double)(int8_t)p[0]; dy = (double)(int8_t)p[1]; p += 2; }
+            pgb_mat scm = { 1, 0, 0, 1, (fl & 0x0002u) ? dx : 0.0, (fl & 0x0002u) ? dy : 0.0 };
+            if (fl & 0x0008u) { if (p + 2 > gend) break; scm.a = scm.d = (double)rd_i16be(p) / 16384.0; p += 2; }
+            else if (fl & 0x0040u) { if (p + 4 > gend) break; scm.a = (double)rd_i16be(p) / 16384.0; scm.d = (double)rd_i16be(p + 2) / 16384.0; p += 4; }
+            else if (fl & 0x0080u) {
+                if (p + 8 > gend) break;
+                scm.a = (double)rd_i16be(p) / 16384.0; scm.b = (double)rd_i16be(p + 2) / 16384.0;
+                scm.c = (double)rd_i16be(p + 4) / 16384.0; scm.d = (double)rd_i16be(p + 6) / 16384.0; p += 8;
+            }
+            if (ttf_pts_append_simple(tf, sub_gid, pgb_mat_mul(scm, cm), b, depth + 1, left)) any = true;
+            if (!(fl & 0x0020u)) break;
+        }
+        return any;
+    }
+    return false;
+}
+
+static pthread_mutex_t g_ttvm_init_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static pgb_ttvm *ttf_get_vm(ttf_cache_slot *slot, const ttf_font *tf, bool *owned) {
+    *owned = false;
+    if (tf->fpgm_len == 0 && tf->prep_len == 0) return NULL;
+    if (slot) {
+        if (!slot->vm_tried) {
+            pthread_mutex_lock(&g_ttvm_init_mu);
+            if (!slot->vm_tried) {
+                slot->vm = pgb_ttvm_create(tf->data, tf->len, tf->units_per_em,
+                                           tf->fpgm_off, tf->fpgm_len, tf->prep_off, tf->prep_len,
+                                           tf->cvt_off, tf->cvt_len, tf->maxp_off, tf->maxp_len);
+                slot->vm_tried = true;
+            }
+            pthread_mutex_unlock(&g_ttvm_init_mu);
+        }
+        return slot->vm;
+    }
+    pgb_ttvm *vm = pgb_ttvm_create(tf->data, tf->len, tf->units_per_em,
+                                   tf->fpgm_off, tf->fpgm_len, tf->prep_off, tf->prep_len,
+                                   tf->cvt_off, tf->cvt_len, tf->maxp_off, tf->maxp_len);
+    *owned = (vm != NULL);
+    return vm;
+}
+
+static double ttf_advance_width(const ttf_font *tf, uint16_t gid);
+
+static bool ttf_glyph_part_vm(ttf_cache_slot *slot, const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path, int depth, int *left) {
+    const uint8_t *g, *gend;
+    if (depth > 8 || (*left -= 32) < 0 || !ttf_glyph_data(tf, gid, &g, &gend)) return false;
+    int16_t ncontours = rd_i16be(g);
+    const uint8_t *p = g + 10;
+    double lsb_shift = 0.0;
     if (depth == 0) {
-        double dx = ttf_left_shift(tf, gid, 0);
-        m.e += dx * m.a;
-        m.f += dx * m.b;
+        lsb_shift = ttf_left_shift(tf, gid, 0);
+        m.e += lsb_shift * m.a;
+        m.f += lsb_shift * m.b;
     }
 
     if (ncontours > 0) {
@@ -1271,76 +1478,47 @@ static bool ttf_glyph_part(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path
             ys[i] = (double)cy;
         }
 
-        for (int i = 0; i < npts; i++) {
-            double tx, ty;
-            pgb_mat_apply(m, xs[i], ys[i], &tx, &ty);
-            xs[i] = tx; ys[i] = ty;
-        }
-
-        int start = 0;
-        for (int c = 0; c < ncontours; c++) {
-            int last = end_pts[c];
-            if (last < start || last >= npts) break;
-            int cnt = last - start + 1;
-            if (cnt < 2) { start = last + 1; continue; }
-
-            double sx, sy;
-            int first_idx = start;
-            if (flags[start] & 1u) {
-                sx = xs[start]; sy = ys[start];
-                first_idx = start + 1;
-            } else if (flags[last] & 1u) {
-                sx = xs[last]; sy = ys[last];
-                first_idx = start;
-            } else {
-                sx = 0.5 * (xs[last] + xs[start]);
-                sy = 0.5 * (ys[last] + ys[start]);
-                first_idx = start;
-            }
-            pgb_path_moveto(path, sx, sy);
-
-            bool has_off = false;
-            double ox = 0.0, oy = 0.0;
-            for (int k = 0; k < cnt; k++) {
-                int idx = start + ((first_idx - start + k) % cnt);
-                double px = xs[idx], py = ys[idx];
-                bool on = (flags[idx] & 1u) != 0;
-                if (on) {
-                    if (has_off) {
-                        double c0x = path->cur_x, c0y = path->cur_y;
-                        pgb_path_curveto(path,
-                            c0x + (2.0 / 3.0) * (ox - c0x), c0y + (2.0 / 3.0) * (oy - c0y),
-                            px  + (2.0 / 3.0) * (ox - px),  py  + (2.0 / 3.0) * (oy - py),
-                            px, py);
-                        has_off = false;
-                    } else {
-                        pgb_path_lineto(path, px, py);
-                    }
-                } else {
-                    if (has_off) {
-                        double mx = 0.5 * (ox + px), my = 0.5 * (oy + py);
-                        double c0x = path->cur_x, c0y = path->cur_y;
-                        pgb_path_curveto(path,
-                            c0x + (2.0 / 3.0) * (ox - c0x), c0y + (2.0 / 3.0) * (oy - c0y),
-                            mx  + (2.0 / 3.0) * (ox - mx),  my  + (2.0 / 3.0) * (oy - my),
-                            mx, my);
-                    }
-                    ox = px; oy = py; has_off = true;
-                }
-            }
-            if (has_off) {
-                double c0x = path->cur_x, c0y = path->cur_y;
-                pgb_path_curveto(path,
-                    c0x + (2.0 / 3.0) * (ox - c0x), c0y + (2.0 / 3.0) * (oy - c0y),
-                    sx  + (2.0 / 3.0) * (ox - sx),  sy  + (2.0 / 3.0) * (oy - sy),
-                    sx, sy);
-            }
-            pgb_path_close(path);
-            start = last + 1;
-        }
+        ttf_emit_contours(xs, ys, flags, npts, end_pts, ncontours, m, path);
         if (room != few) free(room);
         return true;
     } else if (ncontours < 0) {
+        /* Check if this top-level composite glyph carries TrueType assembly bytecode (0x0100 WE_HAVE_INSTRUCTIONS). */
+        if (depth == 0 && (tf->fpgm_len > 0 || tf->prep_len > 0)) {
+            const uint8_t *sp = p;
+            bool has_instr = false;
+            for (int comp = 0; comp < 64 && sp + 4 <= gend; comp++) {
+                uint16_t fl = rd_u16be(sp); sp += 4;
+                if (fl & 0x0100u) has_instr = true;
+                size_t skip = ((fl & 0x0001u) ? 4u : 2u) + ((fl & 0x0008u) ? 2u : (fl & 0x0040u) ? 4u : (fl & 0x0080u) ? 8u : 0u);
+                if (sp + skip > gend) { has_instr = false; break; }
+                sp += skip;
+                if (!(fl & 0x0020u)) break;
+            }
+            if (has_instr && sp + 2 <= gend) {
+                uint16_t ilen = rd_u16be(sp); sp += 2;
+                if (ilen > 0 && sp + ilen <= gend) {
+                    bool vm_owned = false;
+                    pgb_ttvm *vm = ttf_get_vm(slot, tf, &vm_owned);
+                    if (vm) {
+                        ttf_pts_buf b;
+                        memset(&b, 0, sizeof(b));
+                        bool ok = ttf_pts_append_simple(tf, gid, pgb_mat_ident(), &b, 0, left);
+                        if (ok && b.npts > 0 && b.ncont > 0) {
+                            int ppem = (int)llround(pgb_clampd(hypot(m.a, m.b) * (double)tf->units_per_em, 8.0, 2048.0));
+                            double adv_w = ttf_advance_width(tf, gid);
+                            pgb_ttvm_run_glyph(vm, ppem, b.xs, b.ys, b.flags, b.npts, b.end_pts, b.ncont,
+                                               -lsb_shift, adv_w, sp, ilen);
+                            ttf_emit_contours(b.xs, b.ys, b.flags, b.npts, b.end_pts, b.ncont, m, path);
+                            free(b.xs); free(b.ys); free(b.flags); free(b.end_pts);
+                            if (vm_owned) pgb_ttvm_free(vm);
+                            return true;
+                        }
+                        free(b.xs); free(b.ys); free(b.flags); free(b.end_pts);
+                        if (vm_owned) pgb_ttvm_free(vm);
+                    }
+                }
+            }
+        }
         bool any = false;
         for (int comp = 0; comp < 64 && p + 4 <= gend; comp++) {
             uint16_t fl = rd_u16be(p); p += 2;
@@ -1368,7 +1546,7 @@ static bool ttf_glyph_part(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path
                 cm.c = (double)rd_i16be(p + 4) / 16384.0;
                 cm.d = (double)rd_i16be(p + 6) / 16384.0; p += 8;
             }
-            if (ttf_glyph_part(tf, sub_gid, pgb_mat_mul(cm, m), path, depth + 1, left)) any = true;
+            if (ttf_glyph_part_vm(slot, tf, sub_gid, pgb_mat_mul(cm, m), path, depth + 1, left)) any = true;
             if (!(fl & 0x0020u)) break;
         }
         return any;
@@ -1376,9 +1554,13 @@ static bool ttf_glyph_part(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path
     return false;
 }
 
-static bool ttf_build_glyph_path(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path) {
+static bool ttf_build_glyph_path_vm(ttf_cache_slot *slot, const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path) {
     int left = GLYPH_WORK;
-    return ttf_glyph_part(tf, gid, m, path, 0, &left);
+    return ttf_glyph_part_vm(slot, tf, gid, m, path, 0, &left);
+}
+
+static bool ttf_build_glyph_path(const ttf_font *tf, uint16_t gid, pgb_mat m, pgb_path *path) {
+    return ttf_build_glyph_path_vm(NULL, tf, gid, m, path);
 }
 
 static double ttf_advance_width(const ttf_font *tf, uint16_t gid) {
@@ -1417,7 +1599,7 @@ static int ttf_glyph_simple_sign(ttf_cache_slot *slot, const ttf_font *tf, uint1
         pgb_path_init(&p);
         p.px_tol = GLYPH_PX_TOL * 20.0;
         int sign = 0;
-        if (ttf_build_glyph_path(tf, gid, m, &p)) {
+        if (ttf_build_glyph_path_vm(slot, tf, gid, m, &p)) {
             pgb_path_ensure_flat(&p);
             sign = pgb_path_simple_sign(&p);
             if (sign != 0) glyph_box_of(&p, 1.0 / k, slot->glyph_box[gid]);
@@ -1491,7 +1673,7 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
                     if (from > reach) whole = !glyph_in_pixel(box, g2d, dev_path);
                     else touch = less;
                 }
-                if (whole) ttf_build_glyph_path(tf, items[i].gid, g2d, dev_path);
+                if (whole) ttf_build_glyph_path_vm(slot, tf, items[i].gid, g2d, dev_path);
                 else less = true;
             }
             if (apart && dev_path->subs_len > first_sub) {

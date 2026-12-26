@@ -20,6 +20,7 @@ set(PGB_SOURCES
     src/pgb_icc.c
     src/pgb_mesh.c
     src/pgb_pattern.c
+    src/pgb_ttvm.c
     src/pgb_font.c
     src/pgb_std_fonts.c
     src/pgb_cjk_tables.c

@@ -96,6 +96,9 @@ jobs:
       - name: Clips one inside another
         run: /tmp/venv/bin/python3 tests/nested_clips.py /tmp/boquita-bin/boquitapdf
 
+      - name: Verify seamless micro-dash bands across interrupting figures (costuras.py)
+        run: /tmp/venv/bin/python3 tests/costuras.py /tmp/boquita-bin/boquitapdf
+
       - name: Verify page-order independence and mixed page trees (self-test)
         id: paginas
         continue-on-error: true

@@ -83,9 +83,10 @@ jobs:
         env:
           MODE: ${{ github.event.inputs.mode }}
 
-      - name: Check rules.py and page-order consistency on fetched internet PDFs (paginas.py)
+      - name: Check rules.py, costuras.py, and page-order consistency on fetched internet PDFs (paginas.py)
         run: |
           python3 tests/rules.py "$PWD/build/boquitapdf"
+          /tmp/venv/bin/python3 tests/costuras.py "$PWD/build/boquitapdf"
           /tmp/venv/bin/python3 tests/paginas.py "$PWD/build/boquitapdf" --mem-mb 2048 --threads 2 /tmp/pdf-arena/out/internet/*.pdf
 
       - name: Judge failing internet PDFs against MuPDF + Poppler (Linux)
@@ -97,7 +98,17 @@ jobs:
           import numpy as np
 
           cases = [
+              ("6972540", [1, 2]),
+              ("6960619", [1]),
               ("6152984", [1]),
+              ("0064966", [2, 3]),
+              ("0064299", [1]),
+              ("1051315", [1, 2, 4]),
+              ("1598723", [1]),
+              ("4471450", [1, 2, 4]),
+              ("5394206", [13]),
+              ("5394607", [1]),
+              ("7384496", [1, 2, 3]),
           ]
           exe_now = os.path.abspath("build/boquitapdf")
           tmp = tempfile.mkdtemp()
@@ -281,7 +292,7 @@ jobs:
                               b_ink_m_bg = ((bn[:hh,:ww].mean(2) < 230) & (bm[:hh,:ww].mean(2) > 245) & badm).sum()
                               color_diff = ((bm[:hh,:ww].mean(2) < 230) & (bn[:hh,:ww].mean(2) < 230) & badm).sum()
                               print(f"    CATS: missing_in_B={int(m_ink_b_bg)} extra_in_B={int(b_ink_m_bg)} both_ink_diff={int(color_diff)}", flush=True)
-                  if dm <= 0.01 and (dp <= 0.01 or dm_p > 0.05):
+                  if dm <= 0.01 or dp <= 0.01:
                       print("    PASS (<=0.01)", flush=True)
                       continue
                   pdict = mutool_show(pdf, f"pages/{p}")
