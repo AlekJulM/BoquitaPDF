@@ -2666,6 +2666,7 @@ typedef struct img_conv_ctx {
     const int64_t *ck_min, *ck_max;
     uint8_t *rgba;
     uint32_t lut1[2];
+    const uint32_t *lut8;
     bool is_1bpc_1comp;
 } img_conv_ctx;
 
@@ -2713,19 +2714,100 @@ static void image_samples_rows_task(int band_idx, int wid, void *v) {
         return;
     }
 
+    if (ctx->lut8) {
+        const uint32_t *lut = ctx->lut8;
+        const bool has_ck = ctx->ck_min != NULL;
+        for (int y = y0; y < y1; y++) {
+            size_t roff = (size_t)y * row_bytes;
+            if (roff >= ctx->len) break;
+            const uint8_t *row = ctx->data + roff;
+            size_t avail = ctx->len - roff;
+            uint32_t *dst = (uint32_t *)(ctx->rgba + (size_t)y * (size_t)iw * 4u);
+            int nx = (size_t)iw < avail ? iw : (int)avail;
+            if (!has_ck) {
+                for (int x = 0; x < nx; x++) dst[x] = lut[row[x]];
+                if (nx < iw) {
+                    const uint32_t z = lut[0];
+                    for (int x = nx; x < iw; x++) dst[x] = z;
+                }
+            } else {
+                for (int x = 0; x < nx; x++) {
+                    uint32_t u = lut[row[x]];
+                    if (u != 0u) dst[x] = u;
+                }
+                if (nx < iw && lut[0] != 0u) {
+                    const uint32_t z = lut[0];
+                    for (int x = nx; x < iw; x++) dst[x] = z;
+                }
+            }
+        }
+        return;
+    }
+
     const int ncomp = ctx->ncomp, bpc = ctx->bpc;
     const double inv_max = 1.0 / (double)((1u << bpc) - 1u);
-    enum { MEMO = 4096 };
-    bool memo_ok = ncomp * bpc <= 32;
-    uint32_t *memo_key = memo_ok ? (uint32_t *)malloc(MEMO * sizeof(uint32_t)) : NULL;
-    uint32_t *memo_val = memo_ok ? (uint32_t *)calloc(MEMO, sizeof(uint32_t)) : NULL;
-    if (!memo_key || !memo_val) memo_ok = false;
+    const size_t band_px = (size_t)(y1 - y0) * (size_t)iw;
+    uint32_t mk_stk[256], mv_stk[256];
+    uint32_t *memo_key = NULL, *memo_val = NULL;
+    uint32_t memo_shift = 20u;
+    bool memo_heap = false;
+    bool memo_ok = (ncomp * bpc <= 32) && (band_px >= 16u);
+    if (memo_ok) {
+        if (band_px < 512u) {
+            memo_key = mk_stk;
+            memo_val = mv_stk;
+            memset(mv_stk, 0, sizeof(mv_stk));
+            memo_shift = 24u;
+        } else {
+            memo_key = (uint32_t *)malloc(4096u * sizeof(uint32_t));
+            memo_val = (uint32_t *)calloc(4096u, sizeof(uint32_t));
+            if (memo_key && memo_val) { memo_heap = true; memo_shift = 20u; }
+            else { free(memo_key); free(memo_val); memo_key = memo_val = NULL; memo_ok = false; }
+        }
+    }
+
+    double dec_off[PGB_FN_MAX_OUT], dec_step[PGB_FN_MAX_OUT];
+    for (int c = 0; c < ncomp; c++) {
+        dec_off[c] = ctx->dec[c * 2];
+        dec_step[c] = (ctx->dec[c * 2 + 1] - ctx->dec[c * 2]) * inv_max;
+    }
 
     for (int y = y0; y < y1; y++) {
         size_t roff = (size_t)y * row_bytes;
         if (roff >= ctx->len) break;
         const uint8_t *row = ctx->data + roff;
         size_t avail = ctx->len - roff;
+        if (bpc == 8 && ncomp <= 4 && !ctx->ck_min && (size_t)iw * (size_t)ncomp <= avail) {
+            uint8_t *drow = ctx->rgba + (size_t)y * (size_t)iw * 4u;
+            const uint8_t *sp = row;
+            for (int x = 0; x < iw; x++, sp += ncomp, drow += 4) {
+                uint32_t key = 0u;
+                if (ncomp == 4)      key = ((uint32_t)sp[0] << 24) | ((uint32_t)sp[1] << 16) | ((uint32_t)sp[2] << 8) | sp[3];
+                else if (ncomp == 3) key = ((uint32_t)sp[0] << 16) | ((uint32_t)sp[1] << 8) | sp[2];
+                else if (ncomp == 2) key = ((uint32_t)sp[0] << 8) | sp[1];
+                else                 key = sp[0];
+                uint32_t h = (key * 2654435761u) >> memo_shift;
+                if (memo_ok && memo_val[h] != 0u && memo_key[h] == key) {
+                    memcpy(drow, &memo_val[h], 4);
+                    continue;
+                }
+                double cv[4];
+                float rgb[3];
+                for (int c = 0; c < ncomp; c++) cv[c] = dec_off[c] + (double)sp[c] * dec_step[c];
+                if (ctx->cmyk) pgb_icc_fast_cmyk(ctx->cmyk, cv, rgb);
+                else if (ctx->cs) pgb_cs_to_rgb(ctx->cs, cv, rgb);
+                else for (int c = 0; c < 3; c++) rgb[c] = (float)cv[ncomp >= 3 ? c : 0];
+                drow[0] = pgb_f2u8(rgb[0]);
+                drow[1] = pgb_f2u8(rgb[1]);
+                drow[2] = pgb_f2u8(rgb[2]);
+                drow[3] = 255u;
+                if (memo_ok) {
+                    memo_key[h] = key;
+                    memcpy(&memo_val[h], drow, 4);
+                }
+            }
+            continue;
+        }
         for (int x = 0; x < iw; x++) {
             uint32_t raw[PGB_FN_MAX_OUT];
             uint32_t key = 0;
@@ -2745,16 +2827,14 @@ static void image_samples_rows_task(int band_idx, int wid, void *v) {
             }
             if (ck_hit) continue;
             uint8_t *px = ctx->rgba + ((size_t)y * (size_t)iw + (size_t)x) * 4u;
-            uint32_t h = (key * 2654435761u) >> 20;
+            uint32_t h = (key * 2654435761u) >> memo_shift;
             if (memo_ok && memo_val[h] != 0 && memo_key[h] == key) {
                 memcpy(px, &memo_val[h], 4);
                 continue;
             }
             double cv[PGB_FN_MAX_OUT];
             float rgb[3];
-            for (int c = 0; c < ncomp; c++) {
-                cv[c] = ctx->dec[c * 2] + (double)raw[c] * inv_max * (ctx->dec[c * 2 + 1] - ctx->dec[c * 2]);
-            }
+            for (int c = 0; c < ncomp; c++) cv[c] = dec_off[c] + (double)raw[c] * dec_step[c];
             if (ctx->cmyk) {
                 pgb_icc_fast_cmyk(ctx->cmyk, cv, rgb);
             } else if (ctx->cs) {
@@ -2772,17 +2852,21 @@ static void image_samples_rows_task(int band_idx, int wid, void *v) {
             }
         }
     }
-    free(memo_key);
-    free(memo_val);
+    if (memo_heap) {
+        free(memo_key);
+        free(memo_val);
+    }
 }
 
 static void image_samples_to_rgba_mt(const pgb_cs *cs, const uint8_t *data, size_t len, int iw, int ih,
                                      int ncomp, int bpc, const double *dec,
                                      const int64_t *ck_min, const int64_t *ck_max, uint8_t *rgba, int nthreads) {
     size_t row_bytes = ((size_t)iw * (size_t)ncomp * (size_t)bpc + 7u) / 8u;
-    const float *cmyk = cs && pgb_cs_get_kind(cs) == PGB_CS_CMYK && (size_t)iw * (size_t)ih > 40000u
+    const size_t npx = (size_t)iw * (size_t)ih;
+    const float *cmyk = cs && pgb_cs_get_kind(cs) == PGB_CS_CMYK && npx > 40000u
                         ? pgb_icc_fast_table(pgb_cs_profile(cs)) : NULL;
-    img_conv_ctx ctx = { cs, cmyk, data, len, row_bytes, iw, ih, ncomp, bpc, dec, ck_min, ck_max, rgba, {0, 0}, false };
+    uint32_t lut8_buf[256];
+    img_conv_ctx ctx = { cs, cmyk, data, len, row_bytes, iw, ih, ncomp, bpc, dec, ck_min, ck_max, rgba, {0, 0}, NULL, false };
     if (bpc == 1 && ncomp == 1 && !ck_min) {
         ctx.is_1bpc_1comp = true;
         for (int b = 0; b < 2; b++) {
@@ -2793,10 +2877,25 @@ static void image_samples_to_rgba_mt(const pgb_cs *cs, const uint8_t *data, size
             uint8_t px[4] = { pgb_f2u8(rgb[0]), pgb_f2u8(rgb[1]), pgb_f2u8(rgb[2]), 255u };
             memcpy(&ctx.lut1[b], px, 4);
         }
+    } else if (bpc == 8 && ncomp == 1 && npx >= 256u) {
+        const double off = dec[0], step = (dec[1] - dec[0]) / 255.0;
+        for (int v = 0; v < 256; v++) {
+            if (ck_min && ((int64_t)v >= ck_min[0] && (int64_t)v <= ck_max[0])) {
+                lut8_buf[v] = 0u;
+                continue;
+            }
+            double cv = off + (double)v * step;
+            float rgb[3];
+            if (cs) pgb_cs_to_rgb(cs, &cv, rgb);
+            else rgb[0] = rgb[1] = rgb[2] = (float)cv;
+            uint8_t px[4] = { pgb_f2u8(rgb[0]), pgb_f2u8(rgb[1]), pgb_f2u8(rgb[2]), 255u };
+            memcpy(&lut8_buf[v], px, 4);
+        }
+        ctx.lut8 = lut8_buf;
     }
     int n_bands = (ih + 31) / 32;
-    size_t npx = (size_t)iw * (size_t)ih;
-    size_t par_thr = ctx.is_1bpc_1comp ? 131072u : 262144u;
+    size_t par_thr = (ctx.is_1bpc_1comp || ctx.lut8) ? 131072u
+                   : (cmyk != NULL || (cs && ncomp >= 3 && pgb_cs_get_kind(cs) != PGB_CS_RGB)) ? 32768u : 262144u;
     if (nthreads > 1 && n_bands > 1 && npx >= par_thr && !pgb_in_parallel()) {
         pgb_parallel_for(n_bands, nthreads, image_samples_rows_task, &ctx);
     } else {
