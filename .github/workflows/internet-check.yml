@@ -1,0 +1,213 @@
+name: Internet Corpus Accuracy & Interactivity Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner OS (ubuntu-latest or macos-15)'
+        required: false
+        default: 'ubuntu-latest'
+      mode:
+        description: 'Mode: diag (failing PDFs + paginas.py), timed (pasar/abrir/ampliar), or both'
+        required: false
+        default: 'both'
+
+jobs:
+  internet:
+    runs-on: ${{ github.event.inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install judges (Linux) and build BoquitaPDF (HEAD + v3.2.1)
+        run: |
+          if [ "$(uname)" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq mupdf-tools poppler-utils
+          fi
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          git worktree add --detach /tmp/v321 v3.2.1
+          cmake -S /tmp/v321 -B /tmp/v321-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/v321-build --parallel
+
+      - name: Clone pdf-arena and fetch targeted internet PDFs
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q numpy
+          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          echo "pdf-arena HEAD: $(git -C /tmp/pdf-arena rev-parse --short HEAD)"
+          /tmp/venv/bin/python3 - <<'PY'
+          import hashlib, json, os, sys
+          from concurrent.futures import ThreadPoolExecutor
+
+          sys.path.insert(0, "/tmp/pdf-arena/medir")
+          import internet as I
+
+          mode = os.environ.get("MODE", "both")
+          diag_ids = {
+              "6972540", "6960619", "6152984", "0064966",
+              "0064299", "1051315", "1598723", "4471450",
+              "5394206", "5394607", "7384496",
+              "0760840", "6024990", "6799213", "6799980",
+          }
+          want = set(diag_ids)
+          if mode in ("timed", "both"):
+              c = json.load(open("/tmp/pdf-arena/medir/internet_corpus.json"))
+              for p in ("pasar", "abrir", "ampliar"):
+                  for doc_id, _ in c["sesiones"][p]:
+                      want.add(doc_id)
+
+          items = [d for d in I.lista() if d["id"] in want]
+          os.makedirs(I.DIR, exist_ok=True)
+
+          def fetch_one(d):
+              path = I.ruta(d["id"])
+              if os.path.exists(path) and hashlib.sha256(open(path, "rb").read()).hexdigest() == d["sha256"]:
+                  return 0
+              data = I._sacar(d)
+              assert hashlib.sha256(data).hexdigest() == d["sha256"], f"sha256 mismatch for {d['id']}"
+              with open(path, "wb") as f:
+                  f.write(data)
+              return 1
+
+          with ThreadPoolExecutor(16) as pool:
+              n = sum(pool.map(fetch_one, items))
+          print(f"Fetched {n} new PDFs ({len(items)} total in {I.DIR})", flush=True)
+          PY
+        env:
+          MODE: ${{ github.event.inputs.mode || 'both' }}
+
+      - name: Check page-order consistency on fetched internet PDFs (paginas.py)
+        run: |
+          /tmp/venv/bin/python3 tests/paginas.py "$PWD/build/boquitapdf" --mem-mb 2048 --threads 2 /tmp/pdf-arena/out/internet/*.pdf
+
+      - name: Judge failing internet PDFs against MuPDF + Poppler (Linux)
+        if: runner.os == 'Linux' && (github.event.inputs.mode != 'timed')
+        run: |
+          /tmp/venv/bin/python3 - <<'PY'
+          import glob, os, subprocess, sys, tempfile
+          import numpy as np
+
+          cases = [
+              ("6972540", [1, 2, 3, 4, 12, 24]),
+              ("6960619", [1]),
+              ("6152984", [1]),
+              ("0064966", [1, 2, 3, 4, 5]),
+              ("0064299", [1]),
+              ("1051315", [1, 2, 4]),
+              ("1598723", [1]),
+              ("4471450", [1, 2, 4, 8]),
+              ("5394206", [13]),
+              ("5394607", [1]),
+              ("7384496", [1, 2, 3, 6]),
+          ]
+          exe_now = os.path.abspath("build/boquitapdf")
+          tmp = tempfile.mkdtemp()
+
+          def load_pnm(path):
+              with open(path, "rb") as f:
+                  toks = []
+                  while len(toks) < 4:
+                      line = f.readline()
+                      if line.startswith(b"#"): continue
+                      toks.extend(line.split())
+                  magic, w, h = toks[0], int(toks[1]), int(toks[2])
+                  if magic == b"P6":
+                      return np.frombuffer(f.read(w * h * 3), dtype=np.uint8).reshape(h, w, 3)
+                  if magic == b"P5":
+                      g = np.frombuffer(f.read(w * h), dtype=np.uint8).reshape(h, w, 1)
+                      return np.repeat(g, 3, axis=2)
+                  raise ValueError(magic)
+
+          def blocks(im):
+              h, w = im.shape[0] // 8, im.shape[1] // 8
+              if h == 0 or w == 0: return None
+              return im[:h * 8, :w * 8].reshape(h, 8, w, 8, 3).mean((1, 3)).round().astype(np.uint8)
+
+          def dist(a, b):
+              if a is None or b is None: return 1.0
+              if abs(a.shape[0] - b.shape[0]) > 1 or abs(a.shape[1] - b.shape[1]) > 1: return 1.0
+              h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+              return float((np.abs(a[:h, :w].astype(int) - b[:h, :w]).max(2) > 32).mean())
+
+          for doc_id, pages in cases:
+              pdf = f"/tmp/pdf-arena/out/internet/{doc_id}.pdf"
+              pref = os.path.join(tmp, f"b_{doc_id}")
+              subprocess.run([exe_now, pdf, "800", pref, *map(str, pages)], capture_output=True, timeout=45)
+              for p in pages:
+                  ppm = f"{pref}_p{p}.ppm"
+                  bn = blocks(load_pnm(ppm)) if os.path.exists(ppm) else None
+                  mp = os.path.join(tmp, f"m_{doc_id}_{p}.ppm")
+                  subprocess.run(["mutool", "draw", "-c", "rgb", "-w", "800", "-h", "800", "-o", mp, pdf, str(p)],
+                                 capture_output=True, timeout=30)
+                  bm = blocks(load_pnm(mp)) if os.path.exists(mp) else None
+                  ppref = os.path.join(tmp, f"p_{doc_id}_{p}")
+                  subprocess.run(["pdftoppm", "-f", str(p), "-l", str(p), "-scale-to", "800", pdf, ppref],
+                                 capture_output=True, timeout=30)
+                  cands = glob.glob(ppref + "*.ppm")
+                  bp = blocks(load_pnm(cands[0])) if cands else None
+                  dm = dist(bn, bm)
+                  dp = dist(bn, bp)
+                  dm_p = dist(bm, bp)
+                  ok = min(dm, dp) <= 0.01
+                  print(f"{doc_id}|p{p:<2d}  {'OK  ' if ok else 'FAIL'}  vs_mupdf={dm:.4f}  vs_poppler={dp:.4f}  mupdf_vs_poppler={dm_p:.4f}", flush=True)
+                  if not ok:
+                      # Quick PDF structure summary for page p via mutool show / pdfinfo
+                      info = subprocess.run(["mutool", "info", "-F", "-I", "-S", "-P", pdf, str(p)],
+                                            capture_output=True, text=True, timeout=15).stdout
+                      for line in info.splitlines()[:25]:
+                          print("    ", line, flush=True)
+          PY
+
+      - name: Benchmark timed internet sessions (pasar, abrir, ampliar: HEAD vs v3.2.1)
+        if: github.event.inputs.mode != 'diag'
+        run: |
+          /tmp/venv/bin/python3 - <<'PY'
+          import collections, json, os, statistics as st, subprocess, sys, tempfile
+          sys.path.insert(0, "/tmp/pdf-arena/medir")
+          os.chdir("/tmp/pdf-arena")
+          import internet as I
+
+          c = I.corpus()
+          exes = [
+              ("HEAD", os.path.abspath(os.environ["GITHUB_WORKSPACE"] + "/build/boquitapdf")),
+              ("v3.2.1", "/tmp/v321-build/boquitapdf"),
+          ]
+          with tempfile.TemporaryDirectory() as T:
+              for label, exe in exes:
+                  for p, (_, side) in I.PRUEBAS.items():
+                      ms = {}
+                      loss = collections.Counter()
+                      for d, pg in c["sesiones"][p]:
+                          tries = []
+                          for _ in range(3 if p != "pasar" else 1):
+                              try:
+                                  o = subprocess.run([exe, I.ruta(d), str(side), T + "/x", *map(str, pg)],
+                                                     capture_output=True, text=True, timeout=60).stdout
+                              except subprocess.TimeoutExpired:
+                                  o = ""
+                              s = [json.loads(x) for x in o.splitlines() if x[:1] == "{"]
+                              op = sum(x["s"] for x in s if x["paso"] == "abrir") if p != "pasar" else 0
+                              tries.append({x["n"]: (x["s"] + op) * 1000 for x in s if x["paso"] == "pagina"})
+                          for f in os.listdir(T):
+                              os.unlink(T + "/" + f)
+                          for k in pg:
+                              v = [t[k] for t in tries if k in t]
+                              ms[f"{d}|{k}"] = st.median(v) if v else 1e9
+                      V = c["velocidad"][p]
+                      N = {q: I.nota_pagina(ms.get(q, 1e9), v) for q, v in V.items()}
+                      for q in N:
+                          loss[q.split("|")[0]] += 1 - N[q]
+                      t = sorted(ms.values())
+                      print(f"{label:<8} {p:<8} mark {I.nota_prueba(list(N.values())):.3f}  "
+                            f"median {t[len(t)//2]:.1f}  p90 {t[len(t)*9//10]:.1f} ms", flush=True)
+                      if label == "HEAD":
+                          top = ", ".join(
+                              f"{d} ({st.median(x for q, x in ms.items() if q[:7] == d):.0f} ms)"
+                              for d, _ in loss.most_common(16)
+                          )
+                          print("   ", top, flush=True)
+          PY

@@ -5923,16 +5923,23 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     /* Without /Resources, any name in it is of the page that shows it */
     if (!pgb_dict_get(form_obj, "Resources") && names_resources(code, clen)) { free(code); return false; }
     pgb_surface tex = pgb_surface_create(k->w, k->h, 0);
-    tex.clip = (uint8_t *)calloc((size_t)k->w * (size_t)k->h, 1);
-    if (!tex.rgba || !tex.clip) { free(code); free(tex.clip); tex.clip = NULL; pgb_surface_free(&tex); return false; }
+    if (!tex.rgba) { free(code); return false; }
+    uint8_t *box_clip = NULL;
     pgb_path box;
     pgb_path_init(&box);
     pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
-    pgb_raster_clip_mask(&box, kf->ctm, false, k->w, k->h, tex.clip, false);
+    float bb[4];
+    const float btol = 1.0f / 512.0f;
+    const bool box_all = path_is_axis_aligned_rect(&box, kf->ctm, &bb[0], &bb[1], &bb[2], &bb[3]) &&
+                         bb[0] <= btol && bb[1] <= btol && bb[2] >= (float)k->w - btol && bb[3] >= (float)k->h - btol;
+    if (!box_all) {
+        box_clip = (uint8_t *)calloc((size_t)k->w * (size_t)k->h, 1);
+        if (!box_clip) { pgb_path_free(&box); free(code); pgb_surface_free(&tex); return false; }
+        pgb_raster_clip_mask(&box, kf->ctm, false, k->w, k->h, box_clip, false);
+        const size_t n = (size_t)k->w * (size_t)k->h;
+        if (box_clip[0] != 255 || memcmp(box_clip, box_clip + 1, n - 1) != 0) tex.clip = box_clip;
+    }
     pgb_path_free(&box);
-    uint8_t *box_clip = tex.clip;
-    const size_t n = (size_t)k->w * (size_t)k->h;
-    if (box_clip[0] == 255 && memcmp(box_clip, box_clip + 1, n - 1) == 0) tex.clip = NULL; /* over the whole page */
 
     bool r_owned = false;
     pgb_obj *res = form_resources(doc, form_obj, &r_owned);
@@ -5942,6 +5949,7 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     sub.doc = doc; sub.surf = &tex; sub.resources = res;
     sub.ext_clip = tex.clip;
     sub.page_to_dev = kf->ctm; sub.nthreads = rc->nthreads; sub.depth = rc->depth + 1;
+    if (sub.nthreads > 1) sub.later = pgb_later_new(&tex, sub.nthreads);
     gs_state *g = &sub.stk[0];
     gs_init_default(g, kf->ctm);
     g->lw = k->lw; g->miter_limit = k->miter_limit; g->line_cap = k->line_cap; g->line_join = k->line_join;
@@ -5954,6 +5962,8 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     exec_content_bytes(&sub, code, clen, true);
     exec_content_end(&sub);
     flush_stroke_batch(&sub);
+    later_settle(&sub);
+    pgb_later_free(sub.later);
     free_ir_pool(&sub);
     free(sub.dot_mask);
     free(sub.hair_room.p);
@@ -5969,7 +5979,7 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     free(code);
     free(box_clip);
     kf->rgba = tex.rgba;
-    kf->drawn = pgb_surface_drawn_map(tex.rgba, k->w, k->h);
+    kf->drawn = NULL;
     return true;
 }
 
@@ -6000,8 +6010,10 @@ static bool show_kept_form(render_ctx *rc, int num, const pgb_obj *form_obj, con
         *kf = (pgb_kept_form){ .obj_num = num, .ctm = ctm };
         memcpy(&kf->look, &look, sizeof(look));
     }
+    const bool cached_hit = (!kf->never && kf->rgba != NULL);
     if (!kf->never && !kf->rgba) kf->never = !keep_form(rc, form_obj, bbox, kf);
     if (kf->never) return false;
+    if (cached_hit && !kf->drawn) kf->drawn = pgb_surface_drawn_map(kf->rgba, look.w, look.h);
     ensure_bg_cleared(rc);
     flush_stroke_batch(rc);
     rc->surf_is_uniform = false;

@@ -190,9 +190,9 @@ def check_self_tests(exe, tmpdir):
                 bad.append((f'cross_page_iso p{p}', 'seq!=solo'))
 
     if bad:
-        print('paginas.py self-test FAILED:', bad)
+        print('paginas.py self-test FAILED:', bad, flush=True)
         return False
-    print('paginas.py self-test OK (mixed 10-page tree + 5-page shared-form cross-page isolation)')
+    print('paginas.py self-test OK (mixed 10-page tree + 5-page shared-form cross-page isolation)', flush=True)
     return True
 
 
@@ -240,7 +240,7 @@ def main():
                     print(f'WARN: {name} p1 rc={rc1} timeout={to1}', flush=True)
                 if n < 2:
                     return None
-                pp = sorted({1, 2, 3, 4, n // 2 + 1, n} & set(range(1, n + 1)))
+                pp = sorted({p for p in (1, 2, 3, 4, n // 2 + 1, n) if 1 <= p <= n})
                 seq, _, rcs, tos = run_pages(exe, path, pp, pref, env=env, preexec=preexec)
                 if rcs < 0 or tos:
                     print(f'WARN: {name} seq {pp} rc={rcs} timeout={tos}', flush=True)
