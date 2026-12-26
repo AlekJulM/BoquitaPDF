@@ -318,8 +318,8 @@ def icc_mft1(n_in, clut_pts):
     id256 = bytes(range(256))
     return b'mft1\0\0\0\0' + bytes([n_in, 3, 2, 0]) + mat + id256 * n_in + bytes(clut_pts) + id256 * 3
 
-# Lab8: green=(224, 42, 211), blue=(82, 207, 20), red=(136, 208, 195), black=(0, 128, 128), white=(255, 128, 128)
-LAB_G, LAB_R, LAB_B, LAB_K = (224, 42, 211), (136, 208, 195), (82, 207, 20), (0, 128, 128)
+# D50 PCS Lab8: green=(224, 48, 209), red=(138, 209, 198), blue=(75, 196, 16), black=(0, 128, 128)
+LAB_G, LAB_R, LAB_B, LAB_K = (224, 48, 209), (138, 209, 198), (75, 196, 16), (0, 128, 128)
 clut_rgb_swap = []
 for ir in (0, 1):
     for ig in (0, 1):

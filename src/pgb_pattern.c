@@ -1662,7 +1662,7 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
                     fabs(ax - (double)nx) < 1e-5 && fabs(ay - (double)ny) < 1e-5) {
                     uint8_t *cell_rgba = (uint8_t *)malloc((size_t)nx * (size_t)ny * 4u);
                     if (cell_rgba) {
-                        pgb_surface cell_surf = { nx, ny, cell_rgba, NULL, false, NULL, NULL, 0 };
+                        pgb_surface cell_surf = { .w = nx, .h = ny, .rgba = cell_rgba };
                         pat_quad_ctx cctx = { &dag, cur_pat, cur_d2p, cur_px, &cell_surf,
                                               1.0f, PGB_BM_NORMAL, NULL, NULL, true };
                         int ctasks = (ny + 7) / 8;

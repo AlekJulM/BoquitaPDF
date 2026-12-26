@@ -3459,8 +3459,10 @@ static int render_shading_obj(render_ctx *rc, const pgb_obj *sh, int sh_num, pgb
     for (int ci = 0; ci < 4; ci++) {
         double dx, dy;
         pgb_mat_apply(sh_ctm, (ci & 1) ? bb[2] : bb[0], (ci & 2) ? bb[3] : bb[1], &dx, &dy);
-        if (dx < bminx) bminx = dx; if (dx > bmaxx) bmaxx = dx;
-        if (dy < bminy) bminy = dy; if (dy > bmaxy) bmaxy = dy;
+        if (dx < bminx) bminx = dx;
+        if (dx > bmaxx) bmaxx = dx;
+        if (dy < bminy) bminy = dy;
+        if (dy > bmaxy) bmaxy = dy;
     }
     int ox0, oy0, ox1, oy1;
     pgb_surf_clip_bounds(rc->surf, &ox0, &oy0, &ox1, &oy1);
@@ -4049,8 +4051,10 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                                 double dx, dy;
                                 pgb_mat_apply(sfull, (ci & 1) ? sbb[2] : sbb[0], (ci & 2) ? sbb[3] : sbb[1], &dx, &dy);
                                 if (!isfinite(dx) || !isfinite(dy)) { sfin = false; break; }
-                                if (dx < sminx) sminx = dx; if (dx > smaxx) smaxx = dx;
-                                if (dy < sminy) sminy = dy; if (dy > smaxy) smaxy = dy;
+                                if (dx < sminx) sminx = dx;
+                                if (dx > smaxx) smaxx = dx;
+                                if (dy < sminy) sminy = dy;
+                                if (dy > smaxy) smaxy = dy;
                             }
                             int gx0 = 0, gy0 = 0, gx1 = W, gy1 = H;
                             if (sfin && sminx <= smaxx && sminy <= smaxy) {
@@ -4673,7 +4677,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         if (!gp) return -1;
         gp->gray = grp_gray;
 
-        pgb_surface sub_surf = { gw, gh, NULL, NULL, false, NULL, NULL, 0 };
+        pgb_surface sub_surf = { .w = gw, .h = gh };
         pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)gx0, -(double)gy0 };
         pgb_mat sub_ctm = pgb_mat_mul(full_ctm, shift);
 
@@ -4850,7 +4854,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         /* Of use only where it goes pixel for pixel, again and again */
         const bool same_size = cw == dst->w && ch == dst->h && depth == 0 && bm == PGB_BM_NORMAL;
         if (!ce->drawn && same_size) ce->drawn = pgb_surface_drawn_map(cached_rgba, cw, ch);
-        tex = (pgb_surface){ cw, ch, cached_rgba, NULL, false, ce->drawn, ce->rgba16, ce->rgba16 ? 1u : 0u };
+        tex = (pgb_surface){ .w = cw, .h = ch, .rgba = cached_rgba, .drawn = ce->drawn, .rgba16 = ce->rgba16, .hi_state = ce->rgba16 ? 1u : 0u };
     } else {
         tex = pgb_surface_create(cw, ch, 0x00000000u); /* transparent isolated group backdrop */
         owned_tex = true;
@@ -6057,8 +6061,10 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
         int box[4], cx0, cy0, cx1, cy1;
         pgb_surf_clip_bounds(rc->surf, &cx0, &cy0, &cx1, &cy1);
         if (path_dev_box_pad(path, path_mat, 2.0, rc->surf->w, rc->surf->h, box)) {
-            if (box[0] < cx0) box[0] = cx0; if (box[1] < cy0) box[1] = cy0;
-            if (box[2] > cx1) box[2] = cx1; if (box[3] > cy1) box[3] = cy1;
+            if (box[0] < cx0) box[0] = cx0;
+            if (box[1] < cy0) box[1] = cy0;
+            if (box[2] > cx1) box[2] = cx1;
+            if (box[3] > cy1) box[3] = cy1;
         } else {
             box[0] = box[2] = 0;
         }
@@ -6168,8 +6174,10 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
         int box[4], cx0, cy0, cx1, cy1;
         pgb_surf_clip_bounds(rc->surf, &cx0, &cy0, &cx1, &cy1);
         if (stroke_box(rc, path, g->ctm, box)) {
-            if (box[0] < cx0) box[0] = cx0; if (box[1] < cy0) box[1] = cy0;
-            if (box[2] > cx1) box[2] = cx1; if (box[3] > cy1) box[3] = cy1;
+            if (box[0] < cx0) box[0] = cx0;
+            if (box[1] < cy0) box[1] = cy0;
+            if (box[2] > cx1) box[2] = cx1;
+            if (box[3] > cy1) box[3] = cy1;
         } else {
             box[0] = box[2] = 0;
         }
@@ -6313,7 +6321,7 @@ static void path_append(pgb_path *dst, const pgb_path *src) {
 static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *adv_y) {
     gs_state *g = &rc->stk[rc->sp];
     bool pat = g->fill_is_pat && paints, apart = paints && (rc->grp || pat);
-    pgb_surface obj = { 0, 0, NULL, NULL, false, NULL, NULL, 0 };
+    pgb_surface obj = { 0 };
     if (apart) {
         obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
         if (!obj.rgba) return false;
@@ -6719,7 +6727,7 @@ static bool show_kept_form(render_ctx *rc, int num, const pgb_obj *form_obj, con
     ensure_bg_cleared(rc);
     flush_stroke_batch(rc);
     rc->surf_is_uniform = false;
-    const pgb_surface tex = { look.w, look.h, kf->rgba, NULL, false, kf->drawn, NULL, 0 };
+    const pgb_surface tex = { .w = look.w, .h = look.h, .rgba = kf->rgba, .drawn = kf->drawn };
     pgb_composite_surface(rc->surf, &tex, pgb_mat_ident(), 1.0, PGB_BM_NORMAL, NULL, rc->nthreads);
     return true;
 }
@@ -12244,7 +12252,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
 
     /* Render directly into caller's out_rgba (zero extra 45 MB allocation & memcpy at 4000px zoom!)
      * Defer bg_rgba clear on large surfaces (>= 500k px) so a full-page opaque fill skips redundant 45 MB memset! */
-    pgb_surface surf = { w, h, out_rgba, NULL, false, NULL, NULL, 0 };
+    pgb_surface surf = { .w = w, .h = h, .rgba = out_rgba };
     bool defer_bg = ((size_t)w * (size_t)h >= 500000u);
     if (!defer_bg) {
         uint8_t br = (uint8_t)(bg_rgba >> 24);
