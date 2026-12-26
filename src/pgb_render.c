@@ -5600,6 +5600,11 @@ static void tile_cell_draw(const tile_cell *t, pgb_surface *surf, pgb_mat m, uin
     pgb_surf_clear_clip(surf);
 }
 
+typedef struct tile_x_tap {
+    uint16_t ix0, jx0, ix1, jx1;
+    uint16_t fx0, fx1;
+} tile_x_tap;
+
 typedef struct tile_sample_ctx {
     const pgb_surface *tex;
     pgb_surface *dst;
@@ -5609,6 +5614,7 @@ typedef struct tile_sample_ctx {
     uint32_t alpha_u8;
     pgb_mat dev_to_tex;
     px_box box;
+    const tile_x_tap *x_taps;
 } tile_sample_ctx;
 
 static inline double tile_wrap(double u, double period, double inv_period) {
@@ -5616,6 +5622,11 @@ static inline double tile_wrap(double u, double period, double inv_period) {
     if (u < 0.0) u += period;
     if (u >= period) u -= period;
     return u;
+}
+
+static inline uint32_t tile_div255(uint32_t v) {
+    uint32_t t = v + 128u;
+    return (t + (t >> 8)) >> 8;
 }
 
 static inline void tile_bilinear_tap(const uint8_t *r0, const uint8_t *r1,
@@ -5631,38 +5642,46 @@ static inline void tile_bilinear_tap(const uint8_t *r0, const uint8_t *r1,
     }
 }
 
-static inline void tile_write_px(uint8_t *out, const uint32_t acc[4],
-                                 bool direct_over, uint32_t m, uint32_t alpha_u8) {
-    uint32_t sr = (acc[0] + 2u) >> 2;
-    uint32_t sg = (acc[1] + 2u) >> 2;
-    uint32_t sb = (acc[2] + 2u) >> 2;
-    uint32_t sa = (acc[3] + 2u) >> 2;
+static inline void tile_write_rgba(uint8_t *out, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa,
+                                   bool direct_over, uint32_t m, uint32_t alpha_u8) {
     if (!direct_over) {
         out[0] = (uint8_t)sr; out[1] = (uint8_t)sg; out[2] = (uint8_t)sb; out[3] = (uint8_t)sa;
         return;
     }
     if (sa == 0u) return;
-    uint32_t eff = (m == 255u) ? alpha_u8 : ((m * alpha_u8 + 127u) / 255u);
+    uint32_t eff = (m == 255u) ? alpha_u8 : tile_div255(m * alpha_u8);
     if (eff == 0u) return;
     if (eff < 255u) {
-        sr = (sr * eff + 127u) / 255u;
-        sg = (sg * eff + 127u) / 255u;
-        sb = (sb * eff + 127u) / 255u;
-        sa = (sa * eff + 127u) / 255u;
+        sr = tile_div255(sr * eff);
+        sg = tile_div255(sg * eff);
+        sb = tile_div255(sb * eff);
+        sa = tile_div255(sa * eff);
     }
     if (sa == 255u) {
         out[0] = (uint8_t)sr; out[1] = (uint8_t)sg; out[2] = (uint8_t)sb; out[3] = 255u;
     } else if (sa > 0u) {
         uint32_t inv = 255u - sa;
-        uint32_t dr = sr + ((uint32_t)out[0] * inv + 127u) / 255u;
-        uint32_t dg = sg + ((uint32_t)out[1] * inv + 127u) / 255u;
-        uint32_t db = sb + ((uint32_t)out[2] * inv + 127u) / 255u;
-        uint32_t da = sa + ((uint32_t)out[3] * inv + 127u) / 255u;
+        uint32_t dr = sr + tile_div255((uint32_t)out[0] * inv);
+        uint32_t dg = sg + tile_div255((uint32_t)out[1] * inv);
+        uint32_t db = sb + tile_div255((uint32_t)out[2] * inv);
+        uint32_t da = sa + tile_div255((uint32_t)out[3] * inv);
         out[0] = (uint8_t)(dr > 255u ? 255u : dr);
         out[1] = (uint8_t)(dg > 255u ? 255u : dg);
         out[2] = (uint8_t)(db > 255u ? 255u : db);
         out[3] = (uint8_t)(da > 255u ? 255u : da);
     }
+}
+
+static inline void tile_write_px(uint8_t *out, const uint32_t acc[4],
+                                 bool direct_over, uint32_t m, uint32_t alpha_u8) {
+    tile_write_rgba(out, (acc[0] + 2u) >> 2, (acc[1] + 2u) >> 2,
+                    (acc[2] + 2u) >> 2, (acc[3] + 2u) >> 2, direct_over, m, alpha_u8);
+}
+
+static inline bool tile_u64_zero(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v == 0u;
 }
 
 static void tile_sample_task(int band, int wid, void *v) {
@@ -5679,40 +5698,189 @@ static void tile_sample_task(int band, int wid, void *v) {
     const bool inc_uv = (fabs(m.a) < dW && fabs(m.b) < dH);
 
     if (aa) {
+        uint16_t v_stk[512 * 8];
+        uint16_t *v_buf = NULL;
+        if (c->x_taps && W <= 2048) {
+            v_buf = (W <= 512) ? v_stk : (uint16_t *)malloc((size_t)W * 8u * sizeof(uint16_t));
+        }
+        uint16_t *v0 = v_buf;
+        uint16_t *v1 = v_buf ? (v_buf + (size_t)W * 4u) : NULL;
+        const bool direct_opaque = c->direct_over && c->alpha_u8 == 255u;
+
         for (int y = c->box.y0 + band * 16; y < y1; y++) {
             const uint8_t *mrow = c->mask ? (c->mask + (size_t)y * (size_t)c->mask_w) : NULL;
-            uint8_t *out = c->dst->rgba + ((size_t)y * (size_t)c->dst->w + (size_t)c->box.x0) * 4u;
-            double v0 = tile_wrap(m.d * (y + 0.25) + m.f - 0.5, dH, invH);
-            double v1 = tile_wrap(m.d * (y + 0.75) + m.f - 0.5, dH, invH);
-            int iy0 = (int)v0; if (iy0 >= H) iy0 = 0;
-            int iy1 = (int)v1; if (iy1 >= H) iy1 = 0;
+            int rx0 = c->box.x0, rx1 = c->box.x1;
+            if (mrow) {
+                while (rx0 + 8 <= rx1 && tile_u64_zero(mrow + rx0)) rx0 += 8;
+                while (rx0 < rx1 && mrow[rx0] == 0u) rx0++;
+                if (rx0 >= rx1) continue;
+                while (rx1 - 8 >= rx0 && tile_u64_zero(mrow + rx1 - 8)) rx1 -= 8;
+                while (rx1 > rx0 && mrow[rx1 - 1] == 0u) rx1--;
+                if (rx0 >= rx1) continue;
+            }
+            uint8_t *dst_row = c->dst->rgba + (size_t)y * (size_t)c->dst->w * 4u;
+            double v0y = tile_wrap(m.d * (y + 0.25) + m.f - 0.5, dH, invH);
+            double v1y = tile_wrap(m.d * (y + 0.75) + m.f - 0.5, dH, invH);
+            int iy0 = (int)v0y; if (iy0 >= H) iy0 = 0;
+            int iy1 = (int)v1y; if (iy1 >= H) iy1 = 0;
             int jy0 = (iy0 + 1 < H) ? (iy0 + 1) : 0;
             int jy1 = (iy1 + 1 < H) ? (iy1 + 1) : 0;
-            uint32_t fy0 = (uint32_t)((v0 - iy0) * 256.0 + 0.5); if (fy0 > 256u) fy0 = 256u;
-            uint32_t fy1 = (uint32_t)((v1 - iy1) * 256.0 + 0.5); if (fy1 > 256u) fy1 = 256u;
+            uint32_t fy0 = (uint32_t)((v0y - iy0) * 256.0 + 0.5); if (fy0 > 256u) fy0 = 256u;
+            uint32_t fy1 = (uint32_t)((v1y - iy1) * 256.0 + 0.5); if (fy1 > 256u) fy1 = 256u;
             const uint8_t *r00 = c->tex->rgba + (size_t)iy0 * (size_t)W * 4u;
             const uint8_t *r01 = c->tex->rgba + (size_t)jy0 * (size_t)W * 4u;
             const uint8_t *r10 = c->tex->rgba + (size_t)iy1 * (size_t)W * 4u;
             const uint8_t *r11 = c->tex->rgba + (size_t)jy1 * (size_t)W * 4u;
+
+            /* Separable vertical pre-blend over the W texels of the period, then SIMD horizontal taps */
+            if (v_buf && (rx1 - rx0) >= 16) {
+                const uint32_t ify0 = 256u - fy0, ify1 = 256u - fy1;
+                uint16_t or_a = 0;
+                for (int u = 0; u < W; u++) {
+                    const uint8_t *a0 = r00 + (size_t)u * 4u, *a1 = r01 + (size_t)u * 4u;
+                    const uint8_t *b0 = r10 + (size_t)u * 4u, *b1 = r11 + (size_t)u * 4u;
+                    uint16_t *d0 = v0 + (size_t)u * 4u, *d1 = v1 + (size_t)u * 4u;
+                    d0[0] = (uint16_t)((uint32_t)a0[0] * ify0 + (uint32_t)a1[0] * fy0);
+                    d0[1] = (uint16_t)((uint32_t)a0[1] * ify0 + (uint32_t)a1[1] * fy0);
+                    d0[2] = (uint16_t)((uint32_t)a0[2] * ify0 + (uint32_t)a1[2] * fy0);
+                    d0[3] = (uint16_t)((uint32_t)a0[3] * ify0 + (uint32_t)a1[3] * fy0);
+                    d1[0] = (uint16_t)((uint32_t)b0[0] * ify1 + (uint32_t)b1[0] * fy1);
+                    d1[1] = (uint16_t)((uint32_t)b0[1] * ify1 + (uint32_t)b1[1] * fy1);
+                    d1[2] = (uint16_t)((uint32_t)b0[2] * ify1 + (uint32_t)b1[2] * fy1);
+                    d1[3] = (uint16_t)((uint32_t)b0[3] * ify1 + (uint32_t)b1[3] * fy1);
+                    or_a = (uint16_t)(or_a | d0[3] | d1[3]);
+                }
+                if (or_a == 0u) continue;
+                uint64_t ref0, ref1;
+                memcpy(&ref0, v0, 8);
+                memcpy(&ref1, v1, 8);
+                bool same = true;
+                for (int u = 1; u < W; u++) {
+                    uint64_t q0, q1;
+                    memcpy(&q0, v0 + (size_t)u * 4u, 8);
+                    memcpy(&q1, v1 + (size_t)u * 4u, 8);
+                    if (q0 != ref0 || q1 != ref1) { same = false; break; }
+                }
+                if (same) {
+                    uint32_t sr = (2u * ((((uint32_t)v0[0] * 256u + 32768u) >> 16) + (((uint32_t)v1[0] * 256u + 32768u) >> 16)) + 2u) >> 2;
+                    uint32_t sg = (2u * ((((uint32_t)v0[1] * 256u + 32768u) >> 16) + (((uint32_t)v1[1] * 256u + 32768u) >> 16)) + 2u) >> 2;
+                    uint32_t sb = (2u * ((((uint32_t)v0[2] * 256u + 32768u) >> 16) + (((uint32_t)v1[2] * 256u + 32768u) >> 16)) + 2u) >> 2;
+                    uint32_t sa = (2u * ((((uint32_t)v0[3] * 256u + 32768u) >> 16) + (((uint32_t)v1[3] * 256u + 32768u) >> 16)) + 2u) >> 2;
+                    uint8_t *out = dst_row + (size_t)rx0 * 4u;
+                    if (!mrow && (!c->direct_over || (direct_opaque && sa == 255u))) {
+                        uint8_t px4[4] = { (uint8_t)sr, (uint8_t)sg, (uint8_t)sb, (uint8_t)sa };
+                        for (int x = rx0; x < rx1; x++, out += 4) memcpy(out, px4, 4);
+                    } else {
+                        for (int x = rx0; x < rx1; x++, out += 4) {
+                            uint32_t mv = mrow ? mrow[x] : 255u;
+                            if (mv == 0u) continue;
+                            tile_write_rgba(out, sr, sg, sb, sa, c->direct_over, mv, c->alpha_u8);
+                        }
+                    }
+                    continue;
+                }
+
+                const tile_x_tap *taps = c->x_taps + (rx0 - c->box.x0);
+                uint8_t *out = dst_row + (size_t)rx0 * 4u;
+                for (int x = rx0; x < rx1;) {
+                    if (mrow) {
+                        if (mrow[x] == 0u) {
+                            int x0 = x;
+                            while (x + 8 <= rx1 && tile_u64_zero(mrow + x)) x += 8;
+                            while (x < rx1 && mrow[x] == 0u) x++;
+                            int skip = x - x0;
+                            taps += skip;
+                            out += (size_t)skip * 4u;
+                            if (x >= rx1) break;
+                        }
+                    }
+                    const tile_x_tap t = *taps++;
+                    uint32_t px[4];
+#if PGB_AVX2
+                    __m128i p0 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)(v0 + (size_t)t.ix0 * 4u)),
+                                                    _mm_loadl_epi64((const __m128i *)(v1 + (size_t)t.ix0 * 4u)));
+                    __m128i q0 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)(v0 + (size_t)t.jx0 * 4u)),
+                                                    _mm_loadl_epi64((const __m128i *)(v1 + (size_t)t.jx0 * 4u)));
+                    __m128i p1 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)(v0 + (size_t)t.ix1 * 4u)),
+                                                    _mm_loadl_epi64((const __m128i *)(v1 + (size_t)t.ix1 * 4u)));
+                    __m128i q1 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)(v0 + (size_t)t.jx1 * 4u)),
+                                                    _mm_loadl_epi64((const __m128i *)(v1 + (size_t)t.jx1 * 4u)));
+                    __m256i half16 = _mm256_set1_epi32(32768);
+                    __m256i s0 = _mm256_srli_epi32(_mm256_add_epi32(
+                        _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(p0), _mm256_set1_epi32(256 - (int)t.fx0)),
+                                         _mm256_mullo_epi32(_mm256_cvtepu16_epi32(q0), _mm256_set1_epi32((int)t.fx0))), half16), 16);
+                    __m256i s1 = _mm256_srli_epi32(_mm256_add_epi32(
+                        _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(p1), _mm256_set1_epi32(256 - (int)t.fx1)),
+                                         _mm256_mullo_epi32(_mm256_cvtepu16_epi32(q1), _mm256_set1_epi32((int)t.fx1))), half16), 16);
+                    __m256i tot = _mm256_add_epi32(s0, s1);
+                    __m128i acc4 = _mm_add_epi32(_mm256_castsi256_si128(tot), _mm256_extracti128_si256(tot, 1));
+                    acc4 = _mm_srli_epi32(_mm_add_epi32(acc4, _mm_set1_epi32(2)), 2);
+                    _mm_storeu_si128((__m128i *)px, acc4);
+#elif PGB_ARM64
+                    uint16x4_t a0 = vld1_u16(v0 + (size_t)t.ix0 * 4u), b0 = vld1_u16(v0 + (size_t)t.jx0 * 4u);
+                    uint16x4_t a1 = vld1_u16(v0 + (size_t)t.ix1 * 4u), b1 = vld1_u16(v0 + (size_t)t.jx1 * 4u);
+                    uint16x4_t c0 = vld1_u16(v1 + (size_t)t.ix0 * 4u), d0 = vld1_u16(v1 + (size_t)t.jx0 * 4u);
+                    uint16x4_t c1 = vld1_u16(v1 + (size_t)t.ix1 * 4u), d1 = vld1_u16(v1 + (size_t)t.jx1 * 4u);
+                    uint16_t ifx0 = (uint16_t)(256u - t.fx0), ifx1 = (uint16_t)(256u - t.fx1);
+                    uint32x4_t t00 = vrshrq_n_u32(vmlal_n_u16(vmull_n_u16(a0, ifx0), b0, t.fx0), 16);
+                    uint32x4_t t01 = vrshrq_n_u32(vmlal_n_u16(vmull_n_u16(a1, ifx1), b1, t.fx1), 16);
+                    uint32x4_t t10 = vrshrq_n_u32(vmlal_n_u16(vmull_n_u16(c0, ifx0), d0, t.fx0), 16);
+                    uint32x4_t t11 = vrshrq_n_u32(vmlal_n_u16(vmull_n_u16(c1, ifx1), d1, t.fx1), 16);
+                    vst1q_u32(px, vrshrq_n_u32(vaddq_u32(vaddq_u32(t00, t01), vaddq_u32(t10, t11)), 2));
+#else
+                    uint32_t ifx0 = 256u - t.fx0, ifx1 = 256u - t.fx1;
+                    const uint16_t *p00 = v0 + (size_t)t.ix0 * 4u, *p01 = v0 + (size_t)t.jx0 * 4u;
+                    const uint16_t *p10 = v0 + (size_t)t.ix1 * 4u, *p11 = v0 + (size_t)t.jx1 * 4u;
+                    const uint16_t *q00 = v1 + (size_t)t.ix0 * 4u, *q01 = v1 + (size_t)t.jx0 * 4u;
+                    const uint16_t *q10 = v1 + (size_t)t.ix1 * 4u, *q11 = v1 + (size_t)t.jx1 * 4u;
+                    for (int k = 0; k < 4; k++) {
+                        uint32_t s = (((uint32_t)p00[k] * ifx0 + (uint32_t)p01[k] * t.fx0 + 32768u) >> 16)
+                                   + (((uint32_t)p10[k] * ifx1 + (uint32_t)p11[k] * t.fx1 + 32768u) >> 16)
+                                   + (((uint32_t)q00[k] * ifx0 + (uint32_t)q01[k] * t.fx0 + 32768u) >> 16)
+                                   + (((uint32_t)q10[k] * ifx1 + (uint32_t)q11[k] * t.fx1 + 32768u) >> 16);
+                        px[k] = (s + 2u) >> 2;
+                    }
+#endif
+                    uint32_t mv = mrow ? mrow[x] : 255u;
+                    if (direct_opaque && mv == 255u && px[3] == 255u) {
+                        out[0] = (uint8_t)px[0]; out[1] = (uint8_t)px[1]; out[2] = (uint8_t)px[2]; out[3] = 255u;
+                    } else {
+                        tile_write_rgba(out, px[0], px[1], px[2], px[3], c->direct_over, mv, c->alpha_u8);
+                    }
+                    out += 4;
+                    x++;
+                }
+                continue;
+            }
+
+            uint8_t *out = dst_row + (size_t)rx0 * 4u;
             bool have_u = false;
             double u0 = 0.0, u1 = 0.0;
-            for (int x = c->box.x0; x < c->box.x1; x++, out += 4) {
+            for (int x = rx0; x < rx1; x++, out += 4) {
                 uint32_t mv = mrow ? mrow[x] : 255u;
                 if (mv == 0u) { have_u = false; continue; }
-                if (!have_u || !inc_u) {
-                    u0 = tile_wrap(m.a * (x + 0.25) + m.e - 0.5, dW, invW);
-                    u1 = tile_wrap(m.a * (x + 0.75) + m.e - 0.5, dW, invW);
-                    have_u = true;
+                int ix0, jx0, ix1, jx1;
+                uint32_t fx0, fx1;
+                if (c->x_taps) {
+                    const tile_x_tap t = c->x_taps[x - c->box.x0];
+                    ix0 = t.ix0; jx0 = t.jx0; ix1 = t.ix1; jx1 = t.jx1;
+                    fx0 = t.fx0; fx1 = t.fx1;
                 } else {
-                    u0 += m.a; if (u0 >= dW) u0 -= dW; else if (u0 < 0.0) u0 += dW;
-                    u1 += m.a; if (u1 >= dW) u1 -= dW; else if (u1 < 0.0) u1 += dW;
+                    if (!have_u || !inc_u) {
+                        u0 = tile_wrap(m.a * (x + 0.25) + m.e - 0.5, dW, invW);
+                        u1 = tile_wrap(m.a * (x + 0.75) + m.e - 0.5, dW, invW);
+                        have_u = true;
+                    } else {
+                        u0 += m.a; if (u0 >= dW) u0 -= dW; else if (u0 < 0.0) u0 += dW;
+                        u1 += m.a; if (u1 >= dW) u1 -= dW; else if (u1 < 0.0) u1 += dW;
+                    }
+                    ix0 = (int)u0; if (ix0 >= W) ix0 = 0;
+                    ix1 = (int)u1; if (ix1 >= W) ix1 = 0;
+                    jx0 = (ix0 + 1 < W) ? (ix0 + 1) : 0;
+                    jx1 = (ix1 + 1 < W) ? (ix1 + 1) : 0;
+                    fx0 = (uint32_t)((u0 - ix0) * 256.0 + 0.5); if (fx0 > 256u) fx0 = 256u;
+                    fx1 = (uint32_t)((u1 - ix1) * 256.0 + 0.5); if (fx1 > 256u) fx1 = 256u;
                 }
-                int ix0 = (int)u0; if (ix0 >= W) ix0 = 0;
-                int ix1 = (int)u1; if (ix1 >= W) ix1 = 0;
-                int jx0 = (ix0 + 1 < W) ? (ix0 + 1) : 0;
-                int jx1 = (ix1 + 1 < W) ? (ix1 + 1) : 0;
-                uint32_t fx0 = (uint32_t)((u0 - ix0) * 256.0 + 0.5); if (fx0 > 256u) fx0 = 256u;
-                uint32_t fx1 = (uint32_t)((u1 - ix1) * 256.0 + 0.5); if (fx1 > 256u) fx1 = 256u;
                 uint32_t acc[4] = { 0, 0, 0, 0 };
                 tile_bilinear_tap(r00, r01, ix0, jx0, fx0, fy0, acc);
                 tile_bilinear_tap(r00, r01, ix1, jx1, fx1, fy0, acc);
@@ -5721,6 +5889,7 @@ static void tile_sample_task(int band, int wid, void *v) {
                 tile_write_px(out, acc, c->direct_over, mv, c->alpha_u8);
             }
         }
+        if (v_buf && v_buf != v_stk) free(v_buf);
         return;
     }
 
@@ -5850,11 +6019,37 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
                 }
             }
             uint32_t au8 = (uint32_t)pgb_f2u8(direct_alpha);
+            pgb_mat d2t = pgb_mat_mul(d2p, to_tex);
+            tile_x_tap x_taps_stk[1024];
+            tile_x_tap *x_taps = NULL;
+            int span_x = box.x1 - box.x0;
+            if (fabs(d2t.b) < 1e-9 && fabs(d2t.c) < 1e-9 && tw <= 2048 && span_x > 0) {
+                x_taps = (span_x <= 1024) ? x_taps_stk : (tile_x_tap *)malloc((size_t)span_x * sizeof(tile_x_tap));
+                if (x_taps) {
+                    const double dW = (double)tw, invW = 1.0 / dW;
+                    for (int i = 0; i < span_x; i++) {
+                        double x = (double)(box.x0 + i);
+                        double u0 = tile_wrap(d2t.a * (x + 0.25) + d2t.e - 0.5, dW, invW);
+                        double u1 = tile_wrap(d2t.a * (x + 0.75) + d2t.e - 0.5, dW, invW);
+                        int ix0 = (int)u0; if (ix0 >= tw) ix0 = 0;
+                        int ix1 = (int)u1; if (ix1 >= tw) ix1 = 0;
+                        uint32_t fx0 = (uint32_t)((u0 - ix0) * 256.0 + 0.5); if (fx0 > 256u) fx0 = 256u;
+                        uint32_t fx1 = (uint32_t)((u1 - ix1) * 256.0 + 0.5); if (fx1 > 256u) fx1 = 256u;
+                        x_taps[i].ix0 = (uint16_t)ix0;
+                        x_taps[i].jx0 = (uint16_t)((ix0 + 1 < tw) ? (ix0 + 1) : 0);
+                        x_taps[i].ix1 = (uint16_t)ix1;
+                        x_taps[i].jx1 = (uint16_t)((ix1 + 1 < tw) ? (ix1 + 1) : 0);
+                        x_taps[i].fx0 = (uint16_t)fx0;
+                        x_taps[i].fx1 = (uint16_t)fx1;
+                    }
+                }
+            }
             tile_sample_ctx sc = {
                 &tex, direct_dst ? direct_dst : obj, mask, ref_surf->w,
-                direct_dst != NULL, au8, pgb_mat_mul(d2p, to_tex), box
+                direct_dst != NULL, au8, d2t, box, x_taps
             };
             pgb_parallel_for((box.y1 - box.y0 + 15) / 16, rc->nthreads, tile_sample_task, &sc);
+            if (x_taps && x_taps != x_taps_stk) free(x_taps);
             did_direct = (direct_dst != NULL);
         }
         free(clip);
