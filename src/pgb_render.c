@@ -1243,6 +1243,18 @@ static inline void flush_before_state_change(render_ctx *rc) {
     if (rc->dot_active || (rc->stroke_len > 0 && !rc->stroke_batch[0].is_micro_dash)) flush_stroke_batch(rc);
 }
 
+static inline void flush_stroke_batch_for_path(render_ctx *rc, const pgb_path *path, pgb_mat ctm, double pad) {
+    if (PGB_UNLIKELY(rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash && !rc->clip_pending && !rc->grp)) {
+        if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
+        int pbox[4];
+        if (path_dev_box_pad(path, ctm, pad, rc->surf->w, rc->surf->h, pbox)) {
+            flush_stroke_batch_box(rc, pbox[0], pbox[1], pbox[2], pbox[3]);
+        }
+        return;
+    }
+    flush_stroke_batch(rc);
+}
+
 enum { LT_RUN_NEED = 8, LT_BOX_PAINTS = 64 };
 
 /* What the session of rc->lt gathered over a clip mask: its pixels through that mask, and the mask cut by its clips */
@@ -5754,16 +5766,9 @@ static void end_path(render_ctx *rc, path_end_op op) {
         if (!handled_by_lt) {
             materialize_lt_if_active(rc, true);
             pgb_path_ensure_flat(&rc->path);
-            if (rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash && !rc->clip_pending && !rc->grp) {
-                double pad = do_stroke ? (0.5 * fabs(g->lw) * fmax(g->line_join == 0 ? g->miter_limit : 1.0, 1.5) *
-                                          hypot(hypot(g->ctm.a, g->ctm.b), hypot(g->ctm.c, g->ctm.d)) + 3.0) : 2.0;
-                int pbox[4];
-                if (path_dev_box_pad(&rc->path, g->ctm, pad, rc->surf->w, rc->surf->h, pbox)) {
-                    flush_stroke_batch_box(rc, pbox[0], pbox[1], pbox[2], pbox[3]);
-                }
-            } else {
-                flush_stroke_batch(rc);
-            }
+            double pad = do_stroke ? (0.5 * fabs(g->lw) * fmax(g->line_join == 0 ? g->miter_limit : 1.0, 1.5) *
+                                      hypot(hypot(g->ctm.a, g->ctm.b), hypot(g->ctm.c, g->ctm.d)) + 3.0) : 2.0;
+            flush_stroke_batch_for_path(rc, &rc->path, g->ctm, pad);
             if (!rc->grp && rc->bg_pending) {
                 if (!g->fill_is_pat && g->bm == PGB_BM_NORMAL && g->ca >= 0.999f &&
                     !rc->surf->clip && !g->smask &&
@@ -5810,7 +5815,8 @@ static void end_path(render_ctx *rc, path_end_op op) {
                         else can_batch = false;
                     }
                 }
-                if (can_batch && (!rc->surf->clip || is_md)) {
+                if (can_batch && (!rc->surf->clip || is_md) &&
+                    !(rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash && !is_md)) {
                     /* Flush when color or micro-dash mode changes so each same-color micro-dash family
                      * is accumulated cleanly without conflation holes! */
                     if (rc->stroke_len > 0 &&
@@ -5845,16 +5851,9 @@ static void end_path(render_ctx *rc, path_end_op op) {
             }
         }
         if (!batched) {
-            if (rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash && !rc->clip_pending && !rc->grp) {
-                double pad = 0.5 * fabs(g->lw) * fmax(g->line_join == 0 ? g->miter_limit : 1.0, 1.5) *
-                             hypot(hypot(g->ctm.a, g->ctm.b), hypot(g->ctm.c, g->ctm.d)) + 3.0;
-                int pbox[4];
-                if (path_dev_box_pad(&rc->path, g->ctm, pad, rc->surf->w, rc->surf->h, pbox)) {
-                    flush_stroke_batch_box(rc, pbox[0], pbox[1], pbox[2], pbox[3]);
-                }
-            } else {
-                flush_stroke_batch(rc);
-            }
+            double pad = 0.5 * fabs(g->lw) * fmax(g->line_join == 0 ? g->miter_limit : 1.0, 1.5) *
+                         hypot(hypot(g->ctm.a, g->ctm.b), hypot(g->ctm.c, g->ctm.d)) + 3.0;
+            flush_stroke_batch_for_path(rc, &rc->path, g->ctm, pad);
             paint_stroke(rc, &rc->path, g->ctm);
             if (!rc->clip_pending && rc->path.pts_cap > 262144) { /* a path that large is rarely followed by another */
                 pgb_path_free(&rc->path);
@@ -7736,7 +7735,8 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                     }
                 }
                 if (PGB_LIKELY(g->bm == PGB_BM_NORMAL && !rc->surf->clip && !g->smask && g->dash_len == 0 &&
-                               !rc->path.defer_flatten && rc->path.subs_len > 0 && rc->path.subs_len < 4096)) {
+                               !rc->path.defer_flatten && rc->path.subs_len > 0 && rc->path.subs_len < 4096 &&
+                               !(rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash))) {
                     double wpx = g->lw * g->ctm_scale;
                     if (wpx <= 0.0) wpx = PGB_THINNEST_PX;
                     const bool even = stroke_is_even(g);
@@ -7782,7 +7782,12 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                         rc->n_nums = 0;
                         continue;
                     }
-                    flush_stroke_batch(rc);
+                    if (PGB_UNLIKELY(rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash)) {
+                        pgb_path_ensure_flat(&rc->path);
+                        flush_stroke_batch_for_path(rc, &rc->path, g->ctm, 2.0);
+                    } else {
+                        flush_stroke_batch(rc);
+                    }
                     if (!try_fast_subpixel_fill(rc, g)) {
                         pgb_path_ensure_flat(&rc->path);
                         if (rc->bg_pending) {
@@ -10159,7 +10164,14 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                         pgb_path_reset(&rc->path);
                         break;
                     }
-                    if (rc->stroke_len > 0 || rc->dot_active) flush_stroke_batch(rc);
+                    if (rc->stroke_len > 0 || rc->dot_active) {
+                        if (PGB_UNLIKELY(rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash)) {
+                            pgb_path_ensure_flat(&rc->path);
+                            flush_stroke_batch_for_path(rc, &rc->path, g->ctm, 2.0);
+                        } else {
+                            flush_stroke_batch(rc);
+                        }
+                    }
                     if (!op->flags && try_fast_subpixel_fill(rc, g)) { /* a slice that starts halfway through a path leaves them here */
                         rc->surf_is_uniform = false;
                         pgb_path_reset(&rc->path);
