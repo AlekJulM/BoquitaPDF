@@ -3181,7 +3181,13 @@ static void rect_fill_band_task(int bidx, int wid, void *v) {
                 int cnt = c->in_x1 - c->in_x0;
                 uint32_t col = c->px_u32;
                 int i = 0;
-#if PGB_ARM64
+#if defined(__SSE2__)
+                __m128i vc = _mm_set1_epi32((int)col);
+                for (; i + 8 <= cnt; i += 8) {
+                    _mm_storeu_si128((__m128i *)(dp32 + i), vc);
+                    _mm_storeu_si128((__m128i *)(dp32 + i + 4), vc);
+                }
+#elif PGB_ARM64
                 uint32x4_t vc = vdupq_n_u32(col);
                 for (; i + 8 <= cnt; i += 8) {
                     vst1q_u32(dp32 + i, vc);
@@ -3966,6 +3972,88 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         return;
     }
 
+    /* Fast-path M0: axis-aligned rectangle into 8-bit mask (clip masks & 16-bit hi-res rect fills) */
+    if (out_mask && !plan && path->subs_len == 1 && path->subs[0].count == 4) {
+        const pgb_pt *pts = path->pts + path->subs[0].start;
+        double tx[4], ty[4];
+        double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
+        bool ok = true;
+        for (int i = 0; i < 4; i++) {
+            double dx, dy;
+            pgb_mat_apply(ctm, pts[i].x, pts[i].y, &dx, &dy);
+            if (!isfinite(dx) || !isfinite(dy)) { ok = false; break; }
+            tx[i] = dx; ty[i] = dy;
+            if (dx < minx) minx = dx;
+            if (dx > maxx) maxx = dx;
+            if (dy < miny) miny = dy;
+            if (dy > maxy) maxy = dy;
+        }
+        const bool rect = ok &&
+            ((fabs(tx[0] - tx[1]) < 1e-4 && fabs(ty[1] - ty[2]) < 1e-4 &&
+              fabs(tx[2] - tx[3]) < 1e-4 && fabs(ty[3] - ty[0]) < 1e-4) ||
+             (fabs(ty[0] - ty[1]) < 1e-4 && fabs(tx[1] - tx[2]) < 1e-4 &&
+              fabs(ty[2] - ty[3]) < 1e-4 && fabs(tx[3] - tx[0]) < 1e-4));
+        if (rect) {
+            if (maxx <= 0.0 || minx >= (double)W || maxy <= 0.0 || miny >= (double)H ||
+                maxx - minx <= 1e-6 || maxy - miny <= 1e-6) {
+                memset(out_mask, 0, (size_t)W * (size_t)H);
+                return;
+            }
+            double rx0 = minx < 0.0 ? 0.0 : minx;
+            double rx1 = maxx > (double)W ? (double)W : maxx;
+            double ry0 = miny < 0.0 ? 0.0 : miny;
+            double ry1 = maxy > (double)H ? (double)H : maxy;
+            int iy0 = pgb_ifloor(ry0); if (iy0 < 0) iy0 = 0;
+            int iy1 = pgb_iceil(ry1);  if (iy1 > H) iy1 = H;
+            int ix0 = pgb_ifloor(rx0); if (ix0 < 0) ix0 = 0;
+            int ix1 = pgb_iceil(rx1);  if (ix1 > W) ix1 = W;
+            if (iy0 >= iy1 || ix0 >= ix1) {
+                memset(out_mask, 0, (size_t)W * (size_t)H);
+                return;
+            }
+            if (iy0 > 0) memset(out_mask, 0, (size_t)iy0 * (size_t)W);
+            if (iy1 < H) memset(out_mask + (size_t)iy1 * (size_t)W, 0, (size_t)(H - iy1) * (size_t)W);
+            int in_x0 = pgb_iceil(rx0); if (in_x0 < ix0) in_x0 = ix0;
+            int in_x1 = pgb_ifloor(rx1); if (in_x1 > ix1) in_x1 = ix1;
+            if (in_x0 > in_x1) in_x0 = in_x1 = ix0;
+            for (int y = iy0; y < iy1; y++) {
+                uint8_t *mrow = out_mask + (size_t)y * (size_t)W;
+                if (ix0 > 0) memset(mrow, 0, (size_t)ix0);
+                if (ix1 < W) memset(mrow + ix1, 0, (size_t)(W - ix1));
+                double cy0 = (double)y > ry0 ? (double)y : ry0;
+                double cy1 = (double)(y + 1) < ry1 ? (double)(y + 1) : ry1;
+                double cov_y = cy1 - cy0;
+                if (cov_y <= 0.0) {
+                    memset(mrow + ix0, 0, (size_t)(ix1 - ix0));
+                    continue;
+                }
+                for (int x = ix0; x < in_x0; x++) {
+                    double cx0 = (double)x > rx0 ? (double)x : rx0;
+                    double cx1 = (double)(x + 1) < rx1 ? (double)(x + 1) : rx1;
+                    uint8_t m = (uint8_t)((cx1 - cx0) * cov_y * 255.0 + 0.5);
+                    mrow[x] = mask_intersect ? (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u) : m;
+                }
+                if (in_x1 > in_x0) {
+                    uint8_t m = (uint8_t)(cov_y * 255.0 + 0.5);
+                    if (!mask_intersect || m == 0u) {
+                        memset(mrow + in_x0, m, (size_t)(in_x1 - in_x0));
+                    } else if (m < 255u) {
+                        for (int x = in_x0; x < in_x1; x++) {
+                            mrow[x] = (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u);
+                        }
+                    }
+                }
+                for (int x = in_x1; x < ix1; x++) {
+                    double cx0 = (double)x > rx0 ? (double)x : rx0;
+                    double cx1 = (double)(x + 1) < rx1 ? (double)(x + 1) : rx1;
+                    uint8_t m = (uint8_t)((cx1 - cx0) * cov_y * 255.0 + 0.5);
+                    mrow[x] = mask_intersect ? (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u) : m;
+                }
+            }
+            return;
+        }
+    }
+
     /* Fast-path A: single small polygon (e.g. abismo's 1M buildings, bbox <= 48x48 px!)
      * ZERO malloc, ZERO free, stack-local tight scanline over ONLY covered [ix0..ix1] x [iy0..iy1]! */
     if (!out_mask && path->subs_len == 1 && path->subs[0].count >= 3 && path->subs[0].count <= 32) {
@@ -4030,7 +4118,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                 int in_x1 = pgb_ifloorf(rx1); if (in_x1 > ix1) in_x1 = ix1;
                 if (in_x0 > in_x1) in_x0 = in_x1 = ix0;
                 size_t area_px = (size_t)(ix1 - ix0) * (size_t)(iy1 - iy0);
-                if (fast_norm && area_px >= 500000u && nthreads > 1) {
+                if (fast_norm && area_px >= 131072u && nthreads > 1) {
                     int bh = 128;
                     int nb = ((iy1 - iy0) + bh - 1) / bh;
                     rect_fill_band_ctx rctx = {
@@ -4056,9 +4144,6 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                     if (surf->clip && !crow) continue;
                     const uint8_t *srow = smask ? (smask + (size_t)y * (size_t)W) : NULL;
                     if (fast_norm && cov_y >= 0.9999f) {
-                        int in_x0 = pgb_iceilf(rx0); if (in_x0 < ix0) in_x0 = ix0;
-                        int in_x1 = pgb_ifloorf(rx1); if (in_x1 > ix1) in_x1 = ix1;
-                        if (in_x0 > in_x1) in_x0 = in_x1 = ix0;
                         for (int x = ix0; x < in_x0; x++) {
                             float cx0 = (float)x > rx0 ? (float)x : rx0;
                             float cx1 = (float)(x + 1) < rx1 ? (float)(x + 1) : rx1;
@@ -4068,7 +4153,21 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                         if (base_a == 255u) {
                             uint32_t *dp32 = (uint32_t *)(drow + in_x0 * 4);
                             int cnt = in_x1 - in_x0;
-                            for (int i = 0; i < cnt; i++) dp32[i] = px_u32;
+                            int i = 0;
+#if defined(__SSE2__)
+                            __m128i vc = _mm_set1_epi32((int)px_u32);
+                            for (; i + 8 <= cnt; i += 8) {
+                                _mm_storeu_si128((__m128i *)(dp32 + i), vc);
+                                _mm_storeu_si128((__m128i *)(dp32 + i + 4), vc);
+                            }
+#elif PGB_ARM64
+                            uint32x4_t vc = vdupq_n_u32(px_u32);
+                            for (; i + 8 <= cnt; i += 8) {
+                                vst1q_u32(dp32 + i, vc);
+                                vst1q_u32(dp32 + i + 4, vc);
+                            }
+#endif
+                            for (; i < cnt; i++) dp32[i] = px_u32;
                         } else if (base_a > 0u) {
                             for (int x = in_x0; x < in_x1; x++) {
                                 uint8_t *dp = drow + x * 4;
@@ -4084,8 +4183,86 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                             float cov = (cx1 - cx0) * cov_y;
                             if (cov > 1e-6f) blend_unpremul_cov(drow + x * 4, r, g, b, cov * alpha, bm);
                         }
+                    } else if (bm == PGB_BM_NORMAL && !smask && crow && cov_y >= 0.9999f) {
+                        int rx_a = PGB_MAX(ix0, rcx0), rx_b = PGB_MIN(ix1, rcx1);
+                        if (rx_a >= rx_b) continue;
+                        int mid0 = PGB_CLAMP(in_x0, rx_a, rx_b);
+                        int mid1 = PGB_CLAMP(in_x1, rx_a, rx_b);
+                        if (mid0 > mid1) mid0 = mid1 = rx_a;
+                        for (int x = rx_a; x < mid0; x++) {
+                            uint8_t c8 = crow[x - rcx0];
+                            if (!c8) continue;
+                            float cx0 = (float)x > rx0 ? (float)x : rx0;
+                            float cx1 = (float)(x + 1) < rx1 ? (float)(x + 1) : rx1;
+                            float cov = (cx1 - cx0) * cov_y;
+                            if (cov > 1e-6f) blend_unpremul_cov(drow + x * 4, r, g, b, cov * alpha * ((float)c8 * (1.0f / 255.0f)), PGB_BM_NORMAL);
+                        }
+                        for (int x = mid0; x < mid1;) {
+                            const uint8_t *cp = crow + (x - rcx0);
+                            uint8_t c8 = *cp;
+                            if (c8 == 0u) {
+                                while (x + 8 <= mid1) {
+                                    uint64_t z;
+                                    memcpy(&z, crow + (x - rcx0), 8);
+                                    if (z != 0ULL) break;
+                                    x += 8;
+                                }
+                                while (x < mid1 && crow[x - rcx0] == 0u) x++;
+                                continue;
+                            }
+                            if (c8 == 255u) {
+                                if (base_a == 255u) {
+                                    while (x + 8 <= mid1) {
+                                        uint64_t z;
+                                        memcpy(&z, crow + (x - rcx0), 8);
+                                        if (z != ~0ULL) break;
+                                        uint32_t *dp32 = (uint32_t *)(drow + (size_t)x * 4u);
+#if defined(__SSE2__)
+                                        __m128i vc = _mm_set1_epi32((int)px_u32);
+                                        _mm_storeu_si128((__m128i *)dp32, vc);
+                                        _mm_storeu_si128((__m128i *)(dp32 + 4), vc);
+#elif PGB_ARM64
+                                        uint32x4_t vc = vdupq_n_u32(px_u32);
+                                        vst1q_u32(dp32, vc);
+                                        vst1q_u32(dp32 + 4, vc);
+#else
+                                        for (int k = 0; k < 8; k++) dp32[k] = px_u32;
+#endif
+                                        x += 8;
+                                    }
+                                    while (x < mid1 && crow[x - rcx0] == 255u) {
+                                        memcpy(drow + (size_t)x * 4u, &px_u32, 4);
+                                        x++;
+                                    }
+                                } else if (base_a > 0u) {
+                                    while (x < mid1 && crow[x - rcx0] == 255u) {
+                                        uint8_t *dp = drow + (size_t)x * 4u;
+                                        uint32_t t0 = dp[0] * base_inv + 128u; dp[0] = (uint8_t)(base_sr + ((t0 + (t0 >> 8)) >> 8));
+                                        uint32_t t1 = dp[1] * base_inv + 128u; dp[1] = (uint8_t)(base_sg + ((t1 + (t1 >> 8)) >> 8));
+                                        uint32_t t2 = dp[2] * base_inv + 128u; dp[2] = (uint8_t)(base_sb + ((t2 + (t2 >> 8)) >> 8));
+                                        uint32_t t3 = dp[3] * base_inv + 128u; dp[3] = (uint8_t)(base_a  + ((t3 + (t3 >> 8)) >> 8));
+                                        x++;
+                                    }
+                                } else {
+                                    x++;
+                                }
+                                continue;
+                            }
+                            blend_unpremul_cov(drow + (size_t)x * 4u, r, g, b, (float)c8 * (1.0f / 255.0f) * alpha, PGB_BM_NORMAL);
+                            x++;
+                        }
+                        for (int x = mid1; x < rx_b; x++) {
+                            uint8_t c8 = crow[x - rcx0];
+                            if (!c8) continue;
+                            float cx0 = (float)x > rx0 ? (float)x : rx0;
+                            float cx1 = (float)(x + 1) < rx1 ? (float)(x + 1) : rx1;
+                            float cov = (cx1 - cx0) * cov_y;
+                            if (cov > 1e-6f) blend_unpremul_cov(drow + x * 4, r, g, b, cov * alpha * ((float)c8 * (1.0f / 255.0f)), PGB_BM_NORMAL);
+                        }
                     } else {
-                        for (int x = ix0; x < ix1; x++) {
+                        int rx_a = crow ? PGB_MAX(ix0, rcx0) : ix0;
+                        int rx_b = crow ? PGB_MIN(ix1, rcx1) : ix1;
+                        for (int x = rx_a; x < rx_b; x++) {
                             if (fast_norm && x == in_x0 && in_x1 > x) {
                                 blend_span_unpremul(drow + x * 4, in_x1 - x, r, g, b, cov_y * alpha);
                                 x = in_x1 - 1;
