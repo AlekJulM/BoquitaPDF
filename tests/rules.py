@@ -140,6 +140,68 @@ t('clip_rect_repeat',[(150,250,(0,0,255)),(80,80,(0,255,0)),(400,250,(255,0,0))]
   b' q 50 50 200 400 re W n 0 1 0 rg '+F+b' Q'+
   b' q 50 50 200 400 re W n q 100 100 100 200 re W n 0 0 1 rg '+F+b' Q Q'+
   b' q 50 50 200 400 re W n 0 1 0 rg 50 50 60 60 re f Q')
+# ITU-T T.81 A.2.2: single-component JPEG with H=2,V=2 in SOF0 must still decode 1x1 raster MCUs
+_jpg_hv22 = (
+    b'\xff\xd8'
+    b'\xff\xdb\x00\x43\x00' + bytes([16] * 64) +
+    b'\xff\xc0\x00\x0b\x08\x00\x10\x00\x20\x01\x01\x22\x00'
+    b'\xff\xc4\x00\x15\x00\x01\x01' + bytes(14) + b'\x00\x07'
+    b'\xff\xc4\x00\x14\x10\x01' + bytes(15) + b'\x00'
+    b'\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00'
+    b'\x9f\x80\xbf\x80\xff\xd9'
+)
+t('dct_gray_hv22',[(100,100,(0,0,0)),(400,100,(0,0,0)),(100,400,W3),(400,400,W3)],
+  b'q 500 0 0 500 0 0 cm /I Do Q',b'/XObject<</I 5 0 R>>',
+  {5:S(_jpg_hv22,b'/Subtype/Image/Width 32/Height 16/BitsPerComponent 8/ColorSpace/DeviceGray/Filter/DCTDecode')})
+# ISO 32000-1 9.6.6.4: Symbolic TrueType ignores /Encoding; nonsymbolic (1,0) maps names via MacRoman
+def _mini_ttf(cmaps):
+    sq = struct.pack('>hhhhhHHBBBBhhhhhhhh', 1, 0, 0, 800, 800, 3, 0, 1, 1, 1, 1, 0, 800, 0, -800, 0, 0, 800, 0) + b'\x00\x00'
+    glyf = sq + sq
+    loca = struct.pack('>5I', 0, 0, 0, len(sq), len(glyf))
+    head = bytearray(54); struct.pack_into('>H', head, 18, 1000); struct.pack_into('>h', head, 50, 1)
+    hhea = bytearray(36); struct.pack_into('>H', hhea, 34, 4)
+    hmtx = struct.pack('>Hh', 1000, 0) * 4
+    maxp = struct.pack('>IH', 0x00010000, 4)
+    post = struct.pack('>I', 0x00030000) + bytes(28)
+    hdr = struct.pack('>HH', 0, len(cmaps))
+    offs, body = [], b''
+    base = 4 + 8 * len(cmaps)
+    for pid, eid, sub in cmaps:
+        offs.append(struct.pack('>HHI', pid, eid, base + len(body)))
+        body += sub
+    cmap = hdr + b''.join(offs) + body
+    tabs = sorted([('cmap', cmap), ('glyf', glyf), ('head', bytes(head)), ('hhea', bytes(hhea)),
+                   ('hmtx', hmtx), ('loca', loca), ('maxp', maxp), ('post', post)])
+    out = bytearray(struct.pack('>IHHHH', 0x00010000, len(tabs), 128, 3, 0))
+    dir_end = len(out) + 16 * len(tabs)
+    dat = bytearray()
+    for tag, b in tabs:
+        out += tag.encode() + struct.pack('>III', 0, dir_end + len(dat), len(b))
+        dat += b + bytes((-len(b)) & 3)
+    return bytes(out + dat)
+def _cmap0(mp):
+    arr = bytearray(256)
+    for k, v in mp.items(): arr[k] = v
+    return struct.pack('>HHH', 0, 262, 0) + bytes(arr)
+def _cmap4(pairs):
+    segs = sorted(pairs) + [(0xFFFF, 0)]
+    n = len(segs); s2 = n * 2
+    end = b''.join(struct.pack('>H', c) for c, _ in segs)
+    start = end
+    delta = b''.join(struct.pack('>H', (g - c) & 0xFFFF) for c, g in segs)
+    return struct.pack('>HHHHHHH', 4, 16 + 8 * n, 0, s2, 8, 2, 0) + end + b'\x00\x00' + start + delta + bytes(s2)
+_ttf_sym = _mini_ttf([(1, 0, _cmap0({1: 1, 2: 2, 32: 3})), (3, 0, _cmap4([(0xF001, 1), (0xF002, 2), (0xF020, 3)]))])
+t('tt_sym_enc',[(120,250,W3),(280,250,(0,0,0))],
+  b'0 g BT /F 200 Tf 50 170 Td (\x01\x02) Tj ET',b'/Font<</F 5 0 R>>',
+  {5:b'<</Type/Font/Subtype/TrueType/BaseFont/TestSym/FirstChar 1/LastChar 32/Widths['+b' '.join([b'1000']*32)+b']/Encoding<</Type/Encoding/BaseEncoding/WinAnsiEncoding/Differences[1/space/A 32/g]>>/FontDescriptor 6 0 R>>',
+   6:b'<</Type/FontDescriptor/FontName/TestSym/Flags 4/FontBBox[0 0 800 800]/FontFile2 7 0 R>>',
+   7:S(_ttf_sym)})
+_ttf_mac = _mini_ttf([(1, 0, _cmap0({0xD0: 2}))])
+t('tt_mac_enc',[(230,250,(0,0,0))],
+  b'0 g BT /F 200 Tf 150 170 Td (\x96) Tj ET',b'/Font<</F 5 0 R>>',
+  {5:b'<</Type/Font/Subtype/TrueType/BaseFont/TestMac/FirstChar 150/LastChar 150/Widths[1000]/Encoding/WinAnsiEncoding/FontDescriptor 6 0 R>>',
+   6:b'<</Type/FontDescriptor/FontName/TestMac/Flags 32/FontBBox[0 0 800 800]/FontFile2 7 0 R>>',
+   7:S(_ttf_mac)})
 
 
 def pixels(path):

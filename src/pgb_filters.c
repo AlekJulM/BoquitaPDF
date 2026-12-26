@@ -634,6 +634,13 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_imag
                 if (comps[i].vsamp > max_v) max_v = comps[i].vsamp;
                 mp += 3;
             }
+            /* ITU-T T.81 A.2.2: a single-component frame is non-interleaved (1x1 block per MCU). */
+            if (ncomp == 1) {
+                comps[0].hsamp = 1;
+                comps[0].vsamp = 1;
+                max_h = 1;
+                max_v = 1;
+            }
             mcu_w = max_h * 8;
             mcu_h = max_v * 8;
             mcus_x = (w + mcu_w - 1) / mcu_w;

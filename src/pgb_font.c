@@ -844,6 +844,7 @@ typedef struct ttf_font {
     uint32_t loca_off, loca_len;
     uint32_t glyf_off, glyf_len;
     uint32_t cmap_off, cmap_len;
+    uint32_t cmap_uni_off, cmap_mac_off, cmap_sym_off, cmap_any_off;
     uint32_t hmtx_off, hmtx_len;
     uint32_t post_off, post_len;
 } ttf_font;
@@ -1001,6 +1002,29 @@ static bool ttf_init(ttf_font *tf, const uint8_t *data, size_t len) {
     tf->loca_fmt = rd_i16be(data + head_o + 50);
     tf->num_glyphs = rd_u16be(data + maxp_o + 4);
     ttf_find_table(data, len, "cmap", &tf->cmap_off, &tf->cmap_len);
+    if (tf->cmap_len >= 4) {
+        const uint8_t *cm = data + tf->cmap_off;
+        size_t clen = tf->cmap_len;
+        uint16_t nsub = rd_u16be(cm + 2);
+        if (4u + (size_t)nsub * 8u <= clen) {
+            int uni_rank = -1;
+            for (uint16_t i = 0; i < nsub; i++) {
+                uint16_t pid = rd_u16be(cm + 4u + i * 8u);
+                uint16_t eid = rd_u16be(cm + 6u + i * 8u);
+                uint32_t soff = rd_u32be(cm + 8u + i * 8u);
+                if (soff < 4u || soff + 4u > clen) continue;
+                if (!tf->cmap_any_off) tf->cmap_any_off = soff;
+                int ur = -1;
+                if (pid == 3 && eid == 10) ur = 4;
+                else if (pid == 0 && eid == 4) ur = 4;
+                else if (pid == 3 && eid == 1) ur = 3;
+                else if (pid == 0) ur = 2;
+                if (ur > uni_rank) { uni_rank = ur; tf->cmap_uni_off = soff; }
+                else if (pid == 1 && eid == 0 && !tf->cmap_mac_off) tf->cmap_mac_off = soff;
+                else if (pid == 3 && eid == 0 && !tf->cmap_sym_off) tf->cmap_sym_off = soff;
+            }
+        }
+    }
     ttf_find_table(data, len, "post", &tf->post_off, &tf->post_len);
     uint32_t hhea_o, hhea_l;
     if (ttf_find_table(data, len, "hhea", &hhea_o, &hhea_l) && hhea_l >= 36 &&
@@ -1071,51 +1095,46 @@ static uint16_t ttf_cmap_lookup_sub(const uint8_t *sub, size_t slen, uint32_t cp
     return 0;
 }
 
+static uint16_t ttf_cmap_at(const ttf_font *tf, uint32_t soff, uint32_t cp) {
+    if (!soff || soff + 4u > tf->cmap_len) return 0;
+    return ttf_cmap_lookup_sub(tf->data + tf->cmap_off + soff, tf->cmap_len - soff, cp);
+}
+
+/* ISO 32000-1 9.6.6.4: (3,0) symbol cmap maps single bytes into 0xF000, 0x0000, 0xF100, or 0xF200. */
+static uint16_t ttf_cmap_sym_lookup(const ttf_font *tf, uint32_t code) {
+    if (!tf->cmap_sym_off) return 0;
+    if (code < 256u) {
+        uint16_t gid = ttf_cmap_at(tf, tf->cmap_sym_off, 0xF000u + code);
+        if (gid) return gid;
+        gid = ttf_cmap_at(tf, tf->cmap_sym_off, code);
+        if (gid) return gid;
+        gid = ttf_cmap_at(tf, tf->cmap_sym_off, 0xF100u + code);
+        if (gid) return gid;
+        return ttf_cmap_at(tf, tf->cmap_sym_off, 0xF200u + code);
+    }
+    return ttf_cmap_at(tf, tf->cmap_sym_off, code);
+}
+
+static int macroman_code_for_name(const char *name) {
+    if (!name || !name[0]) return -1;
+    for (int i = 0; i < 256; i++) {
+        if (k_enc_macroman[i] && strcmp(k_enc_macroman[i], name) == 0) return i;
+    }
+    return -1;
+}
+
 static uint16_t ttf_cmap_lookup(const ttf_font *tf, uint32_t cp) {
-    if (tf->cmap_len < 4) return 0;
-    const uint8_t *cm = tf->data + tf->cmap_off;
-    size_t clen = tf->cmap_len;
-    uint16_t nsub = rd_u16be(cm + 2);
-    if (4u + (size_t)nsub * 8u > clen) return 0;
-
-    uint32_t best_off = 0;
-    int best_rank = -1;
-    bool best_is_sym = false;
-    for (uint16_t i = 0; i < nsub; i++) {
-        uint16_t pid = rd_u16be(cm + 4u + i * 8u);
-        uint16_t eid = rd_u16be(cm + 6u + i * 8u);
-        uint32_t soff = rd_u32be(cm + 8u + i * 8u);
-        if (soff + 4u > clen) continue;
-        int rank = 0;
-        if (pid == 3 && eid == 10) rank = 5;
-        else if (pid == 3 && eid == 1) rank = 4;
-        else if (pid == 0 && eid == 4) rank = 5;
-        else if (pid == 0) rank = 3;
-        else if (pid == 1 && eid == 0) rank = 2;
-        else if (pid == 3 && eid == 0) rank = 1;
-        if (rank > best_rank) { best_rank = rank; best_off = soff; best_is_sym = (pid == 3 && eid == 0); }
-    }
-    if (best_rank < 0 || best_off + 4u > clen) return 0;
-
-    uint16_t gid = ttf_cmap_lookup_sub(cm + best_off, clen - best_off, cp);
-    if (gid == 0 && best_is_sym && cp < 256u) {
-        gid = ttf_cmap_lookup_sub(cm + best_off, clen - best_off, 0xF000u + cp);
-    }
-    return gid;
+    if (tf->cmap_uni_off) return ttf_cmap_at(tf, tf->cmap_uni_off, cp);
+    if (tf->cmap_mac_off) return ttf_cmap_at(tf, tf->cmap_mac_off, cp);
+    if (tf->cmap_sym_off) return ttf_cmap_sym_lookup(tf, cp);
+    if (tf->cmap_any_off) return ttf_cmap_at(tf, tf->cmap_any_off, cp);
+    return 0;
 }
 
 /* Glyph with this name in the post table (formats 1 and 2) */
 /* Does it say which character each glyph is? If not, the codes of the text are its own */
 static bool ttf_has_unicode_cmap(const ttf_font *tf) {
-    if (tf->cmap_len < 4) return false;
-    const uint8_t *cm = tf->data + tf->cmap_off;
-    size_t nsub = rd_u16be(cm + 2);
-    if (4u + nsub * 8u > tf->cmap_len) return false;
-    for (size_t i = 0; i < nsub; i++) {
-        uint16_t pid = rd_u16be(cm + 4u + i * 8u), eid = rd_u16be(cm + 6u + i * 8u);
-        if (pid == 0 || (pid == 3 && (eid == 1 || eid == 10))) return true;
-    }
-    return false;
+    return tf->cmap_uni_off != 0;
 }
 
 static uint16_t ttf_post_lookup(const ttf_font *tf, const char *name) {
@@ -4739,7 +4758,7 @@ static bool render_gbk_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *fd
 }
 
 /* Simple font with a TrueType program. False when the stream holds something else */
-static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *stm,
+static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *stm, int64_t fd_flags,
                                  const uint8_t *str, size_t len,
                                  double font_size, double tc, double tw, double tz, double trise,
                                  pgb_mat tm, pgb_mat ctm, pgb_surface *surf,
@@ -4809,7 +4828,13 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
                     }
                 }
             }
-            bool gid_cache = kept && enc_raw;
+            const bool is_symbolic = (fd_flags & 4) != 0;
+            const bool has_uni = (tf_p->cmap_uni_off != 0);
+            const bool has_mac = (tf_p->cmap_mac_off != 0);
+            const bool has_sym = (tf_p->cmap_sym_off != 0);
+            const bool raw_symbolic = (is_symbolic && (has_sym || !has_uni || !enc_raw)) ||
+                                      (!has_uni && has_sym && !enc_raw);
+            bool gid_cache = kept;
             if (gid_cache && cslot->gid_fdict != font) {
                 cslot->gid_fdict = font;
                 memset(cslot->code_gid_ok, 0, sizeof(cslot->code_gid_ok));
@@ -4817,27 +4842,60 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
             for (size_t i = 0; i < len; i++) {
                 uint8_t ch = str[i];
                 uint16_t gid = 0;
-                if (cslot && !enc_raw && ch < 128u && cslot->ascii_cached[ch]) {
-                    gid = cslot->ascii_gid[ch];
-                } else if (gid_cache && cslot->code_gid_ok[ch]) {
+                if (gid_cache && cslot->code_gid_ok[ch]) {
                     gid = cslot->code_gid[ch];
+                } else if (cslot && !kept && !enc_raw && !raw_symbolic && ch < 128u && cslot->ascii_cached[ch]) {
+                    gid = cslot->ascii_gid[ch];
                 } else {
-                    char gname[64];
-                    const char *gn = lookup_encoding_name(doc, enc_raw, ch, gname, sizeof(gname));
-                    uint32_t cp = gn ? glyph_name_to_unicode(gn) : (uint32_t)ch;
-                    gid = cp ? ttf_cmap_lookup(tf_p, cp) : 0;
-                    if (gid == 0 && gn && enc_raw) gid = ttf_post_lookup(tf_p, gn);
-                    if (gid == 0 && gn && cp == 0 && ttf_has_unicode_cmap(tf_p)) gid = glyph_name_number(gn, tf_p->num_glyphs);
-                    if (gid == 0 && cp != (uint32_t)ch) {
-                        gid = ttf_cmap_lookup(tf_p, (uint32_t)ch);
-                    }
-                    if (cslot && !enc_raw && ch < 128u) {
-                        cslot->ascii_gid[ch] = gid;
-                        cslot->ascii_cached[ch] = true;
+                    if (raw_symbolic) {
+                        /* ISO 32000-1 9.6.6.4: Symbolic TrueType uses (3,0) or (1,0) by raw code, ignoring /Encoding. */
+                        if (has_sym) gid = ttf_cmap_sym_lookup(tf_p, ch);
+                        if (gid == 0 && has_mac) gid = ttf_cmap_at(tf_p, tf_p->cmap_mac_off, ch);
+                        if (gid == 0 && !has_sym && !has_mac) {
+                            char gname[64];
+                            const char *gn = lookup_encoding_name(doc, enc_raw, ch, gname, sizeof(gname));
+                            uint32_t cp = gn ? glyph_name_to_unicode(gn) : (uint32_t)ch;
+                            if (has_uni && cp) gid = ttf_cmap_at(tf_p, tf_p->cmap_uni_off, cp);
+                            if (gid == 0 && gn) gid = ttf_post_lookup(tf_p, gn);
+                            if (gid == 0 && tf_p->cmap_any_off) gid = ttf_cmap_at(tf_p, tf_p->cmap_any_off, cp ? cp : ch);
+                        }
+                    } else {
+                        /* ISO 32000-1 9.6.6.4: Nonsymbolic TrueType maps /Encoding names to Unicode or MacRoman cmap. */
+                        char gname[64];
+                        const char *gn = lookup_encoding_name(doc, enc_raw, ch, gname, sizeof(gname));
+                        uint32_t cp = gn ? glyph_name_to_unicode(gn) : (uint32_t)ch;
+                        if (has_uni) {
+                            if (cp) gid = ttf_cmap_at(tf_p, tf_p->cmap_uni_off, cp);
+                            if (gid == 0 && gn && enc_raw) gid = ttf_post_lookup(tf_p, gn);
+                            if (gid == 0 && gn && cp == 0 && ttf_has_unicode_cmap(tf_p)) gid = glyph_name_number(gn, tf_p->num_glyphs);
+                            if (gid == 0 && has_mac && gn) {
+                                int mc = macroman_code_for_name(gn);
+                                if (mc >= 0) gid = ttf_cmap_at(tf_p, tf_p->cmap_mac_off, (uint32_t)mc);
+                            }
+                            if (gid == 0 && cp != (uint32_t)ch) gid = ttf_cmap_at(tf_p, tf_p->cmap_uni_off, (uint32_t)ch);
+                        } else if (has_sym) {
+                            if (gn && enc_raw) gid = ttf_post_lookup(tf_p, gn);
+                            if (gid == 0) gid = ttf_cmap_sym_lookup(tf_p, ch);
+                            if (gid == 0 && has_mac) gid = ttf_cmap_at(tf_p, tf_p->cmap_mac_off, ch);
+                        } else if (has_mac) {
+                            int mc = gn ? macroman_code_for_name(gn) : -1;
+                            if (mc >= 0) gid = ttf_cmap_at(tf_p, tf_p->cmap_mac_off, (uint32_t)mc);
+                            if (gid == 0 && gn && enc_raw) gid = ttf_post_lookup(tf_p, gn);
+                            if (gid == 0) gid = ttf_cmap_at(tf_p, tf_p->cmap_mac_off, ch);
+                        } else if (tf_p->cmap_any_off) {
+                            if (cp) gid = ttf_cmap_at(tf_p, tf_p->cmap_any_off, cp);
+                            if (gid == 0 && gn && enc_raw) gid = ttf_post_lookup(tf_p, gn);
+                            if (gid == 0 && cp != (uint32_t)ch) gid = ttf_cmap_at(tf_p, tf_p->cmap_any_off, ch);
+                        } else if (gn && enc_raw) {
+                            gid = ttf_post_lookup(tf_p, gn);
+                        }
                     }
                     if (gid_cache) {
                         cslot->code_gid[ch] = gid;
                         cslot->code_gid_ok[ch] = 1;
+                    } else if (cslot && !kept && !enc_raw && !raw_symbolic && ch < 128u) {
+                        cslot->ascii_gid[ch] = gid;
+                        cslot->ascii_cached[ch] = true;
                     }
                 }
                 items[i].gid = gid;
@@ -4924,9 +4982,11 @@ static bool render_font_dict_impl(pgb_doc *doc, const pgb_obj *page_res, const p
                 handled = render_gbk_text(doc, font, fd, str, len, font_size, tc, tw, tz, trise, tm, ctm, surf,
                                           fr, fg, fb, fa, bm, smask, render_mode, clip_out, out_adv_x, nthreads);
             }
+            int64_t fd_flags = 0;
+            pgb_obj_as_int(pgb_dict_val(doc, fd, "Flags"), &fd_flags);
             if (stm && stm->type == PGB_OBJ_STREAM) {
                 if (ff2) {
-                    handled = render_truetype_text(doc, font, stm, str, len,
+                    handled = render_truetype_text(doc, font, stm, fd_flags, str, len,
                                                        font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                        fr, fg, fb, fa, bm, smask,
                                                        render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
@@ -4936,7 +4996,7 @@ static bool render_font_dict_impl(pgb_doc *doc, const pgb_obj *page_res, const p
                     font_program kind = font_program_kind(fbuf->data, fbuf->len);
                     if (kind == PROGRAM_UNKNOWN) kind = ff2 ? PROGRAM_TRUETYPE : ff3 ? PROGRAM_CFF : PROGRAM_TYPE1;
                     if (kind == PROGRAM_TRUETYPE && !ff2) {
-                        handled = render_truetype_text(doc, font, stm, str, len,
+                        handled = render_truetype_text(doc, font, stm, fd_flags, str, len,
                                                        font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                        fr, fg, fb, fa, bm, smask,
                                                        render_mode, clip_out, out_adv_x, out_adv_y, nthreads);
