@@ -846,8 +846,9 @@ int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
             if (inflateInit2(&zs, 15) == Z_OK) {
                 size_t total = 0;
                 int zrc = Z_OK;
+                bool capped = false;
                 while (zrc == Z_OK) {
-                    if (total > 512u * 1024u * 1024u) { zrc = Z_MEM_ERROR; break; }
+                    if (total > 512u * 1024u * 1024u) { capped = true; zrc = Z_MEM_ERROR; break; }
                     if (total + 16384 > cap) {
                         size_t nc = cap * 2;
                         if (nc > 512u * 1024u * 1024u + 65536u) nc = 512u * 1024u * 1024u + 65536u;
@@ -867,6 +868,10 @@ int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
                     *out_data = buf;
                     *out_len = total;
                     return 0;
+                }
+                if (capped) {
+                    free(buf);
+                    return -1;
                 }
             }
             free(buf);
@@ -1188,8 +1193,10 @@ static int tp_inflate_bounded(z_stream *zs, const uint8_t *raw,
         zs->avail_in = (uInt)(bulk_rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : bulk_rem);
         while (zs->avail_in > 0 && *ppos < out_limit && zrc == Z_OK) {
             if (out_limit == SIZE_MAX && *ppos + 262144 > *pcap) {
+                if (*ppos + 262144 > 128ULL * 1024ULL * 1024ULL) return Z_MEM_ERROR;
                 size_t nc = (*pcap) ? (*pcap) * 2 : 524288;
                 while (nc < *ppos + 524288) nc *= 2;
+                if (nc > 128ULL * 1024ULL * 1024ULL + 524288ULL) nc = 128ULL * 1024ULL * 1024ULL + 524288ULL;
                 uint8_t *nb = (uint8_t *)realloc(*pbuf, nc);
                 if (!nb) return Z_MEM_ERROR;
                 *pbuf = nb; *pcap = nc;
@@ -1223,8 +1230,10 @@ static int tp_inflate_bounded(z_stream *zs, const uint8_t *raw,
         zs->avail_in = (uInt)(tail_rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : tail_rem);
         while (*ppos < out_limit && zrc == Z_OK) {
             if (out_limit == SIZE_MAX && *ppos + 262144 > *pcap) {
+                if (*ppos + 262144 > 128ULL * 1024ULL * 1024ULL) return Z_MEM_ERROR;
                 size_t nc = (*pcap) ? (*pcap) * 2 : 524288;
                 while (nc < *ppos + 524288) nc *= 2;
+                if (nc > 128ULL * 1024ULL * 1024ULL + 524288ULL) nc = 128ULL * 1024ULL * 1024ULL + 524288ULL;
                 uint8_t *nb = (uint8_t *)realloc(*pbuf, nc);
                 if (!nb) return Z_MEM_ERROR;
                 *pbuf = nb; *pcap = nc;
@@ -1684,8 +1693,10 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
 
                 while (zs.avail_in > 0 && zrc == Z_OK) {
                     if (clean_pos + 262144 > clean_cap) {
+                        if (clean_pos + 262144 > 128ULL * 1024ULL * 1024ULL) { zrc = Z_MEM_ERROR; break; }
                         size_t nc = clean_cap * 2;
                         while (nc < clean_pos + 524288) nc *= 2;
+                        if (nc > 128ULL * 1024ULL * 1024ULL + 524288ULL) nc = 128ULL * 1024ULL * 1024ULL + 524288ULL;
                         uint8_t *nb = (uint8_t *)realloc(clean, nc);
                         if (!nb) { zrc = Z_MEM_ERROR; break; }
                         clean = nb; clean_cap = nc;
@@ -1714,8 +1725,10 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                     zs.avail_in = (uInt)(tail_rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : tail_rem);
                     while (zrc == Z_OK) {
                         if (clean_pos + 262144 > clean_cap) {
+                            if (clean_pos + 262144 > 128ULL * 1024ULL * 1024ULL) { zrc = Z_MEM_ERROR; break; }
                             size_t nc = clean_cap * 2;
                             while (nc < clean_pos + 524288) nc *= 2;
+                            if (nc > 128ULL * 1024ULL * 1024ULL + 524288ULL) nc = 128ULL * 1024ULL * 1024ULL + 524288ULL;
                             uint8_t *nb = (uint8_t *)realloc(clean, nc);
                             if (!nb) { zrc = Z_MEM_ERROR; break; }
                             clean = nb; clean_cap = nc;
@@ -3588,6 +3601,7 @@ static void *pipe_inflate_producer(void *arg) {
 
     size_t rem = ps->src_len;
     size_t cur_off = ps->file_off;
+    uint64_t total_out = 0;
     int zrc = Z_OK;
 
     while (zrc == Z_OK) {
@@ -3617,6 +3631,11 @@ static void *pipe_inflate_producer(void *arg) {
         }
 
         size_t produced = PGB_PIPE_SLOT_SZ - zs.avail_out;
+        total_out += produced;
+        if (total_out > 1024ULL * 1024ULL * 1024ULL && total_out > (uint64_t)ps->src_len * 200ULL) {
+            zrc = Z_MEM_ERROR;
+            break;
+        }
         if (produced > 0) {
             pthread_mutex_lock(&ps->mu);
             ps->slot_len[slot] = produced;
