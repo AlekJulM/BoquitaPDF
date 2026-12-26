@@ -230,6 +230,59 @@ t('tt_comp_vm',[(220,250,(0,0,0))],
   {5:b'<</Type/Font/Subtype/TrueType/BaseFont/TestVM/FirstChar 65/LastChar 65/Widths[1000]/Encoding/WinAnsiEncoding/FontDescriptor 6 0 R>>',
    6:b'<</Type/FontDescriptor/FontName/TestVM/Flags 32/FontBBox[0 0 800 800]/FontFile2 7 0 R>>',
    7:S(_mini_ttf_vm())})
+# Composite accent in a normal font (Arial "u" + ring = U+016F): must render identically with and without instructions
+def _ttf_name_table(family):
+    mac = family.encode('ascii')
+    win = family.encode('utf-16-be')
+    recs = [(1, 0, 0, 1, mac), (1, 0, 0, 6, mac), (3, 1, 0x0409, 1, win), (3, 1, 0x0409, 6, win)]
+    stroff = 6 + 12 * len(recs)
+    hdr = struct.pack('>HHH', 0, len(recs), stroff)
+    tbl, body = bytearray(), bytearray()
+    for pid, eid, lid, nid, val in recs:
+        tbl += struct.pack('>HHHHHH', pid, eid, lid, nid, len(val), len(body))
+        body += val
+    return hdr + bytes(tbl) + bytes(body)
+def _mini_ttf_arial_uring(with_instr):
+    u_base = struct.pack('>hhhhhHHBBBBhhhhhhhh', 1, 0, 0, 600, 450, 3, 0, 1, 1, 1, 1, 0, 600, 0, -600, 0, 0, 450, 0) + b'\x00\x00'
+    ring = struct.pack('>hhhhhHHBBBBhhhhhhhh', 1, 200, 600, 400, 800, 3, 0, 1, 1, 1, 1, 200, 200, 0, -200, 600, 0, 200, 0) + b'\x00\x00'
+    if with_instr:
+        comp = struct.pack('>hhhhhHHhhHHhhH', -1, 0, 0, 600, 800, 0x0023, 1, 0, 0, 0x0103, 2, 0, 0, 3) + b'\xb0\x00\x2b' + b'\x00'
+    else:
+        comp = struct.pack('>hhhhhHHhhHHhh', -1, 0, 0, 600, 800, 0x0023, 1, 0, 0, 0x0003, 2, 0, 0) + b'\x00\x00'
+    glyf = u_base + ring + comp
+    o2 = len(u_base)
+    o3 = o2 + len(ring)
+    loca = struct.pack('>5I', 0, 0, o2, o3, len(glyf))
+    head = bytearray(54); struct.pack_into('>H', head, 18, 1000); struct.pack_into('>h', head, 50, 1)
+    hhea = bytearray(36); struct.pack_into('>H', hhea, 34, 4)
+    hmtx = struct.pack('>Hh', 1000, 0) * 4
+    maxp = struct.pack('>I14H', 0x00010000, 4, 8, 2, 8, 2, 1, 0, 4, 4, 0, 32, 32, 2, 1)
+    cvt = struct.pack('>hh', 600, 800)
+    fpgm = bytes([0xB0, 0x00, 0x2C, 0x01,
+                  0xB1, 0x04, 0x00, 0x45, 0x48, 0xB1, 0x07, 0x00, 0x45, 0x48,
+                  0xB1, 0x05, 0x01, 0x45, 0x48, 0xB1, 0x06, 0x01, 0x45, 0x48, 0x2D])
+    cmap = struct.pack('>HHHHI', 0, 1, 3, 1, 12) + _cmap4([(0x016F, 3)])
+    name = _ttf_name_table('Arial')
+    tabs = sorted([('cmap', cmap), ('cvt ', cvt), ('fpgm', fpgm), ('glyf', glyf), ('head', bytes(head)),
+                   ('hhea', bytes(hhea)), ('hmtx', hmtx), ('loca', loca), ('maxp', maxp), ('name', name)])
+    out = bytearray(struct.pack('>IHHHH', 0x00010000, len(tabs), 128, 3, 0))
+    dir_end = len(out) + 16 * len(tabs)
+    dat = bytearray()
+    for tag, b in tabs:
+        out += tag.encode() + struct.pack('>III', 0, dir_end + len(dat), len(b))
+        dat += b + bytes((-len(b)) & 3)
+    return bytes(out + dat)
+t('tt_comp_arial_uring',
+  [(100, 305, (0, 0, 0)), (100, 210, (0, 0, 0)), (180, 210, W3),
+   (340, 305, (0, 0, 0)), (340, 210, (0, 0, 0)), (420, 210, W3)],
+  b'0 g BT /F0 200 Tf 40 150 Td (A) Tj /F1 200 Tf 240 0 Td (A) Tj ET',
+  b'/Font<</F0 5 0 R/F1 8 0 R>>',
+  {5:b'<</Type/Font/Subtype/TrueType/BaseFont/Arial/FirstChar 65/LastChar 65/Widths[1000]/Encoding<</Type/Encoding/BaseEncoding/WinAnsiEncoding/Differences[65/uni016F]>>/FontDescriptor 6 0 R>>',
+   6:b'<</Type/FontDescriptor/FontName/Arial/Flags 32/FontBBox[0 0 600 800]/FontFile2 7 0 R>>',
+   7:S(_mini_ttf_arial_uring(False)),
+   8:b'<</Type/Font/Subtype/TrueType/BaseFont/Arial/FirstChar 65/LastChar 65/Widths[1000]/Encoding<</Type/Encoding/BaseEncoding/WinAnsiEncoding/Differences[65/uni016F]>>/FontDescriptor 9 0 R>>',
+   9:b'<</Type/FontDescriptor/FontName/Arial/Flags 32/FontBBox[0 0 600 800]/FontFile2 10 0 R>>',
+   10:S(_mini_ttf_arial_uring(True))})
 # 512x512 4:2:0 baseline JPEG drawn at 1x, 1/2x (4x4 IDCT), and 1/4x (2x2 IDCT) under 1 and 4 threads
 def _jpeg_420_512():
     bw, bits_buf, bits_n = bytearray(), 0, 0
