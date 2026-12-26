@@ -3710,7 +3710,7 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
 
     int x0_b = c->x_min;
     int x1_b = c->x_max;
-    if ((c->band_off && x1_b - x0_b > 64) || (!c->band_off && ne <= 512 && x1_b - x0_b > 128)) {
+    if ((c->band_off && x1_b - x0_b > 64) || (!c->band_off && ne <= 4096 && x1_b - x0_b > 128)) {
         float lx = 1e30f, hx = -1e30f;
         const float fby0 = (float)by0, fby1 = (float)by1;
         for (size_t ei = 0; ei < ne; ei++) {
@@ -3792,6 +3792,7 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
     }
     if (near != near_stk) free(near);
 
+    const float fby0 = (float)by0, fby1 = (float)by1;
     for (int part = 0; part < 2; part++) {
         const bool check = part == 0 && n_near > 0;
         const size_t e0 = part ? n_doubt : 0, e1 = part ? ne : n_doubt;
@@ -3800,6 +3801,7 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
         for (size_t ei = e0; ei < e1; ei++) {
             const rast_edge *e = &edges[ei];
             float ey0 = e->y0, ey1 = e->y1;
+            if (ey1 <= fby0 || ey0 >= fby1) continue;
             int e_iy0 = (ey0 > 0.0f) ? (int)ey0 : 0;
             int e_iy1 = (ey1 < fH) ? pgb_iceilf(ey1) : c->H;
             if (e_iy1 <= by0 || e_iy0 >= by1) continue;

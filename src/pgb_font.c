@@ -2052,11 +2052,13 @@ static inline double ttf_lin_scale(double scale, double th, pgb_mat t2d) {
 }
 
 static inline int ttf_tol_bucket(const ttf_font *tf, double needed_tol_fu, double *out_tol) {
-    if (needed_tol_fu <= 0.0 || tf->units_per_em == 0) return -1;
+    /* Only cache moderate-alphabet fonts at body/heading sizes (dev_h <= ~33 px): zoomed 4000 px text and
+     * large CJK tables flatten in parallel inside g_later at exact GLYPH_PX_TOL without over-tessellation. */
+    if (needed_tol_fu <= 0.0 || tf->units_per_em == 0 || tf->num_glyphs > 1024u) return -1;
     const double u = (double)tf->units_per_em * 0.001;
-    const double t0 = u * 0.6;
-    const double t1 = u * (GLYPH_PX_TOL * 20.0);
-    const double t2 = u * 0.05;
+    const double t0 = u * 0.90;
+    const double t1 = u * 0.52;
+    const double t2 = u * 0.30;
     if (needed_tol_fu >= t0) { if (out_tol) *out_tol = t0; return 0; }
     if (needed_tol_fu >= t1) { if (out_tol) *out_tol = t1; return 1; }
     if (needed_tol_fu >= t2) { if (out_tol) *out_tol = t2; return 2; }
@@ -2735,11 +2737,6 @@ static void ttf_prepare_glyph(ttf_cache_slot *slot, const ttf_font *tf, uint16_t
         if (slot->glyph_sign && slot->glyph_box && !slot->glyph_sign[gid]) {
             if (!ok || p.subs_len == 0) {
                 slot->glyph_sign[gid] = 2;
-            } else if (b == 1) {
-                /* Bucket 1 uses the exact same tolerance as ttf_glyph_simple_sign */
-                int sign = pgb_path_simple_sign(&p);
-                if (sign != 0) glyph_box_of(&p, 1.0, slot->glyph_box[gid]);
-                slot->glyph_sign[gid] = (uint8_t)(sign + 2);
             } else {
                 ttf_glyph_simple_sign(slot, tf, gid);
             }

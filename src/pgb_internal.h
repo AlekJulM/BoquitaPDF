@@ -68,16 +68,28 @@ static inline int pgb_itrunc(double v) {
     return v > -1e9 ? (v < 1e9 ? (int)v : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
 }
 static inline int pgb_ifloor(double v) {
-    return v > -1e9 ? (v < 1e9 ? (int)floor(v) : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
+    if (!(v > -1e9)) return -PGB_FAR_PIXEL;
+    if (!(v < 1e9)) return PGB_FAR_PIXEL;
+    int i = (int)v;
+    return i - ((double)i > v);
 }
 static inline int pgb_iceil(double v) {
-    return v > -1e9 ? (v < 1e9 ? (int)ceil(v) : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
+    if (!(v > -1e9)) return -PGB_FAR_PIXEL;
+    if (!(v < 1e9)) return PGB_FAR_PIXEL;
+    int i = (int)v;
+    return i + ((double)i < v);
 }
 static inline int pgb_ifloorf(float v) {
-    return v > -1e9f ? (v < 1e9f ? (int)floorf(v) : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
+    if (!(v > -1e9f)) return -PGB_FAR_PIXEL;
+    if (!(v < 1e9f)) return PGB_FAR_PIXEL;
+    int i = (int)v;
+    return i - ((float)i > v);
 }
 static inline int pgb_iceilf(float v) {
-    return v > -1e9f ? (v < 1e9f ? (int)ceilf(v) : PGB_FAR_PIXEL) : -PGB_FAR_PIXEL;
+    if (!(v > -1e9f)) return -PGB_FAR_PIXEL;
+    if (!(v < 1e9f)) return PGB_FAR_PIXEL;
+    int i = (int)v;
+    return i + ((float)i < v);
 }
 
 /* What is not a number goes to `lo` */

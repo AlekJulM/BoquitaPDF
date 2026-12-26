@@ -8262,9 +8262,10 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             if (rc->lost_q > 0) {
                 rc->lost_q--;
             } else if (rc->sp > rc->sp_floor) {
-                if (rc->stroke_len > 0 && (pgb_clip_lt_is_active(rc->lt) || g->saved_clip_ref != rc->clip_ref))
+                const bool clip_changes = pgb_clip_lt_is_active(rc->lt) ? !g->lt_saved_clip : (g->saved_clip_ref != rc->clip_ref);
+                if (rc->stroke_len > 0 && clip_changes)
                     flush_stroke_batch(rc);
-                if (rc->later_waits && (pgb_clip_lt_is_active(rc->lt) || g->saved_clip_ref != rc->clip_ref || g->smask != rc->stk[rc->sp - 1].smask))
+                if (rc->later_waits && (clip_changes || g->smask != rc->stk[rc->sp - 1].smask))
                     later_settle(rc);
                 if (pgb_clip_lt_is_active(rc->lt)) {
                     if (!g->lt_saved_clip) {
