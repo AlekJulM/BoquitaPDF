@@ -6,18 +6,14 @@ on:
     paths: [ .github/workflows/internet-check.yml ]
   workflow_dispatch:
     inputs:
-      runner:
-        description: 'Runner OS (ubuntu-latest or macos-15)'
-        required: false
-        default: 'ubuntu-latest'
       mode:
-        description: 'Mode: diag (failing PDFs + paginas.py), timed (pasar/abrir/ampliar), or both'
+        description: 'Mode: diag, timed, or both'
         required: false
         default: 'both'
 
 jobs:
   internet:
-    runs-on: ${{ github.event.inputs.runner || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +45,7 @@ jobs:
           sys.path.insert(0, "/tmp/pdf-arena/medir")
           import internet as I
 
-          mode = os.environ.get("MODE", "both")
+          mode = os.environ.get("MODE") or "both"
           diag_ids = {
               "6972540", "6960619", "6152984", "0064966",
               "0064299", "1051315", "1598723", "4471450",
@@ -81,15 +77,16 @@ jobs:
           print(f"Fetched {n} new PDFs ({len(items)} total in {I.DIR})", flush=True)
           PY
         env:
-          MODE: ${{ github.event.inputs.mode || 'both' }}
+          MODE: ${{ github.event.inputs.mode }}
 
       - name: Check page-order consistency on fetched internet PDFs (paginas.py)
         run: |
           /tmp/venv/bin/python3 tests/paginas.py "$PWD/build/boquitapdf" --mem-mb 2048 --threads 2 /tmp/pdf-arena/out/internet/*.pdf
 
       - name: Judge failing internet PDFs against MuPDF + Poppler (Linux)
-        if: runner.os == 'Linux' && (github.event.inputs.mode != 'timed')
+        if: runner.os == 'Linux'
         run: |
+          if [ "${MODE:-both}" = "timed" ]; then exit 0; fi
           /tmp/venv/bin/python3 - <<'PY'
           import glob, os, subprocess, sys, tempfile
           import numpy as np
@@ -164,10 +161,12 @@ jobs:
                       for line in info.splitlines()[:25]:
                           print("    ", line, flush=True)
           PY
+        env:
+          MODE: ${{ github.event.inputs.mode }}
 
       - name: Benchmark timed internet sessions (pasar, abrir, ampliar: HEAD vs v3.2.1)
-        if: github.event.inputs.mode != 'diag'
         run: |
+          if [ "${MODE:-both}" = "diag" ]; then exit 0; fi
           /tmp/venv/bin/python3 - <<'PY'
           import collections, json, os, statistics as st, subprocess, sys, tempfile
           sys.path.insert(0, "/tmp/pdf-arena/medir")
@@ -214,3 +213,5 @@ jobs:
                           )
                           print("   ", top, flush=True)
           PY
+        env:
+          MODE: ${{ github.event.inputs.mode }}
