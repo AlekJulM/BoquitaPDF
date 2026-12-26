@@ -947,9 +947,12 @@ typedef struct pgb_stroke_seg {
     uint8_t cap;
     uint8_t r, g, b, a;
     uint8_t is_micro_dash;
+    uint8_t batch_seq;
 } pgb_stroke_seg;
 
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads);
+void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs,
+                                int bx0, int by0, int bx1, int by1, const uint8_t *flushed, int nthreads);
 /* Many strokes far thinner than a pixel; false, and nothing painted, when they have to be resolved as outlines */
 /* Memory that a caller keeps from one call to the next; whoever uses it may make it grow */
 typedef struct pgb_room {
@@ -975,6 +978,20 @@ void pgb_raster_text(pgb_surface *surf, const uint8_t *str, size_t len,
                      pgb_mat text_to_dev, double font_size,
                      float r, float g, float b, float alpha,
                      pgb_blend_mode bm, const uint8_t *smask);
+
+/* TrueType bytecode VM (pgb_ttvm.c) */
+typedef struct pgb_ttvm pgb_ttvm;
+pgb_ttvm *pgb_ttvm_create(const uint8_t *ttf, size_t ttf_len, uint16_t upem,
+                          uint32_t fpgm_off, uint32_t fpgm_len,
+                          uint32_t prep_off, uint32_t prep_len,
+                          uint32_t cvt_off,  uint32_t cvt_len,
+                          uint32_t maxp_off, uint32_t maxp_len);
+void pgb_ttvm_free(pgb_ttvm *vm);
+bool pgb_ttvm_run_glyph(pgb_ttvm *vm, int ppem,
+                        double *xs, double *ys, uint8_t *flags, int npts,
+                        const uint16_t *end_pts, int ncontours,
+                        double lsb_x, double adv_w,
+                        const uint8_t *instr, size_t instr_len);
 
 /* Embedded font text renderer (Type 3, TrueType, Type 0/CIDFontType2, CFF/Type1C, Type 1).
  * Returns true if font was handled (embedded/Type3), false to fall back to built-in stroke font. */

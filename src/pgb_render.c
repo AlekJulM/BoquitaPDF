@@ -673,6 +673,8 @@ typedef struct render_ctx {
     /* Deferred stroke batch for parallel band rasterization (guiones + abismo!) */
     pgb_stroke_seg *stroke_batch;
     size_t stroke_len, stroke_cap;
+    uint8_t *md_flushed; /* lazy per-pixel flush watermark when small figures interrupt a micro-dash batch */
+    uint8_t md_seq;
 
     /* Exact 4x4 subpixel bitmask batch for same-color opaque round-cap zero-length strokes (ISO 32000 §8.4.3.3) */
     pgb_room hair_room;     /* what hairlines add up in, kept from one path to the next */
@@ -1173,9 +1175,66 @@ static inline void flush_stroke_batch(render_ctx *rc) {
         later_settle(rc);
         ensure_bg_cleared(rc);
         pgb_surface_begin_u8_write(rc->surf);
-        pgb_raster_stroke_batch(rc->surf, rc->stroke_batch, rc->stroke_len, rc->nthreads);
+        pgb_raster_stroke_batch_ex(rc->surf, rc->stroke_batch, rc->stroke_len,
+                                   0, 0, rc->surf->w, rc->surf->h, rc->md_flushed, rc->nthreads);
         rc->stroke_len = 0;
+        rc->md_seq = 0;
+        if (rc->md_flushed) { free(rc->md_flushed); rc->md_flushed = NULL; }
     }
+}
+
+/* Flush pending micro-dash segments only inside [bx0,bx1)x[by0,by1) so disjoint figures never split abutting bands. */
+static void flush_stroke_batch_box(render_ctx *rc, int bx0, int by0, int bx1, int by1) {
+    if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
+    if (rc->stroke_len == 0) return;
+    int W = rc->surf->w, H = rc->surf->h;
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > W) bx1 = W;
+    if (by1 > H) by1 = H;
+    if (!rc->stroke_batch[0].is_micro_dash || rc->stroke_batch[0].wpx < 1.0f || rc->md_seq >= 254u ||
+        rc->stroke_len >= 65536u) {
+        flush_stroke_batch(rc);
+        return;
+    }
+    if (bx0 >= bx1 || by0 >= by1) return;
+    if ((uint64_t)(bx1 - bx0) * (uint64_t)(by1 - by0) * 2ULL >= (uint64_t)W * (uint64_t)H) {
+        flush_stroke_batch(rc);
+        return;
+    }
+    if (!rc->md_flushed) {
+        rc->md_flushed = (uint8_t *)calloc((size_t)W * (size_t)H, 1);
+        if (!rc->md_flushed) { flush_stroke_batch(rc); return; }
+    }
+    later_settle(rc);
+    ensure_bg_cleared(rc);
+    pgb_surface_begin_u8_write(rc->surf);
+    pgb_raster_stroke_batch_ex(rc->surf, rc->stroke_batch, rc->stroke_len,
+                               bx0, by0, bx1, by1, rc->md_flushed, rc->nthreads);
+    rc->md_seq++;
+    for (int y = by0; y < by1; y++) {
+        memset(rc->md_flushed + (size_t)y * (size_t)W + (size_t)bx0, rc->md_seq, (size_t)(bx1 - bx0));
+    }
+}
+
+static bool path_dev_box_pad(const pgb_path *path, pgb_mat m, double pad, int W, int H, int box[4]) {
+    if (!path || path->pts_len == 0) return false;
+    double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+    for (size_t i = 0; i < path->pts_len; i++) {
+        double x, y;
+        pgb_mat_apply(m, path->pts[i].x, path->pts[i].y, &x, &y);
+        if (!isfinite(x) || !isfinite(y)) continue;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+    }
+    if (x0 > x1 || y0 > y1) return false;
+    box[0] = (int)pgb_clampd(floor(x0 - pad), 0.0, (double)W);
+    box[1] = (int)pgb_clampd(floor(y0 - pad), 0.0, (double)H);
+    box[2] = (int)pgb_clampd(ceil(x1 + pad), 0.0, (double)W);
+    box[3] = (int)pgb_clampd(ceil(y1 + pad), 0.0, (double)H);
+    return box[2] > box[0] && box[3] > box[1];
 }
 
 /* Saving or restoring the state paints nothing, and pending dashes already carry their place and colour: keeping them
@@ -1275,7 +1334,7 @@ static inline void push_stroke_seg(render_ctx *rc, double x0, double y0, double 
         (float)x0, fy0, (float)x1, fy1, (float)wpx,
         (fy0 < fy1 ? fy0 : fy1) - pad, (fy0 > fy1 ? fy0 : fy1) + pad,
         alpha_f, fr * 255.0f, fg * 255.0f, fb * 255.0f,
-        cap, r, g, b, a, is_micro_dash
+        cap, r, g, b, a, is_micro_dash, rc->md_seq
     };
 }
 
@@ -4293,6 +4352,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             free(sub.specks);
             free(sub.speck_tab);
             free(sub.stroke_batch);
+            free(sub.md_flushed);
             gs_stack_free(&sub);
             mask_ref_release(sub.clip_ref);
             clear_cached_font(&sub);
@@ -4411,6 +4471,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         free(sub.specks);
         free(sub.speck_tab);
         free(sub.stroke_batch);
+        free(sub.md_flushed);
         gs_stack_free(&sub);
         mask_ref_release(sub.clip_ref);
         clear_cached_font(&sub);
@@ -4491,6 +4552,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             free(sub.specks);
             free(sub.speck_tab);
             free(sub.stroke_batch);
+            free(sub.md_flushed);
             gs_stack_free(&sub);
             mask_ref_release(sub.clip_ref);
             clear_cached_font(&sub);
@@ -4628,6 +4690,7 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     free(sub.specks);
     free(sub.speck_tab);
     free(sub.stroke_batch);
+    free(sub.md_flushed);
     gs_stack_free(&sub);
     mask_ref_release(sub.clip_ref);
     clear_cached_font(&sub);
@@ -5691,7 +5754,16 @@ static void end_path(render_ctx *rc, path_end_op op) {
         if (!handled_by_lt) {
             materialize_lt_if_active(rc, true);
             pgb_path_ensure_flat(&rc->path);
-            flush_stroke_batch(rc);
+            if (rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash && !rc->clip_pending && !rc->grp) {
+                double pad = do_stroke ? (0.5 * fabs(g->lw) * fmax(g->line_join == 0 ? g->miter_limit : 1.0, 1.5) *
+                                          hypot(hypot(g->ctm.a, g->ctm.b), hypot(g->ctm.c, g->ctm.d)) + 3.0) : 2.0;
+                int pbox[4];
+                if (path_dev_box_pad(&rc->path, g->ctm, pad, rc->surf->w, rc->surf->h, pbox)) {
+                    flush_stroke_batch_box(rc, pbox[0], pbox[1], pbox[2], pbox[3]);
+                }
+            } else {
+                flush_stroke_batch(rc);
+            }
             if (!rc->grp && rc->bg_pending) {
                 if (!g->fill_is_pat && g->bm == PGB_BM_NORMAL && g->ca >= 0.999f &&
                     !rc->surf->clip && !g->smask &&
@@ -5773,7 +5845,16 @@ static void end_path(render_ctx *rc, path_end_op op) {
             }
         }
         if (!batched) {
-            flush_stroke_batch(rc);
+            if (rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash && !rc->clip_pending && !rc->grp) {
+                double pad = 0.5 * fabs(g->lw) * fmax(g->line_join == 0 ? g->miter_limit : 1.0, 1.5) *
+                             hypot(hypot(g->ctm.a, g->ctm.b), hypot(g->ctm.c, g->ctm.d)) + 3.0;
+                int pbox[4];
+                if (path_dev_box_pad(&rc->path, g->ctm, pad, rc->surf->w, rc->surf->h, pbox)) {
+                    flush_stroke_batch_box(rc, pbox[0], pbox[1], pbox[2], pbox[3]);
+                }
+            } else {
+                flush_stroke_batch(rc);
+            }
             paint_stroke(rc, &rc->path, g->ctm);
             if (!rc->clip_pending && rc->path.pts_cap > 262144) { /* a path that large is rarely followed by another */
                 pgb_path_free(&rc->path);
@@ -5970,6 +6051,7 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     free(sub.specks);
     free(sub.speck_tab);
     free(sub.stroke_batch);
+    free(sub.md_flushed);
     gs_stack_free(&sub);
     mask_ref_release(sub.clip_ref);
     clear_cached_font(&sub);
@@ -11533,6 +11615,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     free(rc.specks);
     free(rc.speck_tab);
     free(rc.stroke_batch);
+    free(rc.md_flushed);
     gs_stack_free(&rc);
     mask_ref_release(rc.clip_ref);
     clear_cached_font(&rc);

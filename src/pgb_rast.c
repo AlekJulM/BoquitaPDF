@@ -4194,8 +4194,10 @@ typedef struct stroke_batch_ctx {
     pgb_surface *surf;
     const pgb_stroke_seg *segs;
     size_t n_segs;
+    int x_min, x_max;
     int y_min, y_max;
     int n_bands;
+    const uint8_t *flushed;
 } stroke_batch_ctx;
 
 /* Exact projected unit-square CDF for R = a*U + b*V (U,V ~ Uniform[-0.5,0.5], a >= b >= 0).
@@ -4509,18 +4511,20 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
     (void)wid;
     stroke_batch_ctx *c = (stroke_batch_ctx *)v;
     int W = c->surf->w, H = c->surf->h;
+    int rx_min = c->x_min, rx_max = c->x_max, rw = rx_max - rx_min;
     int span = c->y_max - c->y_min;
     int by0 = c->y_min + (bidx * span) / c->n_bands;
     int by1 = c->y_min + ((bidx + 1) * span) / c->n_bands;
     int bh = by1 - by0;
-    if (bh <= 0) return;
+    if (bh <= 0 || rw <= 0) return;
 
-    size_t npx = (size_t)bh * (size_t)W;
+    size_t npx = (size_t)bh * (size_t)rw;
     float *geo = (float *)calloc(npx, sizeof(float));
     float *ink = (float *)calloc(npx, sizeof(float));
     if (!geo || !ink) { free(geo); free(ink); stroke_batch_band_task(bidx, wid, v); return; }
 
     const pgb_stroke_seg *segs = c->segs;
+    const uint8_t *flushed = c->flushed;
     size_t ns = c->n_segs;
     for (size_t k = 0; k < ns; k++) {
         const pgb_stroke_seg *s = &segs[k];
@@ -4537,9 +4541,9 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
         double pad = (s->cap == 2 ? half_w * M_SQRT2 : half_w) + 1.5; /* a square end reaches further at its corners */
         double bx0_f = fmin(x0, x1) - pad, bx1_f = fmax(x0, x1) + pad;
         double by0_f = fmin(y0, y1) - pad, by1_f = fmax(y0, y1) + pad;
-        if (bx1_f <= 0.0 || bx0_f >= (double)W || by1_f <= (double)by0 || by0_f >= (double)by1) continue;
-        int ix0 = (bx0_f > 0.0) ? pgb_ifloor(bx0_f) : 0;
-        int ix1 = (bx1_f < (double)W) ? pgb_iceil(bx1_f) : W;
+        if (bx1_f <= (double)rx_min || bx0_f >= (double)rx_max || by1_f <= (double)by0 || by0_f >= (double)by1) continue;
+        int ix0 = (bx0_f > (double)rx_min) ? pgb_ifloor(bx0_f) : rx_min;
+        int ix1 = (bx1_f < (double)rx_max) ? pgb_iceil(bx1_f) : rx_max;
         int iy0 = (by0_f > (double)by0) ? pgb_ifloor(by0_f) : by0;
         int iy1 = (by1_f < (double)by1) ? pgb_iceil(by1_f) : by1;
         if (ix0 >= ix1 || iy0 >= iy1) continue;
@@ -4553,6 +4557,7 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
         double r_half = 0.5 * (a_n + b_n);
         double hw_in = half_w - r_half, hw_out = half_w + r_half;
         float duty = s->alpha_f;
+        uint8_t sseq = s->batch_seq;
 
         for (int y = iy0; y < iy1; y++) {
             double py = (double)y + 0.5 - y0;
@@ -4568,8 +4573,9 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
             }
             if (rx0 >= rx1) continue;
 
-            float *grow = geo + (size_t)(y - by0) * (size_t)W;
-            float *irow = ink + (size_t)(y - by0) * (size_t)W;
+            float *grow = geo + (size_t)(y - by0) * (size_t)rw - rx_min;
+            float *irow = ink + (size_t)(y - by0) * (size_t)rw - rx_min;
+            const uint8_t *frow = flushed ? (flushed + (size_t)y * (size_t)W) : NULL;
             double px0 = (double)rx0 + 0.5 - x0;
             double along = px0 * ux + py * uy;
             double perp_s = px0 * nx + py * ny;
@@ -4607,6 +4613,7 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
             }
 
             for (int x = rx0; x < in_l; x++, along += ux, perp_s += nx) {
+                if (frow && frow[x] > sseq) continue;
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
                 if (along <= -cap_ext - r_half || along >= len + cap_ext + r_half) continue;
@@ -4636,6 +4643,7 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
                 }
             }
             for (int x = in_l; x < in_r; x++) {
+                if (frow && frow[x] > sseq) continue;
                 float g_cur = grow[x];
                 if (PGB_LIKELY(g_cur == 0.0f)) {
                     grow[x] = 1.0f;
@@ -4655,6 +4663,7 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
                 perp_s += nx * (double)(in_r - in_l);
             }
             for (int x = in_r; x < rx1; x++, along += ux, perp_s += nx) {
+                if (frow && frow[x] > sseq) continue;
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
                 if (along <= -cap_ext - r_half || along >= len + cap_ext + r_half) continue;
@@ -4690,10 +4699,10 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
     uint8_t *rgba = c->surf->rgba;
     const uint8_t *clip = c->surf->clip;
     for (int y = by0; y < by1; y++) {
-        const float *irow = ink + (size_t)(y - by0) * (size_t)W;
+        const float *irow = ink + (size_t)(y - by0) * (size_t)rw - rx_min;
         uint8_t *drow = rgba + (size_t)y * (size_t)W * 4u;
         const uint8_t *crow = clip ? (clip + (size_t)y * (size_t)W) : NULL;
-        for (int x = 0; x < W; x++) {
+        for (int x = rx_min; x < rx_max; x++) {
             float a = irow[x];
             if (a <= 1e-6f) continue;
             if (a > 1.0f) a = 1.0f;
@@ -4714,11 +4723,18 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
     free(ink);
 }
 
-void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads) {
+void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs,
+                                int bx0, int by0, int bx1, int by1, const uint8_t *flushed, int nthreads) {
     if (n_segs == 0) return;
-    int H = surf->h;
-    float fmin_y = (float)H, fmax_y = 0.0f;
-    bool all_same_microdash = (n_segs >= 2 && segs[0].is_micro_dash && segs[0].wpx >= 1.0f);
+    int W = surf->w, H = surf->h;
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > W) bx1 = W;
+    if (by1 > H) by1 = H;
+    if (bx0 >= bx1 || by0 >= by1) return;
+    float fmin_y = (float)by1, fmax_y = (float)by0;
+    bool all_same_microdash = ((n_segs >= 2 || flushed != NULL || bx0 > 0 || bx1 < W || by0 > 0 || by1 < H) &&
+                               segs[0].is_micro_dash && segs[0].wpx >= 1.0f);
     float r0 = segs[0].fr, g0 = segs[0].fg, b0 = segs[0].fb;
     for (size_t i = 0; i < n_segs; i++) {
         if (segs[i].miny < fmin_y) fmin_y = segs[i].miny;
@@ -4730,14 +4746,14 @@ void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size
             }
         }
     }
-    int y_min = (fmin_y > 0.0f) ? pgb_ifloorf(fmin_y) : 0;
-    int y_max = (fmax_y < (float)H) ? pgb_iceilf(fmax_y) : H;
+    int y_min = (fmin_y > (float)by0) ? pgb_ifloorf(fmin_y) : by0;
+    int y_max = (fmax_y < (float)by1) ? pgb_iceilf(fmax_y) : by1;
     if (y_min >= y_max) return;
     int span = y_max - y_min;
     int nbands = nthreads > 1 ? nthreads : 1;
     if (nbands > 16) nbands = 16;
     if (nbands > span) nbands = span;
-    stroke_batch_ctx ctx = { surf, segs, n_segs, y_min, y_max, nbands };
+    stroke_batch_ctx ctx = { surf, segs, n_segs, bx0, bx1, y_min, y_max, nbands, flushed };
     pgb_parallel_fn fn = all_same_microdash ? stroke_batch_microdash_band_task : stroke_batch_band_task;
     if (nbands <= 1 || n_segs < 8) {
         ctx.n_bands = 1;
@@ -4745,6 +4761,10 @@ void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size
     } else {
         pgb_parallel_for(nbands, nthreads, fn, &ctx);
     }
+}
+
+void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads) {
+    pgb_raster_stroke_batch_ex(surf, segs, n_segs, 0, 0, surf->w, surf->h, NULL, nthreads);
 }
 
 /* Hairlines by the thousand (the outlines of a whole map in one path). A stroke that thin covers, in each pixel, its length
