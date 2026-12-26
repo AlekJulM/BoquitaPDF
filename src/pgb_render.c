@@ -248,20 +248,86 @@ static inline void pgb_blend_rgb_f(pgb_blend_mode bm,
     *ob_ = bm_sep(bm, bb, sb);
 }
 
-/* Parametric (F, A, R) Transparency Group Plane (ISO 32000-1 §11.4.5-6 / Theorem 6) */
+/* Parametric (F, A, R) Transparency Group Plane (ISO 32000-1 §11.4.5-6 / Theorem 6).
+ * Initial backdrop (P0, alpha0) is evaluated on demand from the immutable parent surface
+ * or enclosing group only at pixels with non-Normal blend modes. */
 typedef struct pgb_group_plane {
-    int x0, y0, w, h; /* the origin is in pixels of the surface it was opened on: that of the page or of the enclosing group */
+    int x0, y0, w, h; /* origin in pixels of the surface it was opened on: page or enclosing group */
     bool isolated;
     bool knockout;
-    bool gray;      /* the blending space is DeviceGray */
-    float *P0;      /* 3*w*h premultiplied initial backdrop RGB */
-    float *alpha0;  /* w*h initial backdrop alpha */
-    float *R;       /* 3*w*h premultiplied group result RGB */
-    float *A;       /* w*h group alpha */
-    float *F;       /* w*h group shape */
+    bool gray;        /* blending space is DeviceGray */
+    bool bg_dst_hi;   /* whether bg_dst uses rgba16 while this plane is active */
+    const pgb_surface *bg_dst;            /* borrowed immutable parent surface while active */
+    const struct pgb_group_plane *bg_grp; /* borrowed immutable enclosing group while active */
+    float *R;         /* 3*w*h premultiplied group result RGB */
+    float *A;         /* w*h group alpha */
+    float *F;         /* w*h group shape */
+    int *row_x0;      /* h entries: first touched x in row (w if clean) */
+    int *row_x1;      /* h entries: past-end touched x in row (0 if clean) */
 } pgb_group_plane;
 
 static inline float gray_of(float r, float g, float b) { return 0.3f * r + 0.59f * g + 0.11f * b; } /* §10.3.2 */
+
+/* Evaluate initial premultiplied backdrop (P0, alpha0) at plane-local pixel (gx, gy). */
+static void group_plane_backdrop(const pgb_group_plane *gp, int gx, int gy,
+                                 float *out_r, float *out_g, float *out_b, float *out_a) {
+    if (!gp || gp->isolated) {
+        *out_r = *out_g = *out_b = *out_a = 0.0f;
+        return;
+    }
+    if (gp->bg_grp) {
+        const pgb_group_plane *pg = gp->bg_grp;
+        int px = gp->x0 + gx, py = gp->y0 + gy;
+        if ((unsigned)px >= (unsigned)pg->w || (unsigned)py >= (unsigned)pg->h) {
+            *out_r = *out_g = *out_b = *out_a = 0.0f;
+            return;
+        }
+        if (pg->knockout || px < pg->row_x0[py] || px >= pg->row_x1[py]) {
+            group_plane_backdrop(pg, px, py, out_r, out_g, out_b, out_a);
+            return;
+        }
+        size_t si = (size_t)py * (size_t)pg->w + (size_t)px;
+        float pA = pg->A[si];
+        if (pA == 0.0f) {
+            group_plane_backdrop(pg, px, py, out_r, out_g, out_b, out_a);
+            return;
+        }
+        float invA = 1.0f - pA;
+        float b_r = 0.0f, b_g = 0.0f, b_b = 0.0f, b_a = 0.0f;
+        if (invA != 0.0f) group_plane_backdrop(pg, px, py, &b_r, &b_g, &b_b, &b_a);
+        *out_a = pA + invA * b_a;
+        *out_r = pg->R[si * 3u + 0u] + invA * b_r;
+        *out_g = pg->R[si * 3u + 1u] + invA * b_g;
+        *out_b = pg->R[si * 3u + 2u] + invA * b_b;
+        return;
+    }
+    if (gp->bg_dst) {
+        const pgb_surface *d = gp->bg_dst;
+        int dx = gp->x0 + gx, dy = gp->y0 + gy;
+        if ((unsigned)dx >= (unsigned)d->w || (unsigned)dy >= (unsigned)d->h) {
+            *out_r = *out_g = *out_b = *out_a = 0.0f;
+            return;
+        }
+        if (gp->bg_dst_hi && d->rgba16) {
+            const float inv16 = 1.0f / 65535.0f;
+            const uint16_t *sp = d->rgba16 + ((size_t)dy * (size_t)d->w + (size_t)dx) * 4u;
+            *out_r = (float)sp[0] * inv16;
+            *out_g = (float)sp[1] * inv16;
+            *out_b = (float)sp[2] * inv16;
+            *out_a = (float)sp[3] * inv16;
+            return;
+        }
+        if (d->rgba) {
+            const uint8_t *sp = d->rgba + ((size_t)dy * (size_t)d->w + (size_t)dx) * 4u;
+            *out_r = (float)sp[0] * (1.0f / 255.0f);
+            *out_g = (float)sp[1] * (1.0f / 255.0f);
+            *out_b = (float)sp[2] * (1.0f / 255.0f);
+            *out_a = (float)sp[3] * (1.0f / 255.0f);
+            return;
+        }
+    }
+    *out_r = *out_g = *out_b = *out_a = 0.0f;
+}
 
 static pgb_group_plane *group_plane_create(int x0, int y0, int w, int h,
                                            bool isolated, bool knockout,
@@ -274,86 +340,28 @@ static pgb_group_plane *group_plane_create(int x0, int y0, int w, int h,
     gp->x0 = x0; gp->y0 = y0; gp->w = w; gp->h = h;
     gp->isolated = isolated;
     gp->knockout = knockout;
-    gp->P0 = (float *)calloc(npx * 3u, sizeof(float));
-    gp->alpha0 = (float *)calloc(npx, sizeof(float));
+    if (!isolated) {
+        gp->bg_grp = parent_grp;
+        gp->bg_dst = parent_grp ? NULL : parent_dst;
+        gp->bg_dst_hi = (gp->bg_dst && gp->bg_dst->rgba16 && gp->bg_dst->hi_state == 1);
+    }
     gp->R = (float *)calloc(npx * 3u, sizeof(float));
     gp->A = (float *)calloc(npx, sizeof(float));
     gp->F = (float *)calloc(npx, sizeof(float));
-    if (!gp->P0 || !gp->alpha0 || !gp->R || !gp->A || !gp->F) {
-        free(gp->P0); free(gp->alpha0); free(gp->R); free(gp->A); free(gp->F);
+    gp->row_x0 = (int *)malloc((size_t)h * sizeof(int));
+    gp->row_x1 = (int *)calloc((size_t)h, sizeof(int));
+    if (!gp->R || !gp->A || !gp->F || !gp->row_x0 || !gp->row_x1) {
+        free(gp->R); free(gp->A); free(gp->F); free(gp->row_x0); free(gp->row_x1);
         free(gp);
         return NULL;
     }
-    if (!isolated) {
-        if (parent_grp) {
-            for (int y = 0; y < h; y++) {
-                int py = y0 + y;
-                if (py < 0 || py >= parent_grp->h) continue;
-                for (int x = 0; x < w; x++) {
-                    int px = x0 + x;
-                    if (px < 0 || px >= parent_grp->w) continue;
-                    size_t si = (size_t)py * (size_t)parent_grp->w + (size_t)px;
-                    size_t di = (size_t)y * (size_t)w + (size_t)x;
-                    float a_b, p_r, p_g, p_b;
-                    if (parent_grp->knockout) {
-                        a_b = parent_grp->alpha0[si];
-                        p_r = parent_grp->P0[si * 3 + 0];
-                        p_g = parent_grp->P0[si * 3 + 1];
-                        p_b = parent_grp->P0[si * 3 + 2];
-                    } else {
-                        float invA = 1.0f - parent_grp->A[si];
-                        a_b = parent_grp->A[si] + invA * parent_grp->alpha0[si];
-                        p_r = parent_grp->R[si * 3 + 0] + invA * parent_grp->P0[si * 3 + 0];
-                        p_g = parent_grp->R[si * 3 + 1] + invA * parent_grp->P0[si * 3 + 1];
-                        p_b = parent_grp->R[si * 3 + 2] + invA * parent_grp->P0[si * 3 + 2];
-                    }
-                    gp->alpha0[di] = a_b;
-                    gp->P0[di * 3 + 0] = p_r;
-                    gp->P0[di * 3 + 1] = p_g;
-                    gp->P0[di * 3 + 2] = p_b;
-                }
-            }
-        } else if (parent_dst && parent_dst->rgba16 && parent_dst->hi_state == 1) {
-            const float inv16 = 1.0f / 65535.0f;
-            for (int y = 0; y < h; y++) {
-                int dy = y0 + y;
-                if (dy < 0 || dy >= parent_dst->h) continue;
-                const uint16_t *srow = parent_dst->rgba16 + (size_t)dy * (size_t)parent_dst->w * 4u;
-                for (int x = 0; x < w; x++) {
-                    int dx = x0 + x;
-                    if (dx < 0 || dx >= parent_dst->w) continue;
-                    size_t di = (size_t)y * (size_t)w + (size_t)x;
-                    const uint16_t *sp = srow + (size_t)dx * 4u;
-                    gp->P0[di * 3 + 0] = (float)sp[0] * inv16;
-                    gp->P0[di * 3 + 1] = (float)sp[1] * inv16;
-                    gp->P0[di * 3 + 2] = (float)sp[2] * inv16;
-                    gp->alpha0[di]     = (float)sp[3] * inv16;
-                }
-            }
-        } else if (parent_dst && parent_dst->rgba) {
-            for (int y = 0; y < h; y++) {
-                int dy = y0 + y;
-                if (dy < 0 || dy >= parent_dst->h) continue;
-                const uint8_t *srow = parent_dst->rgba + (size_t)dy * (size_t)parent_dst->w * 4u;
-                for (int x = 0; x < w; x++) {
-                    int dx = x0 + x;
-                    if (dx < 0 || dx >= parent_dst->w) continue;
-                    size_t di = (size_t)y * (size_t)w + (size_t)x;
-                    const uint8_t *sp = srow + (size_t)dx * 4u;
-                    gp->P0[di * 3 + 0] = (float)sp[0] * (1.0f / 255.0f);
-                    gp->P0[di * 3 + 1] = (float)sp[1] * (1.0f / 255.0f);
-                    gp->P0[di * 3 + 2] = (float)sp[2] * (1.0f / 255.0f);
-                    gp->alpha0[di]     = (float)sp[3] * (1.0f / 255.0f);
-                }
-            }
-        }
-    }
+    for (int y = 0; y < h; y++) gp->row_x0[y] = w;
     return gp;
 }
 
 static void group_plane_free(pgb_group_plane *gp) {
     if (!gp) return;
-    free(gp->P0); free(gp->alpha0); free(gp->R); free(gp->A); free(gp->F);
+    free(gp->R); free(gp->A); free(gp->F); free(gp->row_x0); free(gp->row_x1);
     free(gp);
 }
 
@@ -372,7 +380,8 @@ static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_
     int x1 = (ox0 + ow > gp->w) ? (gp->w - ox0) : ow;
     if (x0 >= x1 || y0 >= y1) return;
     const bool has_clip = (clip_surf != NULL && clip_surf->clip != NULL);
-    bool ko = gp->knockout;
+    const bool ko = gp->knockout;
+    const bool need_blend = (bm != PGB_BM_NORMAL);
     for (int y = y0; y < y1; y++) {
         int gy = oy0 + y;
         int rcx0 = 0, rcx1 = gp->w;
@@ -383,14 +392,17 @@ static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_
         if (sx0 >= sx1) continue;
         size_t grow = (size_t)gy * (size_t)gp->w;
         size_t orow = (size_t)y * (size_t)ow;
+        int rx0 = gp->w, rx1 = 0;
         for (int x = sx0; x < sx1; x++) {
             size_t oi = orow + (size_t)x;
             uint8_t oa = obj_surf->rgba[oi * 4u + 3u];
             if (oa == 0) continue;
             int gx = ox0 + x;
-            size_t i = grow + (size_t)gx;
             uint8_t cv = crow ? crow[gx - rcx0] : 255u;
             if (cv == 0) continue;
+            if (gx < rx0) rx0 = gx;
+            if (gx + 1 > rx1) rx1 = gx + 1;
+            size_t i = grow + (size_t)gx;
             float f = (float)oa * (1.0f / 255.0f);
             if (cv < 255u) f *= (float)cv * (1.0f / 255.0f);
             float sr, sg, sb;
@@ -413,34 +425,38 @@ static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_
             float cur_Rg = gp->R[i * 3u + 1u];
             float cur_Rb = gp->R[i * 3u + 2u];
 
-            float A_b, R_br, R_bg, R_bb, alpha_b, P_br, P_bg, P_bb;
-            if (ko) {
-                A_b = 0.0f; R_br = R_bg = R_bb = 0.0f;
-                alpha_b = gp->alpha0[i];
-                P_br = gp->P0[i * 3u + 0u];
-                P_bg = gp->P0[i * 3u + 1u];
-                P_bb = gp->P0[i * 3u + 2u];
-            } else {
-                A_b = cur_A; R_br = cur_Rr; R_bg = cur_Rg; R_bb = cur_Rb;
-                float invA = 1.0f - cur_A;
-                alpha_b = cur_A + invA * gp->alpha0[i];
-                P_br = cur_Rr + invA * gp->P0[i * 3u + 0u];
-                P_bg = cur_Rg + invA * gp->P0[i * 3u + 1u];
-                P_bb = cur_Rb + invA * gp->P0[i * 3u + 2u];
-            }
+            float A_b = ko ? 0.0f : cur_A;
+            float R_br = ko ? 0.0f : cur_Rr;
+            float R_bg = ko ? 0.0f : cur_Rg;
+            float R_bb = ko ? 0.0f : cur_Rb;
 
             float hr = sr, hg = sg, hb = sb;
-            if (a > 0.0f && alpha_b > 1e-6f && bm != PGB_BM_NORMAL) {
-                float inv_ab = 1.0f / alpha_b;
-                float b_r = pgb_clampf(P_br * inv_ab, 0.0f, 1.0f);
-                float b_g = pgb_clampf(P_bg * inv_ab, 0.0f, 1.0f);
-                float b_b = pgb_clampf(P_bb * inv_ab, 0.0f, 1.0f);
-                float blr, blg, blb;
-                pgb_blend_rgb_f(bm, b_r, b_g, b_b, sr, sg, sb, &blr, &blg, &blb);
-                float inv_a_b = 1.0f - alpha_b;
-                hr = inv_a_b * sr + alpha_b * blr;
-                hg = inv_a_b * sg + alpha_b * blg;
-                hb = inv_a_b * sb + alpha_b * blb;
+            if (need_blend && a > 0.0f) {
+                float p0_r, p0_g, p0_b, a0;
+                group_plane_backdrop(gp, gx, gy, &p0_r, &p0_g, &p0_b, &a0);
+                float alpha_b, P_br, P_bg, P_bb;
+                if (ko) {
+                    alpha_b = a0;
+                    P_br = p0_r; P_bg = p0_g; P_bb = p0_b;
+                } else {
+                    float invA = 1.0f - cur_A;
+                    alpha_b = cur_A + invA * a0;
+                    P_br = cur_Rr + invA * p0_r;
+                    P_bg = cur_Rg + invA * p0_g;
+                    P_bb = cur_Rb + invA * p0_b;
+                }
+                if (alpha_b > 1e-6f) {
+                    float inv_ab = 1.0f / alpha_b;
+                    float b_r = pgb_clampf(P_br * inv_ab, 0.0f, 1.0f);
+                    float b_g = pgb_clampf(P_bg * inv_ab, 0.0f, 1.0f);
+                    float b_b = pgb_clampf(P_bb * inv_ab, 0.0f, 1.0f);
+                    float blr, blg, blb;
+                    pgb_blend_rgb_f(bm, b_r, b_g, b_b, sr, sg, sb, &blr, &blg, &blb);
+                    float inv_a_b = 1.0f - alpha_b;
+                    hr = inv_a_b * sr + alpha_b * blr;
+                    hg = inv_a_b * sg + alpha_b * blg;
+                    hb = inv_a_b * sb + alpha_b * blb;
+                }
             }
 
             float inv_f = 1.0f - f;
@@ -451,6 +467,10 @@ static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_
             gp->R[i * 3u + 1u] = inv_f * cur_Rg + f_m_a * R_bg + a * hg;
             gp->R[i * 3u + 2u] = inv_f * cur_Rb + f_m_a * R_bb + a * hb;
         }
+        if (rx0 < rx1) {
+            if (rx0 < gp->row_x0[gy]) gp->row_x0[gy] = rx0;
+            if (rx1 > gp->row_x1[gy]) gp->row_x1[gy] = rx1;
+        }
     }
 }
 
@@ -460,56 +480,89 @@ static void group_commit_object(pgb_group_plane *gp, const pgb_surface *obj_surf
     group_commit_object_box(gp, obj_surf, 0, 0, NULL, const_rgb, cr, cg, cb, q_const, bm, smask);
 }
 
-/* Composite completed group plane back onto parent destination surface or enclosing group plane. */
-static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *dst,
-                                       pgb_group_plane *parent_grp,
-                                       float grp_alpha, pgb_blend_mode grp_bm,
-                                       const uint8_t *smask) {
-    if (!gp) return;
-    if (parent_grp) {
-        /* Nested group -> fold (F, A, R) into enclosing group plane via Theorem 6 recurrence */
-        bool ko = parent_grp->knockout;
-        for (int y = 0; y < gp->h; y++) {
-            int py = gp->y0 + y;
-            if (py < 0 || py >= parent_grp->h) continue;
-            for (int x = 0; x < gp->w; x++) {
-                int px = gp->x0 + x;
-                if (px < 0 || px >= parent_grp->w) continue;
-                size_t si = (size_t)y * (size_t)gp->w + (size_t)x;
-                float fg = gp->F[si];
-                float ag = gp->A[si];
-                if (fg <= 1e-6f && ag <= 1e-6f) continue;
-                size_t di = (size_t)py * (size_t)parent_grp->w + (size_t)px;
-                float clip_v = (dst && dst->clip) ? ((float)pgb_surf_clip_px(dst, gp->x0 + x, gp->y0 + y) * (1.0f / 255.0f)) : 1.0f;
-                float q = grp_alpha;
-                if (smask && dst) q *= (float)smask[(size_t)(gp->y0 + y) * (size_t)dst->w + (size_t)(gp->x0 + x)] * (1.0f / 255.0f);
-                float f = fg * clip_v;
-                float a = ag * clip_v * q;
-                float sr = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 0u] / ag, 0.0f, 1.0f) : 0.0f;
-                float sg = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 1u] / ag, 0.0f, 1.0f) : 0.0f;
-                float sb = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 2u] / ag, 0.0f, 1.0f) : 0.0f;
-                if (parent_grp->gray) sr = sg = sb = gray_of(sr, sg, sb);
+typedef struct group_exit_ctx {
+    const pgb_group_plane *gp;
+    pgb_surface *dst;
+    pgb_group_plane *parent_grp;
+    float grp_alpha;
+    pgb_blend_mode grp_bm;
+    const uint8_t *smask;
+    int y_base;
+    bool dst_hi;
+} group_exit_ctx;
 
-                float cur_F = parent_grp->F[di], cur_A = parent_grp->A[di];
-                float cur_Rr = parent_grp->R[di * 3u + 0u], cur_Rg = parent_grp->R[di * 3u + 1u], cur_Rb = parent_grp->R[di * 3u + 2u];
-                float A_b, R_br, R_bg, R_bb, alpha_b, P_br, P_bg, P_bb;
+static void group_exit_row_task(int idx, int wid, void *arg) {
+    (void)wid;
+    const group_exit_ctx *c = (const group_exit_ctx *)arg;
+    const pgb_group_plane *gp = c->gp;
+    int y = c->y_base + idx;
+    int rx0 = gp->row_x0[y], rx1 = gp->row_x1[y];
+    if (rx0 >= rx1) return;
+
+    if (c->parent_grp) {
+        pgb_group_plane *parent_grp = c->parent_grp;
+        pgb_surface *dst = c->dst;
+        int py = gp->y0 + y;
+        if (py < 0 || py >= parent_grp->h) return;
+        int rcx0 = 0, rcx1 = dst ? dst->w : parent_grp->w;
+        const uint8_t *crow = (dst && dst->clip) ? pgb_surf_clip_row(dst, py, &rcx0, &rcx1) : NULL;
+        if (dst && dst->clip && !crow) return;
+        int sx0 = rx0, sx1 = rx1;
+        if (gp->x0 + sx0 < 0) sx0 = -gp->x0;
+        if (gp->x0 + sx1 > parent_grp->w) sx1 = parent_grp->w - gp->x0;
+        if (crow) {
+            if (sx0 < rcx0 - gp->x0) sx0 = rcx0 - gp->x0;
+            if (sx1 > rcx1 - gp->x0) sx1 = rcx1 - gp->x0;
+        }
+        if (sx0 >= sx1) return;
+        const bool ko = parent_grp->knockout;
+        const bool need_blend = (c->grp_bm != PGB_BM_NORMAL);
+        const uint8_t *srow = (c->smask && dst) ? (c->smask + (size_t)py * (size_t)dst->w) : NULL;
+        int prx0 = parent_grp->w, prx1 = 0;
+        for (int x = sx0; x < sx1; x++) {
+            int px = gp->x0 + x;
+            size_t si = (size_t)y * (size_t)gp->w + (size_t)x;
+            float fg = gp->F[si];
+            float ag = gp->A[si];
+            if (fg <= 1e-6f && ag <= 1e-6f) continue;
+            uint8_t cv = crow ? crow[px - rcx0] : 255u;
+            if (cv == 0) continue;
+            if (px < prx0) prx0 = px;
+            if (px + 1 > prx1) prx1 = px + 1;
+            size_t di = (size_t)py * (size_t)parent_grp->w + (size_t)px;
+            float clip_v = (cv < 255u) ? ((float)cv * (1.0f / 255.0f)) : 1.0f;
+            float q = c->grp_alpha;
+            if (srow) q *= (float)srow[px] * (1.0f / 255.0f);
+            float f = fg * clip_v;
+            float a = ag * clip_v * q;
+            float sr = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 0u] / ag, 0.0f, 1.0f) : 0.0f;
+            float sg = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 1u] / ag, 0.0f, 1.0f) : 0.0f;
+            float sb = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 2u] / ag, 0.0f, 1.0f) : 0.0f;
+            if (parent_grp->gray) sr = sg = sb = gray_of(sr, sg, sb);
+
+            float cur_F = parent_grp->F[di], cur_A = parent_grp->A[di];
+            float cur_Rr = parent_grp->R[di * 3u + 0u], cur_Rg = parent_grp->R[di * 3u + 1u], cur_Rb = parent_grp->R[di * 3u + 2u];
+            float A_b = ko ? 0.0f : cur_A;
+            float R_br = ko ? 0.0f : cur_Rr, R_bg = ko ? 0.0f : cur_Rg, R_bb = ko ? 0.0f : cur_Rb;
+            float hr = sr, hg = sg, hb = sb;
+            if (need_blend && a > 0.0f) {
+                float p0_r, p0_g, p0_b, a0;
+                group_plane_backdrop(parent_grp, px, py, &p0_r, &p0_g, &p0_b, &a0);
+                float alpha_b, P_br, P_bg, P_bb;
                 if (ko) {
-                    A_b = 0.0f; R_br = R_bg = R_bb = 0.0f;
-                    alpha_b = parent_grp->alpha0[di];
-                    P_br = parent_grp->P0[di * 3u + 0u]; P_bg = parent_grp->P0[di * 3u + 1u]; P_bb = parent_grp->P0[di * 3u + 2u];
+                    alpha_b = a0;
+                    P_br = p0_r; P_bg = p0_g; P_bb = p0_b;
                 } else {
-                    A_b = cur_A; R_br = cur_Rr; R_bg = cur_Rg; R_bb = cur_Rb;
                     float invA = 1.0f - cur_A;
-                    alpha_b = cur_A + invA * parent_grp->alpha0[di];
-                    P_br = cur_Rr + invA * parent_grp->P0[di * 3u + 0u];
-                    P_bg = cur_Rg + invA * parent_grp->P0[di * 3u + 1u];
-                    P_bb = cur_Rb + invA * parent_grp->P0[di * 3u + 2u];
+                    alpha_b = cur_A + invA * a0;
+                    P_br = cur_Rr + invA * p0_r;
+                    P_bg = cur_Rg + invA * p0_g;
+                    P_bb = cur_Rb + invA * p0_b;
                 }
-                float hr = sr, hg = sg, hb = sb;
-                if (a > 0.0f && alpha_b > 1e-6f && grp_bm != PGB_BM_NORMAL) {
+                if (alpha_b > 1e-6f) {
                     float inv_ab = 1.0f / alpha_b;
                     float blr, blg, blb;
-                    pgb_blend_rgb_f(grp_bm, pgb_clampf(P_br * inv_ab, 0.0f, 1.0f),
+                    pgb_blend_rgb_f(c->grp_bm, pgb_clampf(P_br * inv_ab, 0.0f, 1.0f),
                                     pgb_clampf(P_bg * inv_ab, 0.0f, 1.0f),
                                     pgb_clampf(P_bb * inv_ab, 0.0f, 1.0f), sr, sg, sb, &blr, &blg, &blb);
                     float inv_a_b = 1.0f - alpha_b;
@@ -517,100 +570,138 @@ static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *d
                     hg = inv_a_b * sg + alpha_b * blg;
                     hb = inv_a_b * sb + alpha_b * blb;
                 }
-                float inv_f = 1.0f - f, f_m_a = f - a;
-                parent_grp->F[di] = f + inv_f * cur_F;
-                parent_grp->A[di] = inv_f * cur_A + f_m_a * A_b + a;
-                parent_grp->R[di * 3u + 0u] = inv_f * cur_Rr + f_m_a * R_br + a * hr;
-                parent_grp->R[di * 3u + 1u] = inv_f * cur_Rg + f_m_a * R_bg + a * hg;
-                parent_grp->R[di * 3u + 2u] = inv_f * cur_Rb + f_m_a * R_bb + a * hb;
             }
+            float inv_f = 1.0f - f, f_m_a = f - a;
+            parent_grp->F[di] = f + inv_f * cur_F;
+            parent_grp->A[di] = inv_f * cur_A + f_m_a * A_b + a;
+            parent_grp->R[di * 3u + 0u] = inv_f * cur_Rr + f_m_a * R_br + a * hr;
+            parent_grp->R[di * 3u + 1u] = inv_f * cur_Rg + f_m_a * R_bg + a * hg;
+            parent_grp->R[di * 3u + 2u] = inv_f * cur_Rb + f_m_a * R_bb + a * hb;
+        }
+        if (prx0 < prx1) {
+            if (prx0 < parent_grp->row_x0[py]) parent_grp->row_x0[py] = prx0;
+            if (prx1 > parent_grp->row_x1[py]) parent_grp->row_x1[py] = prx1;
         }
         return;
     }
-    if (!dst || !dst->rgba) return;
-    const bool dst_hi = (dst->rgba16 != NULL && dst->hi_state == 1);
+
+    pgb_surface *dst = c->dst;
     int W = dst->w, H = dst->h;
-    for (int y = 0; y < gp->h; y++) {
-        int dy = gp->y0 + y;
-        if (dy < 0 || dy >= H) continue;
-        uint16_t *d16row = dst_hi ? (dst->rgba16 + (size_t)dy * (size_t)W * 4u) : NULL;
-        uint8_t *drow = dst->rgba + (size_t)dy * (size_t)W * 4u;
-        int rcx0 = 0, rcx1 = W;
-        const uint8_t *crow = pgb_surf_clip_row(dst, dy, &rcx0, &rcx1);
-        if (dst->clip && !crow) continue;
-        const uint8_t *srow = smask ? (smask + (size_t)dy * (size_t)W) : NULL;
-        int sx0 = crow ? PGB_MAX(0, rcx0 - gp->x0) : 0;
-        int sx1 = crow ? PGB_MIN(gp->w, rcx1 - gp->x0) : gp->w;
-        for (int x = sx0; x < sx1; x++) {
-            int dx = gp->x0 + x;
-            if (dx < 0 || dx >= W) continue;
-            size_t si = (size_t)y * (size_t)gp->w + (size_t)x;
-            float A = gp->A[si];
-            if (A <= 1e-6f) continue;
-            float q = grp_alpha;
-            if (crow) q *= (float)crow[dx - rcx0] * (1.0f / 255.0f);
-            if (srow) q *= (float)srow[dx] * (1.0f / 255.0f);
-            if (q <= 1e-6f) continue;
+    int dy = gp->y0 + y;
+    if (dy < 0 || dy >= H) return;
+    int rcx0 = 0, rcx1 = W;
+    const uint8_t *crow = pgb_surf_clip_row(dst, dy, &rcx0, &rcx1);
+    if (dst->clip && !crow) return;
+    int sx0 = rx0, sx1 = rx1;
+    if (gp->x0 + sx0 < 0) sx0 = -gp->x0;
+    if (gp->x0 + sx1 > W) sx1 = W - gp->x0;
+    if (crow) {
+        if (sx0 < rcx0 - gp->x0) sx0 = rcx0 - gp->x0;
+        if (sx1 > rcx1 - gp->x0) sx1 = rcx1 - gp->x0;
+    }
+    if (sx0 >= sx1) return;
 
-            float d_r, d_g, d_b, d_a;
-            if (dst_hi) {
-                const uint16_t *dp16 = d16row + (size_t)dx * 4u;
-                const float inv16 = 1.0f / 65535.0f;
-                d_r = (float)dp16[0] * inv16;
-                d_g = (float)dp16[1] * inv16;
-                d_b = (float)dp16[2] * inv16;
-                d_a = (float)dp16[3] * inv16;
-            } else {
-                const uint8_t *dp = drow + (size_t)dx * 4u;
-                d_r = (float)dp[0] * (1.0f / 255.0f);
-                d_g = (float)dp[1] * (1.0f / 255.0f);
-                d_b = (float)dp[2] * (1.0f / 255.0f);
-                d_a = (float)dp[3] * (1.0f / 255.0f);
-            }
+    const bool dst_hi = c->dst_hi;
+    uint16_t *d16row = dst_hi ? (dst->rgba16 + (size_t)dy * (size_t)W * 4u) : NULL;
+    uint8_t *drow = dst->rgba + (size_t)dy * (size_t)W * 4u;
+    const uint8_t *srow = c->smask ? (c->smask + (size_t)dy * (size_t)W) : NULL;
+    for (int x = sx0; x < sx1; x++) {
+        int dx = gp->x0 + x;
+        size_t si = (size_t)y * (size_t)gp->w + (size_t)x;
+        float A = gp->A[si];
+        if (A <= 1e-6f) continue;
+        float q = c->grp_alpha;
+        if (crow) q *= (float)crow[dx - rcx0] * (1.0f / 255.0f);
+        if (srow) q *= (float)srow[dx] * (1.0f / 255.0f);
+        if (q <= 1e-6f) continue;
 
-            float a_eff = pgb_clampf(A * q, 0.0f, 1.0f);
-            float out_a = a_eff + (1.0f - a_eff) * d_a;
-            float out_r, out_g, out_b;
-            if (grp_bm == PGB_BM_NORMAL) {
-                float inv = 1.0f - a_eff;
-                out_r = q * gp->R[si * 3u + 0u] + inv * d_r;
-                out_g = q * gp->R[si * 3u + 1u] + inv * d_g;
-                out_b = q * gp->R[si * 3u + 2u] + inv * d_b;
-            } else {
-                float cg_r = pgb_clampf(gp->R[si * 3u + 0u] / A, 0.0f, 1.0f);
-                float cg_g = pgb_clampf(gp->R[si * 3u + 1u] / A, 0.0f, 1.0f);
-                float cg_b = pgb_clampf(gp->R[si * 3u + 2u] / A, 0.0f, 1.0f);
-                float hr = cg_r, hg = cg_g, hb = cg_b;
-                if (d_a > 1e-6f) {
-                    float inv_da = 1.0f / d_a;
-                    float blr, blg, blb;
-                    pgb_blend_rgb_f(grp_bm, pgb_clampf(d_r * inv_da, 0.0f, 1.0f),
-                                    pgb_clampf(d_g * inv_da, 0.0f, 1.0f),
-                                    pgb_clampf(d_b * inv_da, 0.0f, 1.0f),
-                                    cg_r, cg_g, cg_b, &blr, &blg, &blb);
-                    hr = (1.0f - d_a) * cg_r + d_a * blr;
-                    hg = (1.0f - d_a) * cg_g + d_a * blg;
-                    hb = (1.0f - d_a) * cg_b + d_a * blb;
-                }
-                float inv = 1.0f - a_eff;
-                out_r = a_eff * hr + inv * d_r;
-                out_g = a_eff * hg + inv * d_g;
-                out_b = a_eff * hb + inv * d_b;
-            }
-            if (dst_hi) {
-                uint16_t *dp16 = d16row + (size_t)dx * 4u;
-                dp16[0] = (uint16_t)(pgb_clampf(out_r, 0.0f, 1.0f) * 65535.0f + 0.5f);
-                dp16[1] = (uint16_t)(pgb_clampf(out_g, 0.0f, 1.0f) * 65535.0f + 0.5f);
-                dp16[2] = (uint16_t)(pgb_clampf(out_b, 0.0f, 1.0f) * 65535.0f + 0.5f);
-                dp16[3] = (uint16_t)(pgb_clampf(out_a, 0.0f, 1.0f) * 65535.0f + 0.5f);
-            } else {
-                uint8_t *dp = drow + (size_t)dx * 4u;
-                dp[0] = pgb_f2u8(out_r);
-                dp[1] = pgb_f2u8(out_g);
-                dp[2] = pgb_f2u8(out_b);
-                dp[3] = pgb_f2u8(out_a);
-            }
+        float d_r, d_g, d_b, d_a;
+        if (dst_hi) {
+            const uint16_t *dp16 = d16row + (size_t)dx * 4u;
+            const float inv16 = 1.0f / 65535.0f;
+            d_r = (float)dp16[0] * inv16;
+            d_g = (float)dp16[1] * inv16;
+            d_b = (float)dp16[2] * inv16;
+            d_a = (float)dp16[3] * inv16;
+        } else {
+            const uint8_t *dp = drow + (size_t)dx * 4u;
+            d_r = (float)dp[0] * (1.0f / 255.0f);
+            d_g = (float)dp[1] * (1.0f / 255.0f);
+            d_b = (float)dp[2] * (1.0f / 255.0f);
+            d_a = (float)dp[3] * (1.0f / 255.0f);
         }
+
+        float a_eff = pgb_clampf(A * q, 0.0f, 1.0f);
+        float out_a = a_eff + (1.0f - a_eff) * d_a;
+        float out_r, out_g, out_b;
+        if (c->grp_bm == PGB_BM_NORMAL) {
+            float inv = 1.0f - a_eff;
+            out_r = q * gp->R[si * 3u + 0u] + inv * d_r;
+            out_g = q * gp->R[si * 3u + 1u] + inv * d_g;
+            out_b = q * gp->R[si * 3u + 2u] + inv * d_b;
+        } else {
+            float cg_r = pgb_clampf(gp->R[si * 3u + 0u] / A, 0.0f, 1.0f);
+            float cg_g = pgb_clampf(gp->R[si * 3u + 1u] / A, 0.0f, 1.0f);
+            float cg_b = pgb_clampf(gp->R[si * 3u + 2u] / A, 0.0f, 1.0f);
+            float hr = cg_r, hg = cg_g, hb = cg_b;
+            if (d_a > 1e-6f) {
+                float inv_da = 1.0f / d_a;
+                float blr, blg, blb;
+                pgb_blend_rgb_f(c->grp_bm, pgb_clampf(d_r * inv_da, 0.0f, 1.0f),
+                                pgb_clampf(d_g * inv_da, 0.0f, 1.0f),
+                                pgb_clampf(d_b * inv_da, 0.0f, 1.0f),
+                                cg_r, cg_g, cg_b, &blr, &blg, &blb);
+                hr = (1.0f - d_a) * cg_r + d_a * blr;
+                hg = (1.0f - d_a) * cg_g + d_a * blg;
+                hb = (1.0f - d_a) * cg_b + d_a * blb;
+            }
+            float inv = 1.0f - a_eff;
+            out_r = a_eff * hr + inv * d_r;
+            out_g = a_eff * hg + inv * d_g;
+            out_b = a_eff * hb + inv * d_b;
+        }
+        if (dst_hi) {
+            uint16_t *dp16 = d16row + (size_t)dx * 4u;
+            dp16[0] = (uint16_t)(pgb_clampf(out_r, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            dp16[1] = (uint16_t)(pgb_clampf(out_g, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            dp16[2] = (uint16_t)(pgb_clampf(out_b, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            dp16[3] = (uint16_t)(pgb_clampf(out_a, 0.0f, 1.0f) * 65535.0f + 0.5f);
+        } else {
+            uint8_t *dp = drow + (size_t)dx * 4u;
+            dp[0] = pgb_f2u8(out_r);
+            dp[1] = pgb_f2u8(out_g);
+            dp[2] = pgb_f2u8(out_b);
+            dp[3] = pgb_f2u8(out_a);
+        }
+    }
+}
+
+/* Composite completed group plane back onto parent destination surface or enclosing group plane. */
+static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *dst,
+                                       pgb_group_plane *parent_grp,
+                                       float grp_alpha, pgb_blend_mode grp_bm,
+                                       const uint8_t *smask, int nthreads) {
+    if (!gp) return;
+    if (!parent_grp && (!dst || !dst->rgba)) return;
+    int dy0 = gp->h, dy1 = 0;
+    for (int y = 0; y < gp->h; y++) {
+        if (gp->row_x0[y] < gp->row_x1[y]) {
+            if (y < dy0) dy0 = y;
+            dy1 = y + 1;
+        }
+    }
+    if (dy0 >= dy1) return;
+    group_exit_ctx ctx = {
+        .gp = gp, .dst = dst, .parent_grp = parent_grp,
+        .grp_alpha = grp_alpha, .grp_bm = grp_bm, .smask = smask,
+        .y_base = dy0,
+        .dst_hi = (!parent_grp && dst->rgba16 != NULL && dst->hi_state == 1)
+    };
+    int nrows = dy1 - dy0;
+    if (nthreads > 1 && nrows >= 64) {
+        pgb_parallel_for(nrows, nthreads, group_exit_row_task, &ctx);
+    } else {
+        for (int i = 0; i < nrows; i++) group_exit_row_task(i, 0, &ctx);
     }
 }
 
@@ -4800,7 +4891,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         }
         if (r_owned) pgb_obj_free(res);
 
-        group_plane_composite_exit(gp, dst, parent_grp, (float)alpha, bm, smask);
+        group_plane_composite_exit(gp, dst, parent_grp, (float)alpha, bm, smask, nthreads);
         group_plane_free(gp);
         return 0;
     }
@@ -6615,7 +6706,7 @@ static void paint_both(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
         paint_fill(rc, path, path_mat, eo);
         paint_stroke(rc, path, path_mat);
         rc->grp = outer;
-        if (both) group_plane_composite_exit(both, NULL, outer, 1.0f, PGB_BM_NORMAL, NULL); /* each object has the clip already */
+        if (both) group_plane_composite_exit(both, NULL, outer, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads); /* each object has the clip already */
         group_plane_free(both);
         return;
     }
@@ -13004,19 +13095,86 @@ static bool page_blends_with_paper(pgb_doc *doc, int page_index, uint32_t bg_rgb
     return found;
 }
 
+typedef struct paper_comp_ctx {
+    uint8_t *rgba;
+    int w, h;
+    uint32_t bg_rgba;
+    uint32_t paper[4];
+} paper_comp_ctx;
+
+static void paper_comp_row_task(int y, int wid, void *arg) {
+    (void)wid;
+    const paper_comp_ctx *c = (const paper_comp_ctx *)arg;
+    uint8_t *p = c->rgba + (size_t)y * (size_t)c->w * 4u;
+    int x = 0, w = c->w;
+    if (c->bg_rgba == 0xFFFFFFFFu) {
+#if PGB_AVX2
+        const __m256i c255 = _mm256_set1_epi32(255);
+        for (; x + 8 <= w; x += 8, p += 32) {
+            __m256i px = _mm256_loadu_si256((const __m256i *)p);
+            __m256i inv = _mm256_sub_epi32(c255, _mm256_srli_epi32(px, 24));
+            inv = _mm256_or_si256(inv, _mm256_slli_epi32(inv, 8));
+            inv = _mm256_or_si256(inv, _mm256_slli_epi32(inv, 16));
+            _mm256_storeu_si256((__m256i *)p, _mm256_adds_epu8(px, inv));
+        }
+#elif defined(__SSE2__)
+        const __m128i c255 = _mm_set1_epi32(255);
+        for (; x + 4 <= w; x += 4, p += 16) {
+            __m128i px = _mm_loadu_si128((const __m128i *)p);
+            __m128i inv = _mm_sub_epi32(c255, _mm_srli_epi32(px, 24));
+            inv = _mm_or_si128(inv, _mm_slli_epi32(inv, 8));
+            inv = _mm_or_si128(inv, _mm_slli_epi32(inv, 16));
+            _mm_storeu_si128((__m128i *)p, _mm_adds_epu8(px, inv));
+        }
+#elif PGB_ARM64
+        static const uint8_t k_idx_a[16] = { 3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15 };
+        const uint8x16_t idx_a = vld1q_u8(k_idx_a);
+        const uint8x16_t c255 = vdupq_n_u8(255u);
+        for (; x + 4 <= w; x += 4, p += 16) {
+            uint8x16_t px = vld1q_u8(p);
+            uint8x16_t inv = vsubq_u8(c255, vqtbl1q_u8(px, idx_a));
+            vst1q_u8(p, vqaddq_u8(px, inv));
+        }
+#endif
+        for (; x < w; x++, p += 4) {
+            uint32_t inv = 255u - p[3];
+            if (!inv) continue;
+            uint32_t r = p[0] + inv, g = p[1] + inv, b = p[2] + inv;
+            p[0] = (uint8_t)(r > 255u ? 255u : r);
+            p[1] = (uint8_t)(g > 255u ? 255u : g);
+            p[2] = (uint8_t)(b > 255u ? 255u : b);
+            p[3] = 255u;
+        }
+        return;
+    }
+    const uint32_t p0 = c->paper[0], p1 = c->paper[1], p2 = c->paper[2], p3 = c->paper[3];
+    for (; x < w; x++, p += 4) {
+        uint32_t inv = 255u - p[3];
+        if (!inv) continue;
+        uint32_t t0 = p0 * inv + 128u, v0 = p[0] + ((t0 + (t0 >> 8)) >> 8);
+        uint32_t t1 = p1 * inv + 128u, v1 = p[1] + ((t1 + (t1 >> 8)) >> 8);
+        uint32_t t2 = p2 * inv + 128u, v2 = p[2] + ((t2 + (t2 >> 8)) >> 8);
+        uint32_t t3 = p3 * inv + 128u, v3 = p[3] + ((t3 + (t3 >> 8)) >> 8);
+        p[0] = (uint8_t)(v0 > 255u ? 255u : v0);
+        p[1] = (uint8_t)(v1 > 255u ? 255u : v1);
+        p[2] = (uint8_t)(v2 > 255u ? 255u : v2);
+        p[3] = (uint8_t)(v3 > 255u ? 255u : v3);
+    }
+}
+
 int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
                              uint32_t bg_rgba, int nthreads, uint8_t *out_rgba) {
     bool layer = (bg_rgba & 0xFFu) != 0 && page_blends_with_paper(doc, page_index, bg_rgba);
     int rc = render_page_on(doc, page_index, w, h, layer ? 0u : bg_rgba, nthreads, out_rgba);
-    if (!layer) return rc;
-    const uint32_t paper[4] = { bg_rgba >> 24, (bg_rgba >> 16) & 0xFFu, (bg_rgba >> 8) & 0xFFu, bg_rgba & 0xFFu };
-    uint8_t *p = out_rgba;
-    for (size_t i = (size_t)w * (size_t)h; i > 0; i--, p += 4) {
-        uint32_t inv = 255u - p[3];
-        for (int c = 0; inv && c < 4; c++) {
-            uint32_t v = p[c] + (paper[c] * inv + 127u) / 255u;
-            p[c] = (uint8_t)(v > 255u ? 255u : v);
-        }
+    if (!layer || w <= 0 || h <= 0) return rc;
+    paper_comp_ctx ctx = {
+        .rgba = out_rgba, .w = w, .h = h, .bg_rgba = bg_rgba,
+        .paper = { bg_rgba >> 24, (bg_rgba >> 16) & 0xFFu, (bg_rgba >> 8) & 0xFFu, bg_rgba & 0xFFu }
+    };
+    if (nthreads > 1 && (size_t)w * (size_t)h >= 65536u) {
+        pgb_parallel_for(h, nthreads, paper_comp_row_task, &ctx);
+    } else {
+        for (int y = 0; y < h; y++) paper_comp_row_task(y, 0, &ctx);
     }
     return rc;
 }
