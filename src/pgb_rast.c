@@ -3847,12 +3847,30 @@ static void groups_look_task(int idx, int wid, void *v) {
     groups_look *c = (groups_look *)v;
     const size_t from_g = c->piece[idx].from, to_g = c->piece[idx].to;
     outline_work work;
-    if (!outline_work_init(&work, c->most_pts, c->most_subs)) { c->piece[idx].failed = true; return; }
+    memset(&work, 0, sizeof(work));
+    bool work_ready = false;
     for (size_t g = from_g, from = g ? c->end[g - 1u] : 0u; g < to_g; from = c->end[g++]) {
-        if (c->end[g] == from) continue;
-        outlines_sign(c->p, c->list + from, c->end[g] - from, &work, c->signs + from, &c->piece[idx].over);
+        const size_t cnt = c->end[g] - from;
+        if (cnt == 0) continue;
+        const pgb_subpath *s0 = &c->p->subs[c->list[from]];
+        if (s0->piece != 0 && s0->sign != 0) {
+            bool same = true;
+            for (size_t k = 1; k < cnt; k++) {
+                const pgb_subpath *sk = &c->p->subs[c->list[from + k]];
+                if (sk->piece != s0->piece || sk->sign != s0->sign) { same = false; break; }
+            }
+            if (same) {
+                for (size_t k = 0; k < cnt; k++) c->signs[from + k] = s0->sign;
+                continue;
+            }
+        }
+        if (!work_ready) {
+            if (!outline_work_init(&work, c->most_pts, c->most_subs)) { c->piece[idx].failed = true; return; }
+            work_ready = true;
+        }
+        outlines_sign(c->p, c->list + from, cnt, &work, c->signs + from, &c->piece[idx].over);
     }
-    free(work.mem);
+    if (work_ready) free(work.mem);
 }
 
 /* Tells apart the outlines that may overlap: those are marked in `mark`, one value each, with SUB_MAY_OVERLAP. For the

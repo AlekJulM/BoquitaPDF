@@ -820,6 +820,7 @@ typedef struct render_ctx {
     char font_name[64];
     pgb_path text_clip_path;
     bool has_text_clip;
+    pgb_surface t3_obj; /* reusable full-page scratch surface for Type 3 pattern fills */
 
     /* Per-context resolved /Resources /Font cache (avoids 20k-1.4M redundant PDF object parses!) */
     const pgb_obj *cached_fdict_res;
@@ -2827,14 +2828,39 @@ static void paint_pattern_mask_box(render_ctx *rc, const pgb_obj *po, int num, b
                                    uint8_t *mask, int mx0, int my0, int mw, int mh);
 static pgb_obj *find_pattern(render_ctx *rc, bool stroke, int *num, bool *own);
 
+static inline bool rgba_zero_16px(const uint8_t *p) {
+#if PGB_AVX2
+    __m256i a = _mm256_loadu_si256((const __m256i *)p);
+    __m256i b = _mm256_loadu_si256((const __m256i *)(p + 32));
+    __m256i o = _mm256_or_si256(a, b);
+    return _mm256_testz_si256(o, o) != 0;
+#elif defined(__SSE2__)
+    __m128i o = _mm_or_si128(_mm_or_si128(_mm_loadu_si128((const __m128i *)p),
+                                          _mm_loadu_si128((const __m128i *)(p + 16))),
+                             _mm_or_si128(_mm_loadu_si128((const __m128i *)(p + 32)),
+                                          _mm_loadu_si128((const __m128i *)(p + 48))));
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(o, _mm_setzero_si128())) == 0xFFFF;
+#elif PGB_ARM64
+    uint32x4_t o = vorrq_u32(vorrq_u32(vld1q_u32((const uint32_t *)p),
+                                       vld1q_u32((const uint32_t *)(p + 16))),
+                             vorrq_u32(vld1q_u32((const uint32_t *)(p + 32)),
+                                       vld1q_u32((const uint32_t *)(p + 48))));
+    return vmaxvq_u32(o) == 0u;
+#else
+    static const uint8_t zero64[64] = {0};
+    return memcmp(p, zero64, 64) == 0;
+#endif
+}
+
 /* Takes what was painted on `obj` (placed at (ox, oy) on rc->surf) as the shape for the current fill pattern,
  * trimming to its non-zero alpha bounding box so small ImageMasks and glyphs avoid full-page buffers. */
-static void paint_alpha_with_pattern_box(render_ctx *rc, const pgb_surface *obj, int ox, int oy, bool apply_surf_clip) {
+static void paint_alpha_with_pattern_box(render_ctx *rc, const pgb_surface *obj, int ox, int oy,
+                                         bool apply_surf_clip, int out_dirty[4]) {
+    if (out_dirty) out_dirty[0] = out_dirty[1] = out_dirty[2] = out_dirty[3] = 0;
     if (!obj || !obj->rgba || obj->w <= 0 || obj->h <= 0) return;
     int ow = obj->w, oh = obj->h;
     int y0 = oh, y1 = 0, x0 = ow, x1 = 0;
     const bool use_clip = apply_surf_clip && rc->surf->clip != NULL;
-    static const uint8_t zero64[64] = {0};
     for (int y = 0; y < oh; y++) {
         int rcx0 = 0, rcx1 = rc->surf->w;
         const uint8_t *crow = use_clip ? pgb_surf_clip_row(rc->surf, oy + y, &rcx0, &rcx1) : NULL;
@@ -2844,10 +2870,10 @@ static void paint_alpha_with_pattern_box(render_ctx *rc, const pgb_surface *obj,
         if (sx0 >= sx1) continue;
         const uint8_t *row = obj->rgba + (size_t)y * (size_t)ow * 4u;
         int a = sx0, e = sx1;
-        while (a + 16 <= e && memcmp(row + (size_t)a * 4u, zero64, 64) == 0) a += 16;
+        while (a + 16 <= e && rgba_zero_16px(row + (size_t)a * 4u)) a += 16;
         while (a < e && (row[(size_t)a * 4u + 3u] == 0u || (crow && crow[ox + a - rcx0] == 0u))) a++;
         if (a == e) continue;
-        while (e - 16 >= a && memcmp(row + (size_t)(e - 16) * 4u, zero64, 64) == 0) e -= 16;
+        while (e - 16 >= a && rgba_zero_16px(row + (size_t)(e - 16) * 4u)) e -= 16;
         while (e > a && (row[(size_t)(e - 1) * 4u + 3u] == 0u || (crow && crow[ox + e - 1 - rcx0] == 0u))) e--;
         if (a < x0) x0 = a;
         if (e > x1) x1 = e;
@@ -2855,6 +2881,7 @@ static void paint_alpha_with_pattern_box(render_ctx *rc, const pgb_surface *obj,
         y1 = y + 1;
     }
     if (y1 <= y0 || x1 <= x0) return;
+    if (out_dirty) { out_dirty[0] = x0; out_dirty[1] = y0; out_dirty[2] = x1; out_dirty[3] = y1; }
     int mw = x1 - x0, mh = y1 - y0;
     int num = 0;
     bool own = false;
@@ -2887,10 +2914,6 @@ static void paint_alpha_with_pattern_box(render_ctx *rc, const pgb_surface *obj,
         free(mask);
     }
     if (own) pgb_obj_free(po);
-}
-
-static void paint_alpha_with_pattern(render_ctx *rc, const pgb_surface *obj) {
-    paint_alpha_with_pattern_box(rc, obj, 0, 0, false);
 }
 
 /* By how much a soft mask has to be reduced to stay under 16 million samples */
@@ -3661,7 +3684,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             if (obj.rgba) {
                 pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ix0, -(double)iy0 };
                 pgb_composite_surface(&obj, &src, pgb_mat_mul(src_to_dst, shift), 1.0, PGB_BM_NORMAL, NULL, rc->nthreads);
-                paint_alpha_with_pattern_box(rc, &obj, ix0, iy0, true);
+                paint_alpha_with_pattern_box(rc, &obj, ix0, iy0, true, NULL);
                 pgb_surface_free(&obj);
             }
         }
@@ -7332,10 +7355,37 @@ static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *
     gs_state *g = &rc->stk[rc->sp];
     bool pat = g->fill_is_pat && paints, apart = paints && (rc->grp || pat);
     pgb_surface obj = { 0 };
+    int ox = 0, oy = 0;
+    bool bounded = false;
+    pgb_mat use_ctm = g->ctm;
     if (apart) {
-        obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
-        if (!obj.rgba) return false;
-        pgb_surf_restore_clip(&obj, pgb_surf_save_clip(rc->surf));
+        int cx0, cy0, cx1, cy1;
+        pgb_surf_clip_bounds(rc->surf, &cx0, &cy0, &cx1, &cy1);
+        if (cx1 <= cx0 || cy1 <= cy0) {
+            return pgb_render_font_text(rc->doc, rc->resources, rc->font_name, rc->str_buf, rc->str_len,
+                                        rc->font_size, g->tc, g->tw, g->tz, g->trise, rc->tm, g->ctm,
+                                        rc->surf, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask,
+                                        3, adv_x, adv_y, rc->nthreads, rc->depth);
+        }
+        if (rc->surf->clip && rc->surf->clip_bounded &&
+            rc->surf->clip_w == (cx1 - cx0) && rc->surf->clip_h == (cy1 - cy0)) {
+            ox = cx0; oy = cy0; bounded = true;
+            obj = pgb_surface_create(cx1 - cx0, cy1 - cy0, 0);
+            if (!obj.rgba) return false;
+            pgb_surf_set_clip_full(&obj, rc->surf->clip);
+            pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ox, -(double)oy };
+            use_ctm = pgb_mat_mul(g->ctm, shift);
+        } else {
+            if (pat && rc->depth == 0 && rc->t3_obj.rgba &&
+                rc->t3_obj.w == rc->surf->w && rc->t3_obj.h == rc->surf->h) {
+                obj = rc->t3_obj;
+                memset(&rc->t3_obj, 0, sizeof(rc->t3_obj));
+            } else {
+                obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
+                if (!obj.rgba) return false;
+            }
+            pgb_surf_restore_clip(&obj, pgb_surf_save_clip(rc->surf));
+        }
     }
     t3_gs_snap snap;
     snap.sr = g->sr; snap.sg = g->sg; snap.sb = g->sb;
@@ -7348,18 +7398,32 @@ static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *
     const t3_gs_snap *outer = g_t3_text_gs;
     g_t3_text_gs = &snap;
     bool ok = pgb_render_font_text(rc->doc, rc->resources, rc->font_name, rc->str_buf, rc->str_len,
-                                   rc->font_size, g->tc, g->tw, g->tz, g->trise, rc->tm, g->ctm,
+                                   rc->font_size, g->tc, g->tw, g->tz, g->trise, rc->tm, use_ctm,
                                    apart ? &obj : rc->surf, g->fr, g->fg, g->fb, apart ? 1.0f : g->ca,
                                    apart ? PGB_BM_NORMAL : g->bm, apart ? NULL : g->smask,
                                    paints ? 0 : 3, adv_x, adv_y, rc->nthreads, rc->depth);
     g_t3_text_gs = outer;
     pgb_surf_clear_clip(&obj);
+    int dirty[4] = { 0, 0, 0, 0 };
     if (ok && pat) {
-        paint_alpha_with_pattern(rc, &obj);
+        paint_alpha_with_pattern_box(rc, &obj, ox, oy, false, dirty);
     } else if (ok && apart) {
-        group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
+        if (bounded) group_commit_object_box(rc->grp, &obj, ox, oy, NULL, false, 0, 0, 0, g->ca, g->bm, g->smask);
+        else group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
     }
-    pgb_surface_free(&obj);
+    if (pat && !bounded && rc->depth == 0 && !rc->t3_obj.rgba && obj.rgba) {
+        if (dirty[2] > dirty[0] && dirty[3] > dirty[1]) {
+            size_t span = (size_t)(dirty[2] - dirty[0]) * 4u;
+            for (int y = dirty[1]; y < dirty[3]; y++) {
+                memset(obj.rgba + ((size_t)y * (size_t)obj.w + (size_t)dirty[0]) * 4u, 0, span);
+            }
+        } else if (!ok) {
+            memset(obj.rgba, 0, (size_t)obj.w * (size_t)obj.h * 4u);
+        }
+        rc->t3_obj = obj;
+    } else {
+        pgb_surface_free(&obj);
+    }
     return ok;
 }
 
@@ -13484,6 +13548,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     free(rc.speck_tab);
     free(rc.stroke_batch);
     free(rc.md_flushed);
+    pgb_surface_free(&rc.t3_obj);
     gs_stack_free(&rc);
     mask_ref_release(rc.clip_ref);
     clear_cached_font(&rc);

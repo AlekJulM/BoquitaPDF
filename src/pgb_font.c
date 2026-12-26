@@ -352,6 +352,20 @@ static void append_path_subpaths(pgb_path *dst, const pgb_path *src) {
 /* Glyph outlines are built in pixels. The chord stays within 0.4 of this, under half a level of ink in 255 */
 #define GLYPH_PX_TOL 0.01
 
+static inline int8_t mat_det_sign(pgb_mat m) {
+    double det = m.a * m.d - m.b * m.c;
+    return det > 1e-18 ? 1 : (det < -1e-18 ? -1 : 0);
+}
+
+static inline void mark_glyph_piece(pgb_path *p, size_t first_sub, uint32_t *piece_id, int8_t dev_sign) {
+    if (dev_sign == 0 || first_sub >= p->subs_len || *piece_id >= 65535u) return;
+    uint16_t pid = (uint16_t)(*piece_id)++;
+    for (size_t si = first_sub; si < p->subs_len; si++) {
+        p->subs[si].sign = dev_sign;
+        p->subs[si].piece = pid;
+    }
+}
+
 static inline void text_settle(void);
 static inline int text_nthreads(int nthreads);
 static bool later_add_glyph_path(pgb_path *dev_path, pgb_surface *surf,
@@ -854,6 +868,9 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
     float reach_prev = -1e30f, reach = -1e30f;
     const double ul = hypot(t2d.a, t2d.b);
     const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
+    const int8_t dsign = (int8_t)(mat_det_sign((pgb_mat){ 0.001 * font_size * th, 0.0, 0.0, 0.001 * font_size, 0.0, 0.0 }) *
+                                  mat_det_sign(t2d));
+    uint32_t piece_id = 1u;
     double pen_x = 0.0;
     for (size_t i = 0; i < len; i++) {
         uint8_t code = str[i];
@@ -903,12 +920,15 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
             const size_t first_sub = dev_path.subs_len;
             sub_glyph_append(&dev_path, &gl, real ? STD14_HELV : sid, from_pdf && !twin ? w : 0.0,
                              (pgb_mat){ 0.001 * font_size * th, 0.0, 0.0, 0.001 * font_size, pen_x, trise }, t2d);
-            if (apart && dev_path.subs_len > first_sub) {
+            if (dev_path.subs_len > first_sub) {
                 int sign = (int)gl.sign;
-                if (line_sign == 0) line_sign = sign;
-                apart = sign != 0 && sign == line_sign &&
-                        pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
-                prev_sub = first_sub;
+                mark_glyph_piece(&dev_path, first_sub, &piece_id, (int8_t)(sign * dsign));
+                if (apart) {
+                    if (line_sign == 0) line_sign = sign;
+                    apart = sign != 0 && sign == line_sign &&
+                            pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                    prev_sub = first_sub;
+                }
             }
         }
         pen_x += ((w * 0.001 + tj_take(&tj, i + 1u)) * font_size + tc + (code == 0x20 ? tw : 0.0)) * th;
@@ -984,13 +1004,13 @@ static bool render_type3_text(pgb_doc *doc, const pgb_obj *page_res, const pgb_o
                 bool gs_o = false;
                 gstm = pgb_resolve(doc, gstm, &gs_o);
                 if (gstm && gstm->type == PGB_OBJ_STREAM) {
-                    uint8_t *code = NULL; size_t clen = 0;
-                    if (pgb_decode_stream(doc, gstm, 1, &code, &clen) == 0) {
+                    pgb_font_buf *gb = kept_program_get(doc, gstm);
+                    if (gb) {
                         pgb_mat sc = { font_size * th, 0.0, 0.0, font_size, pen_x, trise };
                         pgb_mat g2d = pgb_mat_mul(pgb_mat_mul(fm, sc), t2d);
-                        pgb_exec_glyph_stream(doc, use_res, code, clen, g2d, surf,
+                        pgb_exec_glyph_stream(doc, use_res, gb->data, gb->len, g2d, surf,
                                               r, g, b, alpha, bm, smask, nthreads, depth + 1);
-                        free(code);
+                        kept_buf_put(gb);
                     }
                 }
                 if (gs_o) pgb_obj_free(gstm);
@@ -2020,6 +2040,7 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
     float reach_prev = -1e30f, reach = -1e30f;
     const double ul = hypot(t2d.a, t2d.b);
     const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
+    uint32_t piece_id = 1u;
     for (size_t i = 0; i < n_glyphs; i++) {
         if (draw) {
             const size_t first_sub = dev_path->subs_len;
@@ -2042,23 +2063,28 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
                 if (whole) ttf_build_glyph_path_vm(slot, tf, items[i].gid, g2d, dev_path);
                 else less = true;
             }
-            if (apart && dev_path->subs_len > first_sub) {
-                int sign = ttf_glyph_simple_sign(slot, tf, items[i].gid);
-                if (line_sign == 0) line_sign = sign;
-                apart = sign != 0 && sign == line_sign && !touch;
-                if (apart && whole) {
-                    apart = pgb_path_piece_apart(dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
-                } else {
-                    reach_prev = reach;
-                    reach = to;
+            if (dev_path->subs_len > first_sub) {
+                int sign = slot ? ttf_glyph_simple_sign(slot, tf, items[i].gid) : 0;
+                if (whole && sign != 0) {
+                    mark_glyph_piece(dev_path, first_sub, &piece_id, (int8_t)(sign * mat_det_sign(g2d)));
                 }
-                prev_sub = first_sub;
-                fill = fill && apart;
-                if (!apart && less) { /* areas do not add up where glyphs overlap */
-                    dev_path->pts_len = dev_path->subs_len = 0;
-                    dev_path->raw_len = dev_path->n_bends = 0;
-                    dev_path->has_cur = false;
-                    return ttf_run_path(slot, tf, items, n_glyphs, scale, th, trise, t2d, true, false, dev_path, out_adv_x, out_adv_y);
+                if (apart) {
+                    if (line_sign == 0) line_sign = sign;
+                    apart = sign != 0 && sign == line_sign && !touch;
+                    if (apart && whole) {
+                        apart = pgb_path_piece_apart(dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                    } else {
+                        reach_prev = reach;
+                        reach = to;
+                    }
+                    prev_sub = first_sub;
+                    fill = fill && apart;
+                    if (!apart && less) { /* areas do not add up where glyphs overlap */
+                        dev_path->pts_len = dev_path->subs_len = 0;
+                        dev_path->raw_len = dev_path->n_bends = 0;
+                        dev_path->has_cur = false;
+                        return ttf_run_path(slot, tf, items, n_glyphs, scale, th, trise, t2d, true, false, dev_path, out_adv_x, out_adv_y);
+                    }
                 }
             }
         }
@@ -3649,6 +3675,9 @@ static bool render_cff_run_cached(cff_cache_slot *slot, const uint8_t *cff, size
     float reach_prev = -1e30f, reach = -1e30f;
     const double ul = hypot(t2d.a, t2d.b);
     const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
+    const int8_t base_dsign = (int8_t)(mat_det_sign((pgb_mat){ font_size * th, 0.0, 0.0, font_size, 0.0, 0.0 }) *
+                                       mat_det_sign(t2d));
+    uint32_t piece_id = 1u;
     for (size_t i = 0; i < n_glyphs; i++) {
         uint16_t gid = items[i].gid;
         if (cid_mode && dv->is_cid) {
@@ -3672,16 +3701,19 @@ static bool render_cff_run_cached(cff_cache_slot *slot, const uint8_t *cff, size
                 pgb_mat sc = { font_size * th, 0.0, 0.0, font_size,
                                pen_x + items[i].off_x, pen_y + items[i].off_y + trise };
                 append_transformed_path(&dev_path, gp, pgb_mat_mul(pgb_mat_mul(gfm, sc), t2d));
-                if (apart && dev_path.subs_len > first_sub) {
-                    double gdet = gfm.a * gfm.d - gfm.b * gfm.c;
-                    if (items[i].vertical || fabs(gdet) <= 1e-18) {
-                        apart = false;
-                    } else {
-                        int sign = gdet < 0.0 ? -gsign : gsign;
-                        if (line_sign == 0) line_sign = sign;
-                        apart = sign != 0 && sign == line_sign &&
-                                pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
-                        prev_sub = first_sub;
+                if (dev_path.subs_len > first_sub) {
+                    int8_t gdet_s = mat_det_sign(gfm);
+                    mark_glyph_piece(&dev_path, first_sub, &piece_id, (int8_t)(gsign * gdet_s * base_dsign));
+                    if (apart) {
+                        if (items[i].vertical || gdet_s == 0) {
+                            apart = false;
+                        } else {
+                            int sign = gdet_s < 0 ? -gsign : gsign;
+                            if (line_sign == 0) line_sign = sign;
+                            apart = sign != 0 && sign == line_sign &&
+                                    pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                            prev_sub = first_sub;
+                        }
                     }
                 }
             }
@@ -4982,6 +5014,10 @@ static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_
     float reach_prev = -1e30f, reach = -1e30f;
     const double ul = hypot(t2d.a, t2d.b);
     const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
+    const int8_t t1_dsign = (int8_t)(mat_det_sign(slot->fm) *
+                                     mat_det_sign((pgb_mat){ font_size * th, 0.0, 0.0, font_size, 0.0, 0.0 }) *
+                                     mat_det_sign(t2d));
+    uint32_t piece_id = 1u;
 
     const bool kept = !owned_local && !items && pgb_obj_is_kept(doc, font_dict);
     if (!owned_local && !kept && !items) slot->last_fdict = NULL;
@@ -5035,15 +5071,18 @@ static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_
                                pen_y + (items ? items[i].off_y : 0.0) + trise };
                 pgb_mat g2d = pgb_mat_mul(pgb_mat_mul(slot->fm, sc), t2d);
                 append_transformed_path(&dev_path, gp, g2d);
-                if (apart && dev_path.subs_len > first_sub) {
-                    if (items && items[i].vertical) {
-                        apart = false;
-                    } else {
-                        int sign = gsign;
-                        if (line_sign == 0) line_sign = sign;
-                        apart = sign != 0 && sign == line_sign &&
-                                pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
-                        prev_sub = first_sub;
+                if (dev_path.subs_len > first_sub) {
+                    mark_glyph_piece(&dev_path, first_sub, &piece_id, (int8_t)(gsign * t1_dsign));
+                    if (apart) {
+                        if (items && items[i].vertical) {
+                            apart = false;
+                        } else {
+                            int sign = gsign;
+                            if (line_sign == 0) line_sign = sign;
+                            apart = sign != 0 && sign == line_sign &&
+                                    pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                            prev_sub = first_sub;
+                        }
                     }
                 }
             }
@@ -5571,6 +5610,8 @@ static void render_substitute_run(pgb_doc *doc, const pgb_obj *cidf, const pgb_o
     float reach_prev = -1e30f, reach = -1e30f;
     const double ul = hypot(t2d.a, t2d.b);
     const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
+    const int8_t t2d_dsign = mat_det_sign(t2d);
+    uint32_t piece_id = 1u;
     double px = 0.0, py = 0.0;
     for (size_t i = 0; i < ng; i++) {
         const uint32_t u = items[i].uni;
@@ -5606,15 +5647,18 @@ static void render_substitute_run(pgb_doc *doc, const pgb_obj *cidf, const pgb_o
             const bool square = turned || (u >= 0x2E80 && !(u >= 0xFF61 && u <= 0xFFDC));
             const size_t first_sub = dev_path.subs_len;
             sub_glyph_append(&dev_path, &gl, real ? STD14_HELV : sid, square ? 0.0 : items[i].width, g2t, t2d);
-            if (apart && dev_path.subs_len > first_sub) {
-                if (items[i].vertical) {
-                    apart = false;
-                } else {
-                    int sign = (int)gl.sign;
-                    if (line_sign == 0) line_sign = sign;
-                    apart = sign != 0 && sign == line_sign &&
-                            pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
-                    prev_sub = first_sub;
+            if (dev_path.subs_len > first_sub) {
+                int sign = (int)gl.sign;
+                mark_glyph_piece(&dev_path, first_sub, &piece_id, (int8_t)(sign * mat_det_sign(g2t) * t2d_dsign));
+                if (apart) {
+                    if (items[i].vertical) {
+                        apart = false;
+                    } else {
+                        if (line_sign == 0) line_sign = sign;
+                        apart = sign != 0 && sign == line_sign &&
+                                pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                        prev_sub = first_sub;
+                    }
                 }
             }
         }

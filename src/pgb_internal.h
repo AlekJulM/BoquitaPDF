@@ -815,6 +815,8 @@ typedef struct pgb_subpath {
     uint32_t start;
     uint32_t count;
     bool closed;
+    int8_t sign;    /* optional pre-certified pgb_path_simple_sign in path space (-1, +1), 0 if unknown */
+    uint16_t piece; /* non-zero glyph/piece id (>0): subpaths sharing piece belong to one certified unit */
 } pgb_subpath;
 
 /* Exact raw path segment (preserves unflattened cubics for analytical clip-lifetime engine) */
