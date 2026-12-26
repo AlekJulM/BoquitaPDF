@@ -2355,10 +2355,17 @@ static PGB_ALWAYS_INLINE void row_add_edge(float *crow_b, float *arow_b, int x0_
         crow_b[0] += dy * sdir;
         return;
     }
-    if (xl >= (float)x1_b) return;
+    const float fx1_b = (float)x1_b;
+    if (xl >= fx1_b) return;
 
-    int ix0 = (xl > -1e8f && xl < 1e8f) ? pgb_ifloorf(xl) : (xl < 0.0f ? x0_b - 1 : x1_b);
-    int ix1 = (xr > -1e8f && xr < 1e8f) ? pgb_ifloorf(xr) : (xr < 0.0f ? x0_b - 1 : x1_b);
+    int ix0, ix1;
+    if (PGB_LIKELY(xl >= fx0_b && xr < fx1_b)) {
+        ix0 = (int)xl;
+        ix1 = (int)xr;
+    } else {
+        ix0 = (xl > -1e8f && xl < 1e8f) ? pgb_ifloorf(xl) : (xl < 0.0f ? x0_b - 1 : x1_b);
+        ix1 = (xr > -1e8f && xr < 1e8f) ? pgb_ifloorf(xr) : (xr < 0.0f ? x0_b - 1 : x1_b);
+    }
     if (ix0 == ix1) {
         int lx = ix0 - x0_b;
         if ((unsigned)lx < (unsigned)bw) {
@@ -2398,8 +2405,8 @@ static PGB_ALWAYS_INLINE void row_add_edge(float *crow_b, float *arow_b, int x0_
 
 typedef struct strip_edge { float xa, xb, x0, y0, x1, y1, slope; int32_t dir; uint32_t last; } strip_edge;
 
-/* An edge within one row: the span of x it covers there, and the strips of its group it goes through */
-typedef struct row_edge { float xl, xr; const rast_edge *e; uint32_t k0, k1; } row_edge;
+/* An edge within one row: the span of x it covers there, endpoints at [ytop, ybot], and strips it crosses */
+typedef struct row_edge { float xl, xr, xa, xb; const rast_edge *e; uint32_t k0, k1; } row_edge;
 
 typedef struct row_scratch {
     strip_edge *se;   /* 2 * cap: the edges of a strip, from left to right, and room to put others among them */
@@ -2418,6 +2425,10 @@ static int cmp_float(const void *a, const void *b) {
     float x = *(const float *)a, y = *(const float *)b;
     return (x > y) - (x < y);
 }
+static inline int strip_edge_gt(const strip_edge *p, const strip_edge *q) {
+    float x = p->xa + p->xb, y = q->xa + q->xb;
+    return x != y ? (x > y) : (p->dir > q->dir);
+}
 static int cmp_strip_edge(const void *a, const void *b) {
     const strip_edge *p = (const strip_edge *)a, *q = (const strip_edge *)b;
     float x = p->xa + p->xb, y = q->xa + q->xb;
@@ -2425,14 +2436,19 @@ static int cmp_strip_edge(const void *a, const void *b) {
     return p->dir - q->dir;
 }
 static void sort_strip(strip_edge *a, size_t n, bool nearly) {
+    if (n <= 1) return;
+    if (n == 2) {
+        if (strip_edge_gt(&a[0], &a[1])) { strip_edge t = a[0]; a[0] = a[1]; a[1] = t; }
+        return;
+    }
     if (n > 24 && !nearly) { qsort(a, n, sizeof(*a), cmp_strip_edge); return; }
     size_t moves = 0;
     const size_t limit = n > 24 ? n * 8u : SIZE_MAX;
     for (size_t i = 1; i < n; i++) {
-        if (cmp_strip_edge(&a[i - 1], &a[i]) <= 0) continue;
+        if (!strip_edge_gt(&a[i - 1], &a[i])) continue;
         strip_edge v = a[i];
         size_t j = i;
-        do { a[j] = a[j - 1]; j--; moves++; } while (j > 0 && cmp_strip_edge(&a[j - 1], &v) > 0);
+        do { a[j] = a[j - 1]; j--; moves++; } while (j > 0 && strip_edge_gt(&a[j - 1], &v));
         a[j] = v;
         if (PGB_UNLIKELY(moves > limit)) { qsort(a, n, sizeof(*a), cmp_strip_edge); return; }
     }
@@ -2448,10 +2464,48 @@ static inline float edge_x_at(const rast_edge *e, float y) {
     return e->x0 + (y - e->y0) * ((e->x1 - e->x0) / (e->y1 - e->y0));
 }
 
-static int cmp_row_edge(const void *a, const void *b) {
-    float x = ((const row_edge *)a)->xl, y = ((const row_edge *)b)->xl;
-    return (x > y) - (x < y);
+/* Inline iterative quicksort + insertion sort for row_edge by xl (avoids qsort callback overhead). */
+static void sort_row_edges(row_edge *a, size_t n) {
+    if (n <= 1) return;
+    size_t stk_lo[64], stk_hi[64];
+    int sp = 0;
+    size_t lo = 0, hi = n;
+    for (;;) {
+        while (hi - lo > 24) {
+            size_t mid = lo + ((hi - lo) >> 1);
+            if (a[mid].xl < a[lo].xl) { row_edge t = a[mid]; a[mid] = a[lo]; a[lo] = t; }
+            if (a[hi - 1].xl < a[lo].xl) { row_edge t = a[hi - 1]; a[hi - 1] = a[lo]; a[lo] = t; }
+            if (a[hi - 1].xl < a[mid].xl) { row_edge t = a[hi - 1]; a[hi - 1] = a[mid]; a[mid] = t; }
+            float piv = a[mid].xl;
+            size_t i = lo, j = hi;
+            for (;;) {
+                do { i++; } while (a[i].xl < piv);
+                do { j--; } while (a[j].xl > piv);
+                if (i >= j) break;
+                row_edge t = a[i]; a[i] = a[j]; a[j] = t;
+            }
+            size_t split = j + 1;
+            if (split - lo < hi - split) {
+                if (sp < 64) { stk_lo[sp] = split; stk_hi[sp++] = hi; }
+                hi = split;
+            } else {
+                if (sp < 64) { stk_lo[sp] = lo; stk_hi[sp++] = split; }
+                lo = split;
+            }
+        }
+        for (size_t i = lo + 1; i < hi; i++) {
+            if (a[i - 1].xl <= a[i].xl) continue;
+            row_edge v = a[i];
+            size_t j = i;
+            do { a[j] = a[j - 1]; j--; } while (j > lo && a[j - 1].xl > v.xl);
+            a[j] = v;
+        }
+        if (sp == 0) break;
+        lo = stk_lo[--sp];
+        hi = stk_hi[sp];
+    }
 }
+
 static void sort_floats(float *a, size_t n) {
     if (n > 24) { qsort(a, n, sizeof(*a), cmp_float); return; }
     for (size_t i = 1; i < n; i++) {
@@ -2498,6 +2552,20 @@ static size_t row_strips(row_edge *re, size_t n, float ytop, float ybot, row_scr
         if (e->y0 > ytop && e->y0 < ybot) ys[nv++] = e->y0;
         if (e->y1 > ytop && e->y1 < ybot) ys[nv++] = e->y1;
     }
+    if (nv == 1u) {
+        int32_t sum_dir = 0;
+        rs->first[0] = 0;
+        rs->first[1] = (uint32_t)n;
+        rs->first[2] = 0;
+        for (size_t i = 0; i < n; i++) {
+            re[i].k0 = 0;
+            re[i].k1 = 1;
+            sum_dir += re[i].e->dir;
+        }
+        *net = sum_dir;
+        *same = true;
+        return 1u;
+    }
     sort_floats(ys, nv);
     size_t nu = 1;
     for (size_t i = 1; i < nv; i++) if (ys[i] - ys[nu - 1] > 1e-5f) ys[nu++] = ys[i];
@@ -2515,29 +2583,114 @@ static size_t row_strips(row_edge *re, size_t n, float ytop, float ybot, row_scr
     /* An edge goes through the strips whose middle it crosses */
     memset(rs->turn, 0, (nu + 1u) * sizeof(int32_t));
     memset(rs->first, 0, (nu + 2u) * sizeof(uint32_t));
-    for (size_t i = 0; i < n; i++) {
-        for (int end = 0; end < 2; end++) {
-            const float y = end ? re[i].e->y1 : re[i].e->y0;
-            size_t lo = 0, hi = nu; /* the first strip whose middle is not above y */
-            if (y <= ytop) hi = 0;
-            else if (y >= ybot) lo = nu;
-            while (lo < hi) {
-                size_t m = (lo + hi) / 2u;
-                if (0.5f * (ys[m] + (m + 1u < nu ? ys[m + 1u] : ybot)) >= y) hi = m;
-                else lo = m + 1u;
-            }
-            if (end) re[i].k1 = (uint32_t)lo;
-            else     re[i].k0 = (uint32_t)lo;
+    float ymid_stk[16];
+    if (nu <= 16u) {
+        for (size_t m = 0; m < nu; m++) {
+            ymid_stk[m] = 0.5f * (ys[m] + (m + 1u < nu ? ys[m + 1u] : ybot));
         }
-        if (re[i].k0 >= re[i].k1) re[i].k0 = re[i].k1 = (uint32_t)nu; /* none */
-        rs->first[re[i].k0 + 1u]++;
-        rs->turn[re[i].k0] += re[i].e->dir;
-        rs->turn[re[i].k1] -= re[i].e->dir;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const float ey0 = re[i].e->y0, ey1 = re[i].e->y1;
+        size_t k0, k1;
+        if (ey0 <= ytop) {
+            k0 = 0;
+        } else if (ey0 >= ybot) {
+            k0 = nu;
+        } else if (nu <= 8u) {
+            k0 = 0;
+            while (k0 < nu && ymid_stk[k0] < ey0) k0++;
+        } else {
+            size_t lo = 0, hi = nu;
+            while (lo < hi) {
+                size_t m = (lo + hi) >> 1;
+                float mid = (nu <= 16u) ? ymid_stk[m] : 0.5f * (ys[m] + (m + 1u < nu ? ys[m + 1u] : ybot));
+                if (mid >= ey0) hi = m; else lo = m + 1u;
+            }
+            k0 = lo;
+        }
+        if (ey1 >= ybot) {
+            k1 = nu;
+        } else if (ey1 <= ytop) {
+            k1 = 0;
+        } else if (nu <= 8u) {
+            k1 = k0;
+            while (k1 < nu && ymid_stk[k1] < ey1) k1++;
+        } else {
+            size_t lo = k0, hi = nu;
+            while (lo < hi) {
+                size_t m = (lo + hi) >> 1;
+                float mid = (nu <= 16u) ? ymid_stk[m] : 0.5f * (ys[m] + (m + 1u < nu ? ys[m + 1u] : ybot));
+                if (mid >= ey1) hi = m; else lo = m + 1u;
+            }
+            k1 = lo;
+        }
+        if (k0 >= k1) k0 = k1 = nu;
+        re[i].k0 = (uint32_t)k0;
+        re[i].k1 = (uint32_t)k1;
+        rs->first[k0 + 1u]++;
+        rs->turn[k0] += re[i].e->dir;
+        rs->turn[k1] -= re[i].e->dir;
     }
     *net = rs->turn[0];
     *same = true;
     for (size_t k = 1; k < nu; k++) if (rs->turn[k] != 0) *same = false;
     return nu;
+}
+
+/* Direct analytic 2-edge resolver when both edges span [ytop, ybot] completely (no internal vertices). */
+static inline void row_resolve_pair_span(const row_edge *r0, const row_edge *r1, float ytop,
+                                         int32_t w0, const row_out *o) {
+    float xa0 = r0->xa, xb0 = r0->xb, xa1 = r1->xa, xb1 = r1->xb;
+    int32_t d0 = r0->e->dir, d1 = r1->e->dir;
+    float s0 = xa0 + xb0, s1 = xa1 + xb1;
+    if (s0 > s1 || (s0 == s1 && d0 > d1)) {
+        float t;
+        t = xa0; xa0 = xa1; xa1 = t;
+        t = xb0; xb0 = xb1; xb1 = t;
+        int32_t td = d0; d0 = d1; d1 = td;
+    }
+    float da = xa1 - xa0, db = xb1 - xb0;
+    if ((da < -1e-3f && db > 1e-3f) || (da > 1e-3f && db < -1e-3f)) {
+        float t = da / (da - db);
+        if (t > 1e-3f && 1.0f - t > 1e-3f) {
+            float xc0 = xa0 + (xb0 - xa0) * t;
+            float xc1 = xa1 + (xb1 - xa1) * t;
+            /* Top strip [ytop, ytop + t] and bottom strip [ytop + t, ytop + 1] */
+            for (int part = 0; part < 2; part++) {
+                float a0 = part ? xc0 : xa0, b0 = part ? xb0 : xc0;
+                float a1 = part ? xc1 : xa1, b1 = part ? xb1 : xc1;
+                float dy = part ? (1.0f - t) : t;
+                int32_t da_p = d0, db_p = d1;
+                float sa = a0 + b0, sb = a1 + b1;
+                if (sa > sb || (sa == sb && da_p > db_p)) {
+                    float f;
+                    f = a0; a0 = a1; a1 = f;
+                    f = b0; b0 = b1; b1 = f;
+                    int32_t td = da_p; da_p = db_p; db_p = td;
+                }
+                int32_t w = w0;
+                bool in0 = o->even_odd ? (w & 1) : (w != 0);
+                w += da_p;
+                bool in1 = o->even_odd ? (w & 1) : (w != 0);
+                if (in0 != in1) row_add_edge(o->crow, o->arow, o->x0, o->x1, PGB_MIN(a0, b0), PGB_MAX(a0, b0), dy, in1 ? o->sign : -o->sign);
+                in0 = in1;
+                w += db_p;
+                in1 = o->even_odd ? (w & 1) : (w != 0);
+                if (in0 != in1) row_add_edge(o->crow, o->arow, o->x0, o->x1, PGB_MIN(a1, b1), PGB_MAX(a1, b1), dy, in1 ? o->sign : -o->sign);
+            }
+            (void)ytop;
+            return;
+        }
+    }
+    int32_t w = w0;
+    bool in0 = o->even_odd ? (w & 1) : (w != 0);
+    w += d0;
+    bool in1 = o->even_odd ? (w & 1) : (w != 0);
+    if (in0 != in1) row_add_edge(o->crow, o->arow, o->x0, o->x1, PGB_MIN(xa0, xb0), PGB_MAX(xa0, xb0), 1.0f, in1 ? o->sign : -o->sign);
+    in0 = in1;
+    w += d1;
+    in1 = o->even_odd ? (w & 1) : (w != 0);
+    if (in0 != in1) row_add_edge(o->crow, o->arow, o->x0, o->x1, PGB_MIN(xa1, xb1), PGB_MAX(xa1, xb1), 1.0f, in1 ? o->sign : -o->sign);
 }
 
 /* Adds the true outline of these edges, with winding w0 before them */
@@ -2567,16 +2720,22 @@ static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_
             for (; next < rs->first[k]; next++, ni++) {
                 const row_edge *q = &re[rs->order[next]];
                 const rast_edge *e = q->e;
-                strip_edge v = { 0.0f, 0.0f, e->x0, e->y0, e->x1, e->y1, (e->x1 - e->x0) / (e->y1 - e->y0), e->dir, q->k1 };
-                v.xa = strip_x_at(&v, ya);
-                v.xb = strip_x_at(&v, yb);
+                float slope = (e->x1 - e->x0) / (e->y1 - e->y0);
+                strip_edge v = { 0.0f, 0.0f, e->x0, e->y0, e->x1, e->y1, slope, e->dir, q->k1 };
+                if (nu == 1u) {
+                    v.xa = q->xa;
+                    v.xb = q->xb;
+                } else {
+                    v.xa = strip_x_at(&v, ya);
+                    v.xb = strip_x_at(&v, yb);
+                }
                 in[ni] = v;
             }
             sort_strip(in, ni, k > 0);
             sort_strip(se, m, true);
             for (size_t i = m, u = ni, at = m + ni; u > 0;) {
-                if (i > 0 && cmp_strip_edge(&se[i - 1], &in[u - 1]) > 0) se[--at] = se[--i];
-                else                                                      se[--at] = in[--u];
+                if (i > 0 && strip_edge_gt(&se[i - 1], &in[u - 1])) se[--at] = se[--i];
+                else                                                se[--at] = in[--u];
             }
             m += ni;
         } else {
@@ -2622,29 +2781,100 @@ static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_
 static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, const row_out *o,
                         const overlap_box *box, size_t n_box) {
     const float ybot = ytop + 1.0f;
-    float last = -1e30f; /* where the last box of this row ends */
-    for (size_t k = 0; k < n_box; k++) if (box[k].y1 >= ytop && box[k].y0 <= ybot) last = PGB_MAX(last, box[k].x1);
+    /* Filter & sort boxes intersecting this row by x0 so box checks are O(1) amortized across groups */
+    overlap_box rbox_stk[64];
+    overlap_box *rbox = rbox_stk;
+    size_t n_rbox = 0;
+    bool use_rbox = true;
+    float last = -1e30f;
+    for (size_t k = 0; k < n_box; k++) {
+        if (box[k].y1 < ytop || box[k].y0 > ybot) continue;
+        if (box[k].x1 > last) last = box[k].x1;
+        if (!use_rbox) continue;
+        if (n_rbox == 64 && rbox == rbox_stk) {
+            overlap_box *nb = (overlap_box *)malloc(n_box * sizeof(overlap_box));
+            if (!nb) { use_rbox = false; continue; }
+            memcpy(nb, rbox_stk, 64 * sizeof(overlap_box));
+            rbox = nb;
+        }
+        overlap_box v = box[k];
+        size_t j = n_rbox++;
+        while (j > 0 && rbox[j - 1].x0 > v.x0) { rbox[j] = rbox[j - 1]; j--; }
+        rbox[j] = v;
+    }
     int32_t w = 0;
+    size_t b_start = 0;
     for (size_t a = 0; a < n;) {
+        if (re[a].xl > last) {
+            /* All remaining edges lie strictly past every overlap box on this row */
+            for (size_t i = a; i < n; i++) {
+                float dy = PGB_MIN(re[i].e->y1, ybot) - PGB_MAX(re[i].e->y0, ytop);
+                if (dy > 0.0f) row_add_edge(o->crow, o->arow, o->x0, o->x1, re[i].xl, re[i].xr, dy, (float)re[i].e->dir);
+            }
+            break;
+        }
         size_t b = a;
         int32_t net = 0;
         for (int tries = 0;; tries++) {
             float right = re[b].xr;
             for (b++; b < n && (tries >= 3 || re[b].xl <= right); b++) if (re[b].xr > right) right = re[b].xr;
-            size_t k = 0;
-            while (k < n_box && (box[k].x1 < re[a].xl || box[k].x0 > right || box[k].y1 < ytop || box[k].y0 > ybot)) k++;
-            if (k == n_box) {
-                bool same = re[a].xl > last || is_chain(re + a, b - a, ytop, ybot);
-                net = same ? re[a].e->dir : 0; /* of no use any more after `last` */
-                if (!same) row_strips(re + a, b - a, ytop, ybot, rs, &net, &same);
-                if (b < n && !same) continue; /* with the next group too */
+            bool hit_box = false;
+            if (use_rbox) {
+                while (b_start < n_rbox && rbox[b_start].x1 < re[a].xl) b_start++;
+                for (size_t k = b_start; k < n_rbox && rbox[k].x0 <= right; k++) {
+                    if (rbox[k].x1 >= re[a].xl) { hit_box = true; break; }
+                }
+            } else {
+                for (size_t k = 0; k < n_box; k++) {
+                    if (box[k].x1 >= re[a].xl && box[k].x0 <= right && box[k].y1 >= ytop && box[k].y0 <= ybot) {
+                        hit_box = true; break;
+                    }
+                }
+            }
+            const size_t cnt = b - a;
+            bool all_span = true;
+            int32_t sum_dir = 0;
+            for (size_t i = a; i < b; i++) {
+                const rast_edge *e = re[i].e;
+                sum_dir += e->dir;
+                if (e->y0 > ytop || e->y1 < ybot) all_span = false;
+            }
+            if (!hit_box) {
+                if (all_span) {
+                    net = sum_dir;
+                    for (size_t i = a; i < b; i++) {
+                        row_add_edge(o->crow, o->arow, o->x0, o->x1, re[i].xl, re[i].xr, 1.0f, (float)re[i].e->dir);
+                    }
+                    break;
+                }
+                bool same = is_chain(re + a, cnt, ytop, ybot);
+                net = same ? re[a].e->dir : 0;
+                if (!same) row_strips(re + a, cnt, ytop, ybot, rs, &net, &same);
+                if (b < n && !same) continue;
                 for (size_t i = a; i < b; i++) {
                     float dy = PGB_MIN(re[i].e->y1, ybot) - PGB_MAX(re[i].e->y0, ytop);
                     if (dy > 0.0f) row_add_edge(o->crow, o->arow, o->x0, o->x1, re[i].xl, re[i].xr, dy, (float)re[i].e->dir);
                 }
                 break;
             }
-            if (is_chain(re + a, b - a, ytop, ybot)) {
+            if (all_span) {
+                net = sum_dir;
+                if (cnt == 1u) {
+                    bool in0 = o->even_odd ? (w & 1) : (w != 0), in1 = o->even_odd ? ((w + net) & 1) : (w + net != 0);
+                    if (in0 != in1) row_add_edge(o->crow, o->arow, o->x0, o->x1, re[a].xl, re[a].xr, 1.0f, in1 ? o->sign : -o->sign);
+                } else if (cnt == 2u) {
+                    row_resolve_pair_span(&re[a], &re[a + 1u], ytop, w, o);
+                } else {
+                    rs->ys[0] = ytop;
+                    rs->first[0] = 0;
+                    rs->first[1] = (uint32_t)cnt;
+                    rs->first[2] = 0;
+                    for (size_t i = a; i < b; i++) { re[i].k0 = 0; re[i].k1 = 1; }
+                    row_walk(re + a, cnt, 1u, ybot, w, rs, o);
+                }
+                break;
+            }
+            if (is_chain(re + a, cnt, ytop, ybot)) {
                 net = re[a].e->dir;
                 bool in0 = o->even_odd ? (w & 1) : (w != 0), in1 = o->even_odd ? ((w + net) & 1) : (w + net != 0);
                 for (size_t i = a; i < b && in0 != in1; i++) {
@@ -2654,14 +2884,15 @@ static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, con
                 break;
             }
             bool same;
-            size_t nu = row_strips(re + a, b - a, ytop, ybot, rs, &net, &same);
+            size_t nu = row_strips(re + a, cnt, ytop, ybot, rs, &net, &same);
             if (b < n && !same) continue; /* with the next group too */
-            row_walk(re + a, b - a, nu, ybot, w, rs, o);
+            row_walk(re + a, cnt, nu, ybot, w, rs, o);
             break;
         }
         w += net;
         a = b;
     }
+    if (rbox != rbox_stk) free(rbox);
 }
 
 /* The rows of a band marked in doubt: where one of the boxes given reaches, by their true outline */
@@ -2717,16 +2948,22 @@ static void band_resolve_overlaps(const rast_edge *edges, size_t ne, int by0, in
             if (!doubt[r]) continue;
             const uint32_t *ri = idx + off[r];
             size_t n = off[r + 1] - off[r];
-            const float ytop = (float)(by0 + r);
+            if (n == 0) continue;
+            const float ytop = (float)(by0 + r), ybot = ytop + 1.0f;
             for (size_t i = 0; i < n; i++) {
                 const rast_edge *e = &edges[ri[i]];
-                float xa = edge_x_at(e, ytop), xb = edge_x_at(e, ytop + 1.0f);
-                row_edge v = { PGB_MIN(xa, xb), PGB_MAX(xa, xb), e, 0, 0 };
-                size_t j = i;
-                if (n <= 32) while (j > 0 && rs.re[j - 1].xl > v.xl) { rs.re[j] = rs.re[j - 1]; j--; }
-                rs.re[j] = v;
+                float xa, xb;
+                if (e->y0 >= ytop && e->y1 <= ybot) {
+                    xa = e->x0; xb = e->x1;
+                } else {
+                    float slope = (e->x1 - e->x0) / (e->y1 - e->y0);
+                    xa = e->y0 >= ytop ? e->x0 : e->x0 + (ytop - e->y0) * slope;
+                    xb = e->y1 <= ybot ? e->x1 : e->x0 + (ybot - e->y0) * slope;
+                }
+                row_edge v = { PGB_MIN(xa, xb), PGB_MAX(xa, xb), xa, xb, e, 0, 0 };
+                rs.re[i] = v;
             }
-            if (n > 32) qsort(rs.re, n, sizeof(row_edge), cmp_row_edge);
+            sort_row_edges(rs.re, n);
             const row_out o = { cov + (size_t)r * stride, area + (size_t)r * stride, x0_b, x1_b, sign, even_odd };
             row_resolve(rs.re, n, ytop, &rs, &o, box, n_box);
         }
@@ -2833,7 +3070,7 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
 
     int x0_b = c->x_min;
     int x1_b = c->x_max;
-    if (c->band_off && x1_b - x0_b > 64) {
+    if ((c->band_off && x1_b - x0_b > 64) || (!c->band_off && ne <= 512 && x1_b - x0_b > 128)) {
         float lx = 1e30f, hx = -1e30f;
         const float fby0 = (float)by0, fby1 = (float)by1;
         for (size_t ei = 0; ei < ne; ei++) {
@@ -2923,43 +3160,64 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
         for (size_t ei = e0; ei < e1; ei++) {
             const rast_edge *e = &edges[ei];
             float ey0 = e->y0, ey1 = e->y1;
-            int e_iy0 = (ey0 > 0.0f) ? pgb_ifloorf(ey0) : 0;
+            int e_iy0 = (ey0 > 0.0f) ? (int)ey0 : 0;
             int e_iy1 = (ey1 < fH) ? pgb_iceilf(ey1) : c->H;
             if (e_iy1 <= by0 || e_iy0 >= by1) continue;
             int r0 = e_iy0 > by0 ? e_iy0 : by0;
             int r1 = e_iy1 < by1 ? e_iy1 : by1;
             float ex0 = e->x0;
-            float dxdy = (e->x1 - ex0) / (ey1 - ey0);
             float sdir = (float)e->dir;
 
+            /* Fast path: edge contained within a single scanline (common in text glyphs — zero float division!) */
+            if (r1 == r0 + 1 && ey0 >= (float)r0 && ey1 <= (float)r1) {
+                if (check && doubt[r0 - by0]) continue;
+                float dy = ey1 - ey0;
+                if (dy > 1e-7f) {
+                    float ex1 = e->x1;
+                    size_t roff = (size_t)(r0 - by0) * stride;
+                    row_add_edge(cov + roff, area + roff, x0_b, x1_b,
+                                 ex0 < ex1 ? ex0 : ex1, ex0 < ex1 ? ex1 : ex0, dy, sdir);
+                }
+                continue;
+            }
+
+            float dxdy = (e->x1 - ex0) / (ey1 - ey0);
+            float prev_sx = 0.0f;
+            bool have_prev = false;
             for (int y = r0; y < r1; y++) {
-                if (check && doubt[y - by0]) continue;
+                if (check && doubt[y - by0]) { have_prev = false; continue; }
                 float fy0 = (float)y;
                 float fy1 = (float)(y + 1);
                 float sx0, sx1, dy;
                 if (PGB_LIKELY(ey0 <= fy0 && ey1 >= fy1)) {
                     dy = 1.0f;
-                    sx0 = ex0 + (fy0 - ey0) * dxdy; /* from the edge itself: the same in whatever band the row falls */
+                    sx0 = have_prev ? prev_sx : (ex0 + (fy0 - ey0) * dxdy);
                     sx1 = ex0 + (fy1 - ey0) * dxdy;
+                    prev_sx = sx1;
+                    have_prev = true;
                 } else {
                     float sy0 = ey0 > fy0 ? ey0 : fy0;
                     float sy1 = ey1 < fy1 ? ey1 : fy1;
                     dy = sy1 - sy0;
-                    if (dy <= 1e-7f) continue;
-                    sx0 = ex0 + (sy0 - ey0) * dxdy;
+                    if (dy <= 1e-7f) { have_prev = false; continue; }
+                    sx0 = (ey0 <= fy0 && have_prev) ? prev_sx : (ex0 + (sy0 - ey0) * dxdy);
                     sx1 = ex0 + (sy1 - ey0) * dxdy;
+                    prev_sx = sx1;
+                    have_prev = (ey1 >= fy1);
                 }
                 float xl = sx0 < sx1 ? sx0 : sx1;
                 float xr = sx0 < sx1 ? sx1 : sx0;
 
                 size_t roff = (size_t)(y - by0) * stride;
-                float *crow_b = cov + roff;
-                float *arow_b = area + roff;
-
-                row_add_edge(crow_b, arow_b, x0_b, x1_b, xl, xr, dy, sdir);
+                row_add_edge(cov + roff, area + roff, x0_b, x1_b, xl, xr, dy, sdir);
             }
         }
     }
+
+    const float a255_b = c->alpha * 255.0f;
+    const float ra255_b = c->r * a255_b;
+    const float ga255_b = c->g * a255_b;
+    const float ba255_b = c->b * a255_b;
 
     /* Double-precision prefix sum across each scanline eliminates float cancellation drift */
     for (int y = by0; y < by1; y++) {
@@ -3023,6 +3281,13 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
                     if (ac <= 1e-5) {
                         lx = to;
                     } else if (fast_solid && ac >= 0.9999) {
+#if defined(__SSE2__)
+                        __m128i vc = _mm_set1_epi32((int)solid_u32);
+                        for (; lx + 4 <= to; lx += 4, q += 16) _mm_storeu_si128((__m128i *)q, vc);
+#elif PGB_ARM64
+                        uint32x4_t vc = vdupq_n_u32(solid_u32);
+                        for (; lx + 4 <= to; lx += 4, q += 16) vst1q_u32((uint32_t *)q, vc);
+#endif
                         for (; lx < to; lx++, q += 4) memcpy(q, &solid_u32, 4);
                     } else if (plain) {
                         blend_span_unpremul(q, to - lx, c->r, c->g, c->b, (float)ac * c->alpha);
@@ -3054,6 +3319,17 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
                 int x = x0_b + lx;
                 if (fast_solid && ac >= 0.9999) {
                     memcpy(drow + x * 4, &solid_u32, 4);
+                    continue;
+                }
+                if (plain) {
+                    float fac = (float)ac;
+                    uint8_t sa = (uint8_t)(fac * a255_b + 0.5f);
+                    if (sa > 0u) {
+                        over_premul(drow + x * 4,
+                                    (uint8_t)(fac * ra255_b + 0.5f),
+                                    (uint8_t)(fac * ga255_b + 0.5f),
+                                    (uint8_t)(fac * ba255_b + 0.5f), sa);
+                    }
                     continue;
                 }
                 if (crow && (x < rcx0 || x >= rcx1)) continue;
@@ -3531,6 +3807,12 @@ static bool runs_apart(const mono_run *m, const mono_run *q, const pgb_pt *a, co
         const __m128 q0 = _mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)(const void *)c), q1 = _mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)(const void *)d);
         const __m128 past = _mm_or_ps(_mm_cmplt_ps(_mm_max_ps(p0, p1), _mm_min_ps(q0, q1)), _mm_cmplt_ps(_mm_max_ps(q0, q1), _mm_min_ps(p0, p1)));
         if (_mm_movemask_ps(past)) return true;
+#elif PGB_ARM64
+        const float32x2_t p0 = vld1_f32((const float *)a), p1 = vld1_f32((const float *)b);
+        const float32x2_t q0 = vld1_f32((const float *)c), q1 = vld1_f32((const float *)d);
+        const uint32x2_t past = vorr_u32(vclt_f32(vmax_f32(p0, p1), vmin_f32(q0, q1)),
+                                         vclt_f32(vmax_f32(q0, q1), vmin_f32(p0, p1)));
+        if (vget_lane_u64(vreinterpret_u64_u32(past), 0)) return true;
 #else
         if (PGB_MAX(a->x, b->x) < PGB_MIN(c->x, d->x) || PGB_MAX(c->x, d->x) < PGB_MIN(a->x, b->x) ||
             PGB_MAX(a->y, b->y) < PGB_MIN(c->y, d->y) || PGB_MAX(c->y, d->y) < PGB_MIN(a->y, b->y)) return true;
@@ -3567,7 +3849,7 @@ typedef struct outline_work {
     const pgb_pt **op; /* each outline without repeated points */
     float *x0, *x1, *y0, *y1, *ox0, *ox1, *oy0, *oy1;
     uint32_t *on, *up, *sub_of, *who;
-    uint16_t *order;
+    uint16_t *order, *piece_of;
     bool *turn, *bad, *convex, *own, *whole;
     float *cx0; /* 4 per outline */
     size_t max_runs;
@@ -3577,7 +3859,7 @@ static bool outline_work_init(outline_work *w, size_t pts, size_t subs) {
     size_t nr = PGB_MIN(pts + subs, (size_t)MAX_RUNS), np = PGB_MIN(pts, (size_t)MAX_OUTLINE_PTS) + subs;
     w->max_runs = nr;
     w->mem = malloc(np * sizeof(pgb_pt) + nr * (sizeof(mono_run) + 8u * sizeof(float) + sizeof(uint32_t) + sizeof(uint16_t) + sizeof(bool)) +
-                    subs * (sizeof(pgb_pt *) + 3u * sizeof(uint32_t) + 4u * sizeof(float) + 4u * sizeof(bool)) + 64u);
+                    subs * (sizeof(pgb_pt *) + 3u * sizeof(uint32_t) + sizeof(uint16_t) + 4u * sizeof(float) + 4u * sizeof(bool)) + 64u);
     if (!w->mem) return false;
     w->run = (mono_run *)w->mem;
     w->op = (const pgb_pt **)(w->run + nr);
@@ -3591,7 +3873,8 @@ static bool outline_work_init(outline_work *w, size_t pts, size_t subs) {
     w->sub_of = w->up + subs;
     w->who = w->sub_of + subs;
     w->order = (uint16_t *)(w->who + nr);
-    w->turn = (bool *)(w->order + nr);
+    w->piece_of = w->order + nr;
+    w->turn = (bool *)(w->piece_of + subs);
     w->bad = w->turn + nr;
     w->convex = w->bad + subs;
     w->own = w->convex + subs;
@@ -3708,6 +3991,7 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
     float *x0 = work->x0, *x1 = work->x1, *y0 = work->y0, *y1 = work->y1;
     float *ox0 = work->ox0, *ox1 = work->ox1, *oy0 = work->oy0, *oy1 = work->oy1;
     uint32_t *up = work->up, *who = work->who, *sub_of = work->sub_of;
+    uint16_t *piece_of = work->piece_of;
     bool *bad = work->bad, *convex = work->convex, *own = work->own; /* own: meets itself */
     bool *whole = work->whole; /* it is known not to */
     size_t pts_len = 0;
@@ -3728,9 +4012,11 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
         if (cnt < 3) continue; /* no area */
         q[cnt] = q[0];
         buf += cnt + 1u;
-        const int star = star_turn(q, cnt);
-        if (star && n_subs == 1) { signs[0] = (int8_t)star; return; }
+        const bool cert = (sp->piece != 0 && sp->sign != 0);
+        const int star = cert ? 1 : star_turn(q, cnt);
+        if (star && n_subs == 1) { signs[0] = cert ? sp->sign : (int8_t)star; return; }
         whole[ns] = star != 0;
+        piece_of[ns] = cert ? sp->piece : 0u;
         op[ns] = q; on[ns] = cnt; up[ns] = (uint32_t)ns; bad[ns] = false; own[ns] = false; convex[ns] = is_convex(q, cnt); sub_of[ns++] = (uint32_t)s;
         int sx = 0, sy = 0;
         uint32_t a = 0;
@@ -3774,7 +4060,7 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
         }
     }
     /* In order along the axis that tells them apart best, so that only those at the same place are looked at */
-    enum { PLACES = 64 };
+    enum { PLACES = 256 };
     float lx = 1e30f, hx = -1e30f, ly = 1e30f, hy = -1e30f, wx = 0.0f, wy = 0.0f;
     for (size_t i = 0; i < nr; i++) {
         lx = PGB_MIN(lx, x0[i]); hx = PGB_MAX(hx, x1[i]); wx += x1[i] - x0[i];
@@ -3793,7 +4079,7 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
         const size_t i = order[o];
         ox0[o] = x0[i]; ox1[o] = x1[i]; oy0[o] = y0[i]; oy1[o] = y1[i];
     }
-    enum { KNOWN = 256 };
+    enum { KNOWN = 1024 };
     uint32_t known[KNOWN][2]; /* pairs already looked at; {0, 0} is none */
     memset(known, 0, sizeof(known));
     int budget = 4096 + 16 * (int)pts_len;
@@ -3817,8 +4103,9 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
                 if (ci == cj) {
                     if (own[ci] || whole[ci]) continue;
                 } else {
+                    if (piece_of[ci] != 0u && piece_of[ci] == piece_of[cj]) continue;
                     const uint32_t lo = PGB_MIN(ci, cj), hi = PGB_MAX(ci, cj);
-                    pair = known[(lo * 31u + hi) % KNOWN];
+                    pair = known[((lo * 2654435761u) ^ hi) & (KNOWN - 1u)];
                     if (pair[0] == lo && pair[1] == hi) continue;
                 }
                 /* Two convex ones are told apart as a whole: a side that lies along another is no crossing to go by */
@@ -3901,10 +4188,49 @@ int pgb_path_simple_sign(const pgb_path *p) {
 
 typedef struct sub_box { float x0, x1, y0, y1; uint32_t sub; } sub_box;
 
-static int cmp_sub_box(const void *a, const void *b) {
-    const sub_box *p = (const sub_box *)a, *q = (const sub_box *)b;
-    if (p->x0 != q->x0) return p->x0 < q->x0 ? -1 : 1;
-    return (p->sub > q->sub) - (p->sub < q->sub);
+static inline bool sub_box_lt(const sub_box *p, const sub_box *q) {
+    return p->x0 != q->x0 ? (p->x0 < q->x0) : (p->sub < q->sub);
+}
+
+static void sort_sub_boxes(sub_box *a, size_t n) {
+    if (n <= 1) return;
+    size_t stk_lo[64], stk_hi[64];
+    int sp = 0;
+    size_t lo = 0, hi = n;
+    for (;;) {
+        while (hi - lo > 24) {
+            size_t mid = lo + ((hi - lo) >> 1);
+            if (sub_box_lt(&a[mid], &a[lo])) { sub_box t = a[mid]; a[mid] = a[lo]; a[lo] = t; }
+            if (sub_box_lt(&a[hi - 1], &a[lo])) { sub_box t = a[hi - 1]; a[hi - 1] = a[lo]; a[lo] = t; }
+            if (sub_box_lt(&a[hi - 1], &a[mid])) { sub_box t = a[hi - 1]; a[hi - 1] = a[mid]; a[mid] = t; }
+            sub_box piv = a[mid];
+            size_t i = lo, j = hi;
+            for (;;) {
+                do { i++; } while (sub_box_lt(&a[i], &piv));
+                do { j--; } while (sub_box_lt(&piv, &a[j]));
+                if (i >= j) break;
+                sub_box t = a[i]; a[i] = a[j]; a[j] = t;
+            }
+            size_t split = j + 1;
+            if (split - lo < hi - split) {
+                if (sp < 64) { stk_lo[sp] = split; stk_hi[sp++] = hi; }
+                hi = split;
+            } else {
+                if (sp < 64) { stk_lo[sp] = lo; stk_hi[sp++] = split; }
+                lo = split;
+            }
+        }
+        for (size_t i = lo + 1; i < hi; i++) {
+            if (!sub_box_lt(&a[i], &a[i - 1])) continue;
+            sub_box v = a[i];
+            size_t j = i;
+            do { a[j] = a[j - 1]; j--; } while (j > lo && sub_box_lt(&v, &a[j - 1]));
+            a[j] = v;
+        }
+        if (sp == 0) break;
+        lo = stk_lo[--sp];
+        hi = stk_hi[sp];
+    }
 }
 #define SUB_MAY_OVERLAP 0x80000000u
 
@@ -4004,15 +4330,19 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
         box[i] = v;
         up[i] = (uint32_t)i;
     }
-    if (n > 1) qsort(box, n, sizeof(sub_box), cmp_sub_box);
+    if (n > 1) sort_sub_boxes(box, n);
 
     /* Those whose boxes touch go together. `up` is by place in `box` */
     size_t budget = 64u * n;
     convex_set cvx = { p, NULL, NULL };
     for (size_t i = 0; i < n; i++) {
+        const uint16_t pi = p->subs[box[i].sub].sign != 0 ? p->subs[box[i].sub].piece : 0u;
         for (size_t j = i + 1; j < n && box[j].x0 <= box[i].x1; j++) {
             if (budget-- == 0) { free(cvx.q); free(box); return false; }
-            if (box[j].y0 > box[i].y1 || box[j].y1 < box[i].y0 || subs_apart(&cvx, box[i].sub, box[j].sub)) continue;
+            if (box[j].y0 > box[i].y1 || box[j].y1 < box[i].y0) continue;
+            if (find_root(up, (uint32_t)i) == find_root(up, (uint32_t)j)) continue;
+            const uint16_t pj = p->subs[box[j].sub].sign != 0 ? p->subs[box[j].sub].piece : 0u;
+            if ((pi == 0u || pi != pj) && subs_apart(&cvx, box[i].sub, box[j].sub)) continue;
             join_roots(up, (uint32_t)i, (uint32_t)j);
         }
     }
