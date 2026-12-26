@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Mode: diag, timed, or both'
+        description: 'Mode: diag, timed, both, or profile'
         required: false
         default: 'both'
 
@@ -28,7 +28,10 @@ jobs:
           fi
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
-          if [ "${MODE:-diag}" != "diag" ]; then
+          if [ "${MODE:-diag}" = "profile" ]; then
+            cmake -B build-prof -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_FLAGS="-O2 -g -pg -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-pg"
+            cmake --build build-prof --parallel
+          elif [ "${MODE:-diag}" != "diag" ]; then
             git worktree add --detach /tmp/v321 v3.2.1
             cmake -S /tmp/v321 -B /tmp/v321-build -DCMAKE_BUILD_TYPE=Release
             cmake --build /tmp/v321-build --parallel
@@ -57,7 +60,7 @@ jobs:
               "0760840", "6024990", "6799213", "6799980",
           }
           want = set(diag_ids)
-          if mode in ("timed", "both"):
+          if mode in ("timed", "both", "profile"):
               c = json.load(open("/tmp/pdf-arena/medir/internet_corpus.json"))
               for p in ("pasar", "abrir", "ampliar"):
                   for doc_id, _ in c["sesiones"][p]:
@@ -92,7 +95,7 @@ jobs:
       - name: Judge failing internet PDFs against MuPDF + Poppler (Linux)
         if: runner.os == 'Linux'
         run: |
-          if [ "${MODE:-diag}" = "timed" ]; then exit 0; fi
+          if [ "${MODE:-diag}" = "timed" ] || [ "${MODE:-diag}" = "profile" ]; then exit 0; fi
           /tmp/venv/bin/python3 - <<'PY'
           import glob, os, re, struct, subprocess, sys, tempfile
           import numpy as np
@@ -390,7 +393,7 @@ jobs:
 
       - name: Benchmark timed internet sessions (pasar, abrir, ampliar - HEAD vs v3.2.1)
         run: |
-          if [ "${MODE:-diag}" != "bench" ] && [ "${MODE:-diag}" != "both" ]; then exit 0; fi
+          if [ "${MODE:-diag}" != "timed" ] && [ "${MODE:-diag}" != "both" ]; then exit 0; fi
           /tmp/venv/bin/python3 - <<'PY'
           import collections, json, os, statistics as st, subprocess, sys, tempfile
           sys.path.insert(0, "/tmp/pdf-arena/medir")
@@ -436,6 +439,79 @@ jobs:
                               for d, _ in loss.most_common(16)
                           )
                           print("   ", top, flush=True)
+          PY
+        env:
+          MODE: ${{ github.event.inputs.mode }}
+
+      - name: Profile top bottlenecks dynamically (1T vs 4T + gprof + mutool info)
+        run: |
+          if [ "${MODE:-diag}" != "profile" ]; then exit 0; fi
+          /tmp/venv/bin/python3 - <<'PY'
+          import collections, json, os, statistics as st, subprocess, sys, tempfile
+          sys.path.insert(0, "/tmp/pdf-arena/medir")
+          os.chdir("/tmp/pdf-arena")
+          import internet as I
+
+          c = I.corpus()
+          exe = os.path.abspath(os.environ["GITHUB_WORKSPACE"] + "/build/boquitapdf")
+          prof = os.path.abspath(os.environ["GITHUB_WORKSPACE"] + "/build-prof/boquitapdf")
+
+          with tempfile.TemporaryDirectory() as T:
+              for p, (_, side) in I.PRUEBAS.items():
+                  ms = {}
+                  loss = collections.Counter()
+                  doc_pg = {}
+                  for d, pg in c["sesiones"][p]:
+                      doc_pg[d] = pg
+                      o = subprocess.run([exe, I.ruta(d), str(side), T + "/x", *map(str, pg)],
+                                         capture_output=True, text=True, timeout=60).stdout
+                      s = [json.loads(x) for x in o.splitlines() if x[:1] == "{"]
+                      op = sum(x["s"] for x in s if x["paso"] == "abrir") if p != "pasar" else 0
+                      for x in s:
+                          if x["paso"] == "pagina":
+                              ms[f"{d}|{x['n']}"] = (x["s"] + op) * 1000
+                      for f in os.listdir(T):
+                          os.unlink(T + "/" + f)
+                  V = c["velocidad"][p]
+                  for q, v in V.items():
+                      loss[q.split("|")[0]] += 1 - I.nota_pagina(ms.get(q, 1e9), v)
+                  print(f"\n================ PROFILE {p} (side={side}) ================", flush=True)
+                  for d, lval in loss.most_common(5):
+                      pg = doc_pg[d]
+                      t1s = t4s = 0.0
+                      op1 = op4 = 0.0
+                      for nt in (1, 4):
+                          env = dict(os.environ, PGB_THREADS=str(nt))
+                          o = subprocess.run([exe, I.ruta(d), str(side), T + "/x", *map(str, pg)],
+                                             capture_output=True, text=True, timeout=60, env=env).stdout
+                          s = [json.loads(x) for x in o.splitlines() if x[:1] == "{"]
+                          op = sum(x["s"] for x in s if x["paso"] == "abrir") * 1000
+                          pgt = sum(x["s"] for x in s if x["paso"] == "pagina") * 1000
+                          if nt == 1: t1s, op1 = pgt, op
+                          else: t4s, op4 = pgt, op
+                          for f in os.listdir(T):
+                              os.unlink(T + "/" + f)
+                      print(f"\n--- {d} pages={pg} loss={lval:.3f} | 1T: open={op1:.1f}ms pages={t1s:.1f}ms | 4T: open={op4:.1f}ms pages={t4s:.1f}ms (scale={t1s/max(t4s,0.1):.2f}x) ---", flush=True)
+                      # Run gprof under 1 thread (repeat 3x if fast so samples accumulate)
+                      reps = 5 if t1s < 60 else (2 if t1s < 200 else 1)
+                      if os.path.exists(T + "/gmon.out"): os.unlink(T + "/gmon.out")
+                      # Run once with all pages repeated via separate invocations? gprof overwrites gmon.out; pass page list * reps!
+                      pg_rep = (pg * reps)[:40]
+                      subprocess.run([prof, I.ruta(d), str(side), T + "/x", *map(str, pg_rep)],
+                                     cwd=T, capture_output=True, timeout=120,
+                                     env=dict(os.environ, PGB_THREADS="1"))
+                      if os.path.exists(T + "/gmon.out"):
+                          gp = subprocess.run(["gprof", "-b", "-p", prof, T + "/gmon.out"],
+                                              capture_output=True, text=True, timeout=30).stdout
+                          for line in gp.splitlines()[:18]:
+                              if line.strip(): print("  " + line, flush=True)
+                      info = subprocess.run(["mutool", "info", I.ruta(d), str(pg[0])],
+                                            capture_output=True, text=True, timeout=15).stdout
+                      for line in info.splitlines():
+                          if any(k in line for k in ("Fonts", "Images", "Shadings", "Patterns", "Forms", "Mediabox", "DCT", "JPX", "Flate", "CCITT", "JBIG2", "Type", "TrueType", "CID")):
+                              print("  INFO: " + line.strip()[:120], flush=True)
+                      for f in os.listdir(T):
+                          os.unlink(T + "/" + f)
           PY
         env:
           MODE: ${{ github.event.inputs.mode }}
