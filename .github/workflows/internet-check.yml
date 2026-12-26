@@ -97,17 +97,9 @@ jobs:
           import numpy as np
 
           cases = [
-              ("6972540", [1, 2]),
-              ("6960619", [1]),
+              ("6972540", [1]),
               ("6152984", [1]),
-              ("0064966", [2, 3]),
-              ("0064299", [1]),
-              ("1051315", [1, 2, 4]),
-              ("1598723", [1]),
-              ("4471450", [1, 2, 4]),
-              ("5394206", [13]),
               ("5394607", [1]),
-              ("7384496", [1, 2, 3]),
           ]
           exe_now = os.path.abspath("build/boquitapdf")
           tmp = tempfile.mkdtemp()
@@ -276,68 +268,78 @@ jobs:
                           ys, xs = np.where(badm)
                           if len(ys):
                               print(f"    diff_blocks={len(ys)}/{hh*ww} bbox_blk=({xs.min()}..{xs.max()},{ys.min()}..{ys.max()})", flush=True)
+                              # Show sample differing blocks with B, M, P RGB averages
+                              diffs = np.abs(bn[:hh,:ww].astype(int) - bm[:hh,:ww]).max(2)
+                              order = np.argsort(-diffs.ravel())[:12]
+                              samps = []
+                              for idx in order:
+                                  by, bx = divmod(int(idx), ww)
+                                  if diffs[by, bx] <= 32: break
+                                  pr = tuple(int(v) for v in bp[by, bx]) if (bp is not None and by < bp.shape[0] and bx < bp.shape[1]) else None
+                                  samps.append(f"({bx},{by}):B={tuple(int(v) for v in bn[by,bx])} M={tuple(int(v) for v in bm[by,bx])} P={pr}")
+                              print("    SAMPLES:", " | ".join(samps), flush=True)
+                              # Also show where M has ink but B is white (missing) vs B has ink but M is white (extra)
+                              m_ink_b_bg = ((bm[:hh,:ww].mean(2) < 230) & (bn[:hh,:ww].mean(2) > 245) & badm).sum()
+                              b_ink_m_bg = ((bn[:hh,:ww].mean(2) < 230) & (bm[:hh,:ww].mean(2) > 245) & badm).sum()
+                              color_diff = ((bm[:hh,:ww].mean(2) < 230) & (bn[:hh,:ww].mean(2) < 230) & badm).sum()
+                              print(f"    CATS: missing_in_B={int(m_ink_b_bg)} extra_in_B={int(b_ink_m_bg)} both_ink_diff={int(color_diff)}", flush=True)
                   if dm <= 0.01 and (dp <= 0.01 or dm_p > 0.05):
                       print("    PASS (<=0.01)", flush=True)
                       continue
                   pdict = mutool_show(pdf, f"pages/{p}")
                   print("    PAGE:", " ".join(pdict.split())[:400], flush=True)
-                  # Deep targeted inspection only for still-failing pages
                   if doc_id == "6972540" and p == 1:
-                      print("    CS_FN(1678):", " ".join(mutool_show(pdf, "1678").split())[:300], flush=True)
-                      all_c = b"".join(mutool_show(pdf, str(o), binary=True) for o in range(1668, 1676))
-                      print("    CONT_ALL(len=%d):" % len(all_c), " ".join(all_c.decode("latin1", "replace").split())[:1500], flush=True)
-                      p2d = mutool_show(pdf, "pages/2")
-                      print("    PAGE2:", " ".join(p2d.split())[:350], flush=True)
+                      all_c = b"".join(mutool_show(pdf, str(o), binary=True) for o in range(1668, 1676)).decode("latin1", "replace")
+                      print("    CONT_ALL_LEN:", len(all_c), flush=True)
+                      # Print all unique color/font/xobject/gs ops and chunks of CONT_ALL
+                      for off in range(0, min(len(all_c), 9000), 1800):
+                          print(f"    CONT[{off}]:", " ".join(all_c[off:off+1800].split()), flush=True)
+                      # Inspect CFF headers of 1676 and 1677
+                      for objn in (1676, 1677):
+                          cff = mutool_show(pdf, str(objn), binary=True)
+                          print(f"    CFF({objn},len={len(cff)}): head={cff[:32].hex()}", flush=True)
+                      # Check exact pixel RGB at circle center (x~129.7-14=115.7 pt -> x_px~136, y_pdf~605.6 -> y_px~138)
+                      if im_b is not None and im_m is not None:
+                          for (px, py) in [(136, 138), (100, 150), (300, 400), (200, 500)]:
+                              print(f"    PX({px},{py}): B={tuple(int(v) for v in im_b[py,px])} M={tuple(int(v) for v in im_m[py,px])}", flush=True)
                   elif doc_id == "6152984" and p == 1:
-                      for o in (5, 6, 15, 16, 19, 23):
-                          print(f"    OBJ {o}:", " ".join(mutool_show(pdf, str(o)).split())[:260], flush=True)
-                      for o in (14, 24, 17):
-                          raw = mutool_show(pdf, str(o), binary=True)
-                          if raw[:4] in (b"\x00\x01\x00\x00", b"true"):
-                              print(f"    TTF({o},len={len(raw)}):", inspect_ttf(raw), flush=True)
-                      # Also inspect FontFile2 of FD 22
-                      fd22 = mutool_show(pdf, "22")
-                      m_ff = re.search(r"/FontFile2\s+(\d+)\s+0\s+R", fd22)
-                      if m_ff:
-                          raw = mutool_show(pdf, m_ff.group(1), binary=True)
-                          print(f"    TTF_FD22({m_ff.group(1)},len={len(raw)}):", inspect_ttf(raw), flush=True)
-                      c7 = mutool_show(pdf, "7", binary=True).decode("latin1", "replace")
-                      print("    CONT7(len=%d):" % len(c7), " ".join(c7.split())[:1500], flush=True)
-                  elif doc_id == "0064966":
-                      for o in (13, 14, 15, 17, 22, 23, 28, 29, 34, 35, 38, 528):
-                          ot = mutool_show(pdf, str(o))
-                          print(f"    OBJ {o}:", " ".join(ot.split())[:300], flush=True)
-                          if "/Subtype /Form" in ot:
-                              cb = mutool_show(pdf, str(o), binary=True).decode("latin1", "replace")
-                              print(f"      FORM_CONT({o}):", " ".join(cb.split())[:300], flush=True)
-                              for xm in re.finditer(r"/XObject\s*<<([^>]+)>>", ot):
-                                  for im in re.finditer(r"/(\S+)\s+(\d+)\s+0\s+R", xm.group(1)):
-                                      inm = im.group(2)
-                                      idict = mutool_show(pdf, inm)
-                                      print(f"      SUB_XO({inm}):", " ".join(idict.split())[:240], flush=True)
-                                      if "/DCTDecode" in idict:
-                                          raw = subprocess.run(["mutool", "show", "-e", "-b", pdf, inm], capture_output=True, timeout=15).stdout
-                                          i_soi = raw.find(b"\xff\xd8")
-                                          if i_soi >= 0: raw = raw[i_soi:]
-                                          print(f"        JPEG({inm}):", inspect_jpeg(raw), flush=True)
-                      c2 = mutool_show(pdf, "2", binary=True).decode("latin1", "replace")
-                      idx = c2.find("/GS2")
-                      print("    CONT2_GS2:", " ".join(c2[max(0,idx-200):idx+800].split()), flush=True)
-                  elif doc_id == "1598723":
-                      for o in (5, 28, 29, 30, 31):
-                          ot = mutool_show(pdf, str(o))
-                          print(f"    OBJ {o}:", " ".join(ot.split())[:260], flush=True)
-                          if "/DCTDecode" in ot:
-                              raw = subprocess.run(["mutool", "show", "-e", "-b", pdf, str(o)], capture_output=True, timeout=15).stdout
-                              i_soi = raw.find(b"\xff\xd8")
-                              if i_soi >= 0: raw = raw[i_soi:]
-                              print(f"      JPEG({o}):", inspect_jpeg(raw), flush=True)
-                      c6 = mutool_show(pdf, "6", binary=True).decode("latin1", "replace")
-                      print("    CONT6(len=%d):" % len(c6), " ".join(c6.split())[:1500], flush=True)
-                  else:
-                      info = subprocess.run(["mutool", "info", "-F", "-I", "-S", "-P", pdf, str(p)],
-                                            capture_output=True, text=True, timeout=15).stdout
-                      print("    INFO:", " | ".join(l.strip() for l in info.splitlines() if l.strip())[:600], flush=True)
+                      # Crop around the worst differing block and print B, M, P grayscale ASCII
+                      diffs = np.abs(bn[:hh,:ww].astype(int) - bm[:hh,:ww]).max(2)
+                      by, bx = divmod(int(np.argmax(diffs)), ww)
+                      y0, x0 = max(0, by*8 - 8), max(0, bx*8 - 8)
+                      print(f"    WORST_BLK=({bx},{by}) px=({x0}..{x0+24},{y0}..{y0+24})", flush=True)
+                      for tag, im in (("B", im_b), ("M", im_m), ("P", im_p)):
+                          if im is None: continue
+                          patch = im[y0:y0+24, x0:x0+24].mean(2)
+                          print(f"    PATCH_{tag} (mean={patch.mean():.1f}):", flush=True)
+                          for row in patch[::2]:
+                              print("      " + "".join(" .:-=+*#%@"[min(9, int((255 - v) / 26))] for v in row), flush=True)
+                      # Also check one Chinese glyph from CONT7 (<0412> and <0DBA>) in TTF 17!
+                      raw = mutool_show(pdf, "17", binary=True)
+                      ntab = struct.unpack(">H", raw[4:6])[0]
+                      tabs = {raw[12+16*i:16+16*i].decode("latin1"): struct.unpack(">II", raw[20+16*i:28+16*i]) for i in range(ntab)}
+                      lo, _ = tabs["loca"]; go, _ = tabs["glyf"]; ho, _ = tabs["head"]
+                      lf = struct.unpack(">h", raw[ho+50:ho+52])[0]
+                      for gid in (0x0412, 0x0DBA, 0x042C, 0x1226, 0x0459, 0x0E16):
+                          o0, o1 = (struct.unpack(">HH", raw[lo+2*gid:lo+2*gid+4]) if lf == 0 else struct.unpack(">II", raw[lo+4*gid:lo+4*gid+8]))
+                          if lf == 0: o0 *= 2; o1 *= 2
+                          nc = struct.unpack(">h", raw[go+o0:go+o0+2])[0] if o1 > o0 else 0
+                          comps = []
+                          if nc < 0:
+                              pp = go + o0 + 10
+                              for _ in range(32):
+                                  if pp + 4 > go + o1: break
+                                  fl, sg = struct.unpack(">HH", raw[pp:pp+4]); pp += 4
+                                  dx, dy = struct.unpack(">hh", raw[pp:pp+4]) if (fl & 1) else struct.unpack(">bb", raw[pp:pp+2])
+                                  pp += 4 if (fl & 1) else 2
+                                  pp += 2 if (fl & 8) else 4 if (fl & 64) else 8 if (fl & 128) else 0
+                                  comps.append((hex(fl), sg, dx, dy))
+                                  if not (fl & 32): break
+                          print(f"    GLYPH 0x{gid:04x}: len={o1-o0} nc={nc} comps={comps[:8]}", flush=True)
+                  elif doc_id == "5394607" and p == 1:
+                      # Compare B vs M vs P on worst block!
+                      c5 = mutool_show(pdf, "5", binary=True).decode("latin1", "replace")
+                      print("    CONT5:", " ".join(c5.split())[:1000], flush=True)
           PY
         env:
           MODE: ${{ github.event.inputs.mode }}
