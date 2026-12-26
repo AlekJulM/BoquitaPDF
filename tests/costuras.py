@@ -17,6 +17,6 @@ for name,c in(('alone',b),('rectangular clip','q 5 5 190 190 re W n\n'+b+'Q'),('
     pdf(c)
     for e in sys.argv[1:]:
         subprocess.run([e,T+'/f.pdf','200',T+'/s','1'],stdout=-3);r=open(T+'/s_p1.ppm','rb').read();m=re.match(rb'P6\s+(\d+)\s+(\d+)\s+255\s',r)
-        g=np.frombuffer(r,np.uint8,-1,m.end()).reshape(200,200,3)[20:180,20:180,1].astype(float);g=abs(np.r_[g[:50],g[110:]]-127.5);bad+=g.max()>1.5
+        g=np.frombuffer(r,np.uint8,-1,m.end()).reshape(200,200,3)[20:180,20:180,1].astype(float);g=abs(np.r_[g[:50],g[110:]]-127.5);bad+=int(g.max()>1.5)
         print('%-18s %-12s mean %.2f  worst %.0f'%(name,os.path.basename(e),g.mean(),g.max()))
-sys.exit(bad>0)
+sys.exit(1 if bad else 0)
