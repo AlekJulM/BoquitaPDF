@@ -138,8 +138,17 @@ jobs:
               return float((np.abs(a[:h, :w].astype(int) - b[:h, :w]).max(2) > 32).mean())
 
           def mutool_show(pdf, spec, binary=False):
-              r = subprocess.run(["mutool", "show", pdf, spec], capture_output=True, timeout=15)
+              cmd = ["mutool", "show"] + (["-b"] if binary else []) + [pdf, spec]
+              r = subprocess.run(cmd, capture_output=True, timeout=15)
               return r.stdout if binary else r.stdout.decode("latin1", "replace")
+
+          def mutool_stream(pdf, objn, raw=False):
+              # Extract decoded (-b) or raw (-b -r? mutool show -b pdf N/stream or raw) stream bytes reliably
+              r = subprocess.run(["mutool", "show", "-b", "-e" if raw else "-b", pdf, f"{objn} 0 R"], capture_output=True, timeout=15)
+              if r.returncode == 0 and len(r.stdout) > 16:
+                  return r.stdout
+              r2 = subprocess.run(["mutool", "show", "-b", pdf, f"xref/{objn}"], capture_output=True, timeout=15)
+              return r2.stdout
 
           def inspect_jpeg(data):
               pos = 2
@@ -270,21 +279,33 @@ jobs:
                       dtxt = mutool_show(pdf, str(objn))
                       print(f"    OBJ {objn} [{desc[:70]}]: {' '.join(dtxt.split())[:260]}", flush=True)
                       if "DCT" in desc:
-                          raw = mutool_show(pdf, f"raw/{objn}", binary=True)
-                          print("      JPEG:", inspect_jpeg(raw), flush=True)
-                      if "TrueType" in desc or "Type0" in desc:
-                          # Find FontDescriptor -> FontFile2
+                          raw = subprocess.run(["mutool", "show", "-e", "-b", pdf, str(objn)], capture_output=True, timeout=15).stdout
+                          if raw[:2] != b"\xff\xd8":
+                              i_soi = raw.find(b"\xff\xd8")
+                              if i_soi >= 0: raw = raw[i_soi:]
+                          print(f"      JPEG(len={len(raw)}):", inspect_jpeg(raw), flush=True)
+                      if "TrueType" in desc or "Type0" in desc or "Type1" in desc:
+                          # Find FontDescriptor -> FontFile/2/3
                           m_desc = re.search(r"/DescendantFonts\s*\[\s*(\d+)\s+0\s+R", dtxt)
+                          if not m_desc:
+                              m_da = re.search(r"/DescendantFonts\s+(\d+)\s+0\s+R", dtxt)
+                              if m_da:
+                                  dat = mutool_show(pdf, m_da.group(1))
+                                  m_desc = re.search(r"(\d+)\s+0\s+R", dat)
                           t2 = mutool_show(pdf, m_desc.group(1)) if m_desc else dtxt
-                          if m_desc: print("      CIDFont:", " ".join(t2.split())[:240], flush=True)
+                          if m_desc: print("      CIDFont:", " ".join(t2.split())[:260], flush=True)
                           m_fd = re.search(r"/FontDescriptor\s+(\d+)\s+0\s+R", t2)
                           if m_fd:
                               fdtxt = mutool_show(pdf, m_fd.group(1))
-                              print("      FD:", " ".join(fdtxt.split())[:220], flush=True)
+                              print("      FD:", " ".join(fdtxt.split())[:260], flush=True)
                               m_ff = re.search(r"/FontFile2\s+(\d+)\s+0\s+R", fdtxt)
                               if m_ff:
-                                  ttf = mutool_show(pdf, f"binary/{m_ff.group(1)}", binary=True)
-                                  print("      TTF:", inspect_ttf(ttf), flush=True)
+                                  ttf = mutool_show(pdf, f"{m_ff.group(1)}", binary=True)
+                                  print(f"      TTF(len={len(ttf)}):", inspect_ttf(ttf), flush=True)
+                              m_ff3 = re.search(r"/FontFile3?\s+(\d+)\s+0\s+R", fdtxt)
+                              if m_ff3 and not m_ff:
+                                  ff3d = mutool_show(pdf, m_ff3.group(1))
+                                  print("      FF1/3:", " ".join(ff3d.split())[:220], flush=True)
                           m_enc = re.search(r"/Encoding\s+(\d+)\s+0\s+R", dtxt)
                           if m_enc:
                               print("      ENC:", " ".join(mutool_show(pdf, m_enc.group(1)).split())[:220], flush=True)
@@ -295,20 +316,31 @@ jobs:
                               print("      CS:", " ".join(cst.split())[:180], flush=True)
                               m_ic = re.search(r"(\d+)\s+0\s+R", cst)
                               if m_ic:
-                                  icc = mutool_show(pdf, f"binary/{m_ic.group(1)}", binary=True)
+                                  icc = mutool_show(pdf, m_ic.group(1), binary=True)
                                   if len(icc) >= 132:
                                       nt = struct.unpack(">I", icc[128:132])[0]
                                       tags = [icc[132+12*i:136+12*i].decode("latin1") for i in range(min(nt, 20)) if 136+12*i<=len(icc)]
-                                      print(f"      ICC: cs={icc[16:20]} pcs={icc[20:24]} tags={tags}", flush=True)
-                  # Also check ExtGState & Form XObjects on 0064966, 0064299, 1598723, 5394206, 6972540
-                  if doc_id in ("0064966", "0064299", "1598723", "5394206", "6972540"):
-                      res_txt = mutool_show(pdf, f"pages/{p}/Resources")
-                      print("    RES:", " ".join(res_txt.split())[:350], flush=True)
-                      cnt = mutool_show(pdf, f"pages/{p}/Contents/*") if False else ""
-                      for k in ("ExtGState", "XObject"):
+                                      print(f"      ICC(len={len(icc)}): cs={icc[16:20]} pcs={icc[20:24]} tags={tags}", flush=True)
+                  # Deep inspect ExtGState, Form XObjects, and Contents on 0064966, 0064299, 1598723, 5394206, 6972540, 1051315, 7384496
+                  if doc_id in ("0064966", "0064299", "1598723", "5394206", "6972540", "1051315", "7384496"):
+                      for k in ("ExtGState", "XObject", "ColorSpace"):
                           sub = mutool_show(pdf, f"pages/{p}/Resources/{k}")
-                          if sub.strip() and "null" not in sub[:10]:
-                              print(f"    {k}:", " ".join(sub.split())[:320], flush=True)
+                          if sub.strip() and not sub.strip().startswith("null"):
+                              print(f"    {k}:", " ".join(sub.split())[:300], flush=True)
+                              for rm in re.finditer(r"/(\S+)\s+(\d+)\s+0\s+R", sub):
+                                  rk, rn = rm.group(1), rm.group(2)
+                                  if k == "ExtGState" or rk.startswith(("Fm", "R11", "R12")) or k == "ColorSpace":
+                                      rv = mutool_show(pdf, rn)
+                                      print(f"      {k}/{rk} ({rn}):", " ".join(rv.split())[:260], flush=True)
+                                      m_sm = re.search(r"/SMask\s+(\d+)\s+0\s+R", rv)
+                                      if m_sm:
+                                          smv = mutool_show(pdf, m_sm.group(1))
+                                          print(f"        SMask({m_sm.group(1)}):", " ".join(smv.split())[:240], flush=True)
+                      if doc_id in ("1051315", "7384496", "0064966", "5394206"):
+                          c_m = re.search(r"/Contents\s+(\d+)\s+0\s+R", pdict)
+                          if c_m:
+                              cs = mutool_show(pdf, c_m.group(1), binary=True).decode("latin1", "replace")
+                              print("    CONT:", " ".join(cs.split())[:500], flush=True)
           PY
         env:
           MODE: ${{ github.event.inputs.mode }}
