@@ -4177,10 +4177,16 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                             if (direct) {
                                 uint16_t *dst16 = (covers && rc->surf->rgba16 && rc->surf->hi_state == 1)
                                                       ? rc->surf->rgba16 : NULL;
-                                if (!dst16) pgb_surface_begin_u8_write(rc->surf);
-                                pgb_ps_eval_grid_2d_rgb(ps, 0, 0, 0, 0, rc->surf->w, rc->surf->h,
-                                                        rc->nthreads, rc->surf->rgba, dst16, NULL, dom,
-                                                        dev_to_dom, 1.0, 1.0);
+                                if (!dst16) {
+                                    pgb_surface_begin_u8_write(rc->surf);
+                                } else if (!rc->surf->rgba) {
+                                    rc->surf->rgba = (uint8_t *)calloc((size_t)rc->surf->w * (size_t)rc->surf->h * 4u, 1);
+                                }
+                                if (rc->surf->rgba) {
+                                    pgb_ps_eval_grid_2d_rgb(ps, 0, 0, 0, 0, rc->surf->w, rc->surf->h,
+                                                            rc->nthreads, rc->surf->rgba, dst16, NULL, dom,
+                                                            dev_to_dom, 1.0, 1.0);
+                                }
                             } else {
                                 pgb_surface tmp = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
                                 if (rc->surf->rgba16 && rc->surf->hi_state == 1 &&
@@ -4750,7 +4756,10 @@ static bool group_texture_fits(const pgb_doc *doc, int w, int h) {
     uint64_t held = (uint64_t)w * (uint64_t)h;
     for (int i = 0; i < doc->tex_cache_len; i++) {
         const pgb_tex_cache_entry *e = &doc->tex_cache[i];
-        if (e->obj_num > 0 && e->rgba) held += (uint64_t)e->w * (uint64_t)e->h * (e->rgba16 ? 3ULL : 1ULL);
+        if (e->obj_num > 0 && (e->rgba || e->rgba16)) {
+            uint64_t mult = (e->rgba ? 1ULL : 0ULL) + (e->rgba16 ? 2ULL : 0ULL);
+            held += (uint64_t)e->w * (uint64_t)e->h * mult;
+        }
     }
     return held <= 128ULL * 1024 * 1024;
 }
@@ -4810,7 +4819,7 @@ static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, do
     }
     while (*w > 64 && *h > 64) {
         const pgb_tex_cache_entry *e = find_tex_cache_entry(doc, obj_num, *w, *h, look, false);
-        if ((e && e->rgba) || group_texture_fits(doc, *w, *h)) break;
+        if ((e && (e->rgba || e->rgba16)) || group_texture_fits(doc, *w, *h)) break;
         evict_old_tex_cache(doc, *w, *h, false);
         if (group_texture_fits(doc, *w, *h)) break;
         *w /= 2;
@@ -4869,6 +4878,39 @@ static bool extgstate_dict_has_non_normal_bm(pgb_doc *doc, const pgb_obj *res) {
     }
     if (go) pgb_obj_free(gsd);
     return uses_bm;
+}
+
+static bool extgstate_dict_has_transparency(pgb_doc *doc, const pgb_obj *res) {
+    if (!res || res->type != PGB_OBJ_DICT) return false;
+    bool go = false;
+    pgb_obj *gsd = pgb_resolve(doc, pgb_dict_get(res, "ExtGState"), &go);
+    bool has_tr = false;
+    if (gsd && gsd->type == PGB_OBJ_DICT) {
+        for (size_t i = 0; i < gsd->u.dict.len && !has_tr; i++) {
+            bool evo = false;
+            pgb_obj *gs = pgb_resolve(doc, gsd->u.dict.items[i].val, &evo);
+            if (gs && gs->type == PGB_OBJ_DICT) {
+                double v = 1.0;
+                if (pgb_obj_as_num(pgb_dict_val(doc, gs, "ca"), &v) && v < 0.999) has_tr = true;
+                v = 1.0;
+                if (!has_tr && pgb_obj_as_num(pgb_dict_val(doc, gs, "CA"), &v) && v < 0.999) has_tr = true;
+                if (!has_tr) {
+                    pgb_obj *bm = pgb_dict_val(doc, gs, "BM");
+                    const char *bn = blend_mode_name(doc, bm);
+                    if ((bm && bm->type == PGB_OBJ_REF) || (bn && strcmp(bn, "Normal") != 0 && strcmp(bn, "Compatible") != 0))
+                        has_tr = true;
+                }
+                if (!has_tr) {
+                    pgb_obj *sm = pgb_dict_val(doc, gs, "SMask");
+                    if (sm && !(sm->type == PGB_OBJ_NAME && strcmp(sm->u.name, "None") == 0))
+                        has_tr = true;
+                }
+            }
+            if (evo) pgb_obj_free(gs);
+        }
+    }
+    if (go) pgb_obj_free(gsd);
+    return has_tr;
 }
 
 /* Exact ISO 32000-1 §11.4.4 backdrop-dependency check for non-knockout (/K false), non-isolated (/I false) groups:
@@ -5345,7 +5387,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
      *  - depth >= 1 (nested Form DAG, e.g. fractal): B = 1 (cache on 1st use to keep O(d) DAG complexity!)
      * Non-group forms only reuse tex_cache within the same page so solo vs multi-page draws never switch paths. */
     pgb_tex_cache_entry *ce = window || !own_look ? NULL : find_tex_cache_entry(doc, form_obj_num, cw, ch, look, !is_group);
-    uint8_t *cached_rgba = (ce && ce->rgba) ? ce->rgba : NULL;
+    bool has_cached = (ce && (ce->rgba || ce->rgba16));
     if (ce) {
         ce->use_count++;
         ce->page_seq = doc->page_seq;
@@ -5356,7 +5398,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                      depth <= 2 && form_may_use_backdrop(doc, form_obj);
     bool direct_ok = sees_page || (!is_group && !parent_grp && !force_isolated &&
                       bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask &&
-                      !cached_rgba &&
+                      !has_cached &&
                       ((depth <= 1 && (uint64_t)cw * (uint64_t)ch > 8000000ULL && bbox_covers_dst) ||
                        (depth == 0 && (!ce || ce->use_count < 2) && bbox_covers_dst)));
     if (direct_ok) {
@@ -5408,7 +5450,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         sub.doc = doc; sub.surf = dst; sub.resources = res;
         sub.ext_clip = pgb_surf_save_clip(dst);
         sub.page_to_dev = full_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
-        if (nthreads > 1 && !pgb_in_parallel()) sub.later = pgb_later_new(dst, nthreads);
+        if (nthreads > 1 && !pgb_in_parallel() && !dst->rgba16) sub.later = pgb_later_new(dst, nthreads);
         form_inherits(&sub, from, full_ctm, full_ctm);
         pgb_path_init(&sub.path);
         pgb_path_init(&sub.text_clip_path);
@@ -5437,20 +5479,40 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
 
     pgb_surface tex;
     bool owned_tex = false;
-    if (cached_rgba) {
+    if (has_cached) {
         /* Of use only where it goes pixel for pixel, again and again */
         const bool same_size = cw == dst->w && ch == dst->h && depth == 0 && bm == PGB_BM_NORMAL;
-        if (!ce->drawn && same_size) ce->drawn = pgb_surface_drawn_map(cached_rgba, cw, ch);
-        tex = (pgb_surface){ .w = cw, .h = ch, .rgba = cached_rgba, .drawn = ce->drawn, .rgba16 = ce->rgba16, .hi_state = ce->rgba16 ? 1u : 0u };
+        if (!ce->drawn && same_size) {
+            ce->drawn = ce->rgba16 ? pgb_surface_drawn_map16(ce->rgba16, cw, ch)
+                                   : pgb_surface_drawn_map(ce->rgba, cw, ch);
+        }
+        tex = (pgb_surface){ .w = cw, .h = ch, .rgba = ce->rgba, .drawn = ce->drawn, .rgba16 = ce->rgba16, .hi_state = ce->rgba16 ? 1u : 0u };
     } else {
-        tex = pgb_surface_create(cw, ch, 0x00000000u); /* transparent isolated group backdrop */
+        bool r_owned = false;
+        pgb_obj *res = form_resources(doc, form_obj, &r_owned);
+
+        const bool reduces = ((double)cw > proj_w * 1.05 || (double)ch > proj_h * 1.05);
+        const bool partial_comp = (alpha < 0.999 || bm != PGB_BM_NORMAL || smask != NULL);
+        const bool nested_levels = (depth >= 1 || (dst->rgba16 != NULL && dst->hi_state == 1) || form_nests_groups(doc, form_obj));
+        const bool want_hi = (is_group || (dst->rgba16 != NULL && dst->hi_state == 1))
+                          && !window
+                          && (uint64_t)cw * (uint64_t)ch <= 4194304ULL
+                          && (nested_levels || partial_comp || reduces || extgstate_dict_has_transparency(doc, res));
+
+        memset(&tex, 0, sizeof(tex));
         owned_tex = true;
-        if ((is_group || depth >= 1) && !window && tex.rgba && (uint64_t)cw * (uint64_t)ch <= 4194304ULL) {
-            evict_old_tex_cache(doc, cw * 3, ch, false);
-            if (group_texture_fits(doc, cw * 3, ch)) {
+        if (want_hi) {
+            evict_old_tex_cache(doc, cw * 2, ch, false);
+            if (group_texture_fits(doc, cw * 2, ch)) {
                 tex.rgba16 = (uint16_t *)calloc((size_t)cw * (size_t)ch * 4u, sizeof(uint16_t));
-                if (tex.rgba16) tex.hi_state = 1;
+                if (tex.rgba16) {
+                    tex.w = cw; tex.h = ch;
+                    tex.hi_state = 1;
+                }
             }
+        }
+        if (!tex.rgba16) {
+            tex = pgb_surface_create(cw, ch, 0x00000000u); /* transparent isolated group backdrop */
         }
         if (look || !own_look) doc->inline_work += (uint64_t)cw * (uint64_t)ch + 64u * (uint64_t)form_obj->u.stm.data_len + 20000u;
 
@@ -5476,11 +5538,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         }
         uint8_t *box_clip = tex.clip;
 
-        bool r_owned = false;
-        pgb_obj *res = form_resources(doc, form_obj, &r_owned);
-
         uint8_t *code = NULL; size_t clen = 0;
-        if (pgb_decode_stream(doc, form_obj, nthreads, &code, &clen) == 0) {
+        if ((tex.rgba || tex.rgba16) && pgb_decode_stream(doc, form_obj, nthreads, &code, &clen) == 0) {
             render_ctx sub;
             memset(&sub, 0, sizeof(sub));
             gs_stack_init(&sub);
@@ -5521,14 +5580,14 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         pgb_surf_clear_clip(&tex);
         free(box_clip);
         if (r_owned) pgb_obj_free(res);
-        if (grp_gray && tex.rgba) {
+        if (grp_gray && (tex.rgba || tex.rgba16)) {
             if (tex.rgba16 && tex.hi_state == 1) {
                 uint16_t *px16 = tex.rgba16;
                 for (size_t i = (size_t)cw * (size_t)ch; i > 0; i--, px16 += 4) {
                     uint16_t g16 = (uint16_t)(gray_of(px16[0], px16[1], px16[2]) + 0.5f);
                     px16[0] = px16[1] = px16[2] = g16;
                 }
-            } else {
+            } else if (tex.rgba) {
                 uint8_t *px = tex.rgba;
                 for (size_t i = (size_t)cw * (size_t)ch; i > 0; i--, px += 4) {
                     px[0] = px[1] = px[2] = (uint8_t)(gray_of(px[0], px[1], px[2]) + 0.5f);
@@ -5538,7 +5597,9 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
 
         if (tex.rgba16) {
             if (tex.hi_state == 1) {
-                pgb_surface_16_to_8(&tex);
+                /* Keep only authoritative rgba16 (saves 4 B/px RAM & avoids 16->8 conversion). */
+                free(tex.rgba);
+                tex.rgba = NULL;
             } else {
                 free(tex.rgba16);
                 tex.rgba16 = NULL;
@@ -5546,8 +5607,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             }
         }
 
-        if (form_obj_num > 0 && !too_big_for_cache) {
-            if (ce && ce->rgba) {
+        if (form_obj_num > 0 && !too_big_for_cache && (tex.rgba || tex.rgba16)) {
+            if (ce && (ce->rgba || ce->rgba16)) {
                 /* a form that reaches itself already filled the entry */
             } else if (ce) {
                 ce->rgba = tex.rgba;
@@ -8272,7 +8333,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                         }
                                         bool too_big = (uint64_t)cw * (uint64_t)ch > 8000000ULL;
                                         pgb_tex_cache_entry *ce = find_tex_cache_entry(rc->doc, xnum, cw, ch, 0, true);
-                                        bool has_cached = (ce && ce->rgba != NULL);
+                                        bool has_cached = (ce && (ce->rgba != NULL || ce->rgba16 != NULL));
                                         bool can_inline = (rc->grp != NULL ||
                                                            (!has_cached && bbox_covers_dst &&
                                                             ((rc->depth <= 2 && (!ce || ce->use_count < 1)) ||

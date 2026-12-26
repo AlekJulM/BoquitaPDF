@@ -782,6 +782,7 @@ static inline const uint8_t *pgb_surf_clip_row(const pgb_surface *s, int y, int 
 
 enum { PGB_DRAWN_PX = 16 };
 uint8_t *pgb_surface_drawn_map(const uint8_t *rgba, int w, int h);
+uint8_t *pgb_surface_drawn_map16(const uint16_t *rgba16, int w, int h);
 
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba);
 void pgb_surface_free(pgb_surface *s);
@@ -790,6 +791,11 @@ void pgb_surface_8_to_16(pgb_surface *s);
 
 static inline void pgb_surface_begin_u8_write(pgb_surface *s) {
     if (PGB_UNLIKELY(s && s->rgba16 != NULL)) {
+        if (!s->rgba) {
+            size_t bytes = (size_t)s->w * (size_t)s->h * 4u;
+            s->rgba = s->hi_state == 1 ? (uint8_t *)malloc(bytes) : (uint8_t *)calloc(bytes, 1);
+            if (!s->rgba) return;
+        }
         if (s->hi_state == 1) pgb_surface_16_to_8(s);
         s->hi_state = 2;
     }

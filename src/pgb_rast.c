@@ -547,6 +547,21 @@ uint8_t *pgb_surface_drawn_map(const uint8_t *rgba, int w, int h) {
     return map;
 }
 
+uint8_t *pgb_surface_drawn_map16(const uint16_t *rgba16, int w, int h) {
+    const size_t nb = ((size_t)w + PGB_DRAWN_PX - 1u) / PGB_DRAWN_PX;
+    uint8_t *map = (uint8_t *)malloc(nb * (size_t)h);
+    for (int y = 0; map && y < h; y++) {
+        const uint16_t *row = rgba16 + (size_t)y * (size_t)w * 4u;
+        for (size_t b = 0; b < nb; b++) {
+            const size_t to = PGB_MIN((b + 1u) * PGB_DRAWN_PX, (size_t)w);
+            uint16_t any = 0;
+            for (size_t x = b * PGB_DRAWN_PX; x < to; x++) any |= row[x * 4u + 3u];
+            map[(size_t)y * nb + b] = any != 0;
+        }
+    }
+    return map;
+}
+
 /* The first pixel from x on, before n, that is not empty, or n */
 static inline int next_drawn(const uint8_t *row, int x, int n) {
     for (; x + 16 <= n; x += 16) {
@@ -799,6 +814,35 @@ static inline void sample_box_u16(const uint16_t *s16, const uint8_t *s8, int w,
         }
         const float inv = u->inv * v->inv * 257.0f;
         for (int k = 0; k < 4; k++) out[k] = (uint32_t)(all[k] * inv + 0.5f);
+#endif
+        return;
+    }
+    if (u->to == u->from + 1 && v->to == v->from + 1 &&
+        u->first == 1.0f && u->last == 1.0f && v->first == 1.0f && v->last == 1.0f &&
+        fabsf(u->inv * v->inv - 0.25f) < 1e-6f) {
+        const uint16_t *p00 = s16 + ((size_t)v->from * (size_t)w + (size_t)u->from) * 4u;
+        const uint16_t *p01 = p00 + (size_t)w * 4u;
+        if ((p00[3] | p00[7] | p01[3] | p01[7]) == 0u) {
+            out[0] = out[1] = out[2] = out[3] = 0u;
+            return;
+        }
+#if defined(__SSE2__)
+        const __m128i z = _mm_setzero_si128();
+        __m128i top = _mm_loadu_si128((const __m128i *)p00);
+        __m128i bot = _mm_loadu_si128((const __m128i *)p01);
+        __m128i sum = _mm_add_epi32(_mm_add_epi32(_mm_unpacklo_epi16(top, z), _mm_unpackhi_epi16(top, z)),
+                                    _mm_add_epi32(_mm_unpacklo_epi16(bot, z), _mm_unpackhi_epi16(bot, z)));
+        _mm_storeu_si128((__m128i *)out, _mm_srli_epi32(_mm_add_epi32(sum, _mm_set1_epi32(2)), 2));
+#elif PGB_ARM64
+        uint16x8_t top = vld1q_u16(p00);
+        uint16x8_t bot = vld1q_u16(p01);
+        uint32x4_t sum = vaddq_u32(vaddl_u16(vget_low_u16(top), vget_high_u16(top)),
+                                   vaddl_u16(vget_low_u16(bot), vget_high_u16(bot)));
+        vst1q_u32(out, vrshrq_n_u32(sum, 2));
+#else
+        for (int k = 0; k < 4; k++) {
+            out[k] = ((uint32_t)p00[k] + p00[k + 4] + p01[k] + p01[k + 4] + 2u) >> 2;
+        }
 #endif
         return;
     }
@@ -1212,57 +1256,6 @@ static inline uint16_t pgb_f2u16(float v) {
     return (uint16_t)(v * 65535.0f + 0.5f);
 }
 
-/* Bilinear sample in 16.16 source coordinates with full fractional precision into premultiplied float[4] in [0, 1]. */
-static inline bool sample_bilinear_hi(const uint16_t *s16, const uint8_t *s8, int sw, int sh,
-                                      bool clamp, int64_t fx, int64_t fy, float out[4]) {
-    if (clamp) {
-        int64_t mx = (int64_t)(sw - 1) << 16, my = (int64_t)(sh - 1) << 16;
-        fx = fx < 0 ? 0 : fx > mx ? mx : fx;
-        fy = fy < 0 ? 0 : fy > my ? my : fy;
-    }
-    int x = (int)(fx >> 16), y = (int)(fy >> 16);
-    if (x < -1 || y < -1 || x >= sw || y >= sh) return false;
-    float tx = (float)(fx & 0xFFFF) * (1.0f / 65536.0f);
-    float ty = (float)(fy & 0xFFFF) * (1.0f / 65536.0f);
-    float w00 = (1.0f - tx) * (1.0f - ty), w10 = tx * (1.0f - ty), w01 = (1.0f - tx) * ty, w11 = tx * ty;
-    if (s16) {
-        static const uint16_t z16[4] = { 0, 0, 0, 0 };
-        const uint16_t *r0 = y >= 0 ? s16 + (size_t)y * (size_t)sw * 4u : NULL;
-        const uint16_t *r1 = y + 1 < sh ? s16 + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
-        const uint16_t *p00 = r0 && x >= 0 ? r0 + (size_t)x * 4u : z16;
-        const uint16_t *p10 = r0 && x + 1 < sw ? r0 + (size_t)(x + 1) * 4u : z16;
-        const uint16_t *p01 = r1 && x >= 0 ? r1 + (size_t)x * 4u : z16;
-        const uint16_t *p11 = r1 && x + 1 < sw ? r1 + (size_t)(x + 1) * 4u : z16;
-        if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) return false;
-        const float inv = 1.0f / 65535.0f;
-        for (int k = 0; k < 4; k++) {
-            out[k] = ((float)p00[k] * w00 + (float)p10[k] * w10 + (float)p01[k] * w01 + (float)p11[k] * w11) * inv;
-        }
-        return true;
-    } else {
-        static const uint8_t z8[4] = { 0, 0, 0, 0 };
-        const uint8_t *r0 = y >= 0 ? s8 + (size_t)y * (size_t)sw * 4u : NULL;
-        const uint8_t *r1 = y + 1 < sh ? s8 + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
-        const uint8_t *p00 = r0 && x >= 0 ? r0 + (size_t)x * 4u : z8;
-        const uint8_t *p10 = r0 && x + 1 < sw ? r0 + (size_t)(x + 1) * 4u : z8;
-        const uint8_t *p01 = r1 && x >= 0 ? r1 + (size_t)x * 4u : z8;
-        const uint8_t *p11 = r1 && x + 1 < sw ? r1 + (size_t)(x + 1) * 4u : z8;
-        if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) return false;
-        const float inv = 1.0f / 255.0f;
-        for (int k = 0; k < 4; k++) {
-            out[k] = ((float)p00[k] * w00 + (float)p10[k] * w10 + (float)p01[k] * w01 + (float)p11[k] * w11) * inv;
-        }
-        return true;
-    }
-}
-
-static inline void sample_box_f(const uint16_t *s16, const uint8_t *rgba, int w, const box_span *u, const box_span *v, float out[4]) {
-    uint32_t px[4];
-    sample_box_u16(s16, rgba, w, u, v, px);
-    const float inv = 1.0f / 65535.0f;
-    out[0] = (float)px[0] * inv; out[1] = (float)px[1] * inv; out[2] = (float)px[2] * inv; out[3] = (float)px[3] * inv;
-}
-
 /* Exact ISO 32000-1 §11.3.3 premultiplied float compositing */
 static inline void blend_premul_f(float d[4], const float s[4], pgb_blend_mode bm) {
     float sa = s[3];
@@ -1316,12 +1309,212 @@ static inline uint32_t mul16_div65535(uint32_t a, uint32_t b) {
     return (t + (t >> 16)) >> 16;
 }
 
-static inline void over_premul16(uint16_t *d, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa) {
-    if (sa == 0u) return;
-    if (sa >= 65535u) {
-        d[0] = (uint16_t)sr; d[1] = (uint16_t)sg; d[2] = (uint16_t)sb; d[3] = 65535u;
+static inline void clip_linear_range(int64_t f0, int64_t df, int x0, int64_t lo, int64_t hi, int *xa, int *xb) {
+    if (*xa >= *xb) return;
+    if (df == 0) {
+        if (f0 < lo || f0 > hi) *xa = *xb;
         return;
     }
+    int64_t fa = f0 + (int64_t)(*xa - x0) * df;
+    int64_t fb = f0 + (int64_t)(*xb - 1 - x0) * df;
+    if (df > 0) {
+        if (fb < lo || fa > hi) { *xa = *xb; return; }
+        if (fa < lo) *xa += (int)((lo - fa + df - 1) / df);
+        if (fb > hi) *xb -= (int)((fb - hi + df - 1) / df);
+    } else {
+        int64_t adf = -df;
+        if (fa < lo || fb > hi) { *xa = *xb; return; }
+        if (fa > hi) *xa += (int)((fa - hi + adf - 1) / adf);
+        if (fb < lo) *xb -= (int)((lo - fb + adf - 1) / adf);
+    }
+    if (*xa > *xb) *xa = *xb;
+}
+
+#if defined(__SSE2__)
+static inline __m128i sse2_mul16_div65535_4(__m128i a16, __m128i b16) {
+    __m128i lo = _mm_mullo_epi16(a16, b16);
+    __m128i hi = _mm_mulhi_epu16(a16, b16);
+    __m128i t = _mm_add_epi32(_mm_unpacklo_epi16(lo, hi), _mm_set1_epi32(32768));
+    return _mm_srli_epi32(_mm_add_epi32(t, _mm_srli_epi32(t, 16)), 16);
+}
+
+static inline __m128i sse2_pack_u32_to_u16_sat(__m128i v32) {
+    __m128i s = _mm_sub_epi32(v32, _mm_set1_epi32(32768));
+    return _mm_xor_si128(_mm_packs_epi32(s, s), _mm_set1_epi16((short)0x8000));
+}
+
+static inline uint32_t sse2_u16_to_u8_4(__m128i v16) {
+    __m128i z = _mm_setzero_si128();
+    __m128i t = _mm_add_epi32(_mm_unpacklo_epi16(v16, z), _mm_set1_epi32(128));
+    __m128i r = _mm_srli_epi32(_mm_sub_epi32(t, _mm_srli_epi32(t, 8)), 8);
+    return (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(r, z), z));
+}
+
+/* Exact 14-bit-weight signed-bias bilinear on contiguous [p00, p10] and [p01, p11] -> int32x4 in [0..65535]. */
+static inline __m128i sse2_bilerp_u16_pair(__m128i top_u16, __m128i bot_u16, int64_t fx, int64_t fy) {
+    const __m128i v_sign = _mm_set1_epi16((short)0x8000);
+    __m128i top = _mm_xor_si128(top_u16, v_sign);
+    __m128i bot = _mm_xor_si128(bot_u16, v_sign);
+    uint32_t ty = (uint32_t)(((fy & 0xFFFF) + 2) >> 2);
+    uint32_t ity = 16384u - ty;
+    uint32_t tx = (uint32_t)(((fx & 0xFFFF) + 2) >> 2);
+    uint32_t itx = 16384u - tx;
+    __m128i wy_pair = _mm_set1_epi32((int)((ty << 16) | ity));
+    __m128i v_r8192 = _mm_set1_epi32(8192);
+    __m128i v0_32 = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(top, bot), wy_pair), v_r8192), 14);
+    __m128i v1_32 = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(top, bot), wy_pair), v_r8192), 14);
+    __m128i v01 = _mm_packs_epi32(v0_32, v1_32);
+    __m128i vh_lr = _mm_unpacklo_epi16(v01, _mm_srli_si128(v01, 8));
+    __m128i wx_pair = _mm_set1_epi32((int)((tx << 16) | itx));
+    return _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(vh_lr, wx_pair), _mm_set1_epi32(536879104)), 14);
+}
+#elif PGB_ARM64
+static inline uint32x4_t neon_mul16_div65535_4(uint16x4_t a, uint16x4_t b) {
+    uint32x4_t t = vaddq_u32(vmull_u16(a, b), vdupq_n_u32(32768u));
+    return vshrq_n_u32(vaddq_u32(t, vshrq_n_u32(t, 16)), 16);
+}
+
+static inline uint32_t neon_u16_to_u8_4(uint16x4_t v) {
+    uint32x4_t t = vaddw_u16(vdupq_n_u32(128u), v);
+    uint16x4_t r16 = vshrn_n_u32(vsubq_u32(t, vshrq_n_u32(t, 8)), 8);
+    uint8x8_t r8 = vmovn_u16(vcombine_u16(r16, r16));
+    return vget_lane_u32(vreinterpret_u32_u8(r8), 0);
+}
+
+static inline uint16x4_t neon_bilerp_u16_pair(uint16x8_t top, uint16x8_t bot, int64_t fx, int64_t fy) {
+    uint32_t ty = (uint32_t)(fy & 0xFFFF);
+    uint16x4_t v0, v1;
+    if (ty == 0u) {
+        v0 = vget_low_u16(top);
+        v1 = vget_high_u16(top);
+    } else {
+        uint16_t ty16 = (uint16_t)ty, ity16 = (uint16_t)(65536u - ty);
+        v0 = vrshrn_n_u32(vmlal_n_u16(vmull_n_u16(vget_low_u16(top), ity16), vget_low_u16(bot), ty16), 16);
+        v1 = vrshrn_n_u32(vmlal_n_u16(vmull_n_u16(vget_high_u16(top), ity16), vget_high_u16(bot), ty16), 16);
+    }
+    uint32_t tx = (uint32_t)(fx & 0xFFFF);
+    if (tx == 0u) return v0;
+    uint16_t tx16 = (uint16_t)tx, itx16 = (uint16_t)(65536u - tx);
+    return vrshrn_n_u32(vmlal_n_u16(vmull_n_u16(v0, itx16), v1, tx16), 16);
+}
+#endif
+
+static inline bool sample_bilinear_u16_fast_in(const uint16_t *s16, const uint8_t *s8, int sw,
+                                               int64_t fx, int64_t fy, uint32_t out[4]) {
+    int x = (int)(fx >> 16), y = (int)(fy >> 16);
+    size_t off = ((size_t)y * (size_t)sw + (size_t)x) * 4u;
+    if (s16) {
+        const uint16_t *p00 = s16 + off;
+        const uint16_t *p01 = p00 + (size_t)sw * 4u;
+        if ((p00[3] | p00[7] | p01[3] | p01[7]) == 0u) return false;
+#if defined(__SSE2__)
+        __m128i res = sse2_bilerp_u16_pair(_mm_loadu_si128((const __m128i *)p00),
+                                           _mm_loadu_si128((const __m128i *)p01), fx, fy);
+        _mm_storeu_si128((__m128i *)out, res);
+#elif PGB_ARM64
+        uint16x4_t res = neon_bilerp_u16_pair(vld1q_u16(p00), vld1q_u16(p01), fx, fy);
+        vst1q_u32(out, vmovl_u16(res));
+#else
+        uint32_t tx = (uint32_t)(((fx & 0xFFFF) + 8) >> 4), itx = 4096u - tx;
+        uint32_t ty = (uint32_t)(((fy & 0xFFFF) + 8) >> 4), ity = 4096u - ty;
+        uint64_t w00 = (uint64_t)itx * ity, w10 = (uint64_t)tx * ity;
+        uint64_t w01 = (uint64_t)itx * ty,  w11 = (uint64_t)tx * ty;
+        for (int k = 0; k < 4; k++) {
+            out[k] = (uint32_t)((p00[k] * w00 + p00[k + 4] * w10 + p01[k] * w01 + p01[k + 4] * w11 + (1ULL << 23)) >> 24);
+        }
+#endif
+        return true;
+    } else {
+        const uint8_t *p00 = s8 + off;
+        const uint8_t *p01 = p00 + (size_t)sw * 4u;
+        if ((p00[3] | p00[7] | p01[3] | p01[7]) == 0u) return false;
+#if defined(__SSE2__)
+        __m128i t8 = _mm_loadl_epi64((const __m128i *)p00);
+        __m128i b8 = _mm_loadl_epi64((const __m128i *)p01);
+        __m128i res = sse2_bilerp_u16_pair(_mm_unpacklo_epi8(t8, t8), _mm_unpacklo_epi8(b8, b8), fx, fy);
+        _mm_storeu_si128((__m128i *)out, res);
+#elif PGB_ARM64
+        uint8x8_t t8 = vld1_u8(p00), b8 = vld1_u8(p01);
+        uint16x8_t t16 = vreinterpretq_u16_u8(vzip1q_u8(vcombine_u8(t8, t8), vcombine_u8(t8, t8)));
+        uint16x8_t b16 = vreinterpretq_u16_u8(vzip1q_u8(vcombine_u8(b8, b8), vcombine_u8(b8, b8)));
+        vst1q_u32(out, vmovl_u16(neon_bilerp_u16_pair(t16, b16, fx, fy)));
+#else
+        uint32_t tx = (uint32_t)(((fx & 0xFFFF) + 8) >> 4), itx = 4096u - tx;
+        uint32_t ty = (uint32_t)(((fy & 0xFFFF) + 8) >> 4), ity = 4096u - ty;
+        uint64_t w00 = (uint64_t)itx * ity, w10 = (uint64_t)tx * ity;
+        uint64_t w01 = (uint64_t)itx * ty,  w11 = (uint64_t)tx * ty;
+        for (int k = 0; k < 4; k++) {
+            out[k] = (uint32_t)(((p00[k] * w00 + p00[k + 4] * w10 + p01[k] * w01 + p01[k + 4] * w11) * 257ULL + (1ULL << 23)) >> 24);
+        }
+#endif
+        return true;
+    }
+}
+
+static inline bool sample_bilinear_u16_safe(const uint16_t *s16, const uint8_t *s8, int sw, int sh,
+                                            bool clamp, int64_t fx, int64_t fy, uint32_t out[4]) {
+    if (clamp) {
+        int64_t mx = (int64_t)(sw - 1) << 16, my = (int64_t)(sh - 1) << 16;
+        fx = fx < 0 ? 0 : fx > mx ? mx : fx;
+        fy = fy < 0 ? 0 : fy > my ? my : fy;
+    }
+    int x = (int)(fx >> 16), y = (int)(fy >> 16);
+    if (PGB_LIKELY(x >= 0 && x + 1 < sw && y >= 0 && y + 1 < sh)) {
+        return sample_bilinear_u16_fast_in(s16, s8, sw, fx, fy, out);
+    }
+    if (x < -1 || y < -1 || x >= sw || y >= sh) return false;
+    uint16_t top_b[8] = { 0 }, bot_b[8] = { 0 };
+    if (s16) {
+        const uint16_t *r0 = y >= 0 ? s16 + (size_t)y * (size_t)sw * 4u : NULL;
+        const uint16_t *r1 = y + 1 < sh ? s16 + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
+        if (r0 && x >= 0) memcpy(top_b,     r0 + (size_t)x * 4u, 8);
+        if (r0 && x + 1 < sw) memcpy(top_b + 4, r0 + (size_t)(x + 1) * 4u, 8);
+        if (r1 && x >= 0) memcpy(bot_b,     r1 + (size_t)x * 4u, 8);
+        if (r1 && x + 1 < sw) memcpy(bot_b + 4, r1 + (size_t)(x + 1) * 4u, 8);
+    } else {
+        const uint8_t *r0 = y >= 0 ? s8 + (size_t)y * (size_t)sw * 4u : NULL;
+        const uint8_t *r1 = y + 1 < sh ? s8 + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
+        if (r0 && x >= 0) { const uint8_t *p = r0 + (size_t)x * 4u; for (int k = 0; k < 4; k++) top_b[k] = (uint16_t)(p[k] * 257u); }
+        if (r0 && x + 1 < sw) { const uint8_t *p = r0 + (size_t)(x + 1) * 4u; for (int k = 0; k < 4; k++) top_b[k + 4] = (uint16_t)(p[k] * 257u); }
+        if (r1 && x >= 0) { const uint8_t *p = r1 + (size_t)x * 4u; for (int k = 0; k < 4; k++) bot_b[k] = (uint16_t)(p[k] * 257u); }
+        if (r1 && x + 1 < sw) { const uint8_t *p = r1 + (size_t)(x + 1) * 4u; for (int k = 0; k < 4; k++) bot_b[k + 4] = (uint16_t)(p[k] * 257u); }
+    }
+    if ((top_b[3] | top_b[7] | bot_b[3] | bot_b[7]) == 0u) return false;
+#if defined(__SSE2__)
+    _mm_storeu_si128((__m128i *)out, sse2_bilerp_u16_pair(_mm_loadu_si128((const __m128i *)top_b),
+                                                          _mm_loadu_si128((const __m128i *)bot_b), fx, fy));
+#elif PGB_ARM64
+    vst1q_u32(out, vmovl_u16(neon_bilerp_u16_pair(vld1q_u16(top_b), vld1q_u16(bot_b), fx, fy)));
+#else
+    uint32_t tx = (uint32_t)(((fx & 0xFFFF) + 8) >> 4), itx = 4096u - tx;
+    uint32_t ty = (uint32_t)(((fy & 0xFFFF) + 8) >> 4), ity = 4096u - ty;
+    uint64_t w00 = (uint64_t)itx * ity, w10 = (uint64_t)tx * ity;
+    uint64_t w01 = (uint64_t)itx * ty,  w11 = (uint64_t)tx * ty;
+    for (int k = 0; k < 4; k++) {
+        out[k] = (uint32_t)((top_b[k] * w00 + top_b[k + 4] * w10 + bot_b[k] * w01 + bot_b[k + 4] * w11 + (1ULL << 23)) >> 24);
+    }
+#endif
+    return true;
+}
+
+static inline void over_premul16(uint16_t *d, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa) {
+    if (sa == 0u) return;
+    if (sa >= 65535u || d[3] == 0u) {
+        d[0] = (uint16_t)sr; d[1] = (uint16_t)sg; d[2] = (uint16_t)sb; d[3] = (uint16_t)sa;
+        return;
+    }
+#if defined(__SSE2__)
+    __m128i dv = _mm_loadl_epi64((const __m128i *)d);
+    __m128i inv = _mm_set1_epi16((short)(65535u - sa));
+    __m128i prod = sse2_mul16_div65535_4(dv, inv);
+    __m128i sv = _mm_set_epi32((int)sa, (int)sb, (int)sg, (int)sr);
+    _mm_storel_epi64((__m128i *)d, sse2_pack_u32_to_u16_sat(_mm_add_epi32(sv, prod)));
+#elif PGB_ARM64
+    uint16x4_t dv = vld1_u16(d);
+    uint32x4_t prod = neon_mul16_div65535_4(dv, vdup_n_u16((uint16_t)(65535u - sa)));
+    uint16_t sarr[4] = { (uint16_t)sr, (uint16_t)sg, (uint16_t)sb, (uint16_t)sa };
+    vst1_u16(d, vqadd_u16(vld1_u16(sarr), vmovn_u32(prod)));
+#else
     uint32_t inv = 65535u - sa;
     uint32_t r = sr + mul16_div65535(d[0], inv);
     uint32_t g = sg + mul16_div65535(d[1], inv);
@@ -1331,52 +1524,128 @@ static inline void over_premul16(uint16_t *d, uint32_t sr, uint32_t sg, uint32_t
     d[1] = (uint16_t)(g > 65535u ? 65535u : g);
     d[2] = (uint16_t)(b > 65535u ? 65535u : b);
     d[3] = (uint16_t)(a > 65535u ? 65535u : a);
+#endif
 }
 
-/* Integer 12-bit-weight bilinear sample into 16.24 premultiplied accumulator (zero float ops). */
-static inline bool sample_bilinear_u16_acc(const uint16_t *s16, const uint8_t *s8, int sw, int sh,
-                                           bool clamp, int64_t fx, int64_t fy, uint64_t acc[4]) {
-    if (clamp) {
-        int64_t mx = (int64_t)(sw - 1) << 16, my = (int64_t)(sh - 1) << 16;
-        fx = fx < 0 ? 0 : fx > mx ? mx : fx;
-        fy = fy < 0 ? 0 : fy > my ? my : fy;
+/* Vectorized 16-bit integer premultiplied compositing for all PDF blend modes. */
+static inline void blend_premul16_px(uint16_t *d, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa, pgb_blend_mode bm) {
+    if (sa == 0u) return;
+    if (d[3] == 0u) {
+        d[0] = (uint16_t)sr; d[1] = (uint16_t)sg; d[2] = (uint16_t)sb; d[3] = (uint16_t)sa;
+        return;
     }
-    int x = (int)(fx >> 16), y = (int)(fy >> 16);
-    if (x < -1 || y < -1 || x >= sw || y >= sh) return false;
-    uint32_t wx = (uint32_t)(((fx & 0xFFFF) + 8) >> 4);
-    uint32_t wy = (uint32_t)(((fy & 0xFFFF) + 8) >> 4);
-    uint32_t iwx = 4096u - wx, iwy = 4096u - wy;
-    uint64_t w00 = (uint64_t)iwx * iwy, w10 = (uint64_t)wx * iwy;
-    uint64_t w01 = (uint64_t)iwx * wy,  w11 = (uint64_t)wx * wy;
-    if (s16) {
-        static const uint16_t z16[4] = { 0, 0, 0, 0 };
-        const uint16_t *r0 = y >= 0 ? s16 + (size_t)y * (size_t)sw * 4u : NULL;
-        const uint16_t *r1 = y + 1 < sh ? s16 + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
-        const uint16_t *p00 = r0 && x >= 0 ? r0 + (size_t)x * 4u : z16;
-        const uint16_t *p10 = r0 && x + 1 < sw ? r0 + (size_t)(x + 1) * 4u : z16;
-        const uint16_t *p01 = r1 && x >= 0 ? r1 + (size_t)x * 4u : z16;
-        const uint16_t *p11 = r1 && x + 1 < sw ? r1 + (size_t)(x + 1) * 4u : z16;
-        if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) return false;
-        acc[0] += p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
-        acc[1] += p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
-        acc[2] += p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
-        acc[3] += p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
-        return true;
-    } else {
-        static const uint8_t z8[4] = { 0, 0, 0, 0 };
-        const uint8_t *r0 = y >= 0 ? s8 + (size_t)y * (size_t)sw * 4u : NULL;
-        const uint8_t *r1 = y + 1 < sh ? s8 + (size_t)(y + 1) * (size_t)sw * 4u : NULL;
-        const uint8_t *p00 = r0 && x >= 0 ? r0 + (size_t)x * 4u : z8;
-        const uint8_t *p10 = r0 && x + 1 < sw ? r0 + (size_t)(x + 1) * 4u : z8;
-        const uint8_t *p01 = r1 && x >= 0 ? r1 + (size_t)x * 4u : z8;
-        const uint8_t *p11 = r1 && x + 1 < sw ? r1 + (size_t)(x + 1) * 4u : z8;
-        if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) return false;
-        acc[0] += (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) * 257ULL;
-        acc[1] += (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) * 257ULL;
-        acc[2] += (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) * 257ULL;
-        acc[3] += (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11) * 257ULL;
-        return true;
+    if (bm == PGB_BM_NORMAL) {
+        over_premul16(d, sr, sg, sb, sa);
+        return;
     }
+    if (bm == PGB_BM_SCREEN) {
+#if defined(__SSE2__)
+        __m128i dv = _mm_loadl_epi64((const __m128i *)d);
+        __m128i sv16 = _mm_set_epi16(0, 0, 0, 0, (short)sa, (short)sb, (short)sg, (short)sr);
+        __m128i z = _mm_setzero_si128();
+        __m128i sum = _mm_add_epi32(_mm_unpacklo_epi16(dv, z), _mm_unpacklo_epi16(sv16, z));
+        __m128i res = _mm_sub_epi32(sum, sse2_mul16_div65535_4(dv, sv16));
+        _mm_storel_epi64((__m128i *)d, sse2_pack_u32_to_u16_sat(res));
+#elif PGB_ARM64
+        uint16_t sarr[4] = { (uint16_t)sr, (uint16_t)sg, (uint16_t)sb, (uint16_t)sa };
+        uint16x4_t dv = vld1_u16(d), sv = vld1_u16(sarr);
+        uint32x4_t res = vsubq_u32(vaddl_u16(dv, sv), neon_mul16_div65535_4(dv, sv));
+        vst1_u16(d, vqmovn_u32(res));
+#else
+        uint32_t s[4] = { sr, sg, sb, sa };
+        for (int k = 0; k < 4; k++) {
+            uint32_t v = (uint32_t)d[k] + s[k] - mul16_div65535(d[k], s[k]);
+            d[k] = (uint16_t)(v > 65535u ? 65535u : v);
+        }
+#endif
+        return;
+    }
+    if (bm == PGB_BM_MULTIPLY) {
+        uint32_t da = d[3];
+#if defined(__SSE2__)
+        __m128i dv = _mm_loadl_epi64((const __m128i *)d);
+        __m128i sv = _mm_set_epi16(0, 0, 0, 0, (short)sa, (short)sb, (short)sg, (short)sr);
+        __m128i t1 = sse2_mul16_div65535_4(dv, _mm_set1_epi16((short)(65535u - sa)));
+        __m128i t2 = sse2_mul16_div65535_4(sv, _mm_set1_epi16((short)(65535u - da)));
+        __m128i t3 = sse2_mul16_div65535_4(dv, sv);
+        _mm_storel_epi64((__m128i *)d, sse2_pack_u32_to_u16_sat(_mm_add_epi32(_mm_add_epi32(t1, t2), t3)));
+#elif PGB_ARM64
+        uint16_t sarr[4] = { (uint16_t)sr, (uint16_t)sg, (uint16_t)sb, (uint16_t)sa };
+        uint16x4_t dv = vld1_u16(d), sv = vld1_u16(sarr);
+        uint32x4_t res = vaddq_u32(vaddq_u32(neon_mul16_div65535_4(dv, vdup_n_u16((uint16_t)(65535u - sa))),
+                                             neon_mul16_div65535_4(sv, vdup_n_u16((uint16_t)(65535u - da)))),
+                                   neon_mul16_div65535_4(dv, sv));
+        vst1_u16(d, vqmovn_u32(res));
+#else
+        uint32_t s[4] = { sr, sg, sb, sa }, inv_s = 65535u - sa, inv_d = 65535u - da;
+        for (int k = 0; k < 4; k++) {
+            uint32_t v = mul16_div65535(d[k], inv_s) + mul16_div65535(s[k], inv_d) + mul16_div65535(d[k], s[k]);
+            d[k] = (uint16_t)(v > 65535u ? 65535u : v);
+        }
+#endif
+        return;
+    }
+    if (bm == PGB_BM_EXCLUSION) {
+        uint32_t s[4] = { sr, sg, sb, sa };
+        for (int k = 0; k < 3; k++) {
+            int32_t v = (int32_t)d[k] + (int32_t)s[k] - 2 * (int32_t)mul16_div65535(d[k], s[k]);
+            d[k] = (uint16_t)(v < 0 ? 0 : v > 65535 ? 65535 : v);
+        }
+        uint32_t a = (uint32_t)d[3] + sa - mul16_div65535(d[3], sa);
+        d[3] = (uint16_t)(a > 65535u ? 65535u : a);
+        return;
+    }
+    if (bm == PGB_BM_DIFFERENCE) {
+        uint32_t s[4] = { sr, sg, sb, sa }, da = d[3];
+        for (int k = 0; k < 3; k++) {
+            uint32_t p1 = mul16_div65535(s[k], da), p2 = mul16_div65535(d[k], sa);
+            int32_t v = (int32_t)d[k] + (int32_t)s[k] - 2 * (int32_t)(p1 < p2 ? p1 : p2);
+            d[k] = (uint16_t)(v < 0 ? 0 : v > 65535 ? 65535 : v);
+        }
+        uint32_t a = da + sa - mul16_div65535(da, sa);
+        d[3] = (uint16_t)(a > 65535u ? 65535u : a);
+        return;
+    }
+    if (bm == PGB_BM_DARKEN || bm == PGB_BM_LIGHTEN) {
+        uint32_t s[4] = { sr, sg, sb, sa }, da = d[3], inv_s = 65535u - sa, inv_d = 65535u - da;
+        bool is_dark = (bm == PGB_BM_DARKEN);
+        for (int k = 0; k < 3; k++) {
+            uint32_t p1 = mul16_div65535(s[k], da), p2 = mul16_div65535(d[k], sa);
+            uint32_t m = is_dark ? (p1 < p2 ? p1 : p2) : (p1 > p2 ? p1 : p2);
+            uint32_t v = mul16_div65535(d[k], inv_s) + mul16_div65535(s[k], inv_d) + m;
+            d[k] = (uint16_t)(v > 65535u ? 65535u : v);
+        }
+        uint32_t a = da + sa - mul16_div65535(da, sa);
+        d[3] = (uint16_t)(a > 65535u ? 65535u : a);
+        return;
+    }
+    const float inv = 1.0f / 65535.0f;
+    float dp[4] = { d[0] * inv, d[1] * inv, d[2] * inv, d[3] * inv };
+    float sp[4] = { sr * inv, sg * inv, sb * inv, sa * inv };
+    blend_premul_f(dp, sp, bm);
+    d[0] = pgb_f2u16(dp[0]); d[1] = pgb_f2u16(dp[1]); d[2] = pgb_f2u16(dp[2]); d[3] = pgb_f2u16(dp[3]);
+}
+
+static inline void blend_premul16_to_u8(uint8_t *q, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa, pgb_blend_mode bm) {
+    if (sa == 0u) return;
+    if (q[3] == 0u || (bm == PGB_BM_NORMAL && sa >= 65535u)) {
+        q[0] = u16_to_u8_exact(sr); q[1] = u16_to_u8_exact(sg);
+        q[2] = u16_to_u8_exact(sb); q[3] = u16_to_u8_exact(sa);
+        return;
+    }
+    uint16_t tmp[4] = { (uint16_t)(q[0] * 257u), (uint16_t)(q[1] * 257u),
+                        (uint16_t)(q[2] * 257u), (uint16_t)(q[3] * 257u) };
+    blend_premul16_px(tmp, sr, sg, sb, sa, bm);
+#if defined(__SSE2__)
+    uint32_t u = sse2_u16_to_u8_4(_mm_loadl_epi64((const __m128i *)tmp));
+    memcpy(q, &u, 4);
+#elif PGB_ARM64
+    uint32_t u = neon_u16_to_u8_4(vld1_u16(tmp));
+    memcpy(q, &u, 4);
+#else
+    q[0] = u16_to_u8_exact(tmp[0]); q[1] = u16_to_u8_exact(tmp[1]);
+    q[2] = u16_to_u8_exact(tmp[2]); q[3] = u16_to_u8_exact(tmp[3]);
+#endif
 }
 
 static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
@@ -1411,9 +1680,8 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                     || (!image && (upright ? (fabs(m.a) > 1.05 && fabs(m.d) > 1.05)
                                            : turned && (fabs(m.b) > 1.05 && fabs(m.c) > 1.05)));
     int nss = shrink <= 1.05 ? 1 : shrink >= 3.0 ? 4 : pgb_iceil(shrink);
-    const float inv_nss2 = 1.0f / (float)(nss * nss);
+    const int n2 = nss * nss;
     const uint32_t alpha_u16 = (uint32_t)(alpha * 65535.0f + 0.5f);
-    const bool fast_over_i16 = (bm == PGB_BM_NORMAL);
 
     bool is_ident = (fabs(m.a - 1.0) < 1e-6 && fabs(m.d - 1.0) < 1e-6 &&
                      fabs(m.b) < 1e-6 && fabs(m.c) < 1e-6 &&
@@ -1439,95 +1707,48 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
     int64_t fdy = fixed16(m.b, 0x1p28);
     int64_t x_end = ((int64_t)sw << 16) - 32768, y_end = ((int64_t)sh << 16) - 32768;
     int64_t ss_x[16], ss_y[16];
-    for (int k = 0; k < nss * nss; k++) {
+    int64_t min_sx = 0, max_sx = 0, min_sy = 0, max_sy = 0;
+    for (int k = 0; k < n2; k++) {
         double ox = ((double)(k % nss) + 0.5) / nss - 0.5, oy = ((double)(k / nss) + 0.5) / nss - 0.5;
         ss_x[k] = fixed16(m.a * ox + m.c * oy, 0x1p28);
         ss_y[k] = fixed16(m.b * ox + m.d * oy, 0x1p28);
+        if (k == 0 || ss_x[k] < min_sx) min_sx = ss_x[k];
+        if (k == 0 || ss_x[k] > max_sx) max_sx = ss_x[k];
+        if (k == 0 || ss_y[k] < min_sy) min_sy = ss_y[k];
+        if (k == 0 || ss_y[k] > max_sy) max_sy = ss_y[k];
     }
+    const int64_t outer_lo_x = image ? -32768 : (-65536 - max_sx);
+    const int64_t outer_hi_x = image ? (x_end - 1) : (((int64_t)sw << 16) - 1 - min_sx);
+    const int64_t outer_lo_y = image ? -32768 : (-65536 - max_sy);
+    const int64_t outer_hi_y = image ? (y_end - 1) : (((int64_t)sh << 16) - 1 - min_sy);
+    const int64_t inner_lo_x = -min_sx;
+    const int64_t inner_hi_x = ((int64_t)(sw - 1) << 16) - 1 - max_sx;
+    const int64_t inner_lo_y = -min_sy;
+    const int64_t inner_hi_y = ((int64_t)(sh - 1) << 16) - 1 - max_sy;
 
     for (int y = ty0; y < ty1; y++) {
         uint16_t *d16row = dst_hi ? (d16_base + (size_t)y * (size_t)dw * 4u) : NULL;
-        uint8_t *d8row = d8_base + (size_t)y * (size_t)dw * 4u;
+        uint8_t *d8row = d8_base ? (d8_base + (size_t)y * (size_t)dw * 4u) : NULL;
         int rcx0 = 0, rcx1 = dw;
         const uint8_t *crow = pgb_surf_clip_row(c->dst, y, &rcx0, &rcx1);
         if (dclip && !crow) continue;
+        int row_x0 = crow ? PGB_MAX(c->x0, rcx0) : c->x0;
+        int row_x1 = crow ? PGB_MIN(c->x1, rcx1) : c->x1;
+        if (row_x0 >= row_x1) continue;
         const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)dw) : NULL;
+        const bool no_masks = (!crow && !mrow && alpha_u16 == 65535u);
 
         if (is_ident) {
             const uint16_t *s16row = s16 ? (s16 + (size_t)y * (size_t)sw * 4u) : NULL;
-            const uint8_t *s8row = s8 + (size_t)y * (size_t)sw * 4u;
+            const uint8_t *s8row = s8 ? (s8 + (size_t)y * (size_t)sw * 4u) : NULL;
             const uint8_t *map = c->src->drawn ? c->src->drawn + (size_t)y * (((size_t)sw + PGB_DRAWN_PX - 1u) / PGB_DRAWN_PX) : NULL;
-            if (fast_over_i16 && dst_hi && alpha_u16 == 65535u && !crow && !mrow) {
-                for (int x = c->x0; x < c->x1;) {
-                    if (map) while (x < c->x1 && !map[x / PGB_DRAWN_PX]) x = (x / PGB_DRAWN_PX + 1) * PGB_DRAWN_PX;
-                    if (x >= c->x1) break;
-                    int to = map ? PGB_MIN((x / PGB_DRAWN_PX + 1) * PGB_DRAWN_PX, c->x1) : c->x1;
-                    for (; x < to; x++) {
-                        if (s16row) {
-                            const uint16_t *q = s16row + (size_t)x * 4u;
-                            if (q[3] != 0u) over_premul16(d16row + (size_t)x * 4u, q[0], q[1], q[2], q[3]);
-                        } else {
-                            const uint8_t *q = s8row + (size_t)x * 4u;
-                            if (q[3] != 0u) over_premul16(d16row + (size_t)x * 4u, q[0] * 257u, q[1] * 257u, q[2] * 257u, q[3] * 257u);
-                        }
-                    }
-                }
-                continue;
-            }
-            for (int x = c->x0; x < c->x1; x++) {
-                float sp[4];
-                if (s16row) {
-                    const uint16_t *q = s16row + (size_t)x * 4u;
-                    if (q[3] == 0u) continue;
-                    const float inv = 1.0f / 65535.0f;
-                    sp[0] = q[0] * inv; sp[1] = q[1] * inv; sp[2] = q[2] * inv; sp[3] = q[3] * inv;
-                } else {
-                    const uint8_t *q = s8row + (size_t)x * 4u;
-                    if (q[3] == 0u) continue;
-                    const float inv = 1.0f / 255.0f;
-                    sp[0] = q[0] * inv; sp[1] = q[1] * inv; sp[2] = q[2] * inv; sp[3] = q[3] * inv;
-                }
-                float f = alpha;
-                if (crow) f *= crow[x - rcx0] * (1.0f / 255.0f);
-                if (mrow) f *= mrow[x] * (1.0f / 255.0f);
-                if (f <= 1e-6f) continue;
-                sp[0] *= f; sp[1] *= f; sp[2] *= f; sp[3] *= f;
-                float dp[4];
-                if (dst_hi) {
-                    uint16_t *q = d16row + (size_t)x * 4u;
-                    const float inv = 1.0f / 65535.0f;
-                    dp[0] = q[0] * inv; dp[1] = q[1] * inv; dp[2] = q[2] * inv; dp[3] = q[3] * inv;
-                    blend_premul_f(dp, sp, bm);
-                    q[0] = pgb_f2u16(dp[0]); q[1] = pgb_f2u16(dp[1]); q[2] = pgb_f2u16(dp[2]); q[3] = pgb_f2u16(dp[3]);
-                } else {
-                    uint8_t *q = d8row + (size_t)x * 4u;
-                    const float inv = 1.0f / 255.0f;
-                    dp[0] = q[0] * inv; dp[1] = q[1] * inv; dp[2] = q[2] * inv; dp[3] = q[3] * inv;
-                    blend_premul_f(dp, sp, bm);
-                    q[0] = pgb_f2u8(dp[0]); q[1] = pgb_f2u8(dp[1]); q[2] = pgb_f2u8(dp[2]); q[3] = pgb_f2u8(dp[3]);
-                }
-            }
-            continue;
-        }
-
-        double py = (double)y + 0.5;
-        double bx = m.c * py + m.e + m.a * ((double)c->x0 + 0.5) - 0.5;
-        double by = m.d * py + m.f + m.b * ((double)c->x0 + 0.5) - 0.5;
-        int64_t fx_cur = fixed16(bx, 0x1p44);
-        int64_t fy_cur = fixed16(by, 0x1p44);
-        const bool no_masks = (!crow && !mrow && alpha_u16 == 65535u);
-
-        /* 1:1 integer-shifted fast path (tight-BBox forms and groups!): zero bilinear work */
-        if (!boxes && nss == 1 && fdx == 65536 && fdy == 0 && (((fx_cur + 128) | (fy_cur + 128)) & 0xff00) == 0) {
-            const int64_t sx0 = (fx_cur + 128) >> 16, sy = (fy_cur + 128) >> 16;
-            if (sy < 0 || sy >= sh) continue;
-            const int64_t shift = sx0 - c->x0;
-            const int xa = shift < 0 && c->x0 < -shift ? (int)PGB_MIN(-shift, (int64_t)c->x1) : c->x0;
-            const int xb = (int)PGB_MIN((int64_t)c->x1, (int64_t)sw - shift);
-            const uint16_t *s16row = s16 ? (s16 + (size_t)sy * (size_t)sw * 4u + shift * 4) : NULL;
-            const uint8_t  *s8row  = s8  + (size_t)sy * (size_t)sw * 4u + shift * 4;
-            if (fast_over_i16) {
-                for (int x = xa; x < xb; x++) {
+            for (int x = row_x0; x < row_x1;) {
+                if (map) while (x < row_x1 && !map[x / PGB_DRAWN_PX]) x = (x / PGB_DRAWN_PX + 1) * PGB_DRAWN_PX;
+                if (x >= row_x1) break;
+                int to = map ? PGB_MIN((x / PGB_DRAWN_PX + 1) * PGB_DRAWN_PX, row_x1) : row_x1;
+                for (; x < to; x++) {
+                    if (crow && crow[x - rcx0] == 0u) continue;
+                    if (mrow && mrow[x] == 0u) continue;
                     uint32_t sr, sg, sb, sa;
                     if (s16row) {
                         const uint16_t *q = s16row + (size_t)x * 4u;
@@ -1545,288 +1766,74 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                         if (crow) sc = mul16_div65535(sc, (uint32_t)crow[x - rcx0] * 257u);
                         if (mrow) sc = mul16_div65535(sc, (uint32_t)mrow[x] * 257u);
                         if (sc == 0u) continue;
-                        sr = mul16_div65535(sr, sc); sg = mul16_div65535(sg, sc);
-                        sb = mul16_div65535(sb, sc); sa = mul16_div65535(sa, sc);
-                        if (sa == 0u) continue;
-                    }
-                    if (dst_hi) {
-                        over_premul16(d16row + (size_t)x * 4u, sr, sg, sb, sa);
-                    } else {
-                        uint8_t *q = d8row + (size_t)x * 4u;
-                        if (sa >= 65535u) {
-                            q[0] = u16_to_u8_exact(sr); q[1] = u16_to_u8_exact(sg);
-                            q[2] = u16_to_u8_exact(sb); q[3] = 255u;
-                        } else {
-                            uint32_t inv = 65535u - sa;
-                            q[0] = u16_to_u8_exact(sr + mul16_div65535((uint32_t)q[0] * 257u, inv));
-                            q[1] = u16_to_u8_exact(sg + mul16_div65535((uint32_t)q[1] * 257u, inv));
-                            q[2] = u16_to_u8_exact(sb + mul16_div65535((uint32_t)q[2] * 257u, inv));
-                            q[3] = u16_to_u8_exact(sa + mul16_div65535((uint32_t)q[3] * 257u, inv));
+                        if (sc < 65535u) {
+                            sr = mul16_div65535(sr, sc); sg = mul16_div65535(sg, sc);
+                            sb = mul16_div65535(sb, sc); sa = mul16_div65535(sa, sc);
+                            if (sa == 0u) continue;
                         }
                     }
-                }
-            } else {
-                for (int x = xa; x < xb; x++) {
-                    float sp[4];
-                    if (s16row) {
-                        const uint16_t *q = s16row + (size_t)x * 4u;
-                        if (q[3] == 0u) continue;
-                        const float inv = 1.0f / 65535.0f;
-                        sp[0] = q[0] * inv; sp[1] = q[1] * inv; sp[2] = q[2] * inv; sp[3] = q[3] * inv;
-                    } else {
-                        const uint8_t *q = s8row + (size_t)x * 4u;
-                        if (q[3] == 0u) continue;
-                        const float inv = 1.0f / 255.0f;
-                        sp[0] = q[0] * inv; sp[1] = q[1] * inv; sp[2] = q[2] * inv; sp[3] = q[3] * inv;
-                    }
-                    float f = alpha;
-                    if (crow) f *= crow[x - rcx0] * (1.0f / 255.0f);
-                    if (mrow) f *= mrow[x] * (1.0f / 255.0f);
-                    if (f <= 1e-6f) continue;
-                    sp[0] *= f; sp[1] *= f; sp[2] *= f; sp[3] *= f;
-                    float dp[4];
-                    if (dst_hi) {
-                        uint16_t *q = d16row + (size_t)x * 4u;
-                        const float inv = 1.0f / 65535.0f;
-                        dp[0] = q[0] * inv; dp[1] = q[1] * inv; dp[2] = q[2] * inv; dp[3] = q[3] * inv;
-                        blend_premul_f(dp, sp, bm);
-                        q[0] = pgb_f2u16(dp[0]); q[1] = pgb_f2u16(dp[1]); q[2] = pgb_f2u16(dp[2]); q[3] = pgb_f2u16(dp[3]);
-                    } else {
-                        uint8_t *q = d8row + (size_t)x * 4u;
-                        const float inv = 1.0f / 255.0f;
-                        dp[0] = q[0] * inv; dp[1] = q[1] * inv; dp[2] = q[2] * inv; dp[3] = q[3] * inv;
-                        blend_premul_f(dp, sp, bm);
-                        q[0] = pgb_f2u8(dp[0]); q[1] = pgb_f2u8(dp[1]); q[2] = pgb_f2u8(dp[2]); q[3] = pgb_f2u8(dp[3]);
-                    }
+                    if (dst_hi) blend_premul16_px(d16row + (size_t)x * 4u, sr, sg, sb, sa, bm);
+                    else blend_premul16_to_u8(d8row + (size_t)x * 4u, sr, sg, sb, sa, bm);
                 }
             }
             continue;
         }
 
-        /* Fast integer 16-bit box/bilinear + Porter-Duff Over path (normal blend mode) */
-        if (fast_over_i16) {
-            const box_span row_span = boxes ? (turned ? box_span_at_mode(m.c * py + m.e, fabs(m.c) * 0.5, sw, image)
-                                                      : box_span_at_mode(m.d * py + m.f, fabs(m.d) * 0.5, sh, image))
-                                            : (box_span){ 0, 0, 0.0f, 0.0f, 0.0f };
-            if (boxes && row_span.to < row_span.from) continue;
-            const int n2 = nss * nss;
-            const uint64_t denom = (uint64_t)n2 << 24;
-            const uint64_t half = denom >> 1;
-            /* Hoisted horizontal bilinear path (fdy == 0, nss == 1, !boxes) */
-            if (!boxes && nss == 1 && fdy == 0) {
-                int64_t fy_c = fy_cur;
-                if (image) {
-                    if (fy_cur < -32768 || fy_cur >= y_end) continue;
-                    int64_t my = (int64_t)(sh - 1) << 16;
-                    fy_c = fy_c < 0 ? 0 : fy_c > my ? my : fy_c;
-                }
-                int sy = (int)(fy_c >> 16);
-                if (sy >= 0 && sy + 1 < sh) {
-                    const uint16_t *r0_16 = s16 ? s16 + (size_t)sy * (size_t)sw * 4u : NULL;
-                    const uint16_t *r1_16 = r0_16 ? r0_16 + (size_t)sw * 4u : NULL;
-                    const uint8_t  *r0_8  = s8 + (size_t)sy * (size_t)sw * 4u;
-                    const uint8_t  *r1_8  = r0_8 + (size_t)sw * 4u;
-                    const float tyf = (float)(fy_c & 0xFFFF) * (1.0f / 65536.0f);
-                    const float ityf = 1.0f - tyf;
-                    const int64_t mx = (int64_t)(sw - 1) << 16;
-                    for (int x = c->x0; x < c->x1; x++, fx_cur += fdx) {
-                        if (crow && crow[x - rcx0] == 0u) continue;
-                        if (mrow && mrow[x] == 0u) continue;
-                        if (image && (fx_cur < -32768 || fx_cur >= x_end)) continue;
-                        int64_t fx_c = fx_cur;
-                        if (image) fx_c = fx_c < 0 ? 0 : fx_c > mx ? mx : fx_c;
-                        int sx = (int)(fx_c >> 16);
-                        uint32_t sr, sg, sb, sa;
-                        if (PGB_LIKELY(sx >= 0 && sx + 1 < sw)) {
-                            float txf = (float)(fx_c & 0xFFFF) * (1.0f / 65536.0f);
-                            float itxf = 1.0f - txf;
-                            float w00 = itxf * ityf, w10 = txf * ityf, w01 = itxf * tyf, w11 = txf * tyf;
-                            if (r0_16) {
-                                const uint16_t *p00 = r0_16 + (size_t)sx * 4u, *p10 = p00 + 4;
-                                const uint16_t *p01 = r1_16 + (size_t)sx * 4u, *p11 = p01 + 4;
-                                if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) continue;
-#if defined(__SSE2__)
-                                __m128 v = _mm_add_ps(_mm_add_ps(_mm_mul_ps(load_u16x4_f32(p00), _mm_set1_ps(w00)),
-                                                                 _mm_mul_ps(load_u16x4_f32(p10), _mm_set1_ps(w10))),
-                                                      _mm_add_ps(_mm_mul_ps(load_u16x4_f32(p01), _mm_set1_ps(w01)),
-                                                                 _mm_mul_ps(load_u16x4_f32(p11), _mm_set1_ps(w11))));
-                                uint32_t out4[4];
-                                _mm_storeu_si128((__m128i *)out4, _mm_cvttps_epi32(_mm_add_ps(v, _mm_set1_ps(0.5f))));
-                                sr = out4[0]; sg = out4[1]; sb = out4[2]; sa = out4[3];
-#elif PGB_ARM64
-                                float32x4_t v = vaddq_f32(vaddq_f32(vmulq_n_f32(load_u16x4_f32(p00), w00),
-                                                                    vmulq_n_f32(load_u16x4_f32(p10), w10)),
-                                                          vaddq_f32(vmulq_n_f32(load_u16x4_f32(p01), w01),
-                                                                    vmulq_n_f32(load_u16x4_f32(p11), w11)));
-                                uint32_t out4[4];
-                                vst1q_u32(out4, vcvtq_u32_f32(vaddq_f32(v, vdupq_n_f32(0.5f))));
-                                sr = out4[0]; sg = out4[1]; sb = out4[2]; sa = out4[3];
-#else
-                                sr = (uint32_t)(p00[0]*w00 + p10[0]*w10 + p01[0]*w01 + p11[0]*w11 + 0.5f);
-                                sg = (uint32_t)(p00[1]*w00 + p10[1]*w10 + p01[1]*w01 + p11[1]*w11 + 0.5f);
-                                sb = (uint32_t)(p00[2]*w00 + p10[2]*w10 + p01[2]*w01 + p11[2]*w11 + 0.5f);
-                                sa = (uint32_t)(p00[3]*w00 + p10[3]*w10 + p01[3]*w01 + p11[3]*w11 + 0.5f);
-#endif
-                            } else {
-                                const uint8_t *p00 = r0_8 + (size_t)sx * 4u, *p10 = p00 + 4;
-                                const uint8_t *p01 = r1_8 + (size_t)sx * 4u, *p11 = p01 + 4;
-                                if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0u) continue;
-                                w00 *= 257.0f; w10 *= 257.0f; w01 *= 257.0f; w11 *= 257.0f;
-#if defined(__SSE2__)
-                                __m128 v = _mm_add_ps(_mm_add_ps(_mm_mul_ps(load_u8x4_f32(p00), _mm_set1_ps(w00)),
-                                                                 _mm_mul_ps(load_u8x4_f32(p10), _mm_set1_ps(w10))),
-                                                      _mm_add_ps(_mm_mul_ps(load_u8x4_f32(p01), _mm_set1_ps(w01)),
-                                                                 _mm_mul_ps(load_u8x4_f32(p11), _mm_set1_ps(w11))));
-                                uint32_t out4[4];
-                                _mm_storeu_si128((__m128i *)out4, _mm_cvttps_epi32(_mm_add_ps(v, _mm_set1_ps(0.5f))));
-                                sr = out4[0]; sg = out4[1]; sb = out4[2]; sa = out4[3];
-#elif PGB_ARM64
-                                float32x4_t v = vaddq_f32(vaddq_f32(vmulq_n_f32(load_u8x4_f32(p00), w00),
-                                                                    vmulq_n_f32(load_u8x4_f32(p10), w10)),
-                                                          vaddq_f32(vmulq_n_f32(load_u8x4_f32(p01), w01),
-                                                                    vmulq_n_f32(load_u8x4_f32(p11), w11)));
-                                uint32_t out4[4];
-                                vst1q_u32(out4, vcvtq_u32_f32(vaddq_f32(v, vdupq_n_f32(0.5f))));
-                                sr = out4[0]; sg = out4[1]; sb = out4[2]; sa = out4[3];
-#else
-                                sr = (uint32_t)(p00[0]*w00 + p10[0]*w10 + p01[0]*w01 + p11[0]*w11 + 0.5f);
-                                sg = (uint32_t)(p00[1]*w00 + p10[1]*w10 + p01[1]*w01 + p11[1]*w11 + 0.5f);
-                                sb = (uint32_t)(p00[2]*w00 + p10[2]*w10 + p01[2]*w01 + p11[2]*w11 + 0.5f);
-                                sa = (uint32_t)(p00[3]*w00 + p10[3]*w10 + p01[3]*w01 + p11[3]*w11 + 0.5f);
-#endif
-                            }
-                        } else {
-                            uint64_t acc[4] = { 0, 0, 0, 0 };
-                            if (!sample_bilinear_u16_acc(s16, s8, sw, sh, image, fx_cur, fy_cur, acc)) continue;
-                            sr = (uint32_t)((acc[0] + (1ULL << 23)) >> 24);
-                            sg = (uint32_t)((acc[1] + (1ULL << 23)) >> 24);
-                            sb = (uint32_t)((acc[2] + (1ULL << 23)) >> 24);
-                            sa = (uint32_t)((acc[3] + (1ULL << 23)) >> 24);
-                        }
-                        if (sa == 0u) continue;
-                        if (!no_masks) {
-                            uint32_t sc = alpha_u16;
-                            if (crow) sc = mul16_div65535(sc, (uint32_t)crow[x - rcx0] * 257u);
-                            if (mrow) sc = mul16_div65535(sc, (uint32_t)mrow[x] * 257u);
-                            if (sc == 0u) continue;
-                            sr = mul16_div65535(sr, sc); sg = mul16_div65535(sg, sc);
-                            sb = mul16_div65535(sb, sc); sa = mul16_div65535(sa, sc);
-                            if (sa == 0u) continue;
-                        }
-                        if (dst_hi) {
-                            over_premul16(d16row + (size_t)x * 4u, sr, sg, sb, sa);
-                        } else {
-                            uint8_t *q = d8row + (size_t)x * 4u;
-                            if (sa >= 65535u) {
-                                q[0] = u16_to_u8_exact(sr); q[1] = u16_to_u8_exact(sg);
-                                q[2] = u16_to_u8_exact(sb); q[3] = 255u;
-                            } else {
-                                uint32_t inv = 65535u - sa;
-                                q[0] = u16_to_u8_exact(sr + mul16_div65535((uint32_t)q[0] * 257u, inv));
-                                q[1] = u16_to_u8_exact(sg + mul16_div65535((uint32_t)q[1] * 257u, inv));
-                                q[2] = u16_to_u8_exact(sb + mul16_div65535((uint32_t)q[2] * 257u, inv));
-                                q[3] = u16_to_u8_exact(sa + mul16_div65535((uint32_t)q[3] * 257u, inv));
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
+        double py = (double)y + 0.5;
+        double bx = m.c * py + m.e + m.a * ((double)c->x0 + 0.5) - 0.5;
+        double by = m.d * py + m.f + m.b * ((double)c->x0 + 0.5) - 0.5;
+        int64_t fx_base = fixed16(bx, 0x1p44);
+        int64_t fy_base = fixed16(by, 0x1p44);
+
+        /* 1:1 integer-shifted fast path (tight-BBox forms and groups!): zero bilinear work */
+        if (!boxes && nss == 1 && fdx == 65536 && fdy == 0 && (((fx_base + 128) | (fy_base + 128)) & 0xff00) == 0) {
+            const int64_t sx0 = (fx_base + 128) >> 16, sy = (fy_base + 128) >> 16;
+            if (sy < 0 || sy >= sh) continue;
+            const int64_t shift = sx0 - c->x0;
+            const int xa = shift < 0 && row_x0 < -shift ? (int)PGB_MIN(-shift, (int64_t)row_x1) : row_x0;
+            const int xb = (int)PGB_MIN((int64_t)row_x1, (int64_t)sw - shift);
+            const uint16_t *s16row = s16 ? (s16 + (size_t)sy * (size_t)sw * 4u + shift * 4) : NULL;
+            const uint8_t  *s8row  = s8  ? (s8  + (size_t)sy * (size_t)sw * 4u + shift * 4) : NULL;
+            for (int x = xa; x < xb; x++) {
                 if (crow && crow[x - rcx0] == 0u) continue;
                 if (mrow && mrow[x] == 0u) continue;
-                if (!boxes && image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
                 uint32_t sr, sg, sb, sa;
-                if (boxes) {
-                    box_span at_loc;
-                    const box_span *at = x_spans ? &x_spans[x - c->x0] : NULL;
-                    if (!at) {
-                        const double px_mid = (double)x + 0.5;
-                        at_loc = turned ? box_span_at_mode(m.b * px_mid + m.f, fabs(m.b) * 0.5, sh, image)
-                                        : box_span_at_mode(m.a * px_mid + m.e, fabs(m.a) * 0.5, sw, image);
-                        at = &at_loc;
-                    }
-                    if (at->to < at->from) continue;
-                    uint32_t px[4];
-                    sample_box_u16(s16, s8, sw, turned ? &row_span : at, turned ? at : &row_span, px);
-                    sr = px[0]; sg = px[1]; sb = px[2]; sa = px[3];
+                if (s16row) {
+                    const uint16_t *q = s16row + (size_t)x * 4u;
+                    sa = q[3];
+                    if (sa == 0u) continue;
+                    sr = q[0]; sg = q[1]; sb = q[2];
                 } else {
-                    uint64_t acc[4] = { 0, 0, 0, 0 };
-                    if (nss == 1) {
-                        if (!sample_bilinear_u16_acc(s16, s8, sw, sh, image, fx_cur, fy_cur, acc)) continue;
-                    } else {
-                        bool any = false;
-                        for (int k = 0; k < n2; k++) {
-                            any |= sample_bilinear_u16_acc(s16, s8, sw, sh, image, fx_cur + ss_x[k], fy_cur + ss_y[k], acc);
-                        }
-                        if (!any) continue;
-                    }
-                    if (nss == 1) {
-                        sr = (uint32_t)((acc[0] + (1ULL << 23)) >> 24);
-                        sg = (uint32_t)((acc[1] + (1ULL << 23)) >> 24);
-                        sb = (uint32_t)((acc[2] + (1ULL << 23)) >> 24);
-                        sa = (uint32_t)((acc[3] + (1ULL << 23)) >> 24);
-                    } else if (n2 == 4) {
-                        sr = (uint32_t)((acc[0] + (1ULL << 25)) >> 26);
-                        sg = (uint32_t)((acc[1] + (1ULL << 25)) >> 26);
-                        sb = (uint32_t)((acc[2] + (1ULL << 25)) >> 26);
-                        sa = (uint32_t)((acc[3] + (1ULL << 25)) >> 26);
-                    } else if (n2 == 16) {
-                        sr = (uint32_t)((acc[0] + (1ULL << 27)) >> 28);
-                        sg = (uint32_t)((acc[1] + (1ULL << 27)) >> 28);
-                        sb = (uint32_t)((acc[2] + (1ULL << 27)) >> 28);
-                        sa = (uint32_t)((acc[3] + (1ULL << 27)) >> 28);
-                    } else {
-                        sr = (uint32_t)((acc[0] + half) / denom);
-                        sg = (uint32_t)((acc[1] + half) / denom);
-                        sb = (uint32_t)((acc[2] + half) / denom);
-                        sa = (uint32_t)((acc[3] + half) / denom);
-                    }
+                    const uint8_t *q = s8row + (size_t)x * 4u;
+                    sa = q[3];
+                    if (sa == 0u) continue;
+                    sr = q[0] * 257u; sg = q[1] * 257u; sb = q[2] * 257u; sa *= 257u;
                 }
-                if (sa == 0u) continue;
                 if (!no_masks) {
                     uint32_t sc = alpha_u16;
                     if (crow) sc = mul16_div65535(sc, (uint32_t)crow[x - rcx0] * 257u);
                     if (mrow) sc = mul16_div65535(sc, (uint32_t)mrow[x] * 257u);
                     if (sc == 0u) continue;
-                    sr = mul16_div65535(sr, sc);
-                    sg = mul16_div65535(sg, sc);
-                    sb = mul16_div65535(sb, sc);
-                    sa = mul16_div65535(sa, sc);
-                    if (sa == 0u) continue;
-                }
-                if (dst_hi) {
-                    over_premul16(d16row + (size_t)x * 4u, sr, sg, sb, sa);
-                } else {
-                    uint8_t *q = d8row + (size_t)x * 4u;
-                    if (sa >= 65535u) {
-                        q[0] = u16_to_u8_exact(sr);
-                        q[1] = u16_to_u8_exact(sg);
-                        q[2] = u16_to_u8_exact(sb);
-                        q[3] = 255u;
-                    } else {
-                        uint32_t inv = 65535u - sa;
-                        q[0] = u16_to_u8_exact(sr + mul16_div65535((uint32_t)q[0] * 257u, inv));
-                        q[1] = u16_to_u8_exact(sg + mul16_div65535((uint32_t)q[1] * 257u, inv));
-                        q[2] = u16_to_u8_exact(sb + mul16_div65535((uint32_t)q[2] * 257u, inv));
-                        q[3] = u16_to_u8_exact(sa + mul16_div65535((uint32_t)q[3] * 257u, inv));
+                    if (sc < 65535u) {
+                        sr = mul16_div65535(sr, sc); sg = mul16_div65535(sg, sc);
+                        sb = mul16_div65535(sb, sc); sa = mul16_div65535(sa, sc);
+                        if (sa == 0u) continue;
                     }
                 }
+                if (dst_hi) blend_premul16_px(d16row + (size_t)x * 4u, sr, sg, sb, sa, bm);
+                else blend_premul16_to_u8(d8row + (size_t)x * 4u, sr, sg, sb, sa, bm);
             }
             continue;
         }
 
-        const box_span row_span = boxes ? (turned ? box_span_at_mode(m.c * py + m.e, fabs(m.c) * 0.5, sw, image)
-                                                  : box_span_at_mode(m.d * py + m.f, fabs(m.d) * 0.5, sh, image))
-                                        : (box_span){ 0, 0, 0.0f, 0.0f, 0.0f };
-        if (boxes && row_span.to < row_span.from) continue;
-
-        for (int x = c->x0; x < c->x1; x++, fx_cur += fdx, fy_cur += fdy) {
-            if (crow && crow[x - rcx0] == 0u) continue;
-            if (mrow && mrow[x] == 0u) continue;
-            if (!boxes && image && (fx_cur < -32768 || fy_cur < -32768 || fx_cur >= x_end || fy_cur >= y_end)) continue;
-            float sp[4];
-            if (boxes) {
+        /* Upright/turned exact box reduction path */
+        if (boxes) {
+            const box_span row_span = turned ? box_span_at_mode(m.c * py + m.e, fabs(m.c) * 0.5, sw, image)
+                                             : box_span_at_mode(m.d * py + m.f, fabs(m.d) * 0.5, sh, image);
+            if (row_span.to < row_span.from) continue;
+            for (int x = row_x0; x < row_x1; x++) {
+                if (crow && crow[x - rcx0] == 0u) continue;
+                if (mrow && mrow[x] == 0u) continue;
                 box_span at_loc;
                 const box_span *at = x_spans ? &x_spans[x - c->x0] : NULL;
                 if (!at) {
@@ -1836,41 +1843,142 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                     at = &at_loc;
                 }
                 if (at->to < at->from) continue;
-                sample_box_f(s16, s8, sw, turned ? &row_span : at, turned ? at : &row_span, sp);
-            } else if (nss == 1) {
-                if (!sample_bilinear_hi(s16, s8, sw, sh, image, fx_cur, fy_cur, sp)) continue;
-            } else {
-                float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                bool any = false;
-                for (int k = 0; k < nss * nss; k++) {
-                    float t[4];
-                    if (!sample_bilinear_hi(s16, s8, sw, sh, image, fx_cur + ss_x[k], fy_cur + ss_y[k], t)) continue;
-                    any = true;
-                    acc[0] += t[0]; acc[1] += t[1]; acc[2] += t[2]; acc[3] += t[3];
+                uint32_t px[4];
+                sample_box_u16(s16, s8, sw, turned ? &row_span : at, turned ? at : &row_span, px);
+                uint32_t sr = px[0], sg = px[1], sb = px[2], sa = px[3];
+                if (sa == 0u) continue;
+                if (!no_masks) {
+                    uint32_t sc = alpha_u16;
+                    if (crow) sc = mul16_div65535(sc, (uint32_t)crow[x - rcx0] * 257u);
+                    if (mrow) sc = mul16_div65535(sc, (uint32_t)mrow[x] * 257u);
+                    if (sc == 0u) continue;
+                    if (sc < 65535u) {
+                        sr = mul16_div65535(sr, sc); sg = mul16_div65535(sg, sc);
+                        sb = mul16_div65535(sb, sc); sa = mul16_div65535(sa, sc);
+                        if (sa == 0u) continue;
+                    }
                 }
-                if (!any) continue;
-                sp[0] = acc[0] * inv_nss2; sp[1] = acc[1] * inv_nss2; sp[2] = acc[2] * inv_nss2; sp[3] = acc[3] * inv_nss2;
+                if (dst_hi) blend_premul16_px(d16row + (size_t)x * 4u, sr, sg, sb, sa, bm);
+                else blend_premul16_to_u8(d8row + (size_t)x * 4u, sr, sg, sb, sa, bm);
             }
-            if (sp[3] <= 1e-7f) continue;
-            float f = alpha;
-            if (crow) f *= crow[x - rcx0] * (1.0f / 255.0f);
-            if (mrow) f *= mrow[x] * (1.0f / 255.0f);
-            if (f <= 1e-6f) continue;
-            sp[0] *= f; sp[1] *= f; sp[2] *= f; sp[3] *= f;
-            float dp[4];
-            if (dst_hi) {
-                uint16_t *q = d16row + (size_t)x * 4u;
-                const float inv = 1.0f / 65535.0f;
-                dp[0] = q[0] * inv; dp[1] = q[1] * inv; dp[2] = q[2] * inv; dp[3] = q[3] * inv;
-                blend_premul_f(dp, sp, bm);
-                q[0] = pgb_f2u16(dp[0]); q[1] = pgb_f2u16(dp[1]); q[2] = pgb_f2u16(dp[2]); q[3] = pgb_f2u16(dp[3]);
+            continue;
+        }
+
+        /* Clip scanline to the exact source parallelogram (O(1), eliminates all empty rotated AABB corners!) */
+        int xa = row_x0, xb = row_x1;
+        clip_linear_range(fx_base, fdx, c->x0, outer_lo_x, outer_hi_x, &xa, &xb);
+        clip_linear_range(fy_base, fdy, c->x0, outer_lo_y, outer_hi_y, &xa, &xb);
+        if (xa >= xb) continue;
+
+        /* Strict interior [xi0, xi1) where all nss*nss subsamples lie strictly inside [0..sw-2] x [0..sh-2] */
+        int xi0 = xa, xi1 = xb;
+        if (sw >= 2 && sh >= 2 && inner_lo_x <= inner_hi_x && inner_lo_y <= inner_hi_y) {
+            clip_linear_range(fx_base, fdx, c->x0, inner_lo_x, inner_hi_x, &xi0, &xi1);
+            clip_linear_range(fy_base, fdy, c->x0, inner_lo_y, inner_hi_y, &xi0, &xi1);
+        } else {
+            xi0 = xi1 = xa;
+        }
+
+        /* Unified 16-bit integer SIMD bilinear + supersample + blend for ALL blend modes! */
+        int64_t fx_cur = fx_base + (int64_t)(xa - c->x0) * fdx;
+        int64_t fy_cur = fy_base + (int64_t)(xa - c->x0) * fdy;
+        for (int x = xa; x < xb; x++, fx_cur += fdx, fy_cur += fdy) {
+            if (crow && crow[x - rcx0] == 0u) continue;
+            if (mrow && mrow[x] == 0u) continue;
+            const bool inside = (x >= xi0 && x < xi1);
+            uint32_t sr, sg, sb, sa;
+            if (nss == 1) {
+                uint32_t px[4];
+                if (inside) {
+                    if (!sample_bilinear_u16_fast_in(s16, s8, sw, fx_cur, fy_cur, px)) continue;
+                } else {
+                    if (!sample_bilinear_u16_safe(s16, s8, sw, sh, image, fx_cur, fy_cur, px)) continue;
+                }
+                sr = px[0]; sg = px[1]; sb = px[2]; sa = px[3];
             } else {
-                uint8_t *q = d8row + (size_t)x * 4u;
-                const float inv = 1.0f / 255.0f;
-                dp[0] = q[0] * inv; dp[1] = q[1] * inv; dp[2] = q[2] * inv; dp[3] = q[3] * inv;
-                blend_premul_f(dp, sp, bm);
-                q[0] = pgb_f2u8(dp[0]); q[1] = pgb_f2u8(dp[1]); q[2] = pgb_f2u8(dp[2]); q[3] = pgb_f2u8(dp[3]);
+                uint32_t acc[4] = { 0, 0, 0, 0 };
+                bool any = false;
+                if (inside && s16) {
+#if defined(__SSE2__)
+                    __m128i vacc = _mm_setzero_si128();
+                    for (int k = 0; k < n2; k++) {
+                        int64_t sfx = fx_cur + ss_x[k], sfy = fy_cur + ss_y[k];
+                        const uint16_t *p00 = s16 + ((size_t)(sfy >> 16) * (size_t)sw + (size_t)(sfx >> 16)) * 4u;
+                        const uint16_t *p01 = p00 + (size_t)sw * 4u;
+                        if ((p00[3] | p00[7] | p01[3] | p01[7]) == 0u) continue;
+                        any = true;
+                        vacc = _mm_add_epi32(vacc, sse2_bilerp_u16_pair(_mm_loadu_si128((const __m128i *)p00),
+                                                                        _mm_loadu_si128((const __m128i *)p01), sfx, sfy));
+                    }
+                    if (!any) continue;
+                    _mm_storeu_si128((__m128i *)acc, vacc);
+#elif PGB_ARM64
+                    uint32x4_t vacc = vdupq_n_u32(0u);
+                    for (int k = 0; k < n2; k++) {
+                        int64_t sfx = fx_cur + ss_x[k], sfy = fy_cur + ss_y[k];
+                        const uint16_t *p00 = s16 + ((size_t)(sfy >> 16) * (size_t)sw + (size_t)(sfx >> 16)) * 4u;
+                        const uint16_t *p01 = p00 + (size_t)sw * 4u;
+                        if ((p00[3] | p00[7] | p01[3] | p01[7]) == 0u) continue;
+                        any = true;
+                        vacc = vaddw_u16(vacc, neon_bilerp_u16_pair(vld1q_u16(p00), vld1q_u16(p01), sfx, sfy));
+                    }
+                    if (!any) continue;
+                    vst1q_u32(acc, vacc);
+#else
+                    for (int k = 0; k < n2; k++) {
+                        uint32_t px[4];
+                        if (!sample_bilinear_u16_fast_in(s16, NULL, sw, fx_cur + ss_x[k], fy_cur + ss_y[k], px)) continue;
+                        any = true;
+                        acc[0] += px[0]; acc[1] += px[1]; acc[2] += px[2]; acc[3] += px[3];
+                    }
+                    if (!any) continue;
+#endif
+                } else if (inside) {
+                    for (int k = 0; k < n2; k++) {
+                        uint32_t px[4];
+                        if (!sample_bilinear_u16_fast_in(s16, s8, sw, fx_cur + ss_x[k], fy_cur + ss_y[k], px)) continue;
+                        any = true;
+                        acc[0] += px[0]; acc[1] += px[1]; acc[2] += px[2]; acc[3] += px[3];
+                    }
+                    if (!any) continue;
+                } else {
+                    for (int k = 0; k < n2; k++) {
+                        uint32_t px[4];
+                        if (!sample_bilinear_u16_safe(s16, s8, sw, sh, image, fx_cur + ss_x[k], fy_cur + ss_y[k], px)) continue;
+                        any = true;
+                        acc[0] += px[0]; acc[1] += px[1]; acc[2] += px[2]; acc[3] += px[3];
+                    }
+                    if (!any) continue;
+                }
+                if (n2 == 4) {
+                    sr = (acc[0] + 2u) >> 2; sg = (acc[1] + 2u) >> 2;
+                    sb = (acc[2] + 2u) >> 2; sa = (acc[3] + 2u) >> 2;
+                } else if (n2 == 9) {
+                    sr = (acc[0] + 4u) / 9u; sg = (acc[1] + 4u) / 9u;
+                    sb = (acc[2] + 4u) / 9u; sa = (acc[3] + 4u) / 9u;
+                } else if (n2 == 16) {
+                    sr = (acc[0] + 8u) >> 4; sg = (acc[1] + 8u) >> 4;
+                    sb = (acc[2] + 8u) >> 4; sa = (acc[3] + 8u) >> 4;
+                } else {
+                    uint32_t half = (uint32_t)n2 >> 1;
+                    sr = (acc[0] + half) / (uint32_t)n2; sg = (acc[1] + half) / (uint32_t)n2;
+                    sb = (acc[2] + half) / (uint32_t)n2; sa = (acc[3] + half) / (uint32_t)n2;
+                }
             }
+            if (sa == 0u) continue;
+            if (!no_masks) {
+                uint32_t sc = alpha_u16;
+                if (crow) sc = mul16_div65535(sc, (uint32_t)crow[x - rcx0] * 257u);
+                if (mrow) sc = mul16_div65535(sc, (uint32_t)mrow[x] * 257u);
+                if (sc == 0u) continue;
+                if (sc < 65535u) {
+                    sr = mul16_div65535(sr, sc); sg = mul16_div65535(sg, sc);
+                    sb = mul16_div65535(sb, sc); sa = mul16_div65535(sa, sc);
+                    if (sa == 0u) continue;
+                }
+            }
+            if (dst_hi) blend_premul16_px(d16row + (size_t)x * 4u, sr, sg, sb, sa, bm);
+            else blend_premul16_to_u8(d8row + (size_t)x * 4u, sr, sg, sb, sa, bm);
         }
     }
     if (x_spans && x_spans != x_spans_stk) free(x_spans);
