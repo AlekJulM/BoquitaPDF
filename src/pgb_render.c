@@ -5385,12 +5385,15 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         sub.doc = doc; sub.surf = dst; sub.resources = res;
         sub.ext_clip = pgb_surf_save_clip(dst);
         sub.page_to_dev = full_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
+        if (nthreads > 1 && !pgb_in_parallel()) sub.later = pgb_later_new(dst, nthreads);
         form_inherits(&sub, from, full_ctm, full_ctm);
         pgb_path_init(&sub.path);
         pgb_path_init(&sub.text_clip_path);
         run_content_stream_obj(&sub, form_obj);
         exec_content_end(&sub);
         flush_stroke_batch(&sub);
+        later_settle(&sub);
+        pgb_later_free(sub.later);
         free_ir_pool(&sub);
         free(sub.dot_mask);
         free(sub.hair_room.p);
@@ -5461,6 +5464,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             sub.doc = doc; sub.surf = &tex; sub.resources = res;
             sub.ext_clip = pgb_surf_save_clip(&tex);
             sub.page_to_dev = form_to_tex; sub.nthreads = nthreads; sub.depth = depth + 1;
+            if (nthreads > 1 && !pgb_in_parallel() && !tex.rgba16) sub.later = pgb_later_new(&tex, nthreads);
             form_inherits(&sub, from, full_ctm, form_to_tex);
             pgb_path_init(&sub.path);
             pgb_path_init(&sub.text_clip_path);
@@ -5474,6 +5478,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             exec_content_end(&sub);
             materialize_lt_if_active(&sub, false);
             flush_stroke_batch(&sub);
+            later_settle(&sub);
+            pgb_later_free(sub.later);
             doc->tex_nesting--;
             pgb_clip_lt_free(sub.lt);
             free(sub.dot_mask);
@@ -9175,7 +9181,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
  * and the clip and the soft mask stay as they were (Q, gs, and clip commits look) */
 static bool op_lets_wait(const uint8_t *op, size_t len) {
     static const char one[] = "mlcvyhSsfFBbqQgGkKwdiJjM'\"Wn";
-    static const char two[] = "BTETTfTmTdTDT*TjTJTcTwTzTLTsTrcmrgRGref*B*b*csCSscSCW*gs";
+    static const char two[] = "BTETTfTmTdTDT*TjTJTcTwTzTLTsTrcmrgRGref*B*b*csCSscSCW*gsriMPDPBXEX";
     if (len == 1) return memchr(one, *op, sizeof(one) - 1) != NULL;
     if (len == 2) for (size_t i = 0; i + 1 < sizeof(two); i += 2) if (op[0] == (uint8_t)two[i] && op[1] == (uint8_t)two[i + 1]) return true;
     if (len == 3) {

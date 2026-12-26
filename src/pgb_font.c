@@ -353,6 +353,7 @@ static void append_path_subpaths(pgb_path *dst, const pgb_path *src) {
 #define GLYPH_PX_TOL 0.01
 
 static inline void text_settle(void);
+static inline int text_nthreads(int nthreads);
 static bool later_add_glyph_path(pgb_path *dev_path, pgb_surface *surf,
                                  float fr, float fg, float fb, float fa,
                                  pgb_blend_mode bm, const uint8_t *smask);
@@ -370,18 +371,19 @@ static void emit_dev_glyph_path(pgb_path *dev_path, pgb_surface *surf,
         return;
     }
 
+    int nt = text_nthreads(nthreads);
     text_settle();
     bool do_fill   = (render_mode == 0 || render_mode == 2 || render_mode == 4 || render_mode == 6);
     bool do_stroke = (render_mode == 1 || render_mode == 2 || render_mode == 5 || render_mode == 6);
     bool do_clip   = (render_mode >= 4 && render_mode <= 7 && clip_out != NULL);
 
     if (do_fill && surf) {
-        pgb_raster_fill(surf, dev_path, pgb_mat_ident(), false, fr, fg, fb, fa, bm, smask, nthreads);
+        pgb_raster_fill(surf, dev_path, pgb_mat_ident(), false, fr, fg, fb, fa, bm, smask, nt);
     }
     if (do_stroke && surf) {
         double sw = stroke_dev_w > 0.5 ? stroke_dev_w : 1.0;
         pgb_raster_stroke(surf, dev_path, pgb_mat_ident(), sw, 0, 0, 10.0,
-                          NULL, 0, 0.0, fr, fg, fb, fa, bm, smask, nthreads);
+                          NULL, 0, 0.0, fr, fg, fb, fa, bm, smask, nt);
     }
     if (do_clip) {
         append_path_subpaths(clip_out, dev_path);
@@ -613,6 +615,7 @@ static inline double tj_take(tj_cursor *c, size_t offset) {
 typedef struct sub_glyph {
     const pgb_path *path;
     double width;
+    int8_t sign; /* cached pgb_path_simple_sign(path): -1, 0, +1 */
 } sub_glyph;
 
 /* Finds a glyph by name, else by Unicode value, else (code >= 0) through the font's own encoding. */
@@ -646,7 +649,6 @@ typedef struct std14_cache_slot {
     uint8_t gl_real[256];
     uint8_t gl_have[256];
     uint8_t gl_done[256];
-    uint8_t gl_sign[256]; /* 0=unknown, sign+2=cached pgb_path_simple_sign */
     double width[256];
     bool valid;
     uint64_t stamp;
@@ -846,7 +848,7 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
     pgb_path dev_path;
     pgb_path_init(&dev_path);
     dev_path.px_tol = GLYPH_PX_TOL;
-    bool apart = (cs != NULL && render_mode != 3 && len > 0);
+    bool apart = (render_mode != 3 && len > 0);
     int line_sign = 0;
     size_t prev_sub = 0;
     float reach_prev = -1e30f, reach = -1e30f;
@@ -855,7 +857,7 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
     double pen_x = 0.0;
     for (size_t i = 0; i < len; i++) {
         uint8_t code = str[i];
-        sub_glyph gl = { NULL, 0.0 };
+        sub_glyph gl = { NULL, 0.0, 0 };
         bool real = false, have_gl = false, from_pdf = false;
         double w = 0.0;
         if (cs && cs->gl_done[code]) {
@@ -902,10 +904,7 @@ static bool render_std14_text(pgb_doc *doc, const pgb_obj *font_dict,
             sub_glyph_append(&dev_path, &gl, real ? STD14_HELV : sid, from_pdf && !twin ? w : 0.0,
                              (pgb_mat){ 0.001 * font_size * th, 0.0, 0.0, 0.001 * font_size, pen_x, trise }, t2d);
             if (apart && dev_path.subs_len > first_sub) {
-                if (!cs->gl_sign[code]) {
-                    cs->gl_sign[code] = (uint8_t)(pgb_path_simple_sign(gl.path) + 2);
-                }
-                int sign = (int)cs->gl_sign[code] - 2;
+                int sign = (int)gl.sign;
                 if (line_sign == 0) line_sign = sign;
                 apart = sign != 0 && sign == line_sign &&
                         pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
@@ -1058,6 +1057,8 @@ typedef struct ttf_cache_slot {
     const pgb_obj *gid_fdict;
     uint16_t code_gid[256];
     uint8_t code_gid_ok[256];
+    const pgb_obj *tricky_fdict;
+    bool tricky_val;
     uint64_t stamp;
 } ttf_cache_slot;
 
@@ -2613,6 +2614,9 @@ bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, const pgb_path *pat
 }
 
 static inline void text_settle(void) { if (g_later) pgb_later_settle(g_later); }
+static inline int text_nthreads(int nthreads) {
+    return (g_later && g_later->nthreads > nthreads) ? g_later->nthreads : nthreads;
+}
 
 static bool later_add_glyph_path(pgb_path *dev_path, pgb_surface *surf,
                                  float fr, float fg, float fb, float fa,
@@ -3347,6 +3351,7 @@ typedef struct cff_fd_cached {
 typedef struct cff_glyph_ent {
     uint16_t gid;
     uint8_t used;
+    int8_t sign;
     pgb_mat mat;
     pgb_path path;
 } cff_glyph_ent;
@@ -3567,14 +3572,14 @@ static uint16_t cff_cache_cid_gid(cff_cache_slot *slot, uint32_t cid) {
 }
 
 static const pgb_path *cff_cache_get_glyph(cff_cache_slot *slot, uint16_t gid,
-                                           pgb_path *fallback, pgb_mat *out_mat) {
+                                           pgb_path *fallback, pgb_mat *out_mat, int *out_sign) {
     if (slot->gtab) {
         size_t mask = slot->gcap - 1u;
         size_t h = ((size_t)gid * 2654435761u) & mask;
         for (size_t step = 0; step < slot->gcap; step++) {
             cff_glyph_ent *e = &slot->gtab[(h + step) & mask];
             if (!e->used) break;
-            if (e->gid == gid) { *out_mat = e->mat; return &e->path; }
+            if (e->gid == gid) { *out_mat = e->mat; *out_sign = (int)e->sign; return &e->path; }
         }
     }
     if (slot->glen < 4096u) {
@@ -3604,14 +3609,17 @@ static const pgb_path *cff_cache_get_glyph(cff_cache_slot *slot, uint16_t gid,
             pgb_path_init(&e->path);
             cff_face_glyph_fast(&slot->face, slot->fds, slot->n_fd, gid, &e->path, &e->mat);
             pgb_path_ensure_flat(&e->path);
+            e->sign = (int8_t)pgb_path_simple_sign(&e->path);
             slot->glen++;
             *out_mat = e->mat;
+            *out_sign = (int)e->sign;
             return &e->path;
         }
     }
     pgb_path_reset(fallback);
     cff_face_glyph_fast(&slot->face, slot->fds, slot->n_fd, gid, fallback, out_mat);
     pgb_path_ensure_flat(fallback);
+    *out_sign = 0;
     return fallback;
 }
 
@@ -3635,6 +3643,12 @@ static bool render_cff_run_cached(cff_cache_slot *slot, const uint8_t *cff, size
     pgb_path_init(&dev_path);
     pgb_path_init(&fallback_path);
     dev_path.px_tol = GLYPH_PX_TOL;
+    bool apart = (slot != NULL && render_mode != 3 && n_glyphs > 0);
+    int line_sign = 0;
+    size_t prev_sub = 0;
+    float reach_prev = -1e30f, reach = -1e30f;
+    const double ul = hypot(t2d.a, t2d.b);
+    const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
     for (size_t i = 0; i < n_glyphs; i++) {
         uint16_t gid = items[i].gid;
         if (cid_mode && dv->is_cid) {
@@ -3643,9 +3657,10 @@ static bool render_cff_run_cached(cff_cache_slot *slot, const uint8_t *cff, size
         }
         if (render_mode != 3 && gid < face->cs_ix.count) {
             pgb_mat gfm;
+            int gsign = 0;
             const pgb_path *gp = NULL;
             if (slot) {
-                gp = cff_cache_get_glyph(slot, gid, &fallback_path, &gfm);
+                gp = cff_cache_get_glyph(slot, gid, &fallback_path, &gfm, &gsign);
             } else {
                 pgb_path_reset(&fallback_path);
                 cff_face_glyph(face, gid, &fallback_path, &gfm);
@@ -3653,9 +3668,22 @@ static bool render_cff_run_cached(cff_cache_slot *slot, const uint8_t *cff, size
                 gp = &fallback_path;
             }
             if (gp && gp->subs_len > 0) {
+                const size_t first_sub = dev_path.subs_len;
                 pgb_mat sc = { font_size * th, 0.0, 0.0, font_size,
                                pen_x + items[i].off_x, pen_y + items[i].off_y + trise };
                 append_transformed_path(&dev_path, gp, pgb_mat_mul(pgb_mat_mul(gfm, sc), t2d));
+                if (apart && dev_path.subs_len > first_sub) {
+                    double gdet = gfm.a * gfm.d - gfm.b * gfm.c;
+                    if (items[i].vertical || fabs(gdet) <= 1e-18) {
+                        apart = false;
+                    } else {
+                        int sign = gdet < 0.0 ? -gsign : gsign;
+                        if (line_sign == 0) line_sign = sign;
+                        apart = sign != 0 && sign == line_sign &&
+                                pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                        prev_sub = first_sub;
+                    }
+                }
             }
         }
         if (items[i].has_adv) {
@@ -3671,6 +3699,7 @@ static bool render_cff_run_cached(cff_cache_slot *slot, const uint8_t *cff, size
     if (out_adv_y) *out_adv_y = pen_y;
 
     if (dev_path.subs_len > 0) {
+        dev_path.simple = apart;
         double dev_h = fabs(font_size) * pgb_mat_scale(t2d);
         emit_dev_glyph_path(&dev_path, surf, r, g, b, alpha, bm, smask,
                             render_mode, clip_out, dev_h * 0.04, nthreads);
@@ -3859,9 +3888,11 @@ typedef struct sub_font {
     cff_index str_ix, gsubr_ix, cs_ix, lsubr_ix;
     cff_dict_vals dv;
     uint16_t code_gid[256];
+    uint16_t uni_fast[256];
     uint32_t *uni;         /* Unicode value per glyph */
     pgb_path **paths;      /* flattened outline per glyph, built on first use, never freed */
     double *widths;
+    int8_t *signs;         /* cached pgb_path_simple_sign per glyph */
 } sub_font;
 
 static sub_font g_sub_fonts[PGB_STD_CFF_COUNT];
@@ -3915,12 +3946,17 @@ static bool sub_font_load(sub_font *f, const uint8_t *cff, size_t len) {
     f->uni = (uint32_t *)calloc(n, sizeof(uint32_t));
     f->paths = (pgb_path **)calloc(n, sizeof(pgb_path *));
     f->widths = (double *)calloc(n, sizeof(double));
-    if (!f->uni || !f->paths || !f->widths) return false;
+    f->signs = (int8_t *)calloc(n, sizeof(int8_t));
+    if (!f->uni || !f->paths || !f->widths || !f->signs) return false;
     for (uint32_t sid = 1; sid < 391u + f->str_ix.count; sid++) {
         uint16_t gid = cff_find_gid_by_sid_or_cid(cff, len, f->dv.charset_off, n, sid);
         char nm[64];
         const char *name = gid ? cff_sid_name(&f->str_ix, sid, nm, sizeof(nm)) : NULL;
         if (name && gid < n) f->uni[gid] = glyph_name_to_unicode(name);
+    }
+    for (uint16_t g = 1; g < n; g++) {
+        uint32_t u = f->uni[g];
+        if (u > 0 && u < 256u && !f->uni_fast[u]) f->uni_fast[u] = g;
     }
     return true;
 }
@@ -4019,6 +4055,7 @@ typedef struct sys_entry {
     uint32_t key; /* style << 24 | character, 0 when free */
     double width;
     pgb_path *path; /* NULL: no installed font has it */
+    int8_t sign;
 } sys_entry;
 
 static sys_entry *g_sys_map;
@@ -4064,6 +4101,7 @@ static bool sys_entry_fill(sys_entry *e, const sys_face *f, uint32_t uni) {
         ttf_build_glyph_path(&f->tf, gid, (pgb_mat){ s, 0, 0, s, 0, 0 }, p);
         pgb_path_ensure_flat(p);
     }
+    e->sign = (int8_t)pgb_path_simple_sign(p);
     e->path = p;
     return true;
 }
@@ -4086,6 +4124,7 @@ static bool sys_font_glyph(uint32_t uni, int style, sub_glyph *out) {
     }
     out->path = e->path;
     out->width = e->width;
+    out->sign = e->sign;
     return e->path != NULL;
 }
 
@@ -4210,6 +4249,7 @@ static bool installed_glyph(int font, uint32_t uni, sub_glyph *out) {
     if (e) {
         out->path = e->path;
         out->width = e->width;
+        out->sign = e->sign;
     }
     pthread_mutex_unlock(&g_sub_mu);
     return out->path != NULL;
@@ -4230,6 +4270,7 @@ static bool sub_font_glyph(std14_id sid, const char *name, uint32_t uni, int cod
         if (name) gid = cff_find_gid_by_name(src->data, src->len, &f->str_ix, f->dv.charset_off, f->cs_ix.count, name);
         if (gid == 0 && uni == 0xA0u) uni = 0x20u;
         if (gid == 0 && uni == 0xADu) uni = 0x2Du;
+        if (gid == 0 && uni > 0 && uni < 256u) gid = f->uni_fast[uni];
         for (uint16_t g = 1; gid == 0 && uni != 0 && g < f->cs_ix.count; g++) {
             if (f->uni[g] == uni) gid = g;
         }
@@ -4252,12 +4293,14 @@ static bool sub_font_glyph(std14_id sid, const char *name, uint32_t uni, int cod
                 cs2_exec(&ctx, csp, csl, 0);
                 pgb_path_ensure_flat(gp);
                 f->widths[gid] = ctx.has_width ? f->dv.nom_width + ctx.width_delta : f->dv.def_width;
+                f->signs[gid] = (int8_t)pgb_path_simple_sign(gp);
                 f->paths[gid] = gp;
             }
         }
         if (gid != 0 && gid < f->cs_ix.count && f->paths[gid]) {
             out->path = f->paths[gid];
             out->width = f->widths[gid];
+            out->sign = f->signs[gid];
             found = true;
         }
     }
@@ -4621,10 +4664,11 @@ typedef struct t1_cache_slot {
     t1_glyph *glyphs;
     size_t nglyphs;
     t1_builtin_enc *benc;
-    /* Per-glyph flattened outline & width cache (when nglyphs <= 4096) */
+    /* Per-glyph flattened outline, width & simple-sign cache (when nglyphs <= 4096) */
     pgb_path *gpaths;
     double *gwx;
     uint8_t *gdone;
+    int8_t *gsign;
     size_t gcap;
     /* Per-kept font_dict code->glyph_idx & /Widths cache */
     const pgb_obj *last_fdict;
@@ -4649,6 +4693,7 @@ static void t1_cache_slot_clear(t1_cache_slot *s) {
     free(s->gpaths);
     free(s->gwx);
     free(s->gdone);
+    free(s->gsign);
     free(s->benc);
     free(s->glyphs);
     free(s->subrs);
@@ -4849,14 +4894,19 @@ static t1_cache_slot *t1_cache_get(pgb_doc *doc, const pgb_obj *ff_stm, const ui
     return slot;
 }
 
-static const pgb_path *t1_cache_get_glyph(t1_cache_slot *slot, size_t gidx, pgb_path *fallback, double *out_wx) {
+static const pgb_path *t1_cache_get_glyph(t1_cache_slot *slot, size_t gidx, pgb_path *fallback,
+                                          double *out_wx, int *out_sign) {
     if (gidx < 4096u && gidx < slot->nglyphs) {
         if (!slot->gpaths && slot->nglyphs <= 4096u) {
             slot->gpaths = (pgb_path *)calloc(slot->nglyphs, sizeof(pgb_path));
             slot->gwx = (double *)calloc(slot->nglyphs, sizeof(double));
             slot->gdone = (uint8_t *)calloc(slot->nglyphs, 1);
-            if (slot->gpaths && slot->gwx && slot->gdone) slot->gcap = slot->nglyphs;
-            else { free(slot->gpaths); free(slot->gwx); free(slot->gdone); slot->gpaths = NULL; slot->gwx = NULL; slot->gdone = NULL; }
+            slot->gsign = (int8_t *)calloc(slot->nglyphs, sizeof(int8_t));
+            if (slot->gpaths && slot->gwx && slot->gdone && slot->gsign) slot->gcap = slot->nglyphs;
+            else {
+                free(slot->gpaths); free(slot->gwx); free(slot->gdone); free(slot->gsign);
+                slot->gpaths = NULL; slot->gwx = NULL; slot->gdone = NULL; slot->gsign = NULL;
+            }
         }
         if (slot->gdone && gidx < slot->gcap) {
             if (!slot->gdone[gidx]) {
@@ -4872,9 +4922,11 @@ static const pgb_path *t1_cache_get_glyph(t1_cache_slot *slot, size_t gidx, pgb_
                 t1_cs_exec(&ctx, slot->glyphs[gidx].data, slot->glyphs[gidx].len, 0);
                 pgb_path_ensure_flat(&slot->gpaths[gidx]);
                 slot->gwx[gidx] = ctx.wx;
+                slot->gsign[gidx] = (int8_t)pgb_path_simple_sign(&slot->gpaths[gidx]);
                 slot->gdone[gidx] = 1;
             }
             *out_wx = slot->gwx[gidx];
+            *out_sign = (int)slot->gsign[gidx];
             return &slot->gpaths[gidx];
         }
     }
@@ -4890,6 +4942,7 @@ static const pgb_path *t1_cache_get_glyph(t1_cache_slot *slot, size_t gidx, pgb_
     t1_cs_exec(&ctx, slot->glyphs[gidx].data, slot->glyphs[gidx].len, 0);
     pgb_path_ensure_flat(fallback);
     *out_wx = ctx.wx;
+    *out_sign = 0;
     return fallback;
 }
 
@@ -4922,6 +4975,13 @@ static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_
     pgb_path_init(&dev_path);
     pgb_path_init(&fallback_path);
     dev_path.px_tol = GLYPH_PX_TOL;
+    double fm_det = slot->fm.a * slot->fm.d - slot->fm.b * slot->fm.c;
+    bool apart = (!owned_local && render_mode != 3 && len > 0 && fabs(fm_det) > 1e-18);
+    int line_sign = 0;
+    size_t prev_sub = 0;
+    float reach_prev = -1e30f, reach = -1e30f;
+    const double ul = hypot(t2d.a, t2d.b);
+    const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
 
     const bool kept = !owned_local && !items && pgb_obj_is_kept(doc, font_dict);
     if (!owned_local && !kept && !items) slot->last_fdict = NULL;
@@ -4951,8 +5011,9 @@ static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_
         double gw_cs = 0.0;
         if (gidx >= 0) {
             const pgb_path *gp = NULL;
+            int gsign = 0;
             if (!owned_local) {
-                gp = t1_cache_get_glyph(slot, (size_t)gidx, &fallback_path, &gw_cs);
+                gp = t1_cache_get_glyph(slot, (size_t)gidx, &fallback_path, &gw_cs, &gsign);
             } else {
                 pgb_path_reset(&fallback_path);
                 t1_cs_ctx ctx;
@@ -4969,10 +5030,22 @@ static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_
                 gp = &fallback_path;
             }
             if (render_mode != 3 && gp && gp->subs_len > 0) {
+                const size_t first_sub = dev_path.subs_len;
                 pgb_mat sc = { font_size * th, 0.0, 0.0, font_size, pen_x + (items ? items[i].off_x : 0.0),
                                pen_y + (items ? items[i].off_y : 0.0) + trise };
                 pgb_mat g2d = pgb_mat_mul(pgb_mat_mul(slot->fm, sc), t2d);
                 append_transformed_path(&dev_path, gp, g2d);
+                if (apart && dev_path.subs_len > first_sub) {
+                    if (items && items[i].vertical) {
+                        apart = false;
+                    } else {
+                        int sign = gsign;
+                        if (line_sign == 0) line_sign = sign;
+                        apart = sign != 0 && sign == line_sign &&
+                                pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                        prev_sub = first_sub;
+                    }
+                }
             }
         }
         if (items) {
@@ -5004,6 +5077,7 @@ static bool render_type1_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_
     if (out_adv_y) *out_adv_y = pen_y;
 
     if (dev_path.subs_len > 0) {
+        dev_path.simple = apart;
         double dev_h = fabs(font_size) * pgb_mat_scale(t2d);
         emit_dev_glyph_path(&dev_path, surf, r, g, b, alpha, bm, smask,
                             render_mode, clip_out, dev_h * 0.04, nthreads);
@@ -5455,40 +5529,100 @@ static bool turns_with_line(uint32_t u) {
            u == 0xFF3D || (u >= 0xFF5B && u <= 0xFF5E);
 }
 
-static void render_substitute_run(pgb_doc *doc, const pgb_obj *cidf, const pgb_obj *fd, const glyph_run_item *items, size_t ng,
+typedef struct type0_sub_cache {
+    bool init;
+    std14_id sid;
+    int inst;
+    struct {
+        uint32_t uni;
+        sub_glyph gl;
+        uint8_t real;
+        uint8_t have;
+        uint8_t used;
+    } gl[256];
+} type0_sub_cache;
+
+static void render_substitute_run(pgb_doc *doc, const pgb_obj *cidf, const pgb_obj *fd,
+                                  type0_sub_cache *sc, const glyph_run_item *items, size_t ng,
                                   double font_size, double th, double trise, pgb_mat tm, pgb_mat ctm,
                                   pgb_surface *surf, float r, float g, float b, float alpha,
                                   pgb_blend_mode bm, const uint8_t *smask,
                                   int render_mode, pgb_path *clip_out, int nthreads) {
-    pgb_obj *bf = pgb_dict_val(doc, cidf, "BaseFont");
-    int64_t flags = 0;
-    if (fd) pgb_obj_as_int(pgb_dict_val(doc, fd, "Flags"), &flags);
-    std14_id sid = match_std14_font((bf && bf->type == PGB_OBJ_NAME) ? bf->u.name : NULL, flags);
-    const int inst = installed_font((bf && bf->type == PGB_OBJ_NAME) ? bf->u.name : NULL);
+    std14_id sid;
+    int inst;
+    if (sc && sc->init) {
+        sid = sc->sid;
+        inst = sc->inst;
+    } else {
+        pgb_obj *bf = pgb_dict_val(doc, cidf, "BaseFont");
+        int64_t flags = 0;
+        if (fd) pgb_obj_as_int(pgb_dict_val(doc, fd, "Flags"), &flags);
+        sid = match_std14_font((bf && bf->type == PGB_OBJ_NAME) ? bf->u.name : NULL, flags);
+        inst = installed_font((bf && bf->type == PGB_OBJ_NAME) ? bf->u.name : NULL);
+        if (sc) { sc->sid = sid; sc->inst = inst; sc->init = true; }
+    }
     pgb_mat t2d = pgb_mat_mul(tm, ctm);
     pgb_path dev_path;
     pgb_path_init(&dev_path);
     dev_path.px_tol = GLYPH_PX_TOL;
+    bool apart = (render_mode != 3 && ng > 0);
+    int line_sign = 0;
+    size_t prev_sub = 0;
+    float reach_prev = -1e30f, reach = -1e30f;
+    const double ul = hypot(t2d.a, t2d.b);
+    const float ux = ul > 0.0 ? (float)(t2d.a / ul) : 1.0f, uy = ul > 0.0 ? (float)(t2d.b / ul) : 0.0f;
     double px = 0.0, py = 0.0;
     for (size_t i = 0; i < ng; i++) {
-        sub_glyph gl = { NULL, 0.0 };
-        const bool real = installed_glyph(inst, items[i].uni, &gl);
-        if (real || (items[i].uni != 0 && sub_font_glyph(sid, NULL, items[i].uni, -1, &gl))) {
+        const uint32_t u = items[i].uni;
+        sub_glyph gl = { NULL, 0.0, 0 };
+        bool real = false, have = false;
+        if (sc && u != 0u) {
+            uint32_t h = (u * 2654435761u) >> 24;
+            if (sc->gl[h].used && sc->gl[h].uni == u) {
+                gl = sc->gl[h].gl;
+                real = sc->gl[h].real != 0;
+                have = sc->gl[h].have != 0;
+            } else {
+                real = installed_glyph(inst, u, &gl);
+                have = real || sub_font_glyph(sid, NULL, u, -1, &gl);
+                sc->gl[h].uni = u;
+                sc->gl[h].gl = gl;
+                sc->gl[h].real = real ? 1 : 0;
+                sc->gl[h].have = have ? 1 : 0;
+                sc->gl[h].used = 1;
+            }
+        } else {
+            real = installed_glyph(inst, u, &gl);
+            have = real || (u != 0u && sub_font_glyph(sid, NULL, u, -1, &gl));
+        }
+        if (have && gl.path) {
             pgb_mat g2t = { 0.001 * font_size * th, 0.0, 0.0, 0.001 * font_size,
                             px + items[i].off_x, py + items[i].off_y + trise };
             /* A quarter turn around the middle of the em box, which goes from -120 to 880 */
             const pgb_mat turn = { 0.0, -1.0, 1.0, 0.0, 120.0, 880.0 };
-            const uint32_t u = items[i].uni;
             const bool turned = items[i].vertical && turns_with_line(u);
             if (turned) g2t = pgb_mat_mul(turn, g2t);
             /* Ideographs and kana are square in every font: other widths only set them apart */
             const bool square = turned || (u >= 0x2E80 && !(u >= 0xFF61 && u <= 0xFFDC));
+            const size_t first_sub = dev_path.subs_len;
             sub_glyph_append(&dev_path, &gl, real ? STD14_HELV : sid, square ? 0.0 : items[i].width, g2t, t2d);
+            if (apart && dev_path.subs_len > first_sub) {
+                if (items[i].vertical) {
+                    apart = false;
+                } else {
+                    int sign = (int)gl.sign;
+                    if (line_sign == 0) line_sign = sign;
+                    apart = sign != 0 && sign == line_sign &&
+                            pgb_path_piece_apart(&dev_path, prev_sub, first_sub, ux, uy, &reach_prev, &reach);
+                    prev_sub = first_sub;
+                }
+            }
         }
         px += items[i].adv_x;
         py += items[i].adv_y;
     }
     if (dev_path.subs_len > 0) {
+        dev_path.simple = apart;
         emit_dev_glyph_path(&dev_path, surf, r, g, b, alpha, bm, smask, render_mode, clip_out,
                             fabs(font_size) * pgb_mat_scale(t2d) * 0.04, nthreads);
     }
@@ -5597,6 +5731,8 @@ typedef struct type0_cache_slot {
     uint32_t w_fast_len;
     cid_w_range *w_ranges;
     size_t n_w_ranges, cap_w_ranges;
+    bool tricky;
+    type0_sub_cache sub;
     bool valid;
     uint64_t stamp;
 } type0_cache_slot;
@@ -5801,6 +5937,7 @@ static bool type0_init_slot(pgb_doc *doc, const pgb_obj *font_dict, const pgb_ob
         }
         if (tuo) pgb_obj_free(tus);
     }
+    s->tricky = ttf_pdf_font_tricky(doc, font_dict, cidf, fd);
     type0_build_w_cache(doc, w_arr, s);
     return true;
 }
@@ -5928,7 +6065,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
 
     /* 4. Dispatch to FontFile2 (TrueType) or FontFile3 (CFF / CIDFontType0) */
     bool handled = false;
-    const bool force_vm = ttf_pdf_font_tricky(doc, font_dict, cidf, fd);
+    const bool force_vm = slot->tricky;
     if (slot->embedded && items && ng > 0) {
         pgb_obj *ff2 = pgb_dict_get(fd, "FontFile2");
         pgb_obj *ff3 = pgb_dict_get(fd, "FontFile3");
@@ -6002,7 +6139,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
         if (out_adv_x) *out_adv_x = px;
         if (out_adv_y) *out_adv_y = py;
         if (render_mode != 3) {
-            render_substitute_run(doc, cidf, fd, items, ng, font_size, th, trise, tm, ctm, surf,
+            render_substitute_run(doc, cidf, fd, &slot->sub, items, ng, font_size, th, trise, tm, ctm, surf,
                                   r, g, b, alpha, bm, smask, render_mode, clip_out, nthreads);
         }
         handled = true;
@@ -6064,7 +6201,7 @@ static bool render_gbk_text(pgb_doc *doc, const pgb_obj *font, const pgb_obj *fd
     if (wo) pgb_obj_free(widths);
     if (out_adv_x) *out_adv_x = total;
     if (render_mode != 3) {
-        render_substitute_run(doc, font, fd, items, ng, font_size, th, trise, tm, ctm, surf, r, g, b, alpha, bm, smask,
+        render_substitute_run(doc, font, fd, NULL, items, ng, font_size, th, trise, tm, ctm, surf, r, g, b, alpha, bm, smask,
                               render_mode, clip_out, nthreads);
     }
     free(items);
@@ -6238,7 +6375,16 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
                 items[i].has_adv = true;
             }
             if (wo) pgb_obj_free(warr);
-            const bool force_vm = ttf_pdf_font_tricky(doc, font, NULL, fd);
+            bool force_vm;
+            if (kept && cslot->tricky_fdict == font) {
+                force_vm = cslot->tricky_val;
+            } else {
+                force_vm = ttf_pdf_font_tricky(doc, font, NULL, fd);
+                if (kept) {
+                    cslot->tricky_fdict = font;
+                    cslot->tricky_val = force_vm;
+                }
+            }
             handled = render_truetype_run_cached(cslot, ttf_data, ttf_len, force_vm, items, len,
                                                  font_size, tc, tw, tz, trise, tm, ctm, surf,
                                                  fr, fg, fb, fa, bm, smask,
