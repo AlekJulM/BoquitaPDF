@@ -1,6 +1,9 @@
 name: Internet Corpus Accuracy & Interactivity Benchmark
 
 on:
+  push:
+    branches: [ v5-wip ]
+    paths: [ .github/workflows/internet-check.yml ]
   workflow_dispatch:
     inputs:
       runner:
