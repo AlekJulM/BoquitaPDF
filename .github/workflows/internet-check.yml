@@ -164,7 +164,7 @@ jobs:
         env:
           MODE: ${{ github.event.inputs.mode }}
 
-      - name: Benchmark timed internet sessions (pasar, abrir, ampliar: HEAD vs v3.2.1)
+      - name: Benchmark timed internet sessions (pasar, abrir, ampliar - HEAD vs v3.2.1)
         run: |
           if [ "${MODE:-both}" = "diag" ]; then exit 0; fi
           /tmp/venv/bin/python3 - <<'PY'
