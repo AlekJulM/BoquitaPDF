@@ -378,6 +378,12 @@ static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_
     int x0 = (ox0 < 0) ? -ox0 : 0;
     int y1 = (oy0 + oh > gp->h) ? (gp->h - oy0) : oh;
     int x1 = (ox0 + ow > gp->w) ? (gp->w - ox0) : ow;
+    if (obj_surf->track_dirty) {
+        if (obj_surf->dirty_x0 > x0) x0 = obj_surf->dirty_x0;
+        if (obj_surf->dirty_y0 > y0) y0 = obj_surf->dirty_y0;
+        if (obj_surf->dirty_x1 < x1) x1 = obj_surf->dirty_x1;
+        if (obj_surf->dirty_y1 < y1) y1 = obj_surf->dirty_y1;
+    }
     if (x0 >= x1 || y0 >= y1) return;
     const bool has_clip = (clip_surf != NULL && clip_surf->clip != NULL);
     const bool ko = gp->knockout;
@@ -691,6 +697,7 @@ static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *d
         }
     }
     if (dy0 >= dy1) return;
+    if (!parent_grp) pgb_surface_mark_dirty_full(dst);
     group_exit_ctx ctx = {
         .gp = gp, .dst = dst, .parent_grp = parent_grp,
         .grp_alpha = grp_alpha, .grp_bm = grp_bm, .smask = smask,
@@ -1280,6 +1287,7 @@ static inline void rc_apply_clip(render_ctx *rc) {
 
 static void flush_specks(render_ctx *rc) {
     const int W = rc->surf->w;
+    pgb_surface_mark_dirty(rc->surf, rc->dot_x0, rc->dot_y0, rc->dot_x1, rc->dot_y1);
     const uint32_t ink[3] = { rc->dot_r, rc->dot_g, rc->dot_b };
     for (int y = rc->dot_y0; y < rc->dot_y1; y++) {
         const size_t row = (size_t)y * (size_t)W;
@@ -1331,6 +1339,7 @@ static void flush_dot_batch(render_ctx *rc) {
     int y1 = rc->dot_y1 > H ? H : rc->dot_y1;
     int x0 = rc->dot_x0 < 0 ? 0 : rc->dot_x0;
     int x1 = rc->dot_x1 > W ? W : rc->dot_x1;
+    pgb_surface_mark_dirty(rc->surf, x0, y0, x1, y1);
     uint8_t cr = rc->dot_r, cg = rc->dot_g, cb = rc->dot_b;
     const gs_state *g = &rc->stk[rc->sp];
     const uint8_t *clip = (!g->clip_is_rect) ? rc->surf->clip : NULL;
@@ -1473,6 +1482,7 @@ enum { LT_RUN_NEED = 8, LT_BOX_PAINTS = 64 };
 
 /* What the session of rc->lt gathered over a clip mask: its pixels through that mask, and the mask cut by its clips */
 static void lt_over_mask(render_ctx *rc, bool need_clip_mask) {
+    pgb_surface_mark_dirty_full(rc->surf);
     const int W = rc->surf->w, H = rc->surf->h;
     const size_t npx = (size_t)W * (size_t)H;
     if (rc->lt_session < 2 * LT_RUN_NEED && rc->lt_run_need < (1 << 20)) rc->lt_run_need *= 2;
@@ -2859,14 +2869,22 @@ static void paint_alpha_with_pattern_box(render_ctx *rc, const pgb_surface *obj,
     if (out_dirty) out_dirty[0] = out_dirty[1] = out_dirty[2] = out_dirty[3] = 0;
     if (!obj || !obj->rgba || obj->w <= 0 || obj->h <= 0) return;
     int ow = obj->w, oh = obj->h;
+    int scan_x0 = 0, scan_y0 = 0, scan_x1 = ow, scan_y1 = oh;
+    if (obj->track_dirty) {
+        scan_x0 = PGB_MAX(0, obj->dirty_x0);
+        scan_y0 = PGB_MAX(0, obj->dirty_y0);
+        scan_x1 = PGB_MIN(ow, obj->dirty_x1);
+        scan_y1 = PGB_MIN(oh, obj->dirty_y1);
+        if (scan_x0 >= scan_x1 || scan_y0 >= scan_y1) return;
+    }
     int y0 = oh, y1 = 0, x0 = ow, x1 = 0;
     const bool use_clip = apply_surf_clip && rc->surf->clip != NULL;
-    for (int y = 0; y < oh; y++) {
+    for (int y = scan_y0; y < scan_y1; y++) {
         int rcx0 = 0, rcx1 = rc->surf->w;
         const uint8_t *crow = use_clip ? pgb_surf_clip_row(rc->surf, oy + y, &rcx0, &rcx1) : NULL;
         if (use_clip && !crow) continue;
-        int sx0 = crow ? PGB_MAX(0, rcx0 - ox) : 0;
-        int sx1 = crow ? PGB_MIN(ow, rcx1 - ox) : ow;
+        int sx0 = crow ? PGB_MAX(scan_x0, rcx0 - ox) : scan_x0;
+        int sx1 = crow ? PGB_MIN(scan_x1, rcx1 - ox) : scan_x1;
         if (sx0 >= sx1) continue;
         const uint8_t *row = obj->rgba + (size_t)y * (size_t)ow * 4u;
         int a = sx0, e = sx1;
@@ -3273,6 +3291,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         }
 
         pgb_surface_begin_u8_write(rc->surf);
+        pgb_surface_mark_dirty_full(gi.dst);
         int pred = 1, p_colors = 1, p_bpc = 8, p_cols = 1;
         bool is_enc = (rc->doc->crypt && rc->doc->crypt->active);
         const bool in_file = !dec && !is_enc && !img_obj->u.stm.mem && pgb_stream_is_flate(rc->doc, img_obj, &pred, &p_colors, &p_bpc, &p_cols);
@@ -4081,6 +4100,7 @@ static int render_shading_obj(render_ctx *rc, const pgb_obj *sh, int sh_num, pgb
 }
 
 static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pgb_mat sh_ctm) {
+    pgb_surface_mark_dirty_full(rc->surf);
     gs_state *g = &rc->stk[rc->sp];
     int64_t sh_type = 0;
     pgb_obj_as_int(pgb_dict_val(rc->doc, sh, "ShadingType"), &sh_type);
@@ -5335,6 +5355,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             clear_cached_font(&sub);
             pgb_path_free(&sub.path);
             pgb_path_free(&sub.text_clip_path);
+            pgb_surface_free(&sub.t3_obj);
             free(code);
         }
         if (r_owned) pgb_obj_free(res);
@@ -5473,6 +5494,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         free(box_clip);
         pgb_path_free(&sub.path);
         pgb_path_free(&sub.text_clip_path);
+        pgb_surface_free(&sub.t3_obj);
         if (r_owned) pgb_obj_free(res);
         return 0;
     }
@@ -5575,6 +5597,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             clear_cached_font(&sub);
             pgb_path_free(&sub.path);
             pgb_path_free(&sub.text_clip_path);
+            pgb_surface_free(&sub.t3_obj);
             free(code);
         }
         pgb_surf_clear_clip(&tex);
@@ -5730,6 +5753,7 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     pgb_surf_restore_clip(surf, sub.ext_clip);
     pgb_path_free(&sub.path);
     pgb_path_free(&sub.text_clip_path);
+    pgb_surface_free(&sub.t3_obj);
 }
 
 void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
@@ -6618,6 +6642,7 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
                 &tex, direct_dst ? direct_dst : obj, mask, mx0, my0, mw,
                 direct_dst != NULL, au8, d2t, box, x_taps
             };
+            pgb_surface_mark_dirty(sc.dst, box.x0, box.y0, box.x1, box.y1);
             pgb_parallel_for((box.y1 - box.y0 + 15) / 16, rc->nthreads, tile_sample_task, &sc);
             if (x_taps && x_taps != x_taps_stk) free(x_taps);
             did_direct = (direct_dst != NULL);
@@ -6669,6 +6694,7 @@ static void paint_pattern_mask_box(render_ctx *rc, const pgb_obj *po, int num, b
     gs_state saved = *g;
     pgb_surface *surf = rc->surf;
     pgb_surface_begin_u8_write(surf);
+    pgb_surface_mark_dirty(surf, mx0, my0, mx0 + mw, my0 + mh);
     if (sh && !rc->grp && !has_bg) {
         /* Straight onto the page, with the bounded shape as the clip */
         pgb_clip_state old = pgb_surf_save_clip(surf);
@@ -7350,6 +7376,7 @@ static void paint_both(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
     /* The stroke goes over what was there before the fill; the fill stays in the share of each pixel it leaves free */
     pgb_surface *surf = rc->surf;
     pgb_surface_begin_u8_write(surf);
+    pgb_surface_mark_dirty(surf, box[0], box[1], box[2], box[3]);
     const int w = box[2] - box[0], h = box[3] - box[1];
     const size_t row = (size_t)surf->w * 4u, small = (size_t)w * 4u;
     uint8_t *at = surf->rgba + (size_t)box[1] * row + (size_t)box[0] * 4u;
@@ -7437,7 +7464,7 @@ static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *
             pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ox, -(double)oy };
             use_ctm = pgb_mat_mul(g->ctm, shift);
         } else {
-            if (pat && rc->depth == 0 && rc->t3_obj.rgba &&
+            if (rc->t3_obj.rgba &&
                 rc->t3_obj.w == rc->surf->w && rc->t3_obj.h == rc->surf->h) {
                 obj = rc->t3_obj;
                 memset(&rc->t3_obj, 0, sizeof(rc->t3_obj));
@@ -7447,6 +7474,7 @@ static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *
             }
             pgb_surf_restore_clip(&obj, pgb_surf_save_clip(rc->surf));
         }
+        pgb_surface_dirty_reset(&obj);
     }
     t3_gs_snap snap;
     snap.sr = g->sr; snap.sg = g->sg; snap.sb = g->sb;
@@ -7465,22 +7493,22 @@ static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *
                                    paints ? 0 : 3, adv_x, adv_y, rc->nthreads, rc->depth);
     g_t3_text_gs = outer;
     pgb_surf_clear_clip(&obj);
-    int dirty[4] = { 0, 0, 0, 0 };
     if (ok && pat) {
-        paint_alpha_with_pattern_box(rc, &obj, ox, oy, false, dirty);
+        paint_alpha_with_pattern_box(rc, &obj, ox, oy, false, NULL);
     } else if (ok && apart) {
         if (bounded) group_commit_object_box(rc->grp, &obj, ox, oy, NULL, false, 0, 0, 0, g->ca, g->bm, g->smask);
         else group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
     }
-    if (pat && !bounded && rc->depth == 0 && !rc->t3_obj.rgba && obj.rgba) {
-        if (dirty[2] > dirty[0] && dirty[3] > dirty[1]) {
-            size_t span = (size_t)(dirty[2] - dirty[0]) * 4u;
-            for (int y = dirty[1]; y < dirty[3]; y++) {
-                memset(obj.rgba + ((size_t)y * (size_t)obj.w + (size_t)dirty[0]) * 4u, 0, span);
+    if (apart && !bounded && !rc->t3_obj.rgba && obj.rgba) {
+        int zx0 = PGB_MAX(0, obj.dirty_x0), zy0 = PGB_MAX(0, obj.dirty_y0);
+        int zx1 = PGB_MIN(obj.w, obj.dirty_x1), zy1 = PGB_MIN(obj.h, obj.dirty_y1);
+        if (zx1 > zx0 && zy1 > zy0) {
+            size_t span = (size_t)(zx1 - zx0) * 4u;
+            for (int y = zy0; y < zy1; y++) {
+                memset(obj.rgba + ((size_t)y * (size_t)obj.w + (size_t)zx0) * 4u, 0, span);
             }
-        } else if (!ok) {
-            memset(obj.rgba, 0, (size_t)obj.w * (size_t)obj.h * 4u);
         }
+        obj.track_dirty = false;
         rc->t3_obj = obj;
     } else {
         pgb_surface_free(&obj);
@@ -7821,6 +7849,7 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     clear_cached_font(&sub);
     pgb_path_free(&sub.path);
     pgb_path_free(&sub.text_clip_path);
+    pgb_surface_free(&sub.t3_obj);
     if (r_owned) pgb_obj_free(res);
     free(code);
     free(box_clip);
@@ -9003,6 +9032,7 @@ static PGB_ALWAYS_INLINE int subpx_poly_to_pixels(const float *tx, const float *
 /* What a tiny polygon leaves on a pixel, already multiplied by its coverage. The clip comes last, on the rounded values:
  * the slices of a wave do not know it */
 static PGB_ALWAYS_INLINE void paint_dot(pgb_surface *surf, int x, int y, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa) {
+    pgb_surface_mark_dirty(surf, x, y, x + 1, y + 1);
     if (surf->clip) {
         const uint32_t c = pgb_surf_clip_px(surf, x, y);
         if (c == 0) return;

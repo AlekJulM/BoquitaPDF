@@ -1644,6 +1644,7 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
 
     bool pat_opaque = dag.pats[cur_pat].is_opaque;
     bool fast_opaque = (pat_opaque && bm == PGB_BM_NORMAL && alpha >= 0.999 && !dst->clip && !smask && !fill_mask);
+    pgb_surface_mark_dirty_full(dst);
 
     /* Exact Finite Lattice Quotient Z^2 / Lambda (only when pattern is fully opaque and unmasked) */
     bool used_quotient = false;

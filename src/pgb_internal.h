@@ -706,7 +706,35 @@ typedef struct pgb_surface {
     bool clip_bounded; /* when true and clip != NULL, clip covers [clip_x0..+clip_w) x [clip_y0..+clip_h) */
     int clip_x0, clip_y0, clip_w, clip_h;
     bool sharp_enlarge; /* image without /Interpolate: exact flat-texel box filter when enlarged */
+    bool track_dirty;   /* when true, rasterizers update dirty_x0..dirty_y1 bounds on main thread */
+    int dirty_x0, dirty_y0, dirty_x1, dirty_y1;
 } pgb_surface;
+
+static inline void pgb_surface_dirty_reset(pgb_surface *s) {
+    if (!s) return;
+    s->track_dirty = true;
+    s->dirty_x0 = s->w; s->dirty_y0 = s->h;
+    s->dirty_x1 = 0;    s->dirty_y1 = 0;
+}
+
+static inline void pgb_surface_mark_dirty(pgb_surface *s, int x0, int y0, int x1, int y1) {
+    if (PGB_LIKELY(!s || !s->track_dirty)) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > s->w) x1 = s->w;
+    if (y1 > s->h) y1 = s->h;
+    if (x0 >= x1 || y0 >= y1) return;
+    if (x0 < s->dirty_x0) s->dirty_x0 = x0;
+    if (y0 < s->dirty_y0) s->dirty_y0 = y0;
+    if (x1 > s->dirty_x1) s->dirty_x1 = x1;
+    if (y1 > s->dirty_y1) s->dirty_y1 = y1;
+}
+
+static inline void pgb_surface_mark_dirty_full(pgb_surface *s) {
+    if (PGB_LIKELY(!s || !s->track_dirty)) return;
+    s->dirty_x0 = 0; s->dirty_y0 = 0;
+    s->dirty_x1 = s->w; s->dirty_y1 = s->h;
+}
 
 typedef struct pgb_clip_state {
     uint8_t *clip;
@@ -908,7 +936,7 @@ static inline void pgb_path_moveto(pgb_path *p, double x, double y) {
     if (!p->defer_flatten) {
         if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) pgb_path_grow_subs(p);
         if (PGB_UNLIKELY(p->pts_len >= p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 1);
-        p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 1u, false };
+        p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 1u, false, 0, 0 };
         p->pts[p->pts_len++] = (pgb_pt){ (float)x, (float)y };
     } else {
         p->has_deferred_cubics = true;
@@ -969,7 +997,7 @@ static inline void pgb_path_rect(pgb_path *p, double x, double y, double w, doub
     if (!p->defer_flatten) {
         if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) pgb_path_grow_subs(p);
         if (PGB_UNLIKELY(p->pts_len + 4 > p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 4);
-        p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 4u, true };
+        p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 4u, true, 0, 0 };
         pgb_pt *dst = p->pts + p->pts_len;
         float fx = (float)x, fy = (float)y, fx2 = (float)(x + w), fy2 = (float)(y + h);
         dst[0] = (pgb_pt){ fx, fy };

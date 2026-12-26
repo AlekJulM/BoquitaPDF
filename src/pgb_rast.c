@@ -2660,6 +2660,7 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
     }
 
     pgb_parallel_fn task_fn = (src_hi || dst_hi) ? comp_surf_hi_task : comp_surf_task;
+    pgb_surface_mark_dirty(dst, x0, y0, x1, y1);
 
     comp_surf_ctx ctx = { dst, src, dst_to_src, (float)alpha, bm, smask, x0, x1, y0, y1,
                           x_spans, dx0, dx1, su0, su1, upright, turned, boxes, is_ident };
@@ -5347,6 +5348,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                 int in_x1 = pgb_ifloorf(rx1); if (in_x1 > ix1) in_x1 = ix1;
                 if (in_x0 > in_x1) in_x0 = in_x1 = ix0;
                 size_t area_px = (size_t)(ix1 - ix0) * (size_t)(iy1 - iy0);
+                if (!out_mask && !plan && row0 == 0 && row1 == H) pgb_surface_mark_dirty(surf, ix0, iy0, ix1, iy1);
                 if (fast_norm && area_px >= 131072u && nthreads > 1) {
                     int bh = 128;
                     int nb = ((iy1 - iy0) + bh - 1) / bh;
@@ -5544,6 +5546,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy);
             int ix = pgb_ifloorf(cx), iy = pgb_ifloorf(cy);
             if ((unsigned)ix < (unsigned)W && iy >= row0 && iy < row1) {
+                if (row0 == 0 && row1 == H) pgb_surface_mark_dirty(surf, ix, iy, ix + 1, iy + 1);
                 float cov = poly_area > 1.0f ? 1.0f : poly_area;
                 float eff = cov * alpha;
                 uint8_t *dp = surf->rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u;
@@ -5570,6 +5573,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
 
         /* Stack-local exact analytical scanline for small polygons up to 48 px wide! */
         if (narrow) {
+            if (row0 == 0 && row1 == H) pgb_surface_mark_dirty(surf, bx0, in0, bx1, in1);
             float cov_loc[52], area_loc[52];
             for (int y = in0; y < in1; y++) {
                 memset(cov_loc, 0, (size_t)(bw + 2) * sizeof(float));
@@ -5752,6 +5756,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         free(edges);
         return;
     }
+    if (!out_mask && !plan && row0 == 0 && row1 == H) pgb_surface_mark_dirty(surf, x_min, y_min, x_max, y_max);
 
     if (ne * 4u < max_edges * 3u) {
         rast_edge *shrunk = (rast_edge *)realloc(edges, ne * sizeof(rast_edge));
@@ -6983,6 +6988,7 @@ void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, s
     int y_min = (fmin_y > (float)by0) ? pgb_ifloorf(fmin_y) : by0;
     int y_max = (fmax_y < (float)by1) ? pgb_iceilf(fmax_y) : by1;
     if (y_min >= y_max) return;
+    pgb_surface_mark_dirty(surf, bx0, y_min, bx1, y_max);
     int span = y_max - y_min;
     int nbands = nthreads > 1 ? nthreads : 1;
     if (nbands > 16) nbands = 16;
@@ -8322,6 +8328,28 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     double scale = pgb_mat_scale(ctm);
     if (!isfinite(scale) || scale <= 1e-18) return;
     double wpx = line_width * scale;
+    if (PGB_UNLIKELY(surf && surf->track_dirty)) {
+        double bx0 = 1e30, by0 = 1e30, bx1 = -1e30, by1 = -1e30;
+        bool ok_bb = true;
+        for (size_t si = 0; si < path->subs_len; si++) {
+            const pgb_subpath *sp = &path->subs[si];
+            for (uint32_t k = 0; k < sp->count; k++) {
+                double dx, dy;
+                pgb_mat_apply(ctm, path->pts[sp->start + k].x, path->pts[sp->start + k].y, &dx, &dy);
+                if (!isfinite(dx) || !isfinite(dy)) { ok_bb = false; break; }
+                if (dx < bx0) bx0 = dx; if (dx > bx1) bx1 = dx;
+                if (dy < by0) by0 = dy; if (dy > by1) by1 = dy;
+            }
+            if (!ok_bb) break;
+        }
+        if (ok_bb && bx0 <= bx1 && by0 <= by1) {
+            double pad = 0.5 * (isfinite(wpx) && wpx > 0.0 ? wpx : PGB_THINNEST_PX) * fmax(miter_limit, 1.5) + 4.0;
+            pgb_surface_mark_dirty(surf, pgb_ifloor(bx0 - pad), pgb_ifloor(by0 - pad),
+                                   pgb_iceil(bx1 + pad), pgb_iceil(by1 + pad));
+        } else {
+            pgb_surface_mark_dirty_full(surf);
+        }
+    }
     if (!isfinite(wpx) || wpx <= 0.0) {
         wpx = PGB_THINNEST_PX;
         if (dash_len <= 0) { /* that pixel is the same in every direction, also when the CTM stretches */
@@ -8888,6 +8916,7 @@ static const char *glyph_strokes(char ch) {
 
 void pgb_raster_segment(pgb_surface *surf, double x0, double y0, double x1, double y1, double width,
                         float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask) {
+    pgb_surface_mark_dirty_full(surf);
     draw_segment_analytic(surf, x0, y0, x1, y1, width, 0, r, g, b, alpha, bm, smask);
 }
 
@@ -8895,6 +8924,7 @@ void pgb_raster_text(pgb_surface *surf, const uint8_t *str, size_t len,
                      pgb_mat text_to_dev, double font_size,
                      float r, float g, float b, float alpha,
                      pgb_blend_mode bm, const uint8_t *smask) {
+    pgb_surface_mark_dirty_full(surf);
     if (len == 0 || alpha <= 1e-6f || !isfinite(font_size) || fabs(font_size) > 1e6) return;
     double scale = pgb_mat_scale(text_to_dev);
     double dev_h = fabs(font_size) * scale;

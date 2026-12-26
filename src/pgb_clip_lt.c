@@ -2765,6 +2765,7 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
 
     /* 2. Materialize accumulated pixels onto surf->rgba over dirty rows (zeroes diff in-place!) */
     if (lt->diff_ready && lt->dirty_y0 < lt->dirty_y1) {
+        pgb_surface_mark_dirty(surf, 0, lt->dirty_y0, surf->w, lt->dirty_y1);
         int span = lt->dirty_y1 - lt->dirty_y0;
         int n_bands = lt->nthreads * 4;
         if (n_bands < 4) n_bands = 4;

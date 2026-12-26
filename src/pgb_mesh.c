@@ -654,6 +654,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
 
     /* Fast opaque Normal blit (hits s1 on main page & inside mform!) */
     if (bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask && !dst->clip) {
+        pgb_surface_mark_dirty_full(dst);
         const uint32_t *sp = (const uint32_t *)mesh_rgba;
         uint32_t *dp = (uint32_t *)dst->rgba;
         size_t npx = (size_t)dst->w * (size_t)dst->h;
@@ -874,6 +875,7 @@ static bool sh_parse_common(pgb_doc *doc, const pgb_obj *sh_obj,
 static void sh_blit_rgba(pgb_surface *dst, uint8_t *mesh_rgba, double alpha,
                          pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
     if (bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask && !dst->clip) {
+        pgb_surface_mark_dirty_full(dst);
         const uint32_t *sp = (const uint32_t *)mesh_rgba;
         uint32_t *dp = (uint32_t *)dst->rgba;
         size_t npx = (size_t)dst->w * (size_t)dst->h;
