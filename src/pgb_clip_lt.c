@@ -2717,7 +2717,7 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
                     b2[s] = (lt_disk_blk){ cx, cy, rin };
                 }
                 if (need_clip_mask && !surf->clip) {
-                    surf->clip = (uint8_t *)malloc((size_t)surf->w * (size_t)surf->h);
+                    pgb_surf_set_clip_full(surf, (uint8_t *)malloc((size_t)surf->w * (size_t)surf->h));
                 }
                 lt_disk_mat_ctx dctx = {
                     lt->disks, N, b1, nb1, b2, nb2,
@@ -2736,7 +2736,7 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
             free(b2);
         } else if (need_clip_mask) {
             size_t npx = (size_t)surf->w * (size_t)surf->h;
-            if (!surf->clip) surf->clip = (uint8_t *)malloc(npx);
+            if (!surf->clip) pgb_surf_set_clip_full(surf, (uint8_t *)malloc(npx));
             if (surf->clip) memset(surf->clip, lt->is_empty ? 0u : 255u, npx);
         }
         lt->n_disks = 0;
@@ -2787,7 +2787,7 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
     /* 3. If continuing mid-page, materialize exact live boundary S_t into surf->clip! */
     if (need_clip_mask) {
         size_t npx = (size_t)surf->w * (size_t)surf->h;
-        if (!surf->clip) surf->clip = (uint8_t *)malloc(npx);
+        if (!surf->clip) pgb_surf_set_clip_full(surf, (uint8_t *)malloc(npx));
         if (surf->clip) {
             if (lt->is_empty || lt->n_chunks == 0) {
                 memset(surf->clip, 0, npx);

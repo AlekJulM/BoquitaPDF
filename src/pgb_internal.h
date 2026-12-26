@@ -703,7 +703,81 @@ typedef struct pgb_surface {
     const uint8_t *drawn; /* or NULL. For each row, whether each block of PGB_DRAWN_PX pixels has any drawn */
     uint16_t *rgba16; /* optional premultiplied RGBA16 [0..65535] (8 bytes/px) */
     uint8_t hi_state; /* 0 = no rgba16, 1 = rgba16 authoritative, 2 = rgba8 authoritative */
+    bool clip_bounded; /* when true and clip != NULL, clip covers [clip_x0..+clip_w) x [clip_y0..+clip_h) */
+    int clip_x0, clip_y0, clip_w, clip_h;
 } pgb_surface;
+
+typedef struct pgb_clip_state {
+    uint8_t *clip;
+    bool bounded;
+    int x0, y0, w, h;
+} pgb_clip_state;
+
+static inline pgb_clip_state pgb_surf_save_clip(const pgb_surface *s) {
+    return (pgb_clip_state){ s->clip, s->clip_bounded, s->clip_x0, s->clip_y0, s->clip_w, s->clip_h };
+}
+
+static inline void pgb_surf_restore_clip(pgb_surface *s, pgb_clip_state c) {
+    s->clip = c.clip;
+    s->clip_bounded = c.bounded;
+    s->clip_x0 = c.x0;
+    s->clip_y0 = c.y0;
+    s->clip_w = c.w;
+    s->clip_h = c.h;
+}
+
+static inline void pgb_surf_set_clip_box(pgb_surface *s, uint8_t *data, int x0, int y0, int w, int h) {
+    s->clip = data;
+    s->clip_bounded = (data != NULL);
+    s->clip_x0 = x0;
+    s->clip_y0 = y0;
+    s->clip_w = w;
+    s->clip_h = h;
+}
+
+static inline void pgb_surf_set_clip_full(pgb_surface *s, uint8_t *data) {
+    s->clip = data;
+    s->clip_bounded = false;
+    s->clip_x0 = 0;
+    s->clip_y0 = 0;
+    s->clip_w = data ? s->w : 0;
+    s->clip_h = data ? s->h : 0;
+}
+
+static inline void pgb_surf_clear_clip(pgb_surface *s) {
+    s->clip = NULL;
+    s->clip_bounded = false;
+    s->clip_x0 = s->clip_y0 = s->clip_w = s->clip_h = 0;
+}
+
+static inline void pgb_surf_clip_bounds(const pgb_surface *s, int *x0, int *y0, int *x1, int *y1) {
+    if (!s->clip || !s->clip_bounded) {
+        *x0 = 0; *y0 = 0; *x1 = s->w; *y1 = s->h;
+        return;
+    }
+    *x0 = s->clip_x0;
+    *y0 = s->clip_y0;
+    *x1 = s->clip_x0 + s->clip_w;
+    *y1 = s->clip_y0 + s->clip_h;
+}
+
+static inline uint8_t pgb_surf_clip_px(const pgb_surface *s, int x, int y) {
+    if (!s->clip) return 255u;
+    if (!s->clip_bounded) return s->clip[(size_t)y * (size_t)s->w + (size_t)x];
+    int rx = x - s->clip_x0, ry = y - s->clip_y0;
+    if ((unsigned)rx >= (unsigned)s->clip_w || (unsigned)ry >= (unsigned)s->clip_h) return 0u;
+    return s->clip[(size_t)ry * (size_t)s->clip_w + (size_t)rx];
+}
+
+static inline const uint8_t *pgb_surf_clip_row(const pgb_surface *s, int y, int *cx0, int *cx1) {
+    if (!s->clip) { *cx0 = 0; *cx1 = s->w; return NULL; }
+    if (!s->clip_bounded) { *cx0 = 0; *cx1 = s->w; return s->clip + (size_t)y * (size_t)s->w; }
+    int ry = y - s->clip_y0;
+    if ((unsigned)ry >= (unsigned)s->clip_h || s->clip_w <= 0) { *cx0 = 0; *cx1 = 0; return NULL; }
+    *cx0 = s->clip_x0;
+    *cx1 = s->clip_x0 + s->clip_w;
+    return s->clip + (size_t)ry * (size_t)s->clip_w;
+}
 
 enum { PGB_DRAWN_PX = 16 };
 uint8_t *pgb_surface_drawn_map(const uint8_t *rgba, int w, int h);

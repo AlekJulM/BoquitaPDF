@@ -1234,15 +1234,21 @@ static inline void pat_fill_tile_solid(const pat_quad_ctx *c, int x0, int y0, in
     }
 
     uint32_t alpha_u8 = (uint32_t)(pgb_clampf(c->alpha, 0.0f, 1.0f) * 255.0f + 0.5f);
-    for (int y = y0; y < y1; y++) {
+    int cy0, cy1, cx0_b, cx1_b;
+    pgb_surf_clip_bounds(c->dst, &cx0_b, &cy0, &cx1_b, &cy1);
+    int py0 = PGB_MAX(y0, cy0), py1 = PGB_MIN(y1, cy1);
+    int px0 = PGB_MAX(x0, cx0_b), px1 = PGB_MIN(x1, cx1_b);
+    for (int y = py0; y < py1; y++) {
         uint8_t *drow = c->dst->rgba + (size_t)y * (size_t)W * 4u;
-        const uint8_t *crow = dclip ? (dclip + (size_t)y * (size_t)W) : NULL;
+        int rcx0, rcx1;
+        const uint8_t *crow = pgb_surf_clip_row(c->dst, y, &rcx0, &rcx1);
+        if (dclip && !crow) continue;
         const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
         const uint8_t *frow = c->fill_mask ? (c->fill_mask + (size_t)y * (size_t)W) : NULL;
-        for (int x = x0; x < x1; x++) {
+        for (int x = px0; x < px1; x++) {
             uint32_t cov = alpha_u8;
             if (frow) { if (frow[x] == 0) continue; cov = (cov * frow[x] + 127u) / 255u; }
-            if (crow) { if (crow[x] == 0) continue; cov = (cov * crow[x] + 127u) / 255u; }
+            if (crow) { uint8_t cv = crow[x - rcx0]; if (cv == 0) continue; cov = (cov * cv + 127u) / 255u; }
             if (srow) { if (srow[x] == 0) continue; cov = (cov * srow[x] + 127u) / 255u; }
             if (cov == 0) continue;
             uint8_t sa = (uint8_t)((pa8 * cov + 127u) / 255u);

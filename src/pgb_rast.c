@@ -28,7 +28,7 @@ pgb_blend_mode pgb_parse_blend_mode(const char *name) {
 }
 
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba) {
-    pgb_surface s = { 0, 0, NULL, NULL, false, NULL, NULL, 0 };
+    pgb_surface s = { 0 };
     if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > 67108864ULL) return s;
     s.w = w;
     s.h = h;
@@ -59,6 +59,8 @@ void pgb_surface_free(pgb_surface *s) {
     s->rgba16 = NULL;
     s->clip = NULL;
     s->hi_state = 0;
+    s->clip_bounded = false;
+    s->clip_x0 = s->clip_y0 = s->clip_w = s->clip_h = 0;
 }
 
 void pgb_surface_16_to_8(pgb_surface *s) {
@@ -539,7 +541,9 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
 
     for (int y = ty0; y < ty1; y++) {
         uint8_t *drow = drgba + (size_t)y * (size_t)dw * 4u;
-        const uint8_t *crow = dclip ? (dclip + (size_t)y * (size_t)dw) : NULL;
+        int rcx0 = 0, rcx1 = dw;
+        const uint8_t *crow = pgb_surf_clip_row(c->dst, y, &rcx0, &rcx1);
+        if (dclip && !crow) continue;
         const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)dw) : NULL;
 
         if (is_ident) {
@@ -563,7 +567,7 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
                 uint8_t sa = srow[x * 4 + 3];
                 if (sa == 0) continue;
                 float f = alpha;
-                if (crow) f *= crow[x] * (1.0f / 255.0f);
+                if (crow) f *= crow[x - rcx0] * (1.0f / 255.0f);
                 if (mrow) f *= mrow[x] * (1.0f / 255.0f);
                 if (f <= 1e-5f) continue;
                 uint8_t r = (uint8_t)(srow[x * 4 + 0] * f + 0.5f);
@@ -610,7 +614,7 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
                 }
                 const uint8_t *q = srow + x * 4;
                 uint32_t scale = alpha_u8;
-                if (crow) scale = (scale * crow[x] + 127u) / 255u;
+                if (crow) scale = (scale * crow[x - rcx0] + 127u) / 255u;
                 if (mrow) scale = (scale * mrow[x] + 127u) / 255u;
                 if (scale == 0) continue;
                 uint8_t px[4] = { q[0], q[1], q[2], q[3] };
@@ -653,7 +657,7 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
 
             if (!no_masks) {
                 uint32_t scale = alpha_u8;
-                if (crow) scale = (scale * crow[x] + 127u) / 255u;
+                if (crow) scale = (scale * crow[x - rcx0] + 127u) / 255u;
                 if (mrow) scale = (scale * mrow[x] + 127u) / 255u;
                 if (scale == 0) continue;
                 sr = (sr * scale + 127u) / 255u;
@@ -902,7 +906,9 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
     for (int y = ty0; y < ty1; y++) {
         uint16_t *d16row = dst_hi ? (d16_base + (size_t)y * (size_t)dw * 4u) : NULL;
         uint8_t *d8row = d8_base + (size_t)y * (size_t)dw * 4u;
-        const uint8_t *crow = dclip ? (dclip + (size_t)y * (size_t)dw) : NULL;
+        int rcx0 = 0, rcx1 = dw;
+        const uint8_t *crow = pgb_surf_clip_row(c->dst, y, &rcx0, &rcx1);
+        if (dclip && !crow) continue;
         const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)dw) : NULL;
 
         if (is_ident) {
@@ -940,7 +946,7 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                     sp[0] = q[0] * inv; sp[1] = q[1] * inv; sp[2] = q[2] * inv; sp[3] = q[3] * inv;
                 }
                 float f = alpha;
-                if (crow) f *= crow[x] * (1.0f / 255.0f);
+                if (crow) f *= crow[x - rcx0] * (1.0f / 255.0f);
                 if (mrow) f *= mrow[x] * (1.0f / 255.0f);
                 if (f <= 1e-6f) continue;
                 sp[0] *= f; sp[1] *= f; sp[2] *= f; sp[3] *= f;
@@ -1011,7 +1017,7 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                 if (sa == 0u) continue;
                 if (!no_masks) {
                     uint32_t sc = alpha_u16;
-                    if (crow) sc = mul16_div65535(sc, (uint32_t)crow[x] * 257u);
+                    if (crow) sc = mul16_div65535(sc, (uint32_t)crow[x - rcx0] * 257u);
                     if (mrow) sc = mul16_div65535(sc, (uint32_t)mrow[x] * 257u);
                     if (sc == 0u) continue;
                     sr = mul16_div65535(sr, sc);
@@ -1073,7 +1079,7 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
             }
             if (sp[3] <= 1e-7f) continue;
             float f = alpha;
-            if (crow) f *= crow[x] * (1.0f / 255.0f);
+            if (crow) f *= crow[x - rcx0] * (1.0f / 255.0f);
             if (mrow) f *= mrow[x] * (1.0f / 255.0f);
             if (f <= 1e-6f) continue;
             sp[0] *= f; sp[1] *= f; sp[2] *= f; sp[3] *= f;
@@ -1116,6 +1122,14 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
     if (!(minx < dst->w && miny < dst->h && maxx > 0.0 && maxy > 0.0)) return;
     int x0 = minx > 1.0 ? pgb_ifloor(minx) - 1 : 0, x1 = maxx < dst->w - 1 ? pgb_iceil(maxx) + 1 : dst->w;
     int y0 = miny > 1.0 ? pgb_ifloor(miny) - 1 : 0, y1 = maxy < dst->h - 1 ? pgb_iceil(maxy) + 1 : dst->h;
+    if (dst->clip) {
+        int cx0_b, cy0_b, cx1_b, cy1_b;
+        pgb_surf_clip_bounds(dst, &cx0_b, &cy0_b, &cx1_b, &cy1_b);
+        if (cx0_b > x0) x0 = cx0_b;
+        if (cy0_b > y0) y0 = cy0_b;
+        if (cx1_b < x1) x1 = cx1_b;
+        if (cy1_b < y1) y1 = cy1_b;
+    }
     if (x0 >= x1 || y0 >= y1) return;
 
     bool src_hi = (src->rgba16 != NULL && src->hi_state == 1);
@@ -1998,7 +2012,9 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
             }
         } else {
             uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
-            const uint8_t *crow = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
+            int rcx0 = 0, rcx1 = W;
+            const uint8_t *crow = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
+            if (c->surf->clip && !crow) continue;
             const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
             bool fast_solid = (c->bm == PGB_BM_NORMAL && c->alpha >= 0.999f && !crow && !srow);
             uint32_t solid_u32 = 0;
@@ -2021,12 +2037,16 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
                         blend_span_unpremul(q, to - lx, c->r, c->g, c->b, (float)ac * c->alpha);
                         lx = to;
                     } else {
-                        for (; lx < to; lx++, q += 4) {
+                        int s_from = crow ? PGB_MAX(lx, rcx0 - x0_b) : lx;
+                        int s_to = crow ? PGB_MIN(to, rcx1 - x0_b) : to;
+                        for (int sx = s_from; sx < s_to; sx++) {
+                            int x = x0_b + sx;
                             float eff = (float)ac * c->alpha;
-                            if (crow) eff *= crow[x0_b + lx] * (1.0f / 255.0f);
-                            if (srow) eff *= srow[x0_b + lx] * (1.0f / 255.0f);
-                            blend_unpremul_cov(q, c->r, c->g, c->b, eff, c->bm);
+                            if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
+                            if (srow) eff *= srow[x] * (1.0f / 255.0f);
+                            blend_unpremul_cov(drow + x * 4, c->r, c->g, c->b, eff, c->bm);
                         }
+                        lx = to;
                     }
                     if (lx >= bw) break;
                 }
@@ -2045,8 +2065,9 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
                     memcpy(drow + x * 4, &solid_u32, 4);
                     continue;
                 }
+                if (crow && (x < rcx0 || x >= rcx1)) continue;
                 float eff = (float)ac * c->alpha;
-                if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
                 if (srow) eff *= srow[x] * (1.0f / 255.0f);
                 blend_unpremul_cov(drow + x * 4, c->r, c->g, c->b, eff, c->bm);
             }
@@ -2172,7 +2193,9 @@ static void emit_cover_row(const band_scan_ctx *c, int y, const uint32_t *cov, u
         }
     } else {
         uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
-        const uint8_t *crow = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
+        int rcx0 = 0, rcx1 = W;
+        const uint8_t *crow = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
+        if (c->surf->clip && !crow) return;
         const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
         bool fast_solid = (c->bm == PGB_BM_NORMAL && c->alpha >= 0.999f && !crow && !srow);
         uint32_t solid_u32 = 0;
@@ -2180,7 +2203,9 @@ static void emit_cover_row(const band_scan_ctx *c, int y, const uint32_t *cov, u
             uint8_t spx[4] = { pgb_f2u8(c->r), pgb_f2u8(c->g), pgb_f2u8(c->b), 255 };
             memcpy(&solid_u32, spx, 4);
         }
-        for (int lx = 0; lx < bw; lx++) {
+        int lx0 = crow ? PGB_MAX(0, rcx0 - x0_b) : 0;
+        int lx1 = crow ? PGB_MIN(bw, rcx1 - x0_b) : bw;
+        for (int lx = lx0; lx < lx1; lx++) {
             uint32_t cq = cov[lx];
             if (cq == 0) continue;
             int x = x0_b + lx;
@@ -2190,7 +2215,7 @@ static void emit_cover_row(const band_scan_ctx *c, int y, const uint32_t *cov, u
             }
             float ac = (float)cq * inv_full;
             float eff = ac * c->alpha;
-            if (crow) eff *= crow[x] * (1.0f / 255.0f);
+            if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
             if (srow) eff *= srow[x] * (1.0f / 255.0f);
             blend_unpremul_cov(drow + x * 4, c->r, c->g, c->b, eff, c->bm);
         }
@@ -3234,6 +3259,14 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             if (iy1 > H) iy1 = H;
             if (ix0 < 0) ix0 = 0;
             if (ix1 > W) ix1 = W;
+            if (surf->clip) {
+                int cx0_b, cy0_b, cx1_b, cy1_b;
+                pgb_surf_clip_bounds(surf, &cx0_b, &cy0_b, &cx1_b, &cy1_b);
+                if (cx0_b > ix0) ix0 = cx0_b;
+                if (cy0_b > iy0) iy0 = cy0_b;
+                if (cx1_b < ix1) ix1 = cx1_b;
+                if (cy1_b < iy1) iy1 = cy1_b;
+            }
             if (ix0 < ix1 && iy0 < iy1) {
                 bool fast_norm = (bm == PGB_BM_NORMAL && !surf->clip && !smask);
                 uint32_t base_a = (uint32_t)(alpha * 255.0f + 0.5f);
@@ -3269,7 +3302,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                     float cov_y = cy1 - cy0;
                     if (cov_y <= 1e-6f) continue;
                     uint8_t *drow = surf->rgba + (size_t)y * (size_t)W * 4u;
-                    const uint8_t *crow = surf->clip ? (surf->clip + (size_t)y * (size_t)W) : NULL;
+                    int rcx0 = 0, rcx1 = W;
+                    const uint8_t *crow = pgb_surf_clip_row(surf, y, &rcx0, &rcx1);
+                    if (surf->clip && !crow) continue;
                     const uint8_t *srow = smask ? (smask + (size_t)y * (size_t)W) : NULL;
                     if (fast_norm && cov_y >= 0.9999f) {
                         int in_x0 = pgb_iceilf(rx0); if (in_x0 < ix0) in_x0 = ix0;
@@ -3312,7 +3347,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                             float cov = (cx1 - cx0) * cov_y;
                             if (cov <= 1e-6f) continue;
                             float eff = cov * alpha;
-                            if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                            if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
                             if (srow) eff *= srow[x] * (1.0f / 255.0f);
                             blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
                         }
@@ -3370,7 +3405,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                         dp[3] = (uint8_t)(sa + ((dp[3] * inv + 127u) / 255u));
                     }
                 } else {
-                    if (surf->clip) eff *= surf->clip[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
+                    if (surf->clip) eff *= pgb_surf_clip_px(surf, ix, iy) * (1.0f / 255.0f);
                     if (smask) eff *= smask[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
                     blend_unpremul_cov(dp, r, g, b, eff, bm);
                 }
@@ -3437,7 +3472,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                 }
                 float wacc = 0.0f;
                 uint8_t *drow = surf->rgba + (size_t)y * (size_t)W * 4u;
-                const uint8_t *crow = surf->clip ? (surf->clip + (size_t)y * (size_t)W) : NULL;
+                int rcx0 = 0, rcx1 = W;
+                const uint8_t *crow = pgb_surf_clip_row(surf, y, &rcx0, &rcx1);
+                if (surf->clip && !crow) continue;
                 const uint8_t *srow = smask ? (smask + (size_t)y * (size_t)W) : NULL;
                 for (int lx = 0; lx < bw; lx++) {
                     wacc += cov_loc[lx];
@@ -3446,8 +3483,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                                         : (fabsf(v) > 1.0f ? 1.0f : fabsf(v));
                     if (ac <= 1e-5f) continue;
                     int x = bx0 + lx;
+                    if (crow && (x < rcx0 || x >= rcx1)) continue;
                     float eff = ac * alpha;
-                    if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                    if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
                     if (srow) eff *= srow[x] * (1.0f / 255.0f);
                     blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
                 }
@@ -3541,6 +3579,12 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         y_max = PGB_MAX(y_max, yhi < (float)H ? pgb_iceilf(yhi) : H);
         x_min = PGB_MIN(x_min, xlo <= 0.0f ? 0 : xlo >= fW ? W : (int)xlo);
         x_max = PGB_MAX(x_max, xhi <= 0.0f ? 0 : xhi >= fW ? W : (int)xhi + 1);
+    }
+    if (!out_mask && surf && surf->clip) {
+        int cx0_b, cy0_b, cx1_b, cy1_b;
+        pgb_surf_clip_bounds(surf, &cx0_b, &cy0_b, &cx1_b, &cy1_b);
+        if (cy0_b > y_min) y_min = cy0_b;
+        if (cy1_b < y_max) y_max = cy1_b;
     }
     if (sub_ne) sub_ne[path->subs_len - 1] = (uint32_t)ne;
     if (ne >= 4096) {
@@ -3937,11 +3981,13 @@ static void draw_capsule_rows(pgb_surface *surf, int by0, int by1, double x0, do
         const double ya = fmax(lo, (double)y), yb = fmin(hi, (double)y + 1.0), h = (yb - ya) / cuts;
         double a[CUTS], b[CUTS], xa = 1e30, xb = -1e30;
         if (!(h > 0.0)) continue;
-        if (surf->clip && bx1 - bx0 <= 8) { /* nothing gets through here? */
-            const uint8_t *through = surf->clip + (size_t)y * (size_t)W;
-            int x = bx0;
-            while (x < bx1 && through[x] == 0) x++;
-            if (x == bx1) continue;
+        int rcx0 = 0, rcx1 = W;
+        const uint8_t *crow_full = pgb_surf_clip_row(surf, y, &rcx0, &rcx1);
+        if (surf->clip && !crow_full) continue;
+        if (crow_full && bx1 - bx0 <= 8) { /* nothing gets through here? */
+            int x = PGB_MAX(bx0, rcx0), xend = PGB_MIN(bx1, rcx1);
+            while (x < xend && crow_full[x - rcx0] == 0) x++;
+            if (x >= xend) continue;
         }
         for (int k = 0; k < cuts; k++) {
             const double dy = ya + (k + 0.5) * h - y0, dy1 = dy - len * uy;
@@ -3979,13 +4025,14 @@ static void draw_capsule_rows(pgb_surface *surf, int by0, int by1, double x0, do
             for (int i = i0 + 1; i < i1; i++) cov[i] += (float)h;
             cov[i1] += (float)(h * (q - i1));
         }
-        uint8_t *dp = surf->rgba + ((size_t)y * (size_t)W + (size_t)ix0) * 4u;
-        const uint8_t *crow = surf->clip ? surf->clip + (size_t)y * (size_t)W + ix0 : NULL;
+        int i_from = crow_full ? PGB_MAX(0, rcx0 - ix0) : 0;
+        int i_to = crow_full ? PGB_MIN(n, rcx1 - ix0) : n;
+        uint8_t *dp = surf->rgba + ((size_t)y * (size_t)W + (size_t)(ix0 + i_from)) * 4u;
         const uint8_t *mrow = smask ? smask + (size_t)y * (size_t)W + ix0 : NULL;
         const bool plain = bm == PGB_BM_NORMAL && !mrow;
-        for (int i = 0; i < n; i++, dp += 4) {
+        for (int i = i_from; i < i_to; i++, dp += 4) {
             float c = fminf(cov[i], 1.0f);
-            if (crow) c *= (float)crow[i] * (1.0f / 255.0f);
+            if (crow_full) c *= (float)crow_full[ix0 + i - rcx0] * (1.0f / 255.0f);
             if (!plain) {
                 float eff = c * alpha * (mrow ? (float)mrow[i] * (1.0f / 255.0f) : 1.0f);
                 pgb_composite_pixel_premul(dp, pgb_f2u8(rgb[0] * eff), pgb_f2u8(rgb[1] * eff), pgb_f2u8(rgb[2] * eff), pgb_f2u8(eff), bm);
@@ -4020,10 +4067,20 @@ static void draw_segment_analytic(pgb_surface *surf,
         int ix1 = pgb_iceil(x0 + rad);  if (ix1 > W) ix1 = W;
         int iy0 = pgb_ifloor(y0 - rad); if (iy0 < 0) iy0 = 0;
         int iy1 = pgb_iceil(y0 + rad);  if (iy1 > H) iy1 = H;
+        if (surf->clip) {
+            int cx0_b, cy0_b, cx1_b, cy1_b;
+            pgb_surf_clip_bounds(surf, &cx0_b, &cy0_b, &cx1_b, &cy1_b);
+            if (cx0_b > ix0) ix0 = cx0_b;
+            if (cy0_b > iy0) iy0 = cy0_b;
+            if (cx1_b < ix1) ix1 = cx1_b;
+            if (cy1_b < iy1) iy1 = cy1_b;
+        }
         if (ix0 >= ix1 || iy0 >= iy1) return;
         for (int py = iy0; py < iy1; py++) {
             uint8_t *drow = surf->rgba + (size_t)py * (size_t)W * 4u;
-            const uint8_t *crow = surf->clip ? (surf->clip + (size_t)py * (size_t)W) : NULL;
+            int rcx0 = 0, rcx1 = W;
+            const uint8_t *crow = pgb_surf_clip_row(surf, py, &rcx0, &rcx1);
+            if (surf->clip && !crow) continue;
             const uint8_t *srow = smask ? (smask + (size_t)py * (size_t)W) : NULL;
             for (int px = ix0; px < ix1; px++) {
                 int hits = 0;
@@ -4037,7 +4094,7 @@ static void draw_segment_analytic(pgb_surface *surf,
                 }
                 if (hits == 0) continue;
                 float eff = alpha * ((float)hits * (1.0f / 16.0f));
-                if (crow) eff *= crow[px] * (1.0f / 255.0f);
+                if (crow) eff *= crow[px - rcx0] * (1.0f / 255.0f);
                 if (srow) eff *= srow[px] * (1.0f / 255.0f);
                 uint8_t sa = pgb_f2u8(eff);
                 if (sa > 0) {
@@ -4093,7 +4150,7 @@ static void draw_segment_analytic(pgb_surface *surf,
             int ix = pgb_ifloor(cx), iy = pgb_ifloor(cy);
             if ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) {
                 float eff = (float)(seg_cov * alpha);
-                if (surf->clip) eff *= surf->clip[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
+                if (surf->clip) eff *= pgb_surf_clip_px(surf, ix, iy) * (1.0f / 255.0f);
                 if (smask) eff *= smask[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
                 blend_unpremul_cov(surf->rgba + ((size_t)iy * (size_t)W + (size_t)ix) * 4u,
                                    r, g, b, eff, bm);
@@ -4170,10 +4227,14 @@ static void draw_segment_analytic(pgb_surface *surf,
             continue;
         }
 
-        const uint8_t *crow = surf->clip ? (surf->clip + (size_t)y * (size_t)W) : NULL;
+        int rcx0 = 0, rcx1 = W;
+        const uint8_t *crow = pgb_surf_clip_row(surf, y, &rcx0, &rcx1);
+        if (surf->clip && !crow) continue;
         const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)W) : NULL;
+        int sx0 = crow ? PGB_MAX(rx0, rcx0) : rx0;
+        int sx1 = crow ? PGB_MIN(rx1, rcx1) : rx1;
 
-        for (int x = rx0; x < rx1; x++) {
+        for (int x = sx0; x < sx1; x++) {
             double px = (double)x + 0.5 - x0;
             double along = px * ux + py * uy;
             double perp  = px * nx + py * ny;
@@ -4182,7 +4243,7 @@ static void draw_segment_analytic(pgb_surface *surf,
             float cov = (float)box_end_area(along, perp, ux, uy, half_w, len, cap_ext);
             if (cov <= 1e-5f) continue;
             float eff = cov * alpha;
-            if (crow) eff *= crow[x] * (1.0f / 255.0f);
+            if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
             if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
             blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
         }
@@ -4345,7 +4406,14 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
             }
             if (rx0 >= rx1) continue;
             uint8_t *drow = rgba + (size_t)y * (size_t)W * 4u;
-            const uint8_t *crow = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
+            int rcx0 = 0, rcx1 = W;
+            const uint8_t *crow = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
+            if (c->surf->clip && !crow) continue;
+            if (crow) {
+                if (rcx0 > rx0) rx0 = rcx0;
+                if (rcx1 < rx1) rx1 = rcx1;
+                if (rx0 >= rx1) continue;
+            }
             double px0 = (double)rx0 + 0.5 - x0;
             double along = px0 * ux + py * uy;
             double perp_s = px0 * nx + py * ny;
@@ -4467,7 +4535,7 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
 
             /* Right boundary pixels [in_r, rx1) (or full row when clipped) */
             for (x = in_r; x < rx1; x++, along += ux, perp_s += nx) {
-                uint8_t cv = crow ? crow[x] : 255u;
+                uint8_t cv = crow ? crow[x - rcx0] : 255u;
                 if (cv == 0u) continue;
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
@@ -4701,13 +4769,17 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
     for (int y = by0; y < by1; y++) {
         const float *irow = ink + (size_t)(y - by0) * (size_t)rw - rx_min;
         uint8_t *drow = rgba + (size_t)y * (size_t)W * 4u;
-        const uint8_t *crow = clip ? (clip + (size_t)y * (size_t)W) : NULL;
-        for (int x = rx_min; x < rx_max; x++) {
+        int rcx0 = 0, rcx1 = W;
+        const uint8_t *crow = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
+        if (clip && !crow) continue;
+        int sx0 = crow ? PGB_MAX(rx_min, rcx0) : rx_min;
+        int sx1 = crow ? PGB_MIN(rx_max, rcx1) : rx_max;
+        for (int x = sx0; x < sx1; x++) {
             float a = irow[x];
             if (a <= 1e-6f) continue;
             if (a > 1.0f) a = 1.0f;
             if (crow) {
-                uint8_t cv = crow[x];
+                uint8_t cv = crow[x - rcx0];
                 if (cv == 0u) continue;
                 if (cv != 255u) a *= (float)cv * (1.0f / 255.0f);
             }
@@ -4900,10 +4972,13 @@ static void hair_paint_task(int idx, int wid, void *v) {
     for (int y = a; y < b; y++) {
         const size_t row = (size_t)y * W;
         const uint32_t *len = c->len + (size_t)y * W;
-        for (size_t x = 0; x < W; x++) {
+        int rcx0 = 0, rcx1 = (int)W;
+        const uint8_t *crow = pgb_surf_clip_row(surf, y, &rcx0, &rcx1);
+        if (surf->clip && !crow) continue;
+        for (size_t x = (size_t)rcx0; x < (size_t)rcx1; x++) {
             if (!len[x]) continue;
             float eff = PGB_MIN((float)len[x] * (c->width / HAIR_ONE), 1.0f) * c->alpha;
-            if (surf->clip) eff *= surf->clip[row + x] * (1.0f / 255.0f);
+            if (crow) eff *= crow[x - (size_t)rcx0] * (1.0f / 255.0f);
             if (c->smask) eff *= c->smask[row + x] * (1.0f / 255.0f);
             uint8_t sa = pgb_f2u8(eff);
             if (sa) pgb_composite_pixel_premul(surf->rgba + (row + x) * 4u, pgb_f2u8(c->r * eff), pgb_f2u8(c->g * eff), pgb_f2u8(c->b * eff), sa, c->bm);
@@ -5147,10 +5222,14 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
                 double h_cov = r_ov * inv_abs_dr;
                 if (h_cov > 1.0) h_cov = 1.0;
                 uint8_t *drow = surf->rgba + (size_t)y * (size_t)surf->w * 4u;
-                const uint8_t *crow = surf->clip ? (surf->clip + (size_t)y * (size_t)surf->w) : NULL;
+                int rcx0 = 0, rcx1 = surf->w;
+                const uint8_t *crow = pgb_surf_clip_row(surf, y, &rcx0, &rcx1);
+                if (surf->clip && !crow) continue;
                 const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)surf->w) : NULL;
                 bool full_h = (h_cov >= 0.9999);
-                for (int x = rx0; x < rx1; x++) {
+                int sx0 = crow ? PGB_MAX(rx0, rcx0) : rx0;
+                int sx1 = crow ? PGB_MIN(rx1, rcx1) : rx1;
+                for (int x = sx0; x < sx1; x++) {
                     double s_cov = sc_arr[x - rx0];
                     if (s_cov <= 1e-5) continue;
                     double cov = h_cov * s_cov;
@@ -5183,7 +5262,7 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
                         }
                     } else {
                         float eff = (float)cov * alpha;
-                        if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                        if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
                         if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
                         blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
                     }
@@ -5227,10 +5306,14 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
         if (rx0 >= rx1) continue;
 
         uint8_t *drow = surf->rgba + (size_t)y * (size_t)surf->w * 4u;
-        const uint8_t *crow = surf->clip ? (surf->clip + (size_t)y * (size_t)surf->w) : NULL;
+        int rcx0 = 0, rcx1 = surf->w;
+        const uint8_t *crow = pgb_surf_clip_row(surf, y, &rcx0, &rcx1);
+        if (surf->clip && !crow) continue;
         const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)surf->w) : NULL;
+        int sx0 = crow ? PGB_MAX(rx0, rcx0) : rx0;
+        int sx1 = crow ? PGB_MIN(rx1, rcx1) : rx1;
 
-        for (int x = rx0; x < rx1; x++) {
+        for (int x = sx0; x < sx1; x++) {
             double xc = (double)x + 0.5;
             double rc_val = r_row + xc * dr_dx;
             double sc_val = s_row + xc * ds_dx;
@@ -5246,7 +5329,7 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
                         }
                     } else {
                         float eff = (float)duty * alpha;
-                        if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                        if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
                         if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
                         blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
                     }
@@ -5272,7 +5355,7 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
                     }
                 } else {
                     float eff = (float)cov * alpha;
-                    if (crow) eff *= crow[x] * (1.0f / 255.0f);
+                    if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
                     if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
                     blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
                 }
@@ -5352,7 +5435,7 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
             if (cov <= 1e-5) continue;
             if (cov > 1.0) cov = 1.0;
             float eff = (float)cov * alpha;
-            if (crow) eff *= crow[x] * (1.0f / 255.0f);
+            if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
             if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
             blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
         }
@@ -5475,9 +5558,10 @@ static void mom_band_task(int bidx, int wid, void *vp) {
     int band_open = bh;
     for (int ly = 0; ly < bh; ly++) {
         if (c->surf->clip) {
-            const uint8_t *crow = c->surf->clip + (size_t)(by0 + ly) * (size_t)W;
+            int rcx0 = 0, rcx1 = W;
+            const uint8_t *crow = pgb_surf_clip_row(c->surf, by0 + ly, &rcx0, &rcx1);
             int cnt = 0;
-            for (int x = 0; x < W; x++) cnt += (crow[x] != 0);
+            if (crow) for (int x = rcx0; x < rcx1; x++) cnt += (crow[x - rcx0] != 0);
             row_open[ly] = cnt;
             if (cnt == 0) band_open--;
         } else {
@@ -5559,10 +5643,14 @@ static void mom_band_task(int bidx, int wid, void *vp) {
                     double h_cov = r_ov * inv_abs_dr;
                     if (h_cov > 1.0) h_cov = 1.0;
                     float *crow_f = cov + (size_t)ly * (size_t)W;
-                    const uint8_t *cmask = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
-                    work += (uint64_t)(rx1 - rx0);
-                    for (int x = rx0; x < rx1; x++) {
-                        if (cmask && cmask[x] == 0) continue;
+                    int rcx0 = 0, rcx1 = W;
+                    const uint8_t *cmask = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
+                    if (c->surf->clip && !cmask) continue;
+                    int sx0 = cmask ? PGB_MAX(rx0, rcx0) : rx0;
+                    int sx1 = cmask ? PGB_MIN(rx1, rcx1) : rx1;
+                    work += (uint64_t)(sx1 > sx0 ? (sx1 - sx0) : 0);
+                    for (int x = sx0; x < sx1; x++) {
+                        if (cmask && cmask[x - rcx0] == 0) continue;
                         float old_c = crow_f[x];
                         if (old_c >= 0.9999f) continue;
                         double scv = h_cov * sc_arr[x - rx0];
@@ -5608,10 +5696,14 @@ static void mom_band_task(int bidx, int wid, void *vp) {
             if (rx0 >= rx1) continue;
 
             float *crow_f = cov + (size_t)ly * (size_t)W;
-            const uint8_t *cmask = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
-            work += (uint64_t)(rx1 - rx0);
-            for (int x = rx0; x < rx1; x++) {
-                if (cmask && cmask[x] == 0) continue;
+            int rcx0 = 0, rcx1 = W;
+            const uint8_t *cmask = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
+            if (c->surf->clip && !cmask) continue;
+            int sx0 = cmask ? PGB_MAX(rx0, rcx0) : rx0;
+            int sx1 = cmask ? PGB_MIN(rx1, rcx1) : rx1;
+            work += (uint64_t)(sx1 > sx0 ? (sx1 - sx0) : 0);
+            for (int x = sx0; x < sx1; x++) {
+                if (cmask && cmask[x - rcx0] == 0) continue;
                 float old_c = crow_f[x];
                 if (old_c >= 0.9999f) continue;
                 double scv = 0.0;
@@ -5699,14 +5791,16 @@ static void mom_band_task(int bidx, int wid, void *vp) {
     for (int y = by0; y < by1; y++) {
         const float *crow_f = cov + (size_t)(y - by0) * (size_t)W;
         uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
-        const uint8_t *cmask = c->surf->clip ? (c->surf->clip + (size_t)y * (size_t)W) : NULL;
+        int rcx0 = 0, rcx1 = W;
+        const uint8_t *cmask = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
+        if (c->surf->clip && !cmask) continue;
         const uint8_t *mrow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
-        for (int x = 0; x < W; x++) {
+        for (int x = rcx0; x < rcx1; x++) {
             float scv = crow_f[x];
             if (scv <= 1e-5f) continue;
             if (scv > 1.0f) scv = 1.0f;
             float eff = scv * c->alpha;
-            if (cmask) eff *= cmask[x] * (1.0f / 255.0f);
+            if (cmask) eff *= cmask[x - rcx0] * (1.0f / 255.0f);
             if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
             blend_unpremul_cov(drow + x * 4, c->r, c->g, c->b, eff, c->bm);
         }

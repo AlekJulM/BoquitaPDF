@@ -270,6 +270,20 @@ t('dct_downscale_par',
   b'/XObject<</I 5 0 R>>',
   {5:S(_j512, b'/Type/XObject/Subtype/Image/Width 512/Height 512/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode')})
 
+# Tight bounded non-rectangular clip mask: diamond clip, nested intersection, disjoint empty clip, Q restore, stroke & image
+t('clip_bounded_tight',
+  [(150,350,(0,0,255)),(125,350,(0,0,255)),(160,335,(0,255,0)),(130,335,(255,0,0)),
+   (50,350,(255,255,255)),(105,395,(255,255,255)),(325,175,(255,255,255)),
+   (370,130,(255,156,87)),(408,130,(110,221,255)),(430,130,(255,255,255))],
+  b'q 150 100 m 200 150 l 150 200 l 100 150 l h W n '
+  b'1 0 0 rg 0 0 500 500 re f '
+  b'q 140 120 80 60 re W n 0 1 0 rg 0 0 500 500 re f '
+  b'q 300 300 50 50 re W n 1 1 0 rg 0 0 500 500 re f Q Q '
+  b'0 0 1 RG 10 w 50 150 m 250 150 l S Q '
+  b'q 370 320 m 420 370 l 370 420 l 320 370 l h W n 160 0 0 160 320 300 cm /I Do Q',
+  b'/XObject<</I 5 0 R>>',
+  {5:S(_j512, b'/Type/XObject/Subtype/Image/Width 512/Height 512/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode')})
+
 
 def pixels(path):
     data = open(path, 'rb').read()
