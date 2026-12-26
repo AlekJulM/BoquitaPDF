@@ -230,6 +230,45 @@ t('tt_comp_vm',[(220,250,(0,0,0))],
   {5:b'<</Type/Font/Subtype/TrueType/BaseFont/TestVM/FirstChar 65/LastChar 65/Widths[1000]/Encoding/WinAnsiEncoding/FontDescriptor 6 0 R>>',
    6:b'<</Type/FontDescriptor/FontName/TestVM/Flags 32/FontBBox[0 0 800 800]/FontFile2 7 0 R>>',
    7:S(_mini_ttf_vm())})
+# 512x512 4:2:0 baseline JPEG drawn at 1x, 1/2x (4x4 IDCT), and 1/4x (2x2 IDCT) under 1 and 4 threads
+def _jpeg_420_512():
+    bw, bits_buf, bits_n = bytearray(), 0, 0
+    def put(v, n):
+        nonlocal bits_buf, bits_n
+        bits_buf = (bits_buf << n) | (v & ((1 << n) - 1))
+        bits_n += n
+        while bits_n >= 8:
+            bits_n -= 8
+            b = (bits_buf >> bits_n) & 0xFF
+            bw.append(b)
+            if b == 0xFF: bw.append(0x00)
+    def put_dc(d):
+        if d == 0: put(0, 1)
+        elif -127 <= d <= 127: put(0b10, 2); put(d if d > 0 else d + 127, 7)
+        else: put(0b110, 3); put(d if d > 0 else d + 255, 8)
+    py, pcb, pcr = 0, 0, 0
+    for _my in range(32):
+        for mx in range(32):
+            ty, tcb, tcr = (72, -64, 92) if mx < 16 else (72, 72, -64)
+            for _ in range(4):
+                put_dc(ty - py); py = ty; put(0, 1)
+            put_dc(tcb - pcb); pcb = tcb; put(0, 1)
+            put_dc(tcr - pcr); pcr = tcr; put(0, 1)
+    if bits_n: put((1 << (8 - bits_n)) - 1, 8 - bits_n)
+    dqt = b'\xff\xdb\x00\x43\x00' + bytes([8] * 64)
+    sof = b'\xff\xc0\x00\x11\x08\x02\x00\x02\x00\x03\x01\x22\x00\x02\x11\x00\x03\x11\x00'
+    dht_dc = b'\xff\xc4\x00\x16\x00' + bytes([1, 1, 1] + [0] * 13) + bytes([0, 7, 8])
+    dht_ac = b'\xff\xc4\x00\x14\x10' + bytes([1] + [0] * 15) + bytes([0])
+    sos = b'\xff\xda\x00\x0c\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00'
+    return b'\xff\xd8' + dqt + sof + dht_dc + dht_ac + sos + bytes(bw) + b'\xff\xd9'
+_j512 = _jpeg_420_512()
+t('dct_downscale_par',
+  [(100,120,(255,156,87)),(400,120,(110,221,255)),
+   (50,400,(255,156,87)),(150,400,(110,221,255)),
+   (320,460,(255,156,87)),(360,460,(110,221,255))],
+  b'q 500 0 0 250 0 250 cm /I Do Q q 200 0 0 200 0 0 cm /I Do Q q 80 0 0 80 300 0 cm /I Do Q',
+  b'/XObject<</I 5 0 R>>',
+  {5:S(_j512, b'/Type/XObject/Subtype/Image/Width 512/Height 512/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode')})
 
 
 def pixels(path):

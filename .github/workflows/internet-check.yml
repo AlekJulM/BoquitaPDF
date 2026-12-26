@@ -390,7 +390,7 @@ jobs:
 
       - name: Benchmark timed internet sessions (pasar, abrir, ampliar - HEAD vs v3.2.1)
         run: |
-          if [ "${MODE:-diag}" = "diag" ]; then exit 0; fi
+          if [ "${MODE:-diag}" != "bench" ] && [ "${MODE:-diag}" != "both" ]; then exit 0; fi
           /tmp/venv/bin/python3 - <<'PY'
           import collections, json, os, statistics as st, subprocess, sys, tempfile
           sys.path.insert(0, "/tmp/pdf-arena/medir")

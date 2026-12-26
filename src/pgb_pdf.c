@@ -2490,7 +2490,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             int64_t ct = -1;
             if (dp) pgb_obj_as_int(pgb_dict_val(doc, dp, "ColorTransform"), &ct);
             uint8_t *nxt = NULL; size_t nlen = 0;
-            if (pgb_decode_dct(cur, cur_len, (int)ct, info, &nxt, &nlen) != 0) {
+            if (pgb_decode_dct(cur, cur_len, (int)ct, nthreads, info, &nxt, &nlen) != 0) {
                 free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;

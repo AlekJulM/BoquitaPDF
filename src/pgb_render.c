@@ -2344,15 +2344,50 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     if (iw <= 0 || ih <= 0 || iw > 100000 || ih > 100000 ||
         (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16)) return -1;
 
+    /* Skip images whose entire unit square lies strictly outside the surface or active rect clip */
+    gs_state *g = &rc->stk[rc->sp];
+    pgb_mat ctm = g->ctm;
+    double cxs[4], cys[4];
+    pgb_mat_apply(ctm, 0.0, 0.0, &cxs[0], &cys[0]);
+    pgb_mat_apply(ctm, 1.0, 0.0, &cxs[1], &cys[1]);
+    pgb_mat_apply(ctm, 0.0, 1.0, &cxs[2], &cys[2]);
+    pgb_mat_apply(ctm, 1.0, 1.0, &cxs[3], &cys[3]);
+    double bx0 = fmin(fmin(cxs[0], cxs[1]), fmin(cxs[2], cxs[3]));
+    double bx1 = fmax(fmax(cxs[0], cxs[1]), fmax(cxs[2], cxs[3]));
+    double by0 = fmin(fmin(cys[0], cys[1]), fmin(cys[2], cys[3]));
+    double by1 = fmax(fmax(cys[0], cys[1]), fmax(cys[2], cys[3]));
+    if (isfinite(bx0) && isfinite(bx1) && isfinite(by0) && isfinite(by1)) {
+        double lim_x0 = 0.0, lim_y0 = 0.0, lim_x1 = (double)rc->surf->w, lim_y1 = (double)rc->surf->h;
+        if (rc->surf->clip && g->clip_is_rect) {
+            if (g->clip_x0 > lim_x0) lim_x0 = g->clip_x0;
+            if (g->clip_y0 > lim_y0) lim_y0 = g->clip_y0;
+            if (g->clip_x1 < lim_x1) lim_x1 = g->clip_x1;
+            if (g->clip_y1 < lim_y1) lim_y1 = g->clip_y1;
+        }
+        if (bx1 <= lim_x0 - 1.0 || bx0 >= lim_x1 + 1.0 || by1 <= lim_y0 - 1.0 || by0 >= lim_y1 + 1.0) {
+            return 0;
+        }
+    }
+
+    const double seen_w = hypot(ctm.a, ctm.b), seen_h = hypot(ctm.c, ctm.d);
+
     /* JPEG and JPEG 2000 data carry their own geometry, which wins over the dictionary's */
     uint8_t *dec = NULL; size_t dlen = 0;
-    pgb_image_info info = { false, 0, 0, 0, NULL };
+    pgb_image_info info = { false, 0, 0, 0, 0, 0, NULL };
     int ncomp = 1;
     pgb_cs *cs = is_image_mask ? NULL : rc_load_cs(rc, pgb_dict_get(img_obj, "ColorSpace"));
     if (cs && pgb_cs_is_none(cs)) { pgb_cs_free(rc->doc, cs); return 0; }
     if (!is_image_mask) ncomp = cs ? pgb_cs_components(cs) : 3;
     if (!is_image_mask && pgb_image_self_described(rc->doc, img_obj)) {
         info.raw_index = cs && pgb_cs_get_kind(cs) == PGB_CS_INDEXED;
+        pgb_obj *pre_mask = pgb_dict_val(rc->doc, img_obj, "Mask");
+        pgb_obj *pre_smask = pgb_dict_val(rc->doc, img_obj, "SMask");
+        bool has_ck = (pre_mask && pre_mask->type == PGB_OBJ_ARRAY);
+        bool has_mt = (pre_smask && pre_smask->type == PGB_OBJ_STREAM && pgb_dict_get(pre_smask, "Matte") != NULL);
+        if (!info.raw_index && !has_ck && !has_mt && seen_w >= 1.0 && seen_h >= 1.0 && seen_w < 1e6 && seen_h < 1e6) {
+            info.want_w = (int)ceil(seen_w);
+            info.want_h = (int)ceil(seen_h);
+        }
         if (pgb_decode_image(rc->doc, img_obj, rc->nthreads, &info, &dec, &dlen) != 0 || info.w <= 0) {
             pgb_cs_free(rc->doc, cs);
             return -1;
@@ -2418,9 +2453,6 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     bool has_img_mask = is_image_mask ||
                         pgb_dict_get(img_obj, "Mask") != NULL ||
                         pgb_dict_get(img_obj, "SMask") != NULL;
-
-    gs_state *g = &rc->stk[rc->sp];
-    pgb_mat ctm = g->ctm;
 
     /* General axis-aligned streaming giant image path: supports ALL 8 dihedral orientations
      * (0/90/180/270 + flip), arbitrary margins/positions, linear /Decode, and viewport/clip row skip! */
@@ -2550,7 +2582,6 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     }
 
     /* General small image, ImageMask, Color-Key Mask, & Image /SMask path */
-    const double seen_w = hypot(ctm.a, ctm.b), seen_h = hypot(ctm.c, ctm.d);
     int64_t few_w = samples_enough(iw, seen_w), few_h = samples_enough(ih, seen_h);
     const size_t packed_row = ((size_t)iw * (size_t)ncomp * (size_t)bpc + 7u) / 8u;
     pgb_obj *own_mask = pgb_dict_val(rc->doc, img_obj, "Mask"), *own_smask = pgb_dict_val(rc->doc, img_obj, "SMask");
@@ -2719,7 +2750,11 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             const float mr = matte[0], mg = matte[1], mb = matte[2];
 
             uint8_t *sdata = NULL; size_t slen = 0;
-            pgb_image_info si = { false, 0, 0, 0, NULL };
+            pgb_image_info si = { false, 0, 0, 0, 0, 0, NULL };
+            if (!has_matte && seen_w >= 1.0 && seen_h >= 1.0 && seen_w < 1e6 && seen_h < 1e6) {
+                si.want_w = (int)ceil(seen_w);
+                si.want_h = (int)ceil(seen_h);
+            }
             const pgb_obj *sm_ref = pgb_dict_get(img_obj, "SMask");
             const int sm_num = sm_ref && sm_ref->type == PGB_OBJ_REF ? sm_ref->u.ref.num : 0;
             int64_t to_w = smw, to_h = smh;

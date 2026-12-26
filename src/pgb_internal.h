@@ -589,6 +589,7 @@ pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos);
 /* What a self-describing image codec (DCT, JPX) says about its own data: 8-bit interleaved samples */
 typedef struct pgb_image_info {
     bool raw_index;         /* in: keep sample values unscaled, for Indexed colour spaces */
+    int want_w, want_h;     /* in: target device extent (0 = decode full native resolution) */
     int w, h, ncomp;        /* out: 0 when the last filter does not describe the image */
     uint8_t *alpha;         /* out: opacity channel of the codestream, owned by the caller */
 } pgb_image_info;
@@ -616,8 +617,8 @@ int pgb_decode_ccitt(const uint8_t *src, size_t len, const pgb_ccitt_params *par
                      int rows, bool black_is_1, uint8_t **out_data, size_t *out_len);
 int pgb_decode_jbig2(const uint8_t *src, size_t len, const uint8_t *globals, size_t globals_len,
                      int width, int height, uint8_t **out_data, size_t *out_len);
-int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_image_info *info,
-                   uint8_t **out_data, size_t *out_len);
+int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, int nthreads,
+                   pgb_image_info *info, uint8_t **out_data, size_t *out_len);
 int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads, pgb_image_info *info,
                    uint8_t **out_data, size_t *out_len);
 bool pgb_ocg_is_hidden(const pgb_doc *doc, int ocg_num);

@@ -183,7 +183,7 @@ int pgb_decode_lzw(const uint8_t *src, size_t len, int early_change,
 }
 
 /* ============================================================================
- * 4. DCTDecode (Pure-C11 Baseline JPEG Decoder: Gray, YCbCr/RGB, 4:4:4/4:2:0/4:2:2)
+ * 4. DCTDecode (Pure-C11 Baseline & Progressive JPEG: fast Huffman, 8x8/4x4/2x2 IDCT, parallel MCU rows)
  * ============================================================================ */
 static const uint8_t k_jpeg_zz[64] = {
      0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
@@ -192,10 +192,21 @@ static const uint8_t k_jpeg_zz[64] = {
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
 };
 
+static const int8_t k_jpeg_zz4[25] = {
+     0,  1,  4,  8,  5,  2,  3,  6,  9, 12, -1, 13, 10,  7, -1, -1,
+    -1, 11, 14, -1, -1, -1, -1, -1, 15
+};
+
+static const int8_t k_jpeg_zz2[5] = { 0, 1, 2, -1, 3 };
+
+enum { JPEG_FAST_BITS = 10, JPEG_FAST_SZ = 1 << JPEG_FAST_BITS };
+
 typedef struct jpeg_huff {
     int32_t maxcode[18];
     int32_t valoffset[18];
     uint8_t huffval[256];
+    uint8_t fast_sym[JPEG_FAST_SZ];
+    uint8_t fast_len[JPEG_FAST_SZ];
     int total;
     bool valid;
 } jpeg_huff;
@@ -209,13 +220,24 @@ typedef struct jpeg_comp {
 typedef struct jpeg_bitr {
     const uint8_t *p;
     const uint8_t *end;
-    uint32_t buf;
+    uint64_t buf;
     int bits;
     bool hit_marker;
 } jpeg_bitr;
 
-static void jpeg_refill(jpeg_bitr *br) {
-    while (br->bits <= 24 && br->p < br->end && !br->hit_marker) {
+static inline void jpeg_refill(jpeg_bitr *br) {
+    while (br->bits <= 56 && br->p < br->end && !br->hit_marker) {
+        if (br->bits <= 24 && br->p + 4 <= br->end) {
+            uint32_t w = ((uint32_t)br->p[0] << 24) | ((uint32_t)br->p[1] << 16) |
+                         ((uint32_t)br->p[2] << 8)  | (uint32_t)br->p[3];
+            uint32_t inv = ~w;
+            if (((inv - 0x01010101u) & ~inv & 0x80808080u) == 0u) {
+                br->buf = (br->buf << 32) | (uint64_t)w;
+                br->bits += 32;
+                br->p += 4;
+                continue;
+            }
+        }
         uint8_t b = *br->p++;
         if (b == 0xFF) {
             if (br->p >= br->end) { br->hit_marker = true; break; }
@@ -229,27 +251,45 @@ static void jpeg_refill(jpeg_bitr *br) {
                 break;
             }
         }
-        br->buf = (br->buf << 8) | b;
+        br->buf = (br->buf << 8) | (uint64_t)b;
         br->bits += 8;
     }
 }
 
-static int jpeg_get_bits(jpeg_bitr *br, int n) {
+static inline int jpeg_get_bits(jpeg_bitr *br, int n) {
     if (n <= 0 || n > 16) return 0;
-    jpeg_refill(br);
+    if (br->bits < n) jpeg_refill(br);
     if (br->bits < n) return 0;
     br->bits -= n;
-    return (int)((br->buf >> br->bits) & ((1u << n) - 1u));
+    return (int)((br->buf >> br->bits) & ((1ULL << n) - 1ULL));
 }
 
-static int jpeg_decode_huff(jpeg_bitr *br, const jpeg_huff *h) {
+static inline void jpeg_skip_bits(jpeg_bitr *br, int n) {
+    if (n <= 0 || n > 16) return;
+    if (br->bits < n) jpeg_refill(br);
+    if (br->bits >= n) br->bits -= n;
+    else br->bits = 0;
+}
+
+static inline int jpeg_decode_huff(jpeg_bitr *br, const jpeg_huff *h) {
     if (!h->valid) return -1;
+    if (br->bits < 16) jpeg_refill(br);
+    if (PGB_LIKELY(br->bits >= JPEG_FAST_BITS)) {
+        uint32_t peek = (uint32_t)(br->buf >> (br->bits - JPEG_FAST_BITS)) & (JPEG_FAST_SZ - 1u);
+        uint8_t l = h->fast_len[peek];
+        if (PGB_LIKELY(l != 0)) {
+            br->bits -= l;
+            return h->fast_sym[peek];
+        }
+    }
     int code = 0;
     for (int l = 1; l <= 16; l++) {
-        jpeg_refill(br);
-        if (br->bits < 1) return -1;
+        if (br->bits < 1) {
+            jpeg_refill(br);
+            if (br->bits < 1) return -1;
+        }
         br->bits--;
-        code = (code << 1) | (int)((br->buf >> br->bits) & 1u);
+        code = (code << 1) | (int)((br->buf >> br->bits) & 1ULL);
         if (code <= h->maxcode[l]) {
             int idx = code - h->valoffset[l];
             if (idx >= 0 && idx < h->total) return h->huffval[idx];
@@ -266,54 +306,127 @@ static inline int jpeg_extend(int v, int bits) {
     return v;
 }
 
-static double g_jpeg_cos_tab[8][8];
-static pthread_once_t g_jpeg_cos_once = PTHREAD_ONCE_INIT;
+static inline uint8_t jpeg_f2u8(float v) {
+    if (!(v > 0.0f)) return 0u;
+    if (v >= 255.0f) return 255u;
+    return (uint8_t)(int)v;
+}
 
-static void jpeg_init_cos_tab(void) {
-    for (int u = 0; u < 8; u++) {
-        double cu = (u == 0) ? (1.0 / sqrt(2.0)) : 1.0;
-        for (int x = 0; x < 8; x++) {
-            g_jpeg_cos_tab[u][x] = cu * cos((double)(2 * x + 1) * (double)u * M_PI / 16.0);
+/* Exact cosine constants cos(k * pi / 16) for fast separable 8x8, 4x4, and 2x2 IDCTs. */
+#define JPEG_C1 0.9807852804f
+#define JPEG_C2 0.9238795325f
+#define JPEG_C3 0.8314696123f
+#define JPEG_C4 0.7071067812f
+#define JPEG_C5 0.5555702330f
+#define JPEG_C6 0.3826834324f
+#define JPEG_C7 0.1950903220f
+#define JPEG_W2_1 0.6407288619f /* 0.25 * (C1 + C3 + C5 + C7) */
+
+static void jpeg_idct8x8(const int16_t raw[64], const uint16_t qtab[64], uint8_t out[64]) {
+    uint16_t ac_or = 0;
+    for (int i = 1; i < 64; i++) ac_or |= (uint16_t)raw[i];
+    if (ac_or == 0u) {
+        float v = 0.125f * (float)((int32_t)raw[0] * (int32_t)qtab[0]) + 128.5f;
+        memset(out, jpeg_f2u8(v), 64);
+        return;
+    }
+    float tmp[64];
+    for (int v = 0; v < 8; v++) {
+        const int16_t *r = raw + v * 8;
+        float *t = tmp + v * 8;
+        uint16_t row_ac = (uint16_t)r[1] | (uint16_t)r[2] | (uint16_t)r[3] |
+                          (uint16_t)r[4] | (uint16_t)r[5] | (uint16_t)r[6] | (uint16_t)r[7];
+        if (row_ac == 0u) {
+            float d = (r[0] == 0) ? 0.0f : (JPEG_C4 * (float)((int32_t)r[0] * (int32_t)qtab[v * 8]));
+            for (int x = 0; x < 8; x++) t[x] = d;
+            continue;
         }
+        const uint16_t *q = qtab + v * 8;
+        float f0 = (float)((int32_t)r[0] * (int32_t)q[0]);
+        float f1 = (float)((int32_t)r[1] * (int32_t)q[1]);
+        float f2 = (float)((int32_t)r[2] * (int32_t)q[2]);
+        float f3 = (float)((int32_t)r[3] * (int32_t)q[3]);
+        float f4 = (float)((int32_t)r[4] * (int32_t)q[4]);
+        float f5 = (float)((int32_t)r[5] * (int32_t)q[5]);
+        float f6 = (float)((int32_t)r[6] * (int32_t)q[6]);
+        float f7 = (float)((int32_t)r[7] * (int32_t)q[7]);
+        float a0 = JPEG_C4 * (f0 + f4), a1 = JPEG_C4 * (f0 - f4);
+        float b0 = JPEG_C2 * f2 + JPEG_C6 * f6, b1 = JPEG_C6 * f2 - JPEG_C2 * f6;
+        float e0 = a0 + b0, e1 = a1 + b1, e2 = a1 - b1, e3 = a0 - b0;
+        float o0 = JPEG_C1 * f1 + JPEG_C3 * f3 + JPEG_C5 * f5 + JPEG_C7 * f7;
+        float o1 = JPEG_C3 * f1 - JPEG_C7 * f3 - JPEG_C1 * f5 - JPEG_C5 * f7;
+        float o2 = JPEG_C5 * f1 - JPEG_C1 * f3 + JPEG_C7 * f5 + JPEG_C3 * f7;
+        float o3 = JPEG_C7 * f1 - JPEG_C5 * f3 + JPEG_C3 * f5 - JPEG_C1 * f7;
+        t[0] = e0 + o0; t[7] = e0 - o0;
+        t[1] = e1 + o1; t[6] = e1 - o1;
+        t[2] = e2 + o2; t[5] = e2 - o2;
+        t[3] = e3 + o3; t[4] = e3 - o3;
+    }
+    for (int x = 0; x < 8; x++) {
+        float f0 = tmp[0 * 8 + x], f1 = tmp[1 * 8 + x], f2 = tmp[2 * 8 + x], f3 = tmp[3 * 8 + x];
+        float f4 = tmp[4 * 8 + x], f5 = tmp[5 * 8 + x], f6 = tmp[6 * 8 + x], f7 = tmp[7 * 8 + x];
+        float a0 = JPEG_C4 * (f0 + f4), a1 = JPEG_C4 * (f0 - f4);
+        float b0 = JPEG_C2 * f2 + JPEG_C6 * f6, b1 = JPEG_C6 * f2 - JPEG_C2 * f6;
+        float e0 = a0 + b0, e1 = a1 + b1, e2 = a1 - b1, e3 = a0 - b0;
+        float o0 = JPEG_C1 * f1 + JPEG_C3 * f3 + JPEG_C5 * f5 + JPEG_C7 * f7;
+        float o1 = JPEG_C3 * f1 - JPEG_C7 * f3 - JPEG_C1 * f5 - JPEG_C5 * f7;
+        float o2 = JPEG_C5 * f1 - JPEG_C1 * f3 + JPEG_C7 * f5 + JPEG_C3 * f7;
+        float o3 = JPEG_C7 * f1 - JPEG_C5 * f3 + JPEG_C3 * f5 - JPEG_C1 * f7;
+        out[0 * 8 + x] = jpeg_f2u8(0.25f * (e0 + o0) + 128.5f);
+        out[7 * 8 + x] = jpeg_f2u8(0.25f * (e0 - o0) + 128.5f);
+        out[1 * 8 + x] = jpeg_f2u8(0.25f * (e1 + o1) + 128.5f);
+        out[6 * 8 + x] = jpeg_f2u8(0.25f * (e1 - o1) + 128.5f);
+        out[2 * 8 + x] = jpeg_f2u8(0.25f * (e2 + o2) + 128.5f);
+        out[5 * 8 + x] = jpeg_f2u8(0.25f * (e2 - o2) + 128.5f);
+        out[3 * 8 + x] = jpeg_f2u8(0.25f * (e3 + o3) + 128.5f);
+        out[4 * 8 + x] = jpeg_f2u8(0.25f * (e3 - o3) + 128.5f);
     }
 }
 
-/* Whole rows at a time: the same sums in the same order, with a DC-only shortcut */
-static void jpeg_idct8x8(const int32_t coef[64], uint8_t out[64]) {
-    uint32_t ac_or = 0;
-    for (int i = 1; i < 64; i++) ac_or |= (uint32_t)coef[i];
+/* Exact 2x2 box-averaged 4x4 IDCT using top-left 4x4 DCT coefficients and pre-scaled q4. */
+static void jpeg_idct4x4(const int16_t raw[16], const float q4[16], uint8_t out[16]) {
+    uint16_t ac_or = 0;
+    for (int i = 1; i < 16; i++) ac_or |= (uint16_t)raw[i];
     if (ac_or == 0u) {
-        double v = 0.125 * (double)coef[0] + 128.5;
-        v = v < 0.0 ? 0.0 : v > 255.0 ? 255.0 : v;
-        memset(out, (uint8_t)(int)v, 64);
+        memset(out, jpeg_f2u8((float)raw[0] * q4[0] + 128.5f), 16);
         return;
     }
-    double tmp[64], sum[64];
-    unsigned used = 0;
-    for (int y = 0; y < 8; y++) {
-        double r[8] = { 0 };
-        for (int u = 0; u < 8; u++) {
-            const double c = (double)coef[y * 8 + u];
-            if (c == 0.0) continue;
-            used |= 1u << y;
-            for (int x = 0; x < 8; x++) r[x] += c * g_jpeg_cos_tab[u][x];
-        }
-        memcpy(tmp + y * 8, r, sizeof r);
+    float tmp[16];
+    for (int v = 0; v < 4; v++) {
+        float f0 = (float)raw[v * 4 + 0] * q4[v * 4 + 0];
+        float f1 = (float)raw[v * 4 + 1] * q4[v * 4 + 1];
+        float f2 = (float)raw[v * 4 + 2] * q4[v * 4 + 2];
+        float f3 = (float)raw[v * 4 + 3] * q4[v * 4 + 3];
+        float e0 = f0 + JPEG_C4 * f2, e1 = f0 - JPEG_C4 * f2;
+        float o0 = JPEG_C2 * f1 + JPEG_C6 * f3, o1 = JPEG_C6 * f1 - JPEG_C2 * f3;
+        tmp[v * 4 + 0] = e0 + o0;
+        tmp[v * 4 + 1] = e1 + o1;
+        tmp[v * 4 + 2] = e1 - o1;
+        tmp[v * 4 + 3] = e0 - o0;
     }
-    for (int y = 0; y < 8; y++) {
-        double r[8] = { 0 };
-        for (int v = 0; v < 8; v++) {
-            if (!(used >> v & 1u)) continue;
-            const double k = g_jpeg_cos_tab[v][y];
-            for (int x = 0; x < 8; x++) r[x] += tmp[v * 8 + x] * k;
-        }
-        memcpy(sum + y * 8, r, sizeof r);
+    for (int x = 0; x < 4; x++) {
+        float f0 = tmp[0 + x], f1 = tmp[4 + x], f2 = tmp[8 + x], f3 = tmp[12 + x];
+        float e0 = f0 + JPEG_C4 * f2, e1 = f0 - JPEG_C4 * f2;
+        float o0 = JPEG_C2 * f1 + JPEG_C6 * f3, o1 = JPEG_C6 * f1 - JPEG_C2 * f3;
+        out[0  + x] = jpeg_f2u8((e0 + o0) + 128.5f);
+        out[4  + x] = jpeg_f2u8((e1 + o1) + 128.5f);
+        out[8  + x] = jpeg_f2u8((e1 - o1) + 128.5f);
+        out[12 + x] = jpeg_f2u8((e0 - o0) + 128.5f);
     }
-    for (int i = 0; i < 64; i++) {
-        double v = 0.25 * sum[i] + 128.5;
-        v = v < 0.0 ? 0.0 : v > 255.0 ? 255.0 : v;
-        out[i] = (uint8_t)(int)v;
-    }
+}
+
+/* Exact 4x4 box-averaged 2x2 IDCT using top-left 2x2 DCT coefficients and pre-scaled q2. */
+static void jpeg_idct2x2(const int16_t raw[4], const float q2[4], uint8_t out[4]) {
+    float f00 = (float)raw[0] * q2[0];
+    float f01 = (float)raw[1] * q2[1];
+    float f10 = (float)raw[2] * q2[2];
+    float f11 = (float)raw[3] * q2[3];
+    float r00 = f00 + f01, r01 = f00 - f01;
+    float r10 = f10 + f11, r11 = f10 - f11;
+    out[0] = jpeg_f2u8((r00 + r10) + 128.5f);
+    out[1] = jpeg_f2u8((r01 + r11) + 128.5f);
+    out[2] = jpeg_f2u8((r00 - r10) + 128.5f);
+    out[3] = jpeg_f2u8((r01 - r11) + 128.5f);
 }
 
 static void jpeg_handle_restart(jpeg_bitr *br, jpeg_comp *comps, int ncomp, int *eobrun) {
@@ -521,16 +634,16 @@ static void jpeg_init_ycc(void) {
 static inline uint8_t jpeg_u8(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 static void jpeg_write_mcu(uint8_t *out, int w, int h, int ncomp,
-                           int max_h, int max_v, int mcu_w, int mcu_h,
+                           int max_h, int max_v, int blk_dim, int mcu_w, int mcu_h,
                            int mx, int my, const jpeg_comp comps[4],
                            const uint8_t comp_mcu[4][32 * 32], int transform_mode) {
-    pthread_once(&g_jpeg_ycc_once, jpeg_init_ycc);
     const int nx = PGB_MIN(mcu_w, w - mx * mcu_w), ny = PGB_MIN(mcu_h, h - my * mcu_h);
+    if (nx <= 0 || ny <= 0) return;
     for (int py = 0; py < ny; py++) {
         uint8_t wide[4][32];
         const uint8_t *sv[4];
         for (int c = 0; c < ncomp; c++) {
-            const uint8_t *row = comp_mcu[c] + (py * comps[c].vsamp / max_v) * (comps[c].hsamp * 8);
+            const uint8_t *row = comp_mcu[c] + (py * comps[c].vsamp / max_v) * (comps[c].hsamp * blk_dim);
             if (comps[c].hsamp == max_h) { sv[c] = row; continue; }
             for (int px = 0; px < nx; px++) wide[c][px] = row[px * comps[c].hsamp / max_h];
             sv[c] = wide[c];
@@ -555,10 +668,191 @@ static void jpeg_write_mcu(uint8_t *out, int w, int h, int ncomp,
     }
 }
 
-int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_image_info *info,
-                   uint8_t **out_data, size_t *out_len) {
+static inline bool jpeg_decode_baseline_block(jpeg_bitr *br, const jpeg_huff *dch, const jpeg_huff *ach,
+                                              int *dc_pred, int scale, int16_t *blk) {
+    int dc_cat = jpeg_decode_huff(br, dch);
+    if (dc_cat < 0 || dc_cat > 15) return false;
+    int dc_diff = dc_cat ? jpeg_extend(jpeg_get_bits(br, dc_cat), dc_cat) : 0;
+    *dc_pred += dc_diff;
+    if (scale == 1) {
+        memset(blk, 0, 64u * sizeof(int16_t));
+        blk[0] = jpeg_clamp_i16((int32_t)(*dc_pred));
+        int k = 1;
+        while (k < 64) {
+            int rs = jpeg_decode_huff(br, ach);
+            if (rs < 0) return false;
+            if (rs == 0x00) break;
+            int run = rs >> 4, sz = rs & 15;
+            k += run;
+            if (k >= 64) break;
+            if (sz > 0) {
+                int ac_v = jpeg_extend(jpeg_get_bits(br, sz), sz);
+                blk[k_jpeg_zz[k]] = jpeg_clamp_i16((int32_t)ac_v);
+            }
+            k++;
+        }
+    } else if (scale == 2) {
+        memset(blk, 0, 16u * sizeof(int16_t));
+        blk[0] = jpeg_clamp_i16((int32_t)(*dc_pred));
+        int k = 1;
+        while (k < 64) {
+            int rs = jpeg_decode_huff(br, ach);
+            if (rs < 0) return false;
+            if (rs == 0x00) break;
+            int run = rs >> 4, sz = rs & 15;
+            k += run;
+            if (k >= 64) break;
+            if (sz > 0) {
+                if (k <= 24 && k_jpeg_zz4[k] >= 0) {
+                    int ac_v = jpeg_extend(jpeg_get_bits(br, sz), sz);
+                    blk[k_jpeg_zz4[k]] = jpeg_clamp_i16((int32_t)ac_v);
+                } else {
+                    jpeg_skip_bits(br, sz);
+                }
+            }
+            k++;
+        }
+    } else {
+        blk[0] = jpeg_clamp_i16((int32_t)(*dc_pred));
+        blk[1] = blk[2] = blk[3] = 0;
+        int k = 1;
+        while (k < 64) {
+            int rs = jpeg_decode_huff(br, ach);
+            if (rs < 0) return false;
+            if (rs == 0x00) break;
+            int run = rs >> 4, sz = rs & 15;
+            k += run;
+            if (k >= 64) break;
+            if (sz > 0) {
+                if (k <= 4 && k_jpeg_zz2[k] >= 0) {
+                    int ac_v = jpeg_extend(jpeg_get_bits(br, sz), sz);
+                    blk[k_jpeg_zz2[k]] = jpeg_clamp_i16((int32_t)ac_v);
+                } else {
+                    jpeg_skip_bits(br, sz);
+                }
+            }
+            k++;
+        }
+    }
+    return true;
+}
+
+static void jpeg_prepare_scaled_qt(const uint16_t qt[4][64], const bool qt_valid[4],
+                                   float q4[4][16], float q2[4][4]) {
+    static const float w4[4] = { JPEG_C4, JPEG_C1, JPEG_C2, JPEG_C3 };
+    static const float w2[2] = { JPEG_C4, JPEG_W2_1 };
+    for (int t = 0; t < 4; t++) {
+        if (!qt_valid[t]) continue;
+        for (int v = 0; v < 4; v++) {
+            for (int u = 0; u < 4; u++) {
+                q4[t][v * 4 + u] = (float)qt[t][v * 8 + u] * 0.25f * w4[u] * w4[v];
+            }
+        }
+        for (int v = 0; v < 2; v++) {
+            for (int u = 0; u < 2; u++) {
+                q2[t][v * 2 + u] = (float)qt[t][v * 8 + u] * 0.25f * w2[u] * w2[v];
+            }
+        }
+    }
+}
+
+static inline void jpeg_run_block_idct(const int16_t *sc, int scale, int qt_id,
+                                       const uint16_t qt[4][64], const float q4[4][16], const float q2[4][4],
+                                       uint8_t *dst_comp, int bh, int bv, int hs, int blk_dim) {
+    uint8_t blk[64];
+    if (scale == 1) jpeg_idct8x8(sc, qt[qt_id], blk);
+    else if (scale == 2) jpeg_idct4x4(sc, q4[qt_id], blk);
+    else jpeg_idct2x2(sc, q2[qt_id], blk);
+    int stride = hs * blk_dim;
+    for (int ry = 0; ry < blk_dim; ry++) {
+        memcpy(dst_comp + (bv * blk_dim + ry) * stride + bh * blk_dim, blk + ry * blk_dim, (size_t)blk_dim);
+    }
+}
+
+typedef struct jpeg_par_ctx {
+    uint8_t *out;
+    int out_w, out_h, ncomp;
+    int max_h, max_v, blk_dim, out_mcu_w, out_mcu_h;
+    int mcus_x, scale, transform_mode;
+    int blk_stride, mcu_i16;
+    const jpeg_comp *comps;
+    const uint16_t (*qt)[64];
+    const float (*q4)[16];
+    const float (*q2)[4];
+    /* Baseline stripe mode */
+    const int16_t *stripe;
+    const int *row_valid;
+    int my0;
+    /* Progressive / multi-scan mode */
+    int16_t *const *coeffs;
+    const int *alloc_bx;
+} jpeg_par_ctx;
+
+static void jpeg_stripe_row_task(int idx, int wid, void *v) {
+    (void)wid;
+    const jpeg_par_ctx *c = (const jpeg_par_ctx *)v;
+    int n_valid = c->row_valid[idx];
+    if (n_valid <= 0) return;
+    int my = c->my0 + idx;
+    const int16_t *row_ptr = c->stripe + (size_t)idx * (size_t)c->mcus_x * (size_t)c->mcu_i16;
+    uint8_t comp_mcu[4][32 * 32];
+    for (int mx = 0; mx < n_valid; mx++) {
+        const int16_t *mp = row_ptr + (size_t)mx * (size_t)c->mcu_i16;
+        for (int ci = 0; ci < c->ncomp; ci++) {
+            int hs = c->comps[ci].hsamp, vs = c->comps[ci].vsamp;
+            int qid = c->comps[ci].qt_id;
+            for (int bv = 0; bv < vs; bv++) {
+                for (int bh = 0; bh < hs; bh++) {
+                    jpeg_run_block_idct(mp, c->scale, qid, c->qt, c->q4, c->q2,
+                                        comp_mcu[ci], bh, bv, hs, c->blk_dim);
+                    mp += c->blk_stride;
+                }
+            }
+        }
+        jpeg_write_mcu(c->out, c->out_w, c->out_h, c->ncomp, c->max_h, c->max_v,
+                       c->blk_dim, c->out_mcu_w, c->out_mcu_h, mx, my, c->comps, comp_mcu, c->transform_mode);
+    }
+}
+
+static void jpeg_prog_row_task(int my, int wid, void *v) {
+    (void)wid;
+    const jpeg_par_ctx *c = (const jpeg_par_ctx *)v;
+    uint8_t comp_mcu[4][32 * 32];
+    for (int mx = 0; mx < c->mcus_x; mx++) {
+        for (int ci = 0; ci < c->ncomp; ci++) {
+            int hs = c->comps[ci].hsamp, vs = c->comps[ci].vsamp;
+            int abx = c->alloc_bx[ci];
+            int qid = c->comps[ci].qt_id;
+            for (int bv = 0; bv < vs; bv++) {
+                for (int bh = 0; bh < hs; bh++) {
+                    size_t bx = (size_t)mx * (size_t)hs + (size_t)bh;
+                    size_t by = (size_t)my * (size_t)vs + (size_t)bv;
+                    const int16_t *sc = c->coeffs[ci] + (by * (size_t)abx + bx) * 64u;
+                    if (c->scale == 1) {
+                        jpeg_run_block_idct(sc, 1, qid, c->qt, c->q4, c->q2,
+                                            comp_mcu[ci], bh, bv, hs, 8);
+                    } else if (c->scale == 2) {
+                        int16_t sub16[16];
+                        for (int rr = 0; rr < 4; rr++) memcpy(sub16 + rr * 4, sc + rr * 8, 4u * sizeof(int16_t));
+                        jpeg_run_block_idct(sub16, 2, qid, c->qt, c->q4, c->q2,
+                                            comp_mcu[ci], bh, bv, hs, 4);
+                    } else {
+                        int16_t sub4[4] = { sc[0], sc[1], sc[8], sc[9] };
+                        jpeg_run_block_idct(sub4, 4, qid, c->qt, c->q4, c->q2,
+                                            comp_mcu[ci], bh, bv, hs, 2);
+                    }
+                }
+            }
+        }
+        jpeg_write_mcu(c->out, c->out_w, c->out_h, c->ncomp, c->max_h, c->max_v,
+                       c->blk_dim, c->out_mcu_w, c->out_mcu_h, mx, my, c->comps, comp_mcu, c->transform_mode);
+    }
+}
+
+int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, int nthreads,
+                   pgb_image_info *info, uint8_t **out_data, size_t *out_len) {
     if (len < 4 || src[0] != 0xFF || src[1] != 0xD8) return -1;
-    pthread_once(&g_jpeg_cos_once, jpeg_init_cos_tab);
+    pthread_once(&g_jpeg_ycc_once, jpeg_init_ycc);
 
     uint16_t qt[4][64];
     memset(qt, 0, sizeof(qt));
@@ -669,6 +963,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_imag
                 memcpy(jh->huffval, mp, (size_t)total);
                 mp += total;
                 jh->total = total;
+                memset(jh->fast_len, 0, sizeof(jh->fast_len));
                 int code = 0, k = 0;
                 for (int l = 1; l <= 16; l++) {
                     if (bits[l] == 0) {
@@ -676,6 +971,17 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_imag
                         jh->valoffset[l] = 0;
                     } else {
                         jh->valoffset[l] = code - k;
+                        if (l <= JPEG_FAST_BITS) {
+                            int shift = JPEG_FAST_BITS - l;
+                            int span = 1 << shift;
+                            for (int j = 0; j < bits[l]; j++) {
+                                int base = (code + j) << shift;
+                                if (base >= 0 && base + span <= JPEG_FAST_SZ) {
+                                    memset(jh->fast_sym + base, jh->huffval[k + j], (size_t)span);
+                                    memset(jh->fast_len + base, (uint8_t)l, (size_t)span);
+                                }
+                            }
+                        }
                         k += bits[l];
                         code += bits[l];
                         jh->maxcode[l] = code - 1;
@@ -715,7 +1021,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_imag
             int Al = mp[2] & 15;
 
             if (!is_progressive && !use_coeff_buf && ns == ncomp) {
-                /* Fast single-scan baseline path (zero coefficient buffer allocation) */
+                /* Fast single-scan baseline path (zero full-image coefficient buffer allocation) */
                 got_any_scan = true;
                 baseline_single_scan = true;
                 break;
@@ -813,9 +1119,23 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_imag
         if (!qt_valid[comps[c].qt_id]) goto fail;
     }
 
-    size_t out_sz = (size_t)w * (size_t)h * (size_t)ncomp;
+    int scale = 1;
+    if (info && !info->raw_index && info->want_w > 0 && info->want_h > 0) {
+        if (w >= info->want_w * 5 && h >= info->want_h * 5 && w >= 128 && h >= 128) scale = 4;
+        else if (w >= info->want_w * 2 && h >= info->want_h * 2 && w >= 64 && h >= 64) scale = 2;
+    }
+    int out_w = (w + scale - 1) / scale;
+    int out_h = (h + scale - 1) / scale;
+    int blk_dim = 8 / scale;
+    int out_mcu_w = max_h * blk_dim;
+    int out_mcu_h = max_v * blk_dim;
+
+    size_t out_sz = (size_t)out_w * (size_t)out_h * (size_t)ncomp;
     uint8_t *out = (uint8_t *)calloc(out_sz, 1);
     if (!out) goto fail;
+
+    float q4[4][16], q2[4][4];
+    if (scale > 1) jpeg_prepare_scaled_qt(qt, qt_valid, q4, q2);
 
     /* ISO 32000-1 §7.4.8 Table 12 ColorTransform:
      *   0 = none (RGB / CMYK passthrough; never invert — /Decode handles inversion in PDF!)
@@ -829,97 +1149,125 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, pgb_imag
     } else if (ncomp == 4) {
         if (color_transform == 1 || (color_transform < 0 && adobe_transform == 2)) transform_mode = 2;
     }
-    uint8_t comp_mcu[4][32 * 32]; /* up to 4x4 blocks of 8x8 */
+
+    int blocks_per_mcu = 0;
+    for (int c = 0; c < ncomp; c++) blocks_per_mcu += comps[c].hsamp * comps[c].vsamp;
+    int blk_stride = blk_dim * blk_dim;
+    int mcu_i16 = blocks_per_mcu * blk_stride;
 
     if (baseline_single_scan) {
         jpeg_bitr br = { src + pos, src + len, 0, 0, false };
         int mcu_count = 0;
         int dummy_eob = 0;
+        bool use_par = (nthreads > 1 && mcus_y >= 8 && (uint64_t)out_w * (uint64_t)out_h >= 120000ULL);
+        int stripe_rows = 0;
+        int16_t *stripe = NULL;
+        int *row_valid = NULL;
+        if (use_par) {
+            uint64_t row_bytes = (uint64_t)mcus_x * (uint64_t)mcu_i16 * sizeof(int16_t);
+            stripe_rows = (row_bytes > 0) ? (int)((4ULL * 1024ULL * 1024ULL) / row_bytes) : 0;
+            if (stripe_rows > 64) stripe_rows = 64;
+            if (stripe_rows > mcus_y) stripe_rows = mcus_y;
+            if (stripe_rows >= 4) {
+                stripe = (int16_t *)malloc((size_t)stripe_rows * (size_t)row_bytes);
+                row_valid = (int *)malloc((size_t)stripe_rows * sizeof(int));
+            }
+            if (!stripe || !row_valid) {
+                free(stripe); free(row_valid);
+                stripe = NULL; row_valid = NULL;
+                use_par = false;
+            }
+        }
 
-        for (int my = 0; my < mcus_y; my++) {
-            for (int mx = 0; mx < mcus_x; mx++) {
-                if (restart_interval > 0 && mcu_count > 0 && (mcu_count % restart_interval) == 0) {
-                    jpeg_handle_restart(&br, comps, ncomp, &dummy_eob);
-                }
-                for (int c = 0; c < ncomp; c++) {
-                    int hs = comps[c].hsamp, vs = comps[c].vsamp;
-                    const jpeg_huff *dch = &dc_huff[comps[c].dc_id];
-                    const jpeg_huff *ach = &ac_huff[comps[c].ac_id];
-                    const uint16_t *qtab = qt[comps[c].qt_id];
-                    for (int bv = 0; bv < vs; bv++) {
-                        for (int bh = 0; bh < hs; bh++) {
-                            int32_t coef[64];
-                            memset(coef, 0, sizeof(coef));
-                            int dc_cat = jpeg_decode_huff(&br, dch);
-                            if (dc_cat < 0 || dc_cat > 15) { goto done_decode; }
-                            int dc_diff = dc_cat ? jpeg_extend(jpeg_get_bits(&br, dc_cat), dc_cat) : 0;
-                            comps[c].dc_pred += dc_diff;
-                            coef[0] = comps[c].dc_pred * (int32_t)qtab[0];
-                            int k = 1;
-                            while (k < 64) {
-                                int rs = jpeg_decode_huff(&br, ach);
-                                if (rs < 0) goto done_decode;
-                                if (rs == 0x00) break; /* EOB */
-                                int run = rs >> 4;
-                                int sz = rs & 15;
-                                k += run;
-                                if (k >= 64) break;
-                                if (sz > 0) {
-                                    int ac_v = jpeg_extend(jpeg_get_bits(&br, sz), sz);
-                                    int idx = k_jpeg_zz[k];
-                                    coef[idx] = ac_v * (int32_t)qtab[idx];
+        if (use_par) {
+            bool eof_err = false;
+            for (int my0 = 0; my0 < mcus_y && !eof_err; my0 += stripe_rows) {
+                int nrows = PGB_MIN(stripe_rows, mcus_y - my0);
+                for (int r = 0; r < nrows; r++) {
+                    if (eof_err) { row_valid[r] = 0; continue; }
+                    int16_t *row_ptr = stripe + (size_t)r * (size_t)mcus_x * (size_t)mcu_i16;
+                    int ok_mx = 0;
+                    for (int mx = 0; mx < mcus_x; mx++) {
+                        if (restart_interval > 0 && mcu_count > 0 && (mcu_count % restart_interval) == 0) {
+                            jpeg_handle_restart(&br, comps, ncomp, &dummy_eob);
+                        }
+                        int16_t *mp = row_ptr + (size_t)mx * (size_t)mcu_i16;
+                        bool mcu_ok = true;
+                        for (int c = 0; c < ncomp && mcu_ok; c++) {
+                            int hs = comps[c].hsamp, vs = comps[c].vsamp;
+                            const jpeg_huff *dch = &dc_huff[comps[c].dc_id];
+                            const jpeg_huff *ach = &ac_huff[comps[c].ac_id];
+                            for (int bv = 0; bv < vs && mcu_ok; bv++) {
+                                for (int bh = 0; bh < hs; bh++) {
+                                    if (!jpeg_decode_baseline_block(&br, dch, ach, &comps[c].dc_pred, scale, mp)) {
+                                        mcu_ok = false;
+                                        break;
+                                    }
+                                    mp += blk_stride;
                                 }
-                                k++;
                             }
-                            uint8_t blk[64];
-                            jpeg_idct8x8(coef, blk);
-                            int stride = hs * 8;
-                            for (int by = 0; by < 8; by++) {
-                                memcpy(comp_mcu[c] + (bv * 8 + by) * stride + bh * 8, blk + by * 8, 8);
+                        }
+                        if (!mcu_ok) { eof_err = true; break; }
+                        ok_mx++;
+                        mcu_count++;
+                    }
+                    row_valid[r] = ok_mx;
+                }
+                jpeg_par_ctx pctx = {
+                    out, out_w, out_h, ncomp, max_h, max_v, blk_dim, out_mcu_w, out_mcu_h,
+                    mcus_x, scale, transform_mode, blk_stride, mcu_i16,
+                    comps, qt, q4, q2, stripe, row_valid, my0, NULL, NULL
+                };
+                pgb_parallel_for(nrows, nthreads, jpeg_stripe_row_task, &pctx);
+            }
+            free(stripe);
+            free(row_valid);
+        } else {
+            uint8_t comp_mcu[4][32 * 32];
+            for (int my = 0; my < mcus_y; my++) {
+                for (int mx = 0; mx < mcus_x; mx++) {
+                    if (restart_interval > 0 && mcu_count > 0 && (mcu_count % restart_interval) == 0) {
+                        jpeg_handle_restart(&br, comps, ncomp, &dummy_eob);
+                    }
+                    for (int c = 0; c < ncomp; c++) {
+                        int hs = comps[c].hsamp, vs = comps[c].vsamp;
+                        const jpeg_huff *dch = &dc_huff[comps[c].dc_id];
+                        const jpeg_huff *ach = &ac_huff[comps[c].ac_id];
+                        int qid = comps[c].qt_id;
+                        for (int bv = 0; bv < vs; bv++) {
+                            for (int bh = 0; bh < hs; bh++) {
+                                int16_t raw[64];
+                                if (!jpeg_decode_baseline_block(&br, dch, ach, &comps[c].dc_pred, scale, raw)) {
+                                    goto done_decode;
+                                }
+                                jpeg_run_block_idct(raw, scale, qid, qt, q4, q2,
+                                                    comp_mcu[c], bh, bv, hs, blk_dim);
                             }
                         }
                     }
+                    jpeg_write_mcu(out, out_w, out_h, ncomp, max_h, max_v, blk_dim, out_mcu_w, out_mcu_h,
+                                   mx, my, comps, comp_mcu, transform_mode);
+                    mcu_count++;
                 }
-                jpeg_write_mcu(out, w, h, ncomp, max_h, max_v, mcu_w, mcu_h,
-                               mx, my, comps, comp_mcu, transform_mode);
-                mcu_count++;
             }
         }
     } else {
         /* Dequantize accumulated progressive / multi-scan DCT coefficients and run IDCT */
-        for (int my = 0; my < mcus_y; my++) {
-            for (int mx = 0; mx < mcus_x; mx++) {
-                for (int c = 0; c < ncomp; c++) {
-                    int hs = comps[c].hsamp, vs = comps[c].vsamp;
-                    int abx = alloc_bx[c];
-                    const uint16_t *qtab = qt[comps[c].qt_id];
-                    int stride = hs * 8;
-                    for (int bv = 0; bv < vs; bv++) {
-                        for (int bh = 0; bh < hs; bh++) {
-                            size_t bx = (size_t)mx * (size_t)hs + (size_t)bh;
-                            size_t by = (size_t)my * (size_t)vs + (size_t)bv;
-                            const int16_t *sc = coeffs[c] + (by * (size_t)abx + bx) * 64u;
-                            int32_t coef[64];
-                            for (int i = 0; i < 64; i++) {
-                                coef[i] = (int32_t)sc[i] * (int32_t)qtab[i];
-                            }
-                            uint8_t blk[64];
-                            jpeg_idct8x8(coef, blk);
-                            for (int ry = 0; ry < 8; ry++) {
-                                memcpy(comp_mcu[c] + (bv * 8 + ry) * stride + bh * 8, blk + ry * 8, 8);
-                            }
-                        }
-                    }
-                }
-                jpeg_write_mcu(out, w, h, ncomp, max_h, max_v, mcu_w, mcu_h,
-                               mx, my, comps, comp_mcu, transform_mode);
-            }
+        jpeg_par_ctx pctx = {
+            out, out_w, out_h, ncomp, max_h, max_v, blk_dim, out_mcu_w, out_mcu_h,
+            mcus_x, scale, transform_mode, blk_stride, mcu_i16,
+            comps, qt, q4, q2, NULL, NULL, 0, coeffs, alloc_bx
+        };
+        if (nthreads > 1 && mcus_y >= 8 && (uint64_t)out_w * (uint64_t)out_h >= 65536ULL) {
+            pgb_parallel_for(mcus_y, nthreads, jpeg_prog_row_task, &pctx);
+        } else {
+            for (int my = 0; my < mcus_y; my++) jpeg_prog_row_task(my, 0, &pctx);
         }
     }
 
 done_decode:
     for (int c = 0; c < 4; c++) free(coeffs[c]);
-    if (info) { info->w = w; info->h = h; info->ncomp = ncomp; }
+    if (info) { info->w = out_w; info->h = out_h; info->ncomp = ncomp; }
     *out_data = out;
     *out_len = out_sz;
     return 0;
