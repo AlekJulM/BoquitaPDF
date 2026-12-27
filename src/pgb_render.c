@@ -12397,6 +12397,7 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                 }
             }
         } else {
+            const bool goes_on = rc->later_goes_on;
             rc->later_goes_on = true;
             for (size_t oi = 0; oi < sl->ops_len; oi++) {
                 const ir_op *op = &sl->ops[oi];
@@ -12589,8 +12590,8 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                 }
                 }
             }
-            rc->later_goes_on = false;
-            later_settle(rc);
+            rc->later_goes_on = goes_on;
+            if (sl->has_dots || !goes_on) later_settle(rc);
             /* Merge per-slice zero-length round-cap dot mask AFTER any preceding IR_SET_SRGB/LW! */
             if (sl->has_dots && sl->dot_mask && sl->dot_y0 < sl->dot_y1) {
                 ir_dots_pay(rc, &owed);
@@ -13853,6 +13854,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     bool c_owned = false;
     contents = pgb_resolve(doc, contents, &c_owned);
     if (contents) {
+        rc.later_goes_on = true;
         if (contents->type == PGB_OBJ_STREAM) {
             run_content_stream_obj(&rc, contents);
         } else if (contents->type == PGB_OBJ_ARRAY) {
@@ -13897,10 +13899,12 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
                 exec_content_bytes(&rc, (const uint8_t *)"\n", 1, true);
             }
         }
+        rc.later_goes_on = false;
         /* Flush any remaining tail tokens, lifetime clip engine, & deferred strokes! */
         exec_content_end(&rc);
         materialize_lt_if_active(&rc, false);
         flush_stroke_batch(&rc);
+        later_settle(&rc);
     }
     ensure_bg_cleared(&rc);
     if (c_owned) pgb_obj_free(contents);
