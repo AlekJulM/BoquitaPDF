@@ -540,6 +540,7 @@ jobs:
       - name: Fetch the 25 escala internet PDFs
         run: |
           python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q numpy
           git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
           /tmp/venv/bin/python3 - <<'PY'
           import hashlib, os, sys
