@@ -682,15 +682,17 @@ jobs:
 
       - name: Build BoquitaPDF (Release nolto vs lto + adapter + numbers.c check)
         run: |
+          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
           cmake -B build-nolto -DCMAKE_BUILD_TYPE=Release -DBOQUITA_LTO=OFF
           cmake --build build-nolto --parallel
           cmake -B build-lto -DCMAKE_BUILD_TYPE=Release -DBOQUITA_LTO=ON
           cmake --build build-lto --parallel
           echo "=== Verify LTO enabled in CMake ==="
-          grep -E "BOQUITA_IPO_OK|INTERPROCEDURAL|LTO" build-lto/CMakeCache.txt || true
-          cmake --build build-lto --target boquitapdf_cli --clean-first --verbose | grep -E "flto|lto|boquitapdf" | head -n 10 || true
+          grep -E "C_FLAGS" build-lto/CMakeFiles/boquitapdf.dir/flags.make || true
+          cat build-lto/CMakeFiles/boquitapdf_cli.dir/link.txt || true
           echo "=== Check adapter build with LTO ==="
-          cmake -S adapters/pdf-arena -B build-adapter-lto -DCMAKE_BUILD_TYPE=Release -DBOQUITAPDF_FUENTE="$PWD" -DBOQUITA_LTO=ON
+          cp -r adapters/pdf-arena /tmp/pdf-arena/medir/adaptadores/boquitapdf
+          cmake -S /tmp/pdf-arena/medir/adaptadores/boquitapdf -B build-adapter-lto -DCMAKE_BUILD_TYPE=Release -DBOQUITAPDF_FUENTE="$PWD" -DBOQUITA_LTO=ON
           cmake --build build-adapter-lto --parallel
           echo "=== Check standalone numbers.c link against LTO static lib ==="
           ARCH_FLAGS=""
@@ -704,11 +706,10 @@ jobs:
           fi
           ls -lh build-nolto/boquitapdf build-lto/boquitapdf build-adapter-lto/boquitapdf
 
-      - name: Fetch 25 escala PDFs and generate 6 seeded monsters
+      - name: Fetch 25 escala PDFs and generate 7 seeded monsters
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q numpy
-          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
           /tmp/venv/bin/python3 - <<'PY'
           import hashlib, os, subprocess, sys
           from concurrent.futures import ThreadPoolExecutor
