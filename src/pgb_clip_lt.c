@@ -70,11 +70,12 @@ typedef struct lt_disk_blk {
 /* What tells whether an arc has anything to do with a sector */
 typedef struct lt_arc_key { double th0, th1, r2_lo; } lt_arc_key;
 
-/* The plane, and which blocks of each row were written: the rest is zero, and its memory is not even read */
+/* The plane, in blocks of 1 << shift columns, and which ones of each row were written: the rest is zero, and its memory is
+ * not even read. The same block of the next row goes after each one, since edges go mostly down the page */
 typedef struct lt_plane {
     uint32_t *diff;
-    uint64_t *seen; /* a bit for each 1 << shift columns */
-    int w, shift;
+    uint64_t *seen; /* a bit for each block */
+    int w, h, shift;
 } lt_plane;
 
 /* A clip that waits: its arcs, up to those of the next one, and the colour there was when it came */
@@ -559,6 +560,12 @@ static inline double lt_solve_mono_coord(double p0, double p1, double p2, double
     return t;
 }
 
+/* Column `col` of row `row`: those of its block are at both sides, and no others */
+static PGB_ALWAYS_INLINE uint32_t *lt_plane_at(const lt_plane *pl, int row, int col) {
+    const size_t block = (size_t)(col >> pl->shift) * (size_t)pl->h + (size_t)row;
+    return pl->diff + ((block << pl->shift) + ((size_t)col & (((size_t)1 << pl->shift) - 1u))) * 4u;
+}
+
 static inline void lt_emit_cell(const lt_plane *pl, int row, int col,
                                 double dy, double x_dy,
                                 int32_t dr, int32_t dg, int32_t db, int32_t da) {
@@ -569,7 +576,7 @@ static inline void lt_emit_cell(const lt_plane *pl, int row, int col,
     }
     if (col >= W) {
         /* Entirely at/right of x=W: contributes full L to all columns 0..W-1 -> add L at W-1 */
-        uint32_t *p = pl->diff + ((size_t)row * (size_t)W + (size_t)(W - 1)) * 4u;
+        uint32_t *p = lt_plane_at(pl, row, W - 1);
         pl->seen[row] |= 1ULL << ((W - 1) >> pl->shift);
         p[0] += (uint32_t)(int32_t)llround((double)dr * dy);
         p[1] += (uint32_t)(int32_t)llround((double)dg * dy);
@@ -585,14 +592,14 @@ static inline void lt_emit_cell(const lt_plane *pl, int row, int col,
     int32_t pg = (int32_t)llround((double)dg * x_dy);
     int32_t pb = (int32_t)llround((double)db * x_dy);
     int32_t pa = da ? (int32_t)llround((double)da * x_dy) : 0;
-    uint32_t *pk = pl->diff + ((size_t)row * (size_t)W + (size_t)col) * 4u;
+    uint32_t *pk = lt_plane_at(pl, row, col);
     pl->seen[row] |= (1ULL << (col >> pl->shift)) | (1ULL << (PGB_MAX(col - 1, 0) >> pl->shift));
     pk[0] += (uint32_t)pr;
     pk[1] += (uint32_t)pg;
     pk[2] += (uint32_t)pb;
     if (da) pk[3] += (uint32_t)pa;
     if (col > 0) {
-        uint32_t *pm = pk - 4;
+        uint32_t *pm = lt_plane_at(pl, row, col - 1);
         pm[0] += (uint32_t)(lr - pr);
         pm[1] += (uint32_t)(lg - pg);
         pm[2] += (uint32_t)(lb - pb);
@@ -808,10 +815,11 @@ static void lt_band_worker(int task_idx, int wid, void *v) {
 
 static bool lt_ensure_diff(pgb_clip_lt *lt) {
     if (lt->diff_ready) return true;
-    size_t n = (size_t)lt->w * (size_t)lt->h * 4u;
     lt_plane *pl = &lt->plane;
     pl->w = lt->w;
+    pl->h = lt->h;
     for (pl->shift = 4; (lt->w - 1) >> pl->shift >= 64;) pl->shift++;
+    const size_t n = ((((size_t)lt->w - 1u) >> pl->shift) + 1u) * ((size_t)lt->h << pl->shift) * 4u;
     pl->diff = (uint32_t *)calloc(n, sizeof(uint32_t));
     pl->seen = pl->diff ? (uint64_t *)calloc((size_t)lt->h, sizeof(uint64_t)) : NULL;
     if (!pl->seen) { free(pl->diff); pl->diff = NULL; return false; }
@@ -2287,13 +2295,13 @@ typedef struct lt_scan_ctx {
     int band_rows;
 } lt_scan_ctx;
 
-/* Going left from `to`: the start of the columns that are all written (true) or all zero (false) */
+/* Going left from `to`: a block that was written (true), or all the columns up to the next one that was (false) */
 static inline bool lt_next_run(const lt_plane *pl, uint64_t seen, int to, int *from) {
     const int b = (to - 1) >> pl->shift;
-    const bool written = (seen >> b) & 1u;
-    const uint64_t other = (written ? ~seen : seen) & ((1ULL << b) - 1u);
-    *from = other ? (64 - __builtin_clzll(other)) << pl->shift : 0;
-    return written;
+    if ((seen >> b) & 1u) { *from = b << pl->shift; return true; }
+    const uint64_t rest = seen & ((1ULL << b) - 1u);
+    *from = rest ? (64 - __builtin_clzll(rest)) << pl->shift : 0;
+    return false;
 }
 
 static inline uint8_t lt_q23_blend_u8(int32_t premul_q23, uint8_t dst_u8, int32_t inv_q23) {
@@ -2313,12 +2321,12 @@ static void lt_scan_worker(int task_idx, int wid, void *v) {
     enum { NOTHING = 8000 };
 
     for (int y = y0; y < y1; y++) {
-        uint32_t *const drow = pl->diff + (size_t)y * W * 4u;
         uint8_t *const out = sc->rgba + (size_t)y * W * 4u;
         const uint64_t seen = pl->seen[y];
         uint32_t ar = (uint32_t)sc->u0[0], ag = (uint32_t)sc->u0[1], ab = (uint32_t)sc->u0[2], aa = (uint32_t)sc->u0[3];
         for (int to = pl->w, from; to > 0; to = from) {
             const bool written = lt_next_run(pl, seen, to, &from);
+            uint32_t *const cell = written ? lt_plane_at(pl, y, from) : NULL;
             if (!written) { /* the same colour all along */
                 const int32_t sa = sc->overlay ? (int32_t)aa : LT_SCALE_I;
                 if (sa <= 0) continue;
@@ -2331,10 +2339,11 @@ static void lt_scan_worker(int task_idx, int wid, void *v) {
             }
             for (int x = to - 1; x >= from; x--) {
                 if (written) {
-                    ar += drow[x * 4 + 0];
-                    ag += drow[x * 4 + 1];
-                    ab += drow[x * 4 + 2];
-                    aa += drow[x * 4 + 3];
+                    const uint32_t *const q = cell + (size_t)(x - from) * 4u;
+                    ar += q[0];
+                    ag += q[1];
+                    ab += q[2];
+                    aa += q[3];
                 }
                 uint8_t *dp = out + (size_t)x * 4u;
                 const int32_t sa = sc->overlay ? (int32_t)aa : LT_SCALE_I;
@@ -2352,7 +2361,7 @@ static void lt_scan_worker(int task_idx, int wid, void *v) {
                     dp[3] = lt_q23_blend_u8(sa, dp[3], inv_q);
                 }
             }
-            if (written) memset(drow + (size_t)from * 4u, 0, (size_t)(to - from) * 4u * sizeof(uint32_t));
+            if (written) memset(cell, 0, (size_t)(to - from) * 4u * sizeof(uint32_t));
         }
         pl->seen[y] = 0;
     }
@@ -2361,7 +2370,6 @@ static void lt_scan_worker(int task_idx, int wid, void *v) {
 /* The clip that is left, out of what its arcs wrote on the plane: only the box outside which it is zero is asked for */
 static void lt_mask_from_plane(pgb_clip_lt *lt, const pgb_lt_mask *mask) {
     const lt_plane *const pl = &lt->plane;
-    const size_t W = (size_t)pl->w;
     int x0 = pl->w, x1 = 0;
     for (int y = lt->dirty_y0; y < lt->dirty_y1; y++) {
         const uint64_t seen = pl->seen[y];
@@ -2373,7 +2381,7 @@ static void lt_mask_from_plane(pgb_clip_lt *lt, const pgb_lt_mask *mask) {
         uint32_t acc = 0;
         for (int to = hi, from; to > lo; to = from)
             if (lt_next_run(pl, seen, to, &from))
-                for (int x = from; x < to; x++) acc += pl->diff[((size_t)y * W + (size_t)x) * 4u];
+                for (int x = 0; x < to - from; x++) acc += lt_plane_at(pl, y, from)[(size_t)x * 4u];
         x0 = lt_q23_to_u8((int32_t)acc) ? 0 : lo;
     }
     const int y0 = lt->dirty_y0, y1 = lt->dirty_y1, bw = x1 - x0;
@@ -2381,22 +2389,22 @@ static void lt_mask_from_plane(pgb_clip_lt *lt, const pgb_lt_mask *mask) {
     uint8_t *const m = none ? mask->room(mask->to, 0, 0, 0, 0) : mask->room(mask->to, x0, y0, bw, y1 - y0);
     if (none) return;
     for (int y = y0; y < y1; y++) {
-        uint32_t *const drow = pl->diff + (size_t)y * W * 4u;
         uint8_t *const crow = m ? m + (size_t)(y - y0) * (size_t)bw : NULL;
         const uint64_t seen = pl->seen[y];
         uint32_t acc = 0;
         for (int to = x1, from; to > x0; to = from) {
-            const bool written = lt_next_run(pl, seen, to, &from);
-            from = PGB_MAX(from, x0);
+            const bool written = lt_next_run(pl, seen, to, &from); /* x0 is where a block begins */
             if (!written) {
+                from = PGB_MAX(from, x0);
                 if (crow) memset(crow + (from - x0), lt_q23_to_u8((int32_t)acc), (size_t)(to - from));
                 continue;
             }
+            uint32_t *const cell = lt_plane_at(pl, y, from);
             for (int x = to - 1; x >= from; x--) {
-                acc += drow[(size_t)x * 4u];
+                acc += cell[(size_t)(x - from) * 4u];
                 if (crow) crow[x - x0] = lt_q23_to_u8((int32_t)acc);
             }
-            memset(drow + (size_t)from * 4u, 0, (size_t)(to - from) * 4u * sizeof(uint32_t));
+            memset(cell, 0, (size_t)(to - from) * 4u * sizeof(uint32_t));
         }
         pl->seen[y] = 0;
     }
