@@ -4760,14 +4760,74 @@ static inline bool edge_bands(const band_scan_ctx *c, int sh, const rast_edge *e
     return r0 < c->y_max && r1 > c->y_min;
 }
 
-/* Deals the edges out to the bands, so that each one does not have to go through them all */
-static void deal_edges(band_scan_ctx *c, int n_bands) {
+typedef struct plan_block {
+    struct plan_block *next;
+    size_t used, cap;
+    _Alignas(16) uint8_t at[];
+} plan_block;
+
+/* 16-byte aligned, not cleared */
+static uint8_t *plan_room_take(pgb_plan_room *room, size_t size) {
+    enum { BLOCK = 256 * 1024 };
+    size = (size + 15u) & ~(size_t)15u;
+    plan_block *b = room->last;
+    while (b && b->cap - b->used < size && b->next) b = b->next; /* those after the last one are empty */
+    if (!b || b->cap - b->used < size) {
+        const size_t cap = PGB_MAX(size, (size_t)BLOCK);
+        plan_block *const n = (plan_block *)malloc(sizeof(plan_block) + cap);
+        if (!n) return NULL;
+        n->next = NULL;
+        n->used = 0;
+        n->cap = cap;
+        if (b) b->next = n; else room->first = n;
+        b = n;
+    }
+    room->last = b;
+    uint8_t *const p = b->at + b->used;
+    b->used += size;
+    return p;
+}
+
+/* Room for `n` edges until it is asked for again */
+static rast_edge *plan_room_edges(pgb_plan_room *room, size_t n) {
+    if (n > room->cap_edges) {
+        const size_t cap = PGB_MAX(n, room->cap_edges * 2u);
+        free(room->edges);
+        room->edges = malloc(cap * sizeof(rast_edge));
+        room->cap_edges = room->edges ? cap : 0;
+    }
+    return (rast_edge *)room->edges;
+}
+
+void pgb_plan_room_empty(pgb_plan_room *room) {
+    const size_t KEPT = 4u << 20;
+    size_t have = 0;
+    for (plan_block **q = &room->first; *q;) {
+        plan_block *const b = *q;
+        if ((have += b->cap) > KEPT) { *q = b->next; free(b); continue; }
+        b->used = 0;
+        q = &b->next;
+    }
+    room->last = room->first;
+    if (room->cap_edges * sizeof(rast_edge) > KEPT) { free(room->edges); room->edges = NULL; room->cap_edges = 0; }
+}
+
+void pgb_plan_room_free(pgb_plan_room *room) {
+    for (plan_block *b = room->first, *next; b; b = next) { next = b->next; free(b); }
+    free(room->edges);
+    *room = (pgb_plan_room){0};
+}
+
+/* Deals the edges out to the bands, so that each one does not have to go through them all. In `room`, if there is one */
+static void deal_edges(band_scan_ctx *c, int n_bands, pgb_plan_room *room) {
     if (c->ne < 1024 || n_bands < 4 || (c->band_h & (c->band_h - 1)) != 0) return;
     int sh = 0;
     while ((1 << sh) < c->band_h) sh++;
-    uint32_t *off = (uint32_t *)calloc(2u * (size_t)n_bands + 2u, sizeof(uint32_t));
+    const size_t size_off = (2u * (size_t)n_bands + 2u) * sizeof(uint32_t);
+    uint32_t *off = (uint32_t *)(room ? plan_room_take(room, size_off) : malloc(size_off));
     uint16_t (*at)[2] = n_bands < 65535 ? (uint16_t (*)[2])malloc(c->ne * sizeof(*at)) : NULL; /* bands of each, [first, end) */
-    if (!off || !at) { free(off); free(at); return; }
+    if (!off || !at) { if (!room) free(off); free(at); return; }
+    memset(off, 0, size_off);
     size_t total = 0;
     for (size_t i = 0; i < c->ne; i++) {
         int b0, b1;
@@ -4777,8 +4837,9 @@ static void deal_edges(band_scan_ctx *c, int n_bands) {
         total += (size_t)(b1 - b0 + 1);
         for (int b = b0; b <= b1; b++) off[2 * b + (i >= c->n_doubt) + 2]++;
     }
-    rast_edge *to = total * 2u < c->ne * (size_t)n_bands && total < (1u << 24) ? (rast_edge *)malloc((total + 1u) * sizeof(rast_edge)) : NULL;
-    if (!to) { free(off); free(at); return; }
+    const size_t size_to = total * 2u < c->ne * (size_t)n_bands && total < (1u << 24) ? (total + 1u) * sizeof(rast_edge) : 0;
+    rast_edge *to = !size_to ? NULL : (rast_edge *)(room ? plan_room_take(room, size_to) : malloc(size_to));
+    if (!to) { if (!room) free(off); free(at); return; }
     for (int b = 0; b < 2 * n_bands; b++) off[b + 1] += off[b]; /* off[k + 1] is now where list k starts, and ends up where it ends */
     for (size_t i = 0; i < c->ne; i++) {
         for (int b = at[i][0]; b < at[i][1]; b++) to[off[2 * b + (i >= c->n_doubt) + 1]++] = c->edges[i];
@@ -5843,9 +5904,8 @@ static void band_scan_task(int band_idx, int wid, void *v) {
 struct pgb_fill_plan {
     band_scan_ctx c; /* no rows if there is nothing to draw */
     pgb_clip_state clip;
-    rast_edge *edges;
-    overlap_box *boxes;
-    bool apart; /* too big for the room: it has its own memory */
+    overlap_box *boxes; /* only while it is made */
+    pgb_plan_room *room;
     bool need_exact; /* dense self-overlapping path: caller must use direct exact rasterizer */
     /* A small polygon, which is quicker to draw than to make ready: only what it is */
     bool quick;
@@ -7592,7 +7652,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     rast_edge edges_stk[EDGE_STK];
     uint32_t sub_ne_stk[SUB_NE_STK];
     size_t max_edges = path->pts_len + path->subs_len;
-    rast_edge *edges = (!plan && max_edges <= EDGE_STK) ? edges_stk : (rast_edge *)malloc(max_edges * sizeof(rast_edge));
+    rast_edge *heap = plan || max_edges <= EDGE_STK ? NULL : (rast_edge *)malloc(max_edges * sizeof(rast_edge));
+    rast_edge *edges = plan ? plan_room_edges(plan->room, max_edges) : max_edges <= EDGE_STK ? edges_stk : heap;
     if (!edges) {
         if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H);
         return;
@@ -7668,14 +7729,14 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     if (ne == 0 || y_min >= y_max || x_min >= x_max) {
         if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H);
         if (sub_ne != sub_ne_stk) free(sub_ne);
-        if (edges != edges_stk) free(edges);
+        free(heap);
         return;
     }
     if (!out_mask && !plan && row0 == 0 && row1 == H) pgb_surface_mark_dirty(surf, x_min, y_min, x_max, y_max);
 
-    if (edges != edges_stk && ne * 4u < max_edges * 3u) {
-        rast_edge *shrunk = (rast_edge *)realloc(edges, ne * sizeof(rast_edge));
-        if (shrunk) edges = shrunk;
+    if (heap && ne * 4u < max_edges * 3u) {
+        rast_edge *shrunk = (rast_edge *)realloc(heap, ne * sizeof(rast_edge));
+        if (shrunk) edges = heap = shrunk;
     }
 
     /* If creating a clip mask and y_min > 0 or y_max < H, zero out-of-range rows */
@@ -7699,7 +7760,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     if (plan && use_exact) {
         plan->need_exact = true;
         if (sub_ne != sub_ne_stk) free(sub_ne);
-        if (edges != edges_stk) free(edges);
+        free(heap);
         return;
     }
     int nt = nthreads > 0 ? nthreads : 1;
@@ -7789,7 +7850,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         free(g_row_off);
         free(g_row_idx);
         free(g_row_max_y1);
-        if (edges != edges_stk) free(edges);
+        free(heap);
         return;
     }
     line_pair *across = NULL, *down = NULL;
@@ -7837,11 +7898,10 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         }
     }
     if (sub_ne != sub_ne_stk) free(sub_ne);
-    if (!use_exact) deal_edges(&bctx, n_bands);
+    if (!use_exact) deal_edges(&bctx, n_bands, plan ? plan->room : NULL);
     pgb_parallel_fn task_fn = use_exact ? exact_scan_band_task : band_scan_task;
     if (plan) { /* never exact: see pgb_raster_fill_plan */
         plan->c = bctx;
-        plan->edges = edges;
         plan->boxes = over.v;
         return;
     }
@@ -7866,7 +7926,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     free(g_row_max_y1);
     free((void *)bctx.band_edges);
     free((void *)bctx.band_off);
-    if (edges != edges_stk) free(edges);
+    free(heap);
     free(over.v);
 }
 
@@ -7885,91 +7945,30 @@ void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                      r, g, b, alpha, bm, smask, nthreads, 0, surf->h, NULL, NULL);
 }
 
-typedef struct plan_block {
-    struct plan_block *next;
-    size_t used, cap;
-    _Alignas(16) uint8_t at[];
-} plan_block;
-
-/* 16-byte aligned, not cleared */
-static uint8_t *plan_room_take(pgb_plan_room *room, size_t size) {
-    enum { BLOCK = 256 * 1024 };
-    size = (size + 15u) & ~(size_t)15u;
-    plan_block *b = room->last;
-    while (b && b->cap - b->used < size && b->next) b = b->next; /* those after the last one are empty */
-    if (!b || b->cap - b->used < size) {
-        const size_t cap = PGB_MAX(size, (size_t)BLOCK);
-        plan_block *const n = (plan_block *)malloc(sizeof(plan_block) + cap);
-        if (!n) return NULL;
-        n->next = NULL;
-        n->used = 0;
-        n->cap = cap;
-        if (b) b->next = n; else room->first = n;
-        b = n;
-    }
-    room->last = b;
-    uint8_t *const p = b->at + b->used;
-    b->used += size;
-    return p;
-}
-
-void pgb_plan_room_empty(pgb_plan_room *room) {
-    enum { KEPT = 16 }; /* blocks */
-    int n = 0;
-    for (plan_block **q = &room->first; *q;) {
-        plan_block *const b = *q;
-        if (++n > KEPT) { *q = b->next; free(b); continue; }
-        b->used = 0;
-        q = &b->next;
-    }
-    room->last = room->first;
-}
-
-void pgb_plan_room_free(pgb_plan_room *room) {
-    for (plan_block *b = room->first, *next; b; b = next) { next = b->next; free(b); }
-    room->first = room->last = NULL;
-}
-
-static void plan_release(pgb_fill_plan *f) {
-    free((void *)f->c.band_edges);
-    free((void *)f->c.band_off);
-    free(f->edges);
-    free(f->boxes);
-}
-
 pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm, bool even_odd,
                                     float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_plan_room *room) {
     pgb_surface s_local = *surf;
     pgb_surf_restore_clip(&s_local, clip);
     s_local.track_dirty = false;
     pgb_fill_plan made = {0};
+    made.room = room;
     raster_fill_impl(&s_local, NULL, false, s_local.w, s_local.h, path, ctm, even_odd, r, g, b, alpha, bm, smask, 1, 0, s_local.h, &made, NULL);
     if (made.need_exact) return NULL;
     made.c.surf = surf;
     made.clip = clip;
-    /* There may be thousands, drawn by other threads: together in few blocks, nobody has to give back what others took */
-    enum { SMALL = 32 * 1024 };
+    /* There may be thousands, drawn by other threads: together in few blocks, which serve again */
     const size_t own = made.quick ? sizeof(made) : offsetof(pgb_fill_plan, quick) + sizeof(made.quick);
-    const size_t n_boxes = made.boxes && made.c.box == made.boxes ? made.c.n_box : 0;
-    const size_t at_edges = (own + 15u) & ~(size_t)15u, at_boxes = at_edges + (made.edges ? made.c.ne : 0) * sizeof(rast_edge);
-    const size_t size = at_boxes + n_boxes * sizeof(overlap_box);
-    made.apart = made.c.band_off != NULL || size > SMALL;
-    uint8_t *const at = plan_room_take(room, made.apart ? own : size);
-    if (!at) { plan_release(&made); return NULL; }
-    pgb_fill_plan *const f = (pgb_fill_plan *)at;
-    if (!made.apart) {
-        rast_edge *const edges = made.edges;
-        overlap_box *const boxes = made.boxes;
-        if (edges) memcpy(at + at_edges, edges, made.c.ne * sizeof(rast_edge));
-        if (n_boxes) made.c.box = memcpy(at + at_boxes, boxes, n_boxes * sizeof(overlap_box));
+    const size_t n_boxes = made.boxes && made.c.box == made.boxes ? made.c.n_box : 0, ne = made.quick || made.c.band_off ? 0 : made.c.ne;
+    const size_t at_edges = (own + 15u) & ~(size_t)15u, at_boxes = at_edges + ne * sizeof(rast_edge);
+    uint8_t *const at = plan_room_take(room, at_boxes + n_boxes * sizeof(overlap_box));
+    if (at) {
+        if (ne) memcpy(at + at_edges, made.c.edges, ne * sizeof(rast_edge));
+        if (n_boxes) made.c.box = memcpy(at + at_boxes, made.boxes, n_boxes * sizeof(overlap_box));
         made.c.edges = (const rast_edge *)(at + at_edges);
-        made.edges = NULL;
-        made.boxes = NULL;
-        free(edges);
-        free(boxes);
     }
-    memcpy(at, &made, own);
-    return f;
+    free(made.boxes);
+    if (at) memcpy(at, &made, own);
+    return (pgb_fill_plan *)at;
 }
 
 void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
@@ -7999,10 +7998,6 @@ void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
 void pgb_raster_fill_span(const pgb_fill_plan *f, int *y0, int *y1) {
     *y0 = f->c.y_min;
     *y1 = f->c.y_max;
-}
-
-void pgb_raster_fill_plan_free(pgb_fill_plan *f) {
-    if (f && f->apart) plan_release(f);
 }
 
 void pgb_raster_clip_mask_mt(const pgb_path *path, pgb_mat ctm, bool even_odd,
@@ -11019,7 +11014,7 @@ pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, 
     pgb_path_free(&outline);
     if (!fp) return NULL;
     pgb_stroke_plan *sp = (pgb_stroke_plan *)plan_room_take(room, sizeof(*sp));
-    if (!sp) { pgb_raster_fill_plan_free(fp); return NULL; }
+    if (!sp) return NULL;
     memset(sp, 0, sizeof(*sp));
     sp->kind = STROKE_PLAN_FILL;
     sp->fp = fp;
@@ -11048,10 +11043,6 @@ void pgb_raster_stroke_span(const pgb_stroke_plan *s, int *y0, int *y1) {
     if (!s) { *y0 = 0; *y1 = 0; return; }
     *y0 = s->y_min;
     *y1 = s->y_max;
-}
-
-void pgb_raster_stroke_plan_free(pgb_stroke_plan *s) {
-    if (s && s->kind == STROKE_PLAN_FILL) pgb_raster_fill_plan_free(s->fp);
 }
 
 /* ============================================================================
