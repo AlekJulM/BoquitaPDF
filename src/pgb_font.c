@@ -1113,8 +1113,10 @@ static ttf_cache_slot *ttf_cache_get(pgb_doc *doc, const pgb_obj *ff2_stm) {
 
     int idx = (free_i >= 0) ? free_i : lru_i;
     ttf_cache_slot *slot = &slots[idx];
-    text_settle(); /* it may hold the font of some of it */
-    ttf_cache_slot_clear(slot);
+    if (slot->valid) {
+        text_settle(); /* it may hold the font of some of it */
+        ttf_cache_slot_clear(slot);
+    }
 
     pgb_font_buf *fb = kept_program_get(doc, ff2_stm);
     if (!fb) return NULL;
