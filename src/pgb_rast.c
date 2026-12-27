@@ -8339,8 +8339,10 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                 double dx, dy;
                 pgb_mat_apply(ctm, path->pts[sp->start + k].x, path->pts[sp->start + k].y, &dx, &dy);
                 if (!isfinite(dx) || !isfinite(dy)) { ok_bb = false; break; }
-                if (dx < bx0) bx0 = dx; if (dx > bx1) bx1 = dx;
-                if (dy < by0) by0 = dy; if (dy > by1) by1 = dy;
+                if (dx < bx0) bx0 = dx;
+                if (dx > bx1) bx1 = dx;
+                if (dy < by0) by0 = dy;
+                if (dy > by1) by1 = dy;
             }
             if (!ok_bb) break;
         }

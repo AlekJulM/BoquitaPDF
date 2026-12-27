@@ -135,26 +135,6 @@ static inline int32_t rd_i32be(const uint8_t *p) {
 /* ============================================================================
  * Standard Encodings (ISO 32000-1 Annex D: WinAnsi, MacRoman, Standard)
  * ============================================================================ */
-typedef struct ascii_gname {
-    uint8_t ch;
-    const char *name;
-} ascii_gname;
-
-static const ascii_gname k_ascii_names[] = {
-    { 32, "space" }, { 33, "exclam" }, { 34, "quotedbl" }, { 35, "numbersign" },
-    { 36, "dollar" }, { 37, "percent" }, { 38, "ampersand" }, { 39, "quotesingle" },
-    { 40, "parenleft" }, { 41, "parenright" }, { 42, "asterisk" }, { 43, "plus" },
-    { 44, "comma" }, { 45, "hyphen" }, { 46, "period" }, { 47, "slash" },
-    { 48, "zero" }, { 49, "one" }, { 50, "two" }, { 51, "three" },
-    { 52, "four" }, { 53, "five" }, { 54, "six" }, { 55, "seven" },
-    { 56, "eight" }, { 57, "nine" }, { 58, "colon" }, { 59, "semicolon" },
-    { 60, "less" }, { 61, "equal" }, { 62, "greater" }, { 63, "question" },
-    { 64, "at" },
-    { 91, "bracketleft" }, { 92, "backslash" }, { 93, "bracketright" }, { 94, "asciicircum" },
-    { 95, "underscore" }, { 96, "grave" },
-    { 123, "braceleft" }, { 124, "bar" }, { 125, "braceright" }, { 126, "asciitilde" }
-};
-
 /* Glyph name -> Unicode via the Adobe Glyph List, plus the uniXXXX / uXXXXXX forms and ".suffix" variants. */
 static uint32_t glyph_name_to_unicode(const char *gn) {
     if (!gn || !gn[0] || gn[0] == '.') return 0;
@@ -195,42 +175,6 @@ static uint16_t glyph_name_number(const char *gn, uint16_t num_glyphs) {
         if (!*p) return 0;
         for (; *p >= '0' && *p <= '9' && v <= 0xFFFFu; p++) v = v * 10u + (uint32_t)(*p - '0');
         return (*p == '\0' && v < num_glyphs) ? (uint16_t)v : 0;
-    }
-    return 0;
-}
-
-/* Glyph name -> closest ASCII character, for the built-in ASCII-only substitute outlines. */
-static uint32_t glyph_name_to_ascii(const char *gn) {
-    if (!gn || !gn[0]) return 0;
-    if (gn[1] == '\0') {
-        uint8_t c = (uint8_t)gn[0];
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return c;
-    }
-    for (size_t i = 0; i < sizeof(k_ascii_names) / sizeof(k_ascii_names[0]); i++) {
-        if (strcmp(gn, k_ascii_names[i].name) == 0) return k_ascii_names[i].ch;
-    }
-    if (strcmp(gn, "quoteright") == 0) return '\'';
-    if (strcmp(gn, "quoteleft") == 0) return '`';
-    if (strcmp(gn, "minus") == 0 || strcmp(gn, "endash") == 0 || strcmp(gn, "emdash") == 0) return '-';
-    if (strcmp(gn, "quotedblleft") == 0 || strcmp(gn, "quotedblright") == 0) return '"';
-    if (strcmp(gn, "bullet") == 0 || strcmp(gn, "periodcentered") == 0) return '.';
-    if (strcmp(gn, "nbspace") == 0) return ' ';
-    if (strcmp(gn, "Aacute") == 0 || strcmp(gn, "Agrave") == 0 || strcmp(gn, "Adieresis") == 0 || strcmp(gn, "Atilde") == 0) return 'A';
-    if (strcmp(gn, "Eacute") == 0 || strcmp(gn, "Egrave") == 0 || strcmp(gn, "Edieresis") == 0) return 'E';
-    if (strcmp(gn, "Iacute") == 0 || strcmp(gn, "Igrave") == 0 || strcmp(gn, "Idieresis") == 0) return 'I';
-    if (strcmp(gn, "Oacute") == 0 || strcmp(gn, "Ograve") == 0 || strcmp(gn, "Odieresis") == 0) return 'O';
-    if (strcmp(gn, "Uacute") == 0 || strcmp(gn, "Ugrave") == 0 || strcmp(gn, "Udieresis") == 0) return 'U';
-    if (strcmp(gn, "Ntilde") == 0) return 'N';
-    if (strcmp(gn, "aacute") == 0 || strcmp(gn, "agrave") == 0 || strcmp(gn, "adieresis") == 0 || strcmp(gn, "atilde") == 0) return 'a';
-    if (strcmp(gn, "eacute") == 0 || strcmp(gn, "egrave") == 0 || strcmp(gn, "edieresis") == 0) return 'e';
-    if (strcmp(gn, "iacute") == 0 || strcmp(gn, "igrave") == 0 || strcmp(gn, "idieresis") == 0) return 'i';
-    if (strcmp(gn, "oacute") == 0 || strcmp(gn, "ograve") == 0 || strcmp(gn, "odieresis") == 0) return 'o';
-    if (strcmp(gn, "uacute") == 0 || strcmp(gn, "ugrave") == 0 || strcmp(gn, "udieresis") == 0) return 'u';
-    if (strcmp(gn, "ntilde") == 0) return 'n';
-    if (gn[0] == 'u' && gn[1] == 'n' && gn[2] == 'i' && strlen(gn) >= 7) {
-        char *ep = NULL;
-        unsigned long cp = strtoul(gn + 3, &ep, 16);
-        if (ep && ep > gn + 3 && cp <= 0x10FFFFu) return (uint32_t)cp;
     }
     return 0;
 }

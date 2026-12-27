@@ -3678,10 +3678,6 @@ static void exec_avx2_cycle_fast(const ps_rerolled_loop *L, double s4[16][4], in
 }
 #endif
 
-static int eval_prefix_to_pc(const pgb_ps_func *fn, int stop_pc, double *stk, int sp) {
-    return run_code(fn, 0, stop_pc, stk, sp);
-}
-
 static void ps_grid_row_task(int tile_idx, int wid, void *v);
 
 /* ============================================================================
