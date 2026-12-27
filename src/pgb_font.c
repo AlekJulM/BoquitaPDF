@@ -337,9 +337,9 @@ static void emit_dev_glyph_path(pgb_path *dev_path, pgb_surface *surf,
     }
 
     int nt = text_nthreads(nthreads);
-    text_settle();
     bool do_fill   = (render_mode == 0 || render_mode == 2 || render_mode == 4 || render_mode == 6);
     bool do_stroke = (render_mode == 1 || render_mode == 2 || render_mode == 5 || render_mode == 6);
+    if (do_fill || do_stroke) text_settle();
     bool do_clip   = (render_mode >= 4 && render_mode <= 7 && clip_out != NULL);
 
     if (do_fill && surf) {

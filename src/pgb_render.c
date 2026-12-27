@@ -8856,8 +8856,15 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     bool text_fills = (trm == 0 || trm == 2 || trm == 4 || trm == 6);
                     pgb_font_set_tj(rc->tj, rc->n_tj);
                     const bool can_wait = rc->later && !rc->grp && trm == 0 && font_obj && !is_type3 && !g->fill_is_pat;
-                    if (!can_wait) later_settle(rc);
                     bool text_strokes = (trm == 1 || trm == 2 || trm == 5 || trm == 6);
+                    /* Text that is not seen, or whose outlines are painted as paths, which wait or not by themselves */
+                    const bool no_ink = rc->later && !rc->grp && font_obj && !is_type3 &&
+                                        (trm == 3 || (trm < 3 && (text_strokes || g->fill_is_pat)));
+                    if (!can_wait && !no_ink) later_settle(rc);
+                    if (no_ink) { /* the font of what waits may have to leave its place */
+                        pgb_font_set_later(rc->later);
+                        pgb_font_set_later_refs(rc->later, rc->clip_ref, g->smask_ref);
+                    }
                     if (is_type3) {
                         handled = show_type3_text(rc, font_obj, trm != 3 && trm != 7, &adv_x, &adv_y);
                     } else if (font_obj && (text_strokes || (g->fill_is_pat && text_fills))) {
@@ -8869,6 +8876,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                                           rc->tm, g->ctm, rc->surf,
                                                           g->fr, g->fg, g->fb, g->ca, g->bm, g->smask,
                                                           7, &glyphs, &adv_x, &adv_y);
+                        pgb_font_set_later(NULL);
                         if (handled && glyphs.subs_len > 0) {
                             pgb_path_ensure_flat(&glyphs);
                             if (text_fills && text_strokes) paint_both(rc, &glyphs, pgb_mat_ident(), false);
