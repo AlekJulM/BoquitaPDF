@@ -87,6 +87,9 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     int errors = 0;
+    /* One canvas for all the pages: a new one each time pays for its pages of memory again */
+    uint8_t *rgba = NULL;
+    size_t rgba_size = 0;
     for (int i = 4; i < argc; i++) {
         long req = strtol(argv[i], NULL, 10);
         int n = (req > 0 && req <= INT_MAX) ? (int)req : 0;
@@ -119,14 +122,18 @@ int main(int argc, char **argv) {
         if (wpx < 1) wpx = 1;
         if (hpx < 1) hpx = 1;
 
-        uint8_t *rgba = (uint8_t *)malloc((size_t)wpx * (size_t)hpx * 4u);
+        const size_t need = (size_t)wpx * (size_t)hpx * 4u;
+        if (need > rgba_size) {
+            free(rgba);
+            rgba = (uint8_t *)malloc(need);
+            rgba_size = rgba ? need : 0;
+        }
         if (!rgba) { errors++; continue; }
 
         pgb_render_opts opts = { 0xFFFFFFFFu, 0 };
         int rc = pgb_render_page_rgba(doc, n - 1, wpx, hpx, &opts, rgba);
         double dt_pg = now_sec() - tp0;
         if (rc != 0) {
-            free(rgba);
             printf("{\"paso\":\"pagina\",\"n\":%d,\"error\":\"fallo al renderizar\"}\n", n);
             fflush(stdout);
             errors++;
@@ -140,9 +147,9 @@ int main(int argc, char **argv) {
         char ppm[4096];
         snprintf(ppm, sizeof(ppm), "%s_p%d.ppm", prefix, n);
         if (!save_ppm_from_rgba(ppm, rgba, wpx, hpx)) errors++;
-        free(rgba);
     }
 
+    free(rgba);
     pgb_close(doc);
     return errors ? 1 : 0;
 }

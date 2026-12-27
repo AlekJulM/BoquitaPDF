@@ -90,6 +90,9 @@ int main(int argc, char **argv) {
     evento_abrir(dt_abrir, paginas);
 
     int errores = 0;
+    /* Un solo lienzo para todas las páginas: pedir uno nuevo cada vez cuesta otra vez sus páginas de memoria */
+    uint8_t *rgba = NULL;
+    size_t tam_rgba = 0;
     for (int i = 4; i < argc; i++) {
         char *pfin = NULL;
         long pedida = strtol(argv[i], &pfin, 10);
@@ -123,7 +126,12 @@ int main(int argc, char **argv) {
         int wpx = 0, hpx = 0;
         encajar(w, h, (int)lado, &wpx, &hpx);
 
-        uint8_t *rgba = (uint8_t *)malloc((size_t)wpx * (size_t)hpx * 4u);
+        const size_t hacen_falta = (size_t)wpx * (size_t)hpx * 4u;
+        if (hacen_falta > tam_rgba) {
+            free(rgba);
+            rgba = (uint8_t *)malloc(hacen_falta);
+            tam_rgba = rgba ? hacen_falta : 0;
+        }
         if (!rgba) {
             evento_error("pagina", n, "sin memoria");
             errores++;
@@ -136,7 +144,6 @@ int main(int argc, char **argv) {
         double dt_pag = ahora() - tp0;
 
         if (rc != 0) {
-            free(rgba);
             evento_error("pagina", n, "error al dibujar la página");
             errores++;
             continue;
@@ -147,7 +154,6 @@ int main(int argc, char **argv) {
         char ppm[4096];
         if (strlen(prefijo) + 24 >= sizeof(ppm)) {
             fprintf(stderr, "boquitapdf: ruta de salida demasiado larga\n");
-            free(rgba);
             errores++;
             continue;
         }
@@ -156,9 +162,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "boquitapdf: no se pudo escribir %s\n", ppm);
             errores++;
         }
-        free(rgba);
     }
 
+    free(rgba);
     pgb_close(doc);
     return errores ? 1 : 0;
 }
