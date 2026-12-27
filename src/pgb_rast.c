@@ -8957,6 +8957,19 @@ void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, s
     }
 }
 
+bool pgb_stroke_segs_apart(const pgb_stroke_seg *segs, size_t n) {
+    for (size_t i = 0; i < n; i++) if (segs[i].is_micro_dash) return false; /* they are added up */
+    return true;
+}
+
+void pgb_raster_stroke_segs_rows(const pgb_surface *surf, pgb_clip_state clip, const pgb_stroke_seg *segs, size_t n, int y0, int y1) {
+    pgb_surface s_local = *surf;
+    s_local.track_dirty = false;
+    pgb_surf_restore_clip(&s_local, clip);
+    stroke_batch_ctx ctx = { &s_local, segs, n, 0, surf->w, y0, y1, 1, NULL };
+    stroke_batch_band_task(0, 0, &ctx);
+}
+
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads) {
     pgb_raster_stroke_batch_ex(surf, segs, n_segs, 0, 0, surf->w, surf->h, NULL, nthreads);
 }

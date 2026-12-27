@@ -2103,13 +2103,15 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
 
 /* Unified strip display list for deferred page drawing: collects text, fills, and strokes across
  * clip and soft-mask changes, plans them in parallel, and replays each horizontal strip once in L2. */
-typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE } later_kind;
+typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE, LATER_SEGS } later_kind;
 
 enum {
     LATER_JOBS = 32768,
     LATER_PIECE = 4,
     LATER_PTS = 131072,
     LATER_DASH = 8,
+    LATER_SEGS_EACH = 64,                 /* lines in a job: each strip looks at all of them */
+    LATER_SEGS_MOST = 16384,
     LATER_ROWS = 32,
     LATER_BATCH = 512,                    /* jobs, or the work of so many small glyphs: enough to hand out */
     LATER_AHEAD = 1 << 18,                /* points that may wait while others are drawn */
@@ -2121,11 +2123,12 @@ enum {
 typedef struct later_job {
     later_kind kind;
     ttf_cache_slot *slot;                 /* text: its font, and its glyphs in items */
-    size_t items, n_items;
+    size_t items, n_items;                /* lines: in segs */
     double scale, th, trise;
     size_t pts, subs, bends_off;          /* paths: slices into l->pts, l->subs, l->bends */
     size_t n_pts, n_subs;
     int n_bends;
+    int y0, y1;                           /* lines: the rows they reach */
     bool simple, even_odd;
     bool nothing;                         /* turns out to have no outline */
     pgb_mat m;
@@ -2160,6 +2163,8 @@ struct pgb_later {
     size_t n, cap;
     glyph_run_item *items;
     size_t n_items, cap_items;
+    pgb_stroke_seg *segs;
+    size_t n_segs, cap_segs;
     pgb_pt *pts;
     size_t n_pts, cap_pts;
     pgb_subpath *subs;
@@ -2235,7 +2240,7 @@ static void later_release_jobs(pgb_later *l) {
         j->smask_ref = NULL;
     }
     for (int i = 0; i < l->n_rooms; i++) pgb_plan_room_empty(&l->rooms[i].plans);
-    l->n = l->n_items = l->n_pts = l->n_subs = l->n_bends = 0;
+    l->n = l->n_items = l->n_segs = l->n_pts = l->n_subs = l->n_bends = 0;
     l->work = 0.0;
     l->mask_bytes = 0;
 }
@@ -2251,6 +2256,7 @@ void pgb_later_free(pgb_later *l) {
     free(l->rooms);
     free(l->jobs);
     free(l->items);
+    free(l->segs);
     free(l->pts);
     free(l->subs);
     free(l->bends);
@@ -2360,6 +2366,7 @@ static void later_clear_surf(pgb_later *l) {
 }
 
 static void later_draw_direct(const pgb_later *l, const later_job *j, pgb_path *room, int nthreads) {
+    if (j->kind == LATER_SEGS) { pgb_raster_stroke_segs_rows(l->surf, j->clip, l->segs + j->items, j->n_items, j->y0, j->y1); return; }
     pgb_clip_state saved = pgb_surf_save_clip(l->surf);
     pgb_surf_restore_clip(l->surf, j->clip);
     if (j->kind == LATER_TEXT) {
@@ -2389,6 +2396,7 @@ static void later_plan(const pgb_later *l, size_t from, size_t to) {
     pgb_plan_room *const plans = &l->rooms[k].plans;
     for (size_t i = from; i < to; i++) {
         later_job *const j = &l->jobs[i];
+        if (j->kind == LATER_SEGS) continue;
         if (j->kind == LATER_STROKE) {
             pgb_path path = later_path(l, j);
             if (path.subs_len == 0) { j->nothing = true; continue; }
@@ -2430,8 +2438,10 @@ static void later_rows_task(int idx, int wid, void *v) {
     const uint32_t a = r->strip_off[s], b = r->strip_off[s + 1];
     for (uint32_t k = a; k < b; k++) {
         const later_job *const j = &l->jobs[r->strip_ops[k]];
-        if (j->kind == LATER_STROKE) pgb_raster_stroke_rows(j->splan, y0, y1);
-        else                         pgb_raster_fill_rows(j->plan, y0, y1);
+        if (j->kind == LATER_SEGS)
+            pgb_raster_stroke_segs_rows(l->surf, j->clip, l->segs + j->items, j->n_items, PGB_MAX(y0, j->y0), PGB_MIN(y1, j->y1));
+        else if (j->kind == LATER_STROKE) pgb_raster_stroke_rows(j->splan, y0, y1);
+        else                              pgb_raster_fill_rows(j->plan, y0, y1);
     }
 }
 
@@ -2507,7 +2517,8 @@ static bool later_spans(pgb_later *l) {
     for (size_t i = 0; i < l->n; i++) {
         const later_job *const j = &l->jobs[i];
         int y0 = 0, y1 = 0;
-        if (j->splan)     pgb_raster_stroke_span(j->splan, &y0, &y1);
+        if (j->kind == LATER_SEGS) { y0 = j->y0; y1 = j->y1; }
+        else if (j->splan) pgb_raster_stroke_span(j->splan, &y0, &y1);
         else if (j->plan) pgb_raster_fill_span(j->plan, &y0, &y1);
         else              all = all && j->nothing;
         l->span[i][0] = y0;
@@ -2525,7 +2536,7 @@ static void later_draw_planned(pgb_later *l) {
         double work = 0.0;
         for (; l->span && to < l->n; to++) {
             const later_job *const j = &l->jobs[to];
-            if (!(j->nothing || j->plan || j->splan)) break;
+            if (!(j->nothing || j->plan || j->splan || j->kind == LATER_SEGS)) break;
             if (l->span[to][0] < l->span[to][1]) work += (double)j->work;
         }
         if (to > i && later_deal(l, i, to, l->clear_bg)) {
@@ -2586,6 +2597,7 @@ static bool later_hand_out(pgb_later *l) {
 #define LATER_SWAP(type, f) do { type const was = l->f; l->f = b->f; b->f = was; } while (0)
     LATER_SWAP(later_job *, jobs);       LATER_SWAP(size_t, n);       LATER_SWAP(size_t, cap);
     LATER_SWAP(glyph_run_item *, items); LATER_SWAP(size_t, n_items); LATER_SWAP(size_t, cap_items);
+    LATER_SWAP(pgb_stroke_seg *, segs);  LATER_SWAP(size_t, n_segs);  LATER_SWAP(size_t, cap_segs);
     LATER_SWAP(pgb_pt *, pts);           LATER_SWAP(size_t, n_pts);   LATER_SWAP(size_t, cap_pts);
     LATER_SWAP(pgb_subpath *, subs);     LATER_SWAP(size_t, n_subs);  LATER_SWAP(size_t, cap_subs);
     LATER_SWAP(pgb_pt *, bends);         LATER_SWAP(size_t, n_bends); LATER_SWAP(size_t, cap_bends);
@@ -2607,7 +2619,7 @@ static bool later_hand_out(pgb_later *l) {
 }
 
 static size_t later_mem_used(const pgb_later *l) {
-    return l->n * sizeof(later_job) + l->n_items * sizeof(glyph_run_item)
+    return l->n * sizeof(later_job) + l->n_items * sizeof(glyph_run_item) + l->n_segs * sizeof(pgb_stroke_seg)
          + l->n_pts * sizeof(pgb_pt) + l->n_subs * sizeof(pgb_subpath)
          + l->n_bends * sizeof(pgb_pt);
 }
@@ -2741,6 +2753,43 @@ bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_
     for (int i = 0; i < n_dash; i++) j.dash[i] = dash[i];
     j.r = r; j.g = g; j.b = b; j.alpha = alpha; j.bm = bm; j.smask = smask;
     return later_add_path(l, &j, surf, clip_ref, smask_ref, path);
+}
+
+bool pgb_later_segs(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_stroke_seg *segs, size_t n) {
+    if (surf != l->surf || n > LATER_SEGS_MOST || !pgb_stroke_segs_apart(segs, n)) return false;
+    for (size_t at = 0; at < n; at += LATER_SEGS_EACH) {
+        later_next(l);
+        later_job j;
+        memset(&j, 0, sizeof(j));
+        j.kind = LATER_SEGS;
+        j.n_items = PGB_MIN(n - at, (size_t)LATER_SEGS_EACH);
+        float y0 = (float)surf->h, y1 = 0.0f;
+        double work = 0.0;
+        for (size_t i = at; i < at + j.n_items; i++) {
+            const pgb_stroke_seg *const s = &segs[i];
+            y0 = PGB_MIN(y0, s->miny); y1 = PGB_MAX(y1, s->maxy);
+            work += 0.2 + pgb_clampd((double)s->maxy - s->miny, 0.0, surf->h) * 0.01 +
+                    pgb_clampd(fabs((double)s->x1 - s->x0) * s->wpx, 0.0, 1e6) / 8000.0;
+        }
+        if (!later_room((void **)&l->jobs, &l->cap, l->n, 1, sizeof(*l->jobs)) ||
+            !later_room((void **)&l->segs, &l->cap_segs, l->n_segs, j.n_items, sizeof(*segs))) {
+            pgb_later_settle(l);
+            if (at == 0) return false;
+            pgb_raster_stroke_batch(l->surf, segs + at, n - at, l->nthreads);
+            return true;
+        }
+        j.y0 = y0 > 0.0f ? pgb_ifloorf(y0) : 0;
+        j.y1 = y1 < (float)surf->h ? pgb_iceilf(y1) : surf->h;
+        j.work = (float)work;
+        j.clip = pgb_surf_save_clip(surf);
+        j.items = l->n_segs;
+        memcpy(l->segs + l->n_segs, segs + at, j.n_items * sizeof(*segs));
+        l->n_segs += j.n_items;
+        l->jobs[l->n++] = j;
+        later_keep_masks(l, clip_ref, NULL);
+        l->work += work;
+    }
+    return true;
 }
 
 static inline void text_settle(void) { if (g_later) pgb_later_settle(g_later); }

@@ -1203,6 +1203,9 @@ typedef struct pgb_stroke_seg {
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads);
 void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs,
                                 int bx0, int by0, int bx1, int by1, const uint8_t *flushed, int nthreads);
+/* Whether lines [0, n) may be painted a few rows at a time, any part of them after another, and the rows [y0, y1) of it */
+bool pgb_stroke_segs_apart(const pgb_stroke_seg *segs, size_t n);
+void pgb_raster_stroke_segs_rows(const pgb_surface *surf, pgb_clip_state clip, const pgb_stroke_seg *segs, size_t n, int y0, int y1);
 /* Many strokes far thinner than a pixel; false, and nothing painted, when they have to be resolved as outlines */
 /* Memory that a caller keeps from one call to the next; whoever uses it may make it grow */
 typedef struct pgb_room {
@@ -1285,6 +1288,8 @@ void pgb_font_set_later(pgb_later *l);
 void pgb_font_set_later_refs(pgb_later *l, pgb_mask_ref *clip_ref, pgb_mask_ref *smask_ref);
 bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat m, bool even_odd,
                     float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref);
+/* Lines of a batch; false if they cannot wait */
+bool pgb_later_segs(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_stroke_seg *segs, size_t n);
 bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat ctm,
                       double width, int cap, int join, double miter,
                       const double *dash, int n_dash, double phase,

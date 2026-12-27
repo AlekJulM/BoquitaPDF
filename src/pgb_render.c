@@ -1467,6 +1467,20 @@ static inline void flush_stroke_batch(render_ctx *rc) {
     }
 }
 
+/* The same, when what comes next may wait too, or paints nothing: they join what waits if they can */
+static void flush_stroke_batch_later(render_ctx *rc) {
+    if (rc->stroke_len > 0 && !rc->dot_active && !rc->md_flushed && !rc->grp && !rc->surf->rgba16 && rc->later) {
+        ensure_bg_for_later(rc);
+        if (pgb_later_segs(rc->later, rc->surf, rc->clip_ref, rc->stroke_batch, rc->stroke_len)) {
+            rc->later_waits = true;
+            rc->stroke_len = 0;
+            rc->md_seq = 0;
+            return;
+        }
+    }
+    flush_stroke_batch(rc);
+}
+
 /* Flush pending micro-dash segments only inside [bx0,bx1)x[by0,by1) so disjoint figures never split abutting bands. */
 static void flush_stroke_batch_box(render_ctx *rc, int bx0, int by0, int bx1, int by1) {
     if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
@@ -1524,7 +1538,7 @@ static bool path_dev_box_pad(const pgb_path *path, pgb_mat m, double pad, int W,
 /* Saving or restoring the state paints nothing, and pending dashes already carry their place and colour: keeping them
  * together lets neighbouring strips of one colour meet without a seam. Dots do depend on the clip of the moment. */
 static inline void flush_before_state_change(render_ctx *rc) {
-    if (rc->dot_active || (rc->stroke_len > 0 && !rc->stroke_batch[0].is_micro_dash)) flush_stroke_batch(rc);
+    if (rc->dot_active || (rc->stroke_len > 0 && !rc->stroke_batch[0].is_micro_dash)) flush_stroke_batch_later(rc);
 }
 
 static inline void flush_stroke_batch_for_path(render_ctx *rc, const pgb_path *path, pgb_mat ctm, double pad) {
@@ -1536,7 +1550,7 @@ static inline void flush_stroke_batch_for_path(render_ctx *rc, const pgb_path *p
         }
         return;
     }
-    flush_stroke_batch(rc);
+    flush_stroke_batch_later(rc);
 }
 
 enum { LT_RUN_NEED = 8, LT_BOX_PAINTS = 64 };
@@ -8868,7 +8882,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     if (paints) {
                         materialize_lt_if_active(rc, true);
                         if (!rc->grp) ensure_bg_for_later(rc);
-                        flush_stroke_batch(rc);
+                        flush_stroke_batch_later(rc);
                         rc->surf_is_uniform = false;
                     }
                     /* Resolve font_dict from /Resources /Font via per-context O(1) cache */
@@ -10014,7 +10028,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                         pgb_path_ensure_flat(&rc->path);
                         flush_stroke_batch_for_path(rc, &rc->path, g->ctm, 2.0);
                     } else {
-                        flush_stroke_batch(rc);
+                        flush_stroke_batch_later(rc);
                     }
                     if (!try_fast_subpixel_fill(rc, g)) {
                         pgb_path_ensure_flat(&rc->path);
@@ -10023,7 +10037,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                                 path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
                                 rc->bg_pending = false;
                             } else {
-                                ensure_bg_cleared(rc);
+                                ensure_bg_for_later(rc);
                             }
                         }
                         paint_fill(rc, &rc->path, g->ctm, false);
@@ -12606,7 +12620,7 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                         if (!rc->surf->clip && path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
                             rc->bg_pending = false;
                         } else {
-                            ensure_bg_cleared(rc);
+                            ensure_bg_for_later(rc);
                         }
                     }
                     paint_fill(rc, &rc->path, g->ctm, op->flags != 0);
