@@ -1,6 +1,10 @@
 #include "pgb_internal.h"
 #include "pgb_font_tables.h"
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -4183,7 +4187,7 @@ typedef struct sys_face {
     cff_face cff;
 } sys_face;
 
-/* In order of preference. Those that do not exist here cost one failed fopen, once */
+/* In order of preference. Those that do not exist here cost one failed open, once */
 static sys_face g_sys_faces[] = {
     /* Linux */
     { .file = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf" },
@@ -4231,14 +4235,18 @@ static sys_face g_sys_faces[] = {
 static bool sys_face_open(sys_face *f) {
     if (f->tried) return f->ok;
     f->tried = true;
-    FILE *fp = fopen(f->file, "rb");
-    if (!fp) return false;
-    long n = fseek(fp, 0, SEEK_END) == 0 ? ftell(fp) : -1;
-    if (n > 0 && n < (256L << 20) && fseek(fp, 0, SEEK_SET) == 0) {
-        f->data = (uint8_t *)malloc((size_t)n);
-        if (f->data) f->len = fread(f->data, 1, (size_t)n, fp);
+    /* Mapped, not read: a font of tens of megabytes of which a few glyphs are drawn costs only the pages of those */
+    const int fd = open(f->file, O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < (256L << 20)) {
+        void *map = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        if (map != MAP_FAILED) {
+            f->data = (uint8_t *)map;
+            f->len = (size_t)st.st_size;
+        }
     }
-    fclose(fp);
+    close(fd);
     if (!f->data) return false;
     if (ttf_init(&f->tf, f->data, f->len)) {
         f->ok = true;
@@ -4252,7 +4260,7 @@ static bool sys_face_open(sys_face *f) {
                 ttf_find_table(f->data, f->len, "CFF ", &off, &tl) && cff_face_open(&f->cff, f->data + off, tl);
     }
     if (!f->ok) {
-        free(f->data);
+        munmap(f->data, f->len);
         f->data = NULL;
     }
     return f->ok;
