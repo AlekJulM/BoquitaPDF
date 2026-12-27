@@ -9,7 +9,7 @@
  * stretches, and an outline serves at any place, in any direction. */
 
 /* Area that may change sides around a vertex, in pixels */
-#define MOVED_PX 0.007
+#define MOVED_PX 0.004
 /* A curve is first split so that each piece moves this part of it */
 #define FIRST_PART 0.2
 /* Size k is for determinants up to 2^(k / 2 + LOWEST) */
@@ -85,15 +85,14 @@ static void add_cubic(vertex_list *l, double x1, double y1, double x2, double y2
         /* From its first end: control points (dx, dy) and (gx, gy), and the last one (wx, wy) */
         const double wx = ex - px, wy = ey - py, gx = wx - fx, gy = wy - fy;
         const double area2 = 0.3 * ((dx * gy - dy * gx) + (dx * wy - dy * wx) + 2.0 * (gx * wy - gy * wx));
-        double mx = 0.375 * (dx + gx - wx), my = 0.375 * (dy + gy - wy); /* from the middle of the chord to that of the curve */
+        const double mx = 0.375 * (dx + gx - wx), my = 0.375 * (dy + gy - wy); /* from the middle of the chord to that of the curve */
         const double tall2 = mx * wy - my * wx;
-        double k = tall2 != 0.0 ? area2 / tall2 : 0.0;
-        if (!(k > 0.5 && k < 2.0)) { /* it goes from one side to the other */
-            const double w2 = wx * wx + wy * wy;
-            mx = wy; my = -wx;
-            k = w2 > 0.0 ? area2 / w2 : 0.0;
+        double k = tall2 != 0.0 ? area2 / tall2 : 0.0, moved = each;
+        if (!(k > 0.5 && k < 2.0)) { /* it goes from one side to the other, or back to where it starts */
+            k = 1.0;
+            moved += 0.5 * fabs(area2 - tall2);
         }
-        if (fabs(area2) > 1e-3 * most) vertex_add(l, px + 0.5 * wx + k * mx, py + 0.5 * wy + k * my, each);
+        if (moved > each || fabs(area2) > 1e-3 * most) vertex_add(l, px + 0.5 * wx + k * mx, py + 0.5 * wy + k * my, moved);
         vertex_add(l, ex, ey, 0.0);
         px = ex; py = ey; dx = fx; dy = fy;
     }

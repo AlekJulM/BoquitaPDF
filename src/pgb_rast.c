@@ -4819,7 +4819,7 @@ void pgb_plan_room_free(pgb_plan_room *room) {
 
 /* Deals the edges out to the bands, so that each one does not have to go through them all. In `room`, if there is one */
 static void deal_edges(band_scan_ctx *c, int n_bands, pgb_plan_room *room) {
-    if (c->ne < 1024 || n_bands < 4 || (c->band_h & (c->band_h - 1)) != 0) return;
+    if (c->ne < 1024 || n_bands < 8 || (c->band_h & (c->band_h - 1)) != 0) return;
     int sh = 0;
     while ((1 << sh) < c->band_h) sh++;
     const size_t size_off = (2u * (size_t)n_bands + 2u) * sizeof(uint32_t);
@@ -4861,31 +4861,29 @@ static void row_add_edge(int32_t *row, int x0, int x1, float xl, float xr, int32
     int ix = xl > (float)x0 ? (int)xl : x0;
     const int end = xr < (float)x1 ? (int)xr : x1 - 1;
     int32_t *q = row + (ix - x0);
-    int32_t before = 0; /* what the pixel on the left has */
-    if (ix < end) {
-        const float per = (float)dy / (xr - xl);
-        if (xl > (float)ix) {
-            const float w = (float)(ix + 1) - xl;
-            before = (int32_t)lrintf(per * w * (0.5f * w));
-            *q++ += before;
-            ix++;
-        }
-        for (; ix < end; ix++, q++) {
-            const int32_t v = (int32_t)lrintf(per * ((float)ix + 0.5f - xl));
-            *q += v - before;
-            before = v;
-        }
-        const float in = PGB_MIN(xr, (float)x1) - (float)ix;
-        const int32_t v = (int32_t)lrintf(per * ((float)ix - xl + in * (1.0f - 0.5f * in)));
-        q[0] += v - before;
-        before = v;
-    } else { /* all in this pixel, but for what is off to the left */
-        const float per = xl < (float)ix ? (float)dy / (xr - xl) : 0.0f, from = PGB_MAX(xl, (float)ix), to = PGB_MIN(xr, (float)x1);
-        before = xl < (float)ix ? (int32_t)lrintf(per * ((float)ix - xl + (to - from) * (1.0f - 0.5f * (to - from))))
-                                : dy - (int32_t)lrintf((float)dy * (0.5f * (from + to) - (float)ix));
-        q[0] += before;
+    if (ix == end && xl >= (float)ix && xr < (float)x1) { /* all in this pixel */
+        const int32_t after = (int32_t)lrintf((float)dy * (0.5f * (xl + xr) - (float)ix));
+        q[0] += dy - after;
+        q[1] += after;
+        return;
     }
-    if (xr < (float)x1) q[1] += dy - before;
+    const float per = (float)dy / (xr - xl);
+    int32_t before = 0; /* what the pixel on the left has */
+    if (xl > (float)ix && ix < end) {
+        const float w = (float)(ix + 1) - xl;
+        before = (int32_t)lrintf(per * w * (0.5f * w));
+        *q++ += before;
+        ix++;
+    }
+    for (; ix < end; ix++, q++) {
+        const int32_t v = (int32_t)lrintf(per * ((float)ix + 0.5f - xl));
+        *q += v - before;
+        before = v;
+    }
+    const float from = PGB_MAX(xl, (float)ix) - (float)ix, to = PGB_MIN(xr - (float)ix, 1.0f); /* of the last one */
+    const int32_t v = (int32_t)lrintf(per * (PGB_MAX((float)ix - xl, 0.0f) + (to - from) * (1.0f - 0.5f * (from + to))));
+    q[0] += v - before;
+    if (xr < (float)x1) q[1] += dy - v;
 }
 
 /* The rows of a band, from the pixel (x0, y0) on */
@@ -6738,6 +6736,24 @@ int pgb_path_simple_sign(const pgb_path *p) {
 
 typedef struct sub_box { float x0, x1, y0, y1; uint32_t sub; } sub_box;
 
+/* Returns whether all are numbers, and none infinite */
+static bool points_box(const pgb_pt *p, size_t n, sub_box *box) {
+    pgb_f4 lo = f4_all(1e30f), hi = f4_all(-1e30f), off = f4_all(0.0f);
+    for (size_t i = 0; i < n; i += 2) {
+        const pgb_pt last[2] = { p[i], p[i] };
+        const pgb_f4 v = f4_load(i + 1 < n ? &p[i].x : &last[0].x);
+        lo = f4_min(lo, v);
+        hi = f4_max(hi, v);
+        off = f4_add(off, f4_sub(v, v));
+    }
+    float l[4], h[4];
+    f4_store(l, lo);
+    f4_store(h, hi);
+    box->x0 = PGB_MIN(l[0], l[2]); box->x1 = PGB_MAX(h[0], h[2]);
+    box->y0 = PGB_MIN(l[1], l[3]); box->y1 = PGB_MAX(h[1], h[3]);
+    return i4_bits(f4_le(off, f4_all(0.0f))) == 15u;
+}
+
 static inline bool sub_box_lt(const sub_box *p, const sub_box *q) {
     return p->x0 != q->x0 ? (p->x0 < q->x0) : (p->sub < q->sub);
 }
@@ -6874,13 +6890,8 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
     for (size_t i = 0; i < n; i++) {
         const pgb_subpath *sp = &p->subs[i];
         const pgb_pt *q = p->pts + sp->start;
-        sub_box v = { 1e30f, -1e30f, 1e30f, -1e30f, (uint32_t)i };
-        for (uint32_t k = 0; k < sp->count; k++) {
-            if (!isfinite(q[k].x) || !isfinite(q[k].y)) { if (box != (sub_box *)box_stk) free(box); return false; }
-            v.x0 = PGB_MIN(v.x0, q[k].x); v.x1 = PGB_MAX(v.x1, q[k].x);
-            v.y0 = PGB_MIN(v.y0, q[k].y); v.y1 = PGB_MAX(v.y1, q[k].y);
-        }
-        box[i] = v;
+        box[i].sub = (uint32_t)i;
+        if (!points_box(q, sp->count, &box[i])) { if (box != (sub_box *)box_stk) free(box); return false; }
         up[i] = (uint32_t)i;
     }
     if (n > 1) sort_sub_boxes(box, n);
@@ -7795,7 +7806,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         band_h = ((y_max - y_min) + target_bands - 1) / target_bands;
         if (band_h < 16) band_h = 16;
     } else {
-        band_h = (bw <= 512) ? 32 : ((bw <= 1024) ? 16 : 8);
+        band_h = (bw <= 512) ? 32 : ((bw <= 8000) ? 16 : 8);
     }
     int n_bands = ((y_max - y_min) + band_h - 1) / band_h;
 
