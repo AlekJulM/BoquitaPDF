@@ -135,6 +135,19 @@ void pgb_async_wait(pgb_async *a);
 void pgb_async_help(pgb_async *a); /* does what nobody has started, and does not wait for the rest */
 void pgb_async_drop(pgb_async *a); /* what nobody has started is not done */
 
+#ifdef PGB_DISPATCH_PROF
+#define PGB_STR1(x) #x
+#define PGB_STR(x) PGB_STR1(x)
+void pgb_parallel_for_prof(int count, int max_threads, pgb_parallel_fn fn, void *ctx, const char *tag);
+void pgb_parallel_for_all_cpus_prof(int count, pgb_parallel_fn fn, void *ctx, const char *tag);
+void pgb_async_go_prof(pgb_async *a, const char *tag);
+#ifndef PGB_THREADS_IMPL
+#define pgb_parallel_for(c, m, f, x) pgb_parallel_for_prof((c), (m), (f), (x), __FILE__ ":" PGB_STR(__LINE__) ":" #f)
+#define pgb_parallel_for_all_cpus(c, f, x) pgb_parallel_for_all_cpus_prof((c), (f), (x), __FILE__ ":" PGB_STR(__LINE__) ":" #f)
+#define pgb_async_go(a) pgb_async_go_prof((a), __FILE__ ":" PGB_STR(__LINE__) ":async")
+#endif
+#endif
+
 /* ========================== 2D Affine Matrix ========================== */
 /* [a b 0; c d 0; e f 1] -> x' = a*x + c*y + e, y' = b*x + d*y + f */
 typedef struct pgb_mat {

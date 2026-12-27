@@ -1,3 +1,4 @@
+#define PGB_THREADS_IMPL 1
 #include "pgb_internal.h"
 #include <time.h>
 #include <unistd.h>
@@ -358,5 +359,100 @@ void pgb_async_wait(pgb_async *a) {
 
 void pgb_parallel_for_all_cpus(int count, pgb_parallel_fn fn, void *ctx) {
     pgb_parallel_for(count, pgb_num_all_cpus(), fn, ctx);
+}
+#endif
+
+#ifdef PGB_DISPATCH_PROF
+#include <stdio.h>
+
+typedef struct dprof_entry {
+    const char *tag;
+    uint64_t calls;
+    uint64_t serial_calls;
+    uint64_t sum_count;
+    double sum_us;
+    double min_us;
+    double max_us;
+    uint64_t bk[6]; /* <10, 10-30, 30-100, 100-300, 300-1000, >=1000 us */
+} dprof_entry;
+
+enum { DPROF_MAX = 256 };
+static dprof_entry g_dprof[DPROF_MAX];
+static int g_dprof_n = 0;
+static pthread_mutex_t g_dprof_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_dprof_init = 0;
+
+static void dprof_dump(void) {
+    if (!getenv("PGB_DISPATCH_LOG")) return;
+    pthread_mutex_lock(&g_dprof_mu);
+    for (int i = 0; i < g_dprof_n; i++) {
+        const dprof_entry *e = &g_dprof[i];
+        const char *short_tag = strrchr(e->tag, '/');
+        short_tag = short_tag ? short_tag + 1 : e->tag;
+        fprintf(stderr,
+                "DPROF %s calls=%llu serial=%llu avg_cnt=%.1f tot_us=%.1f avg_us=%.1f min_us=%.1f max_us=%.1f bk=%llu,%llu,%llu,%llu,%llu,%llu\n",
+                short_tag,
+                (unsigned long long)e->calls, (unsigned long long)e->serial_calls,
+                e->calls ? (double)e->sum_count / (double)e->calls : 0.0,
+                e->sum_us, e->calls ? e->sum_us / (double)e->calls : 0.0,
+                e->calls ? e->min_us : 0.0, e->max_us,
+                (unsigned long long)e->bk[0], (unsigned long long)e->bk[1],
+                (unsigned long long)e->bk[2], (unsigned long long)e->bk[3],
+                (unsigned long long)e->bk[4], (unsigned long long)e->bk[5]);
+    }
+    pthread_mutex_unlock(&g_dprof_mu);
+}
+
+static void dprof_record(const char *tag, int count, double us, bool dispatched) {
+    if (!getenv("PGB_DISPATCH_LOG")) return;
+    pthread_mutex_lock(&g_dprof_mu);
+    if (!g_dprof_init) { g_dprof_init = 1; atexit(dprof_dump); }
+    int idx = -1;
+    for (int i = 0; i < g_dprof_n; i++) {
+        if (g_dprof[i].tag == tag || strcmp(g_dprof[i].tag, tag) == 0) { idx = i; break; }
+    }
+    if (idx < 0 && g_dprof_n < DPROF_MAX) {
+        idx = g_dprof_n++;
+        g_dprof[idx].tag = tag;
+        g_dprof[idx].min_us = 1e30;
+    }
+    if (idx >= 0) {
+        dprof_entry *e = &g_dprof[idx];
+        e->calls++;
+        if (!dispatched) e->serial_calls++;
+        e->sum_count += (uint64_t)(count > 0 ? count : 0);
+        e->sum_us += us;
+        if (us < e->min_us) e->min_us = us;
+        if (us > e->max_us) e->max_us = us;
+        int b = us < 10.0 ? 0 : us < 30.0 ? 1 : us < 100.0 ? 2 : us < 300.0 ? 3 : us < 1000.0 ? 4 : 5;
+        e->bk[b]++;
+    }
+    pthread_mutex_unlock(&g_dprof_mu);
+}
+
+void pgb_parallel_for_prof(int count, int max_threads, pgb_parallel_fn fn, void *ctx, const char *tag) {
+    int nt = max_threads > 0 ? max_threads : pgb_num_cpus();
+    bool dispatched = (count > 1 && nt > 1 && !pgb_in_parallel());
+    double t0 = pgb_now_s();
+    pgb_parallel_for(count, max_threads, fn, ctx);
+    double us = (pgb_now_s() - t0) * 1e6;
+    dprof_record(tag, count, us, dispatched);
+}
+
+void pgb_parallel_for_all_cpus_prof(int count, pgb_parallel_fn fn, void *ctx, const char *tag) {
+    int nt = pgb_num_all_cpus();
+    bool dispatched = (count > 1 && nt > 1 && !pgb_in_parallel());
+    double t0 = pgb_now_s();
+    pgb_parallel_for_all_cpus(count, fn, ctx);
+    double us = (pgb_now_s() - t0) * 1e6;
+    dprof_record(tag, count, us, dispatched);
+}
+
+void pgb_async_go_prof(pgb_async *a, const char *tag) {
+    bool was_gone = !a || a->gone;
+    double t0 = pgb_now_s();
+    pgb_async_go(a);
+    double us = (pgb_now_s() - t0) * 1e6;
+    if (!was_gone) dprof_record(tag, a->count, us, a->handle != NULL);
 }
 #endif

@@ -7,12 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Mode: diag, timed, both, or profile'
+        description: 'Mode: diag, timed, both, profile, or escala'
         required: false
         default: 'both'
 
 jobs:
   internet:
+    if: github.event.inputs.mode != 'escala'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -515,3 +516,155 @@ jobs:
           PY
         env:
           MODE: ${{ github.event.inputs.mode }}
+
+  escala:
+    if: github.event.inputs.mode == 'escala'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-15 ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build BoquitaPDF (Release + PGB_DISPATCH_PROF)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          cmake -B build-dprof -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-DPGB_DISPATCH_PROF"
+          cmake --build build-dprof --parallel
+
+      - name: Fetch the 25 escala internet PDFs
+        run: |
+          python3 -m venv /tmp/venv
+          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          /tmp/venv/bin/python3 - <<'PY'
+          import hashlib, os, sys
+          from concurrent.futures import ThreadPoolExecutor
+          sys.path.insert(0, "/tmp/pdf-arena/medir")
+          import internet as I
+
+          want = {
+              "6799406","5944466","4912683","0205071","1359506","0760406","6799213","6251869","1716905","7719268",
+              "6152984","0760925","6347492","6024984","4086840","0064401","4252843","0760413","7258337","6347408",
+              "3949072","3949713","0064966","5612918","4471199",
+          }
+          items = [d for d in I.lista() if d["id"] in want]
+          os.makedirs(I.DIR, exist_ok=True)
+          def fetch_one(d):
+              p = I.ruta(d["id"])
+              if os.path.exists(p) and hashlib.sha256(open(p, "rb").read()).hexdigest() == d["sha256"]:
+                  return 0
+              data = I._sacar(d)
+              assert hashlib.sha256(data).hexdigest() == d["sha256"]
+              open(p, "wb").write(data)
+              return 1
+          with ThreadPoolExecutor(16) as pool:
+              n = sum(pool.map(fetch_one, items))
+          print(f"Fetched {n} new PDFs ({len(items)} total)", flush=True)
+          PY
+
+      - name: Measure 1/2/4-thread scaling + bit-identity + dispatch counts on Linux and macOS
+        run: |
+          /tmp/venv/bin/python3 - <<'PY'
+          import collections, hashlib, os, re, subprocess, tempfile
+
+          exe = os.path.abspath("build/boquitapdf")
+          dprof = os.path.abspath("build-dprof/boquitapdf")
+          D = "/tmp/pdf-arena/out/internet/"
+          G = {
+              "abrir": (1000, "6799406|2 5944466|1 4912683|2 0205071|2 1359506|2 0760406|2 6799213|7 6251869|2 1716905|4 7719268|2"),
+              "ampliar": (4000, "6152984|1 0760925|1 6347492|3 6024984|26 4086840|48 0064401|2 4252843|3 0760413|23 7258337|1 6347408|1"),
+              "pasar": (1000, "3949072|13 3949713|18 3949713|9 0064966|14 5612918|15 4471199|18"),
+          }
+          rx_pg = re.compile(r'"pagina".*?"s":([\d.]+)')
+          rx_dp = re.compile(r'^DPROF (\S+) calls=(\d+) serial=(\d+) avg_cnt=([\d.]+) tot_us=([\d.]+) avg_us=([\d.]+) min_us=([\d.]+) max_us=([\d.]+) bk=([\d,]+)')
+
+          with tempfile.TemporaryDirectory() as T:
+              mismatch = []
+              for grp, (px, L) in G.items():
+                  tot = {1: 0.0, 2: 0.0, 4: 0.0}
+                  out_line = []
+                  grp_sites_4 = collections.defaultdict(lambda: [0, 0, 0.0, [0]*6])
+                  grp_sites_1 = collections.defaultdict(lambda: [0, 0.0])
+                  page_dprof = []
+                  for q in L.split():
+                      d, p = q.split("|")
+                      B = {}
+                      hashes = {}
+                      for k in range(6):
+                          for h in (1, 2, 4):
+                              pref = os.path.join(T, f"q_{h}")
+                              r = subprocess.run([exe, D + d + ".pdf", str(px), pref, p],
+                                                 capture_output=True, text=True,
+                                                 env=dict(os.environ, PGB_THREADS=str(h)))
+                              m = rx_pg.search(r.stdout)
+                              ms = 1000.0 * float(m.group(1)) if m else 1e9
+                              B[h] = min(B.get(h, 1e9), ms)
+                              ppm = f"{pref}_p{p}.ppm"
+                              if k == 0 and os.path.exists(ppm):
+                                  hashes[h] = hashlib.sha256(open(ppm, "rb").read()).hexdigest()
+                              if os.path.exists(ppm):
+                                  os.unlink(ppm)
+                      if len(set(hashes.values())) > 1:
+                          mismatch.append((grp, q, hashes))
+                      for h in (1, 2, 4):
+                          tot[h] += B[h]
+                      out_line.append(f"{q} {B[1]:.0f}/{B[2]:.0f}/{B[4]:.0f}")
+
+                      # Profile dispatches at 1T and 4T
+                      s1, s4 = {}, {}
+                      for h in (1, 4):
+                          pref = os.path.join(T, f"dp_{h}")
+                          r = subprocess.run([dprof, D + d + ".pdf", str(px), pref, p],
+                                             capture_output=True, text=True,
+                                             env=dict(os.environ, PGB_THREADS=str(h), PGB_DISPATCH_LOG="1"))
+                          ppm = f"{pref}_p{p}.ppm"
+                          if os.path.exists(ppm):
+                              os.unlink(ppm)
+                          for line in r.stderr.splitlines():
+                              m = rx_dp.match(line)
+                              if not m:
+                                  continue
+                              tag = m.group(1)
+                              calls, ser = int(m.group(2)), int(m.group(3))
+                              tot_us = float(m.group(5))
+                              bk = [int(x) for x in m.group(9).split(",")]
+                              if h == 1:
+                                  s1[tag] = (calls, tot_us)
+                                  grp_sites_1[tag][0] += calls
+                                  grp_sites_1[tag][1] += tot_us
+                              else:
+                                  disp = calls - ser
+                                  s4[tag] = (calls, disp, tot_us, bk)
+                                  gs = grp_sites_4[tag]
+                                  gs[0] += calls
+                                  gs[1] += disp
+                                  gs[2] += tot_us
+                                  for i in range(6):
+                                      gs[3][i] += bk[i]
+                      tot_disp = sum(v[1] for v in s4.values())
+                      tot_calls = sum(v[0] for v in s4.values())
+                      tot_us4 = sum(v[2] for v in s4.values())
+                      tot_bk = [sum(v[3][i] for v in s4.values()) for i in range(6)]
+                      top3 = sorted(s4.items(), key=lambda kv: -kv[1][2])[:4]
+                      top3_s = ", ".join(f"{t}({v[1]}d/{v[2]/1000:.1f}ms vs 1T {s1.get(t,(0,0.0))[1]/1000:.1f}ms)" for t, v in top3)
+                      page_dprof.append(f"  {q:<11} 1T={B[1]:5.1f} 2T={B[2]:5.1f} 4T={B[4]:5.1f} ({B[1]/max(B[4],0.01):.2f}x) | disp={tot_disp:4d}/{tot_calls:4d} tot4={tot_us4/1000:5.1f}ms bk(<10/30/100/300/1000/1m+)={tot_bk} | {top3_s}")
+
+                  print(f"\n================ {grp} (px={px}) ================", flush=True)
+                  print(grp, "(1/2/4 hilos ms)", *out_line, flush=True)
+                  print(f"   total 1T={tot[1]:.0f} 2T={tot[2]:.0f} 4T={tot[4]:.0f} ms | ganancia 2T={tot[1]/max(tot[2],0.1):.2f}x  4T={tot[1]/max(tot[4],0.1):.2f}x", flush=True)
+                  for ln in page_dprof:
+                      print(ln, flush=True)
+                  print(f"  --- TOP SITES {grp} (sorted by 4T time) ---", flush=True)
+                  for tag, (calls, disp, us4, bk) in sorted(grp_sites_4.items(), key=lambda kv: -kv[1][2])[:15]:
+                      us1 = grp_sites_1.get(tag, [0, 0.0])[1]
+                      avg4 = us4 / max(calls, 1)
+                      avg1 = us1 / max(calls, 1)
+                      print(f"    {tag:<38} disp={disp:5d}/{calls:5d}  4T={us4/1000:6.1f}ms (avg {avg4:6.1f}us)  1T={us1/1000:6.1f}ms (avg {avg1:6.1f}us)  delta={(us4-us1)/1000:+6.1f}ms  bk={bk}", flush=True)
+              assert not mismatch, f"Thread hash mismatches: {mismatch}"
+              print("\nBIT-IDENTITY ACROSS 1/2/4 THREADS: ALL 26 PAGES IDENTICAL!", flush=True)
+          PY
