@@ -2840,6 +2840,7 @@ static void comp_surf_hi_row_1to1(uint16_t *d16row, uint8_t *d8row,
                                   int xa, int xb, const uint8_t *crow, int rcx0,
                                   const uint8_t *mrow, uint32_t alpha_u16,
                                   bool no_masks, pgb_blend_mode bm) {
+    if (d16row) pgb_own_pages(d16row + (size_t)xa * 4u, (size_t)(xb - xa) * 4u * sizeof(uint16_t));
 #if PGB_ARM64 || defined(__SSE2__)
     switch (bm) {
     case PGB_BM_NORMAL:
@@ -3810,6 +3811,7 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
             continue;
         }
 
+        if (d16row) pgb_own_pages(d16row + (size_t)row_x0 * 4u, (size_t)(row_x1 - row_x0) * 4u * sizeof(uint16_t));
         /* Upright/turned exact box reduction path */
         if (boxes) {
             const box_span row_span = turned ? box_span_at_mode(m.c * py + m.e, fabs(m.c) * 0.5, sw, image)
@@ -8717,9 +8719,11 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
     if (bh <= 0 || rw <= 0) return;
 
     size_t npx = (size_t)bh * (size_t)rw;
-    float *geo = (float *)calloc(npx, sizeof(float));
-    float *ink = (float *)calloc(npx, sizeof(float));
+    float *geo = (float *)malloc(npx * sizeof(float));
+    float *ink = (float *)malloc(npx * sizeof(float));
     if (!geo || !ink) { free(geo); free(ink); stroke_batch_band_task(bidx, wid, v); return; }
+    memset(geo, 0, npx * sizeof(float)); /* not calloc: its pages would be read before they are written, and then moved */
+    memset(ink, 0, npx * sizeof(float));
 
     const pgb_stroke_seg *segs = c->segs;
     const uint8_t *flushed = c->flushed;

@@ -762,6 +762,18 @@ typedef struct pgb_surface {
     int dirty_x0, dirty_y0, dirty_x1, dirty_y1;
 } pgb_surface;
 
+/* For a thread about to blend over its own `n` bytes, which may be fresh from calloc. Linux gives a page that is read first as
+ * a view of a common one, and a new one at the first write, for which it stops all the threads: a write that changes nothing
+ * gets it at once. Elsewhere there is no need */
+static inline void pgb_own_pages(void *p, size_t n) {
+#if defined(__linux__)
+    uint8_t *q = (uint8_t *)p;
+    for (uint8_t *const end = q + n; q < end; q = (uint8_t *)(((uintptr_t)q | 4095u) + 1u)) (void)__atomic_fetch_or(q, 0, __ATOMIC_RELAXED);
+#else
+    (void)p; (void)n;
+#endif
+}
+
 static inline void pgb_surface_dirty_reset(pgb_surface *s) {
     if (!s) return;
     s->track_dirty = true;

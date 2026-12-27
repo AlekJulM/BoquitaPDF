@@ -7135,6 +7135,7 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
         int sx0 = crow ? PGB_MAX(c->bx0, rcx0) : c->bx0;
         int sx1 = crow ? PGB_MIN(c->bx1, rcx1) : c->bx1;
         if (sx0 >= sx1) continue;
+        pgb_own_pages(drow + (size_t)sx0 * 4u, (size_t)(sx1 - sx0) * 4u * sizeof(uint16_t));
         const uint8_t *mrow = c->smask ? (c->smask + (size_t)y * (size_t)dw) : NULL;
         const uint8_t *srow = c->cov + (size_t)(y - c->by0) * (size_t)c->stride + (size_t)c->px_off + (size_t)(sx0 - c->bx0) * (size_t)px_step;
         if (c->use_lut && !crow && !mrow) {
