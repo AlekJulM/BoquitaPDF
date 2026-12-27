@@ -6430,7 +6430,6 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
             pgb_obj *warr = NULL;
             /* Only a kept object can be told by its address: that of a freed one comes back as another */
             const bool kept = cslot && pgb_obj_is_kept(doc, font);
-            if (cslot && !kept) cslot->last_fdict = NULL;
             if (kept && cslot->last_fdict == font) {
                 /* reuse cached pdf_w[] */
             } else if (pgb_obj_as_int(pgb_dict_val(doc, font, "FirstChar"), &fc)) {
@@ -6552,6 +6551,7 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
                 items[i].adv_y = 0.0;
                 items[i].has_adv = true;
             }
+            if (cslot && !kept) cslot->last_fdict = NULL; /* the next font may come at this same address, and be kept */
             if (wo) pgb_obj_free(warr);
             bool force_vm;
             if (kept && cslot->tricky_fdict == font) {
