@@ -7249,7 +7249,15 @@ static void composite_cov_to_rgba16(pgb_surface *dst, const uint8_t *cov, int st
     }
     int nb = (by1 - by0 + 31) / 32;
     const uint64_t cov_work = (uint64_t)(bx1 - bx0) * (uint64_t)(by1 - by0) * (ctx.use_lut ? 2u : 6u);
+#ifdef PGB_DISPATCH_PROF
+    const char *cov_tag = (bm == PGB_BM_NORMAL) ? (smask ? "cov16:norm_smask" : "cov16:norm")
+                        : (bm == PGB_BM_SCREEN || bm == PGB_BM_MULTIPLY || bm == PGB_BM_EXCLUSION ||
+                           bm == PGB_BM_DIFFERENCE || bm == PGB_BM_DARKEN || bm == PGB_BM_LIGHTEN)
+                          ? "cov16:intbm" : "cov16:floatbm";
+    pgb_parallel_for_work_prof(nb, nthreads, cov_work, composite_cov_to_rgba16_task, &ctx, cov_tag);
+#else
     pgb_parallel_for_work(nb, nthreads, cov_work, composite_cov_to_rgba16_task, &ctx);
+#endif
 }
 
 static bool stroke_box(const render_ctx *rc, const pgb_path *path, pgb_mat m, int box[4]);

@@ -3660,7 +3660,28 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
     const uint64_t px_cost = (src_hi || dst_hi) ? (boxes ? 20u : (bm != PGB_BM_NORMAL ? 16u : 8u))
                                                 : (is_ident ? 2u : (boxes ? 6u : 5u));
     const uint64_t comp_work = (uint64_t)(x1 - x0) * (uint64_t)rows * px_cost;
+#ifdef PGB_DISPATCH_PROF
+    static const char *const k_hi_tags[6][3] = {
+        { "comp_hi:ident:norm",    "comp_hi:ident:int",    "comp_hi:ident:flt"    },
+        { "comp_hi:shift:norm",    "comp_hi:shift:int",    "comp_hi:shift:flt"    },
+        { "comp_hi:box_up:norm",   "comp_hi:box_up:int",   "comp_hi:box_up:flt"   },
+        { "comp_hi:box_turn:norm", "comp_hi:box_turn:int", "comp_hi:box_turn:flt" },
+        { "comp_hi:bilerp:norm",   "comp_hi:bilerp:int",   "comp_hi:bilerp:flt"   },
+        { "comp_hi:ss_rot:norm",   "comp_hi:ss_rot:int",   "comp_hi:ss_rot:flt"   },
+    };
+    const int bm_cat = (bm == PGB_BM_NORMAL) ? 0
+                     : (bm == PGB_BM_SCREEN || bm == PGB_BM_MULTIPLY || bm == PGB_BM_EXCLUSION ||
+                        bm == PGB_BM_DIFFERENCE || bm == PGB_BM_DARKEN || bm == PGB_BM_LIGHTEN) ? 1 : 2;
+    const double shrink_p = sqrt(fabs(m.a * m.d - m.b * m.c));
+    const int nss_p = shrink_p <= 1.05 ? 1 : shrink_p >= 3.0 ? 4 : pgb_iceil(shrink_p);
+    const bool is_shift_p = (!boxes && nss_p == 1 && fabs(m.a - 1.0) < 1e-4 && fabs(m.d - 1.0) < 1e-4 &&
+                             fabs(m.b) < 1e-6 && fabs(m.c) < 1e-6);
+    const int p_cat = is_ident ? 0 : is_shift_p ? 1 : boxes ? (turned ? 3 : 2) : (nss_p == 1 && fabs(m.b) < 1e-6) ? 4 : 5;
+    pgb_parallel_for_work_prof(ntasks, nthreads, comp_work, task_fn, &ctx,
+                               (src_hi || dst_hi) ? k_hi_tags[p_cat][bm_cat] : "comp_8");
+#else
     pgb_parallel_for_work(ntasks, nthreads, comp_work, task_fn, &ctx);
+#endif
     if (x_spans && x_spans != x_spans_stk) free(x_spans);
 }
 
