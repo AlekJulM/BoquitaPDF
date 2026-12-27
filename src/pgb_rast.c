@@ -34,13 +34,12 @@ pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba) {
     s.w = w;
     s.h = h;
     size_t n = (size_t)w * (size_t)h;
-    s.rgba = (uint8_t *)malloc(n * 4u);
+    /* calloc knows when the memory is new and already clear, and then what is never drawn is never touched */
+    s.rgba = bg_rgba == 0 ? (uint8_t *)calloc(n, 4u) : (uint8_t *)malloc(n * 4u);
     if (!s.rgba) return s;
-    if (bg_rgba == 0) {
-        memset(s.rgba, 0, n * 4u);
-    } else if (bg_rgba == 0xFFFFFFFFu) {
+    if (bg_rgba == 0xFFFFFFFFu) {
         memset(s.rgba, 255, n * 4u);
-    } else {
+    } else if (bg_rgba != 0) {
         uint8_t a = (uint8_t)(bg_rgba & 0xFFu);
         uint8_t r = (uint8_t)((((bg_rgba >> 24) & 0xFFu) * a + 127u) / 255u);
         uint8_t g = (uint8_t)((((bg_rgba >> 16) & 0xFFu) * a + 127u) / 255u);
