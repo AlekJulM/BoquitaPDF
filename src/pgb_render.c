@@ -690,10 +690,12 @@ static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *d
     if (!gp) return;
     if (!parent_grp && (!dst || (!dst->rgba && !(dst->rgba16 && dst->hi_state == 1)))) return;
     int dy0 = gp->h, dy1 = 0;
+    uint64_t dirty_px = 0;
     for (int y = 0; y < gp->h; y++) {
         if (gp->row_x0[y] < gp->row_x1[y]) {
             if (y < dy0) dy0 = y;
             dy1 = y + 1;
+            dirty_px += (uint64_t)(gp->row_x1[y] - gp->row_x0[y]);
         }
     }
     if (dy0 >= dy1) return;
@@ -705,11 +707,7 @@ static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *d
         .dst_hi = (!parent_grp && dst->rgba16 != NULL && dst->hi_state == 1)
     };
     int nrows = dy1 - dy0;
-    if (nthreads > 1 && nrows >= 64) {
-        pgb_parallel_for(nrows, nthreads, group_exit_row_task, &ctx);
-    } else {
-        for (int i = 0; i < nrows; i++) group_exit_row_task(i, 0, &ctx);
-    }
+    pgb_parallel_for_work(nrows, nthreads, dirty_px * 6u, group_exit_row_task, &ctx);
 }
 
 typedef struct gs_state {
@@ -946,11 +944,12 @@ static void ensure_bg_cleared(render_ctx *rc) {
     uint32_t px_u32;
     memcpy(&px_u32, px, 4);
     size_t npx = (size_t)w * (size_t)h;
-    if (npx >= 500000u && rc->nthreads > 1) {
+    const uint64_t clear_work = (uint64_t)npx / 4u;
+    if (pgb_parallel_worth(clear_work, rc->nthreads)) {
         int bh = 128;
         int nb = (h + bh - 1) / bh;
         bg_clear_ctx bctx = { rc->surf->rgba, w, h, bh, px_u32, br, is_mono };
-        pgb_parallel_for(nb, rc->nthreads, bg_clear_band_task, &bctx);
+        pgb_parallel_for_work(nb, rc->nthreads, clear_work, bg_clear_band_task, &bctx);
     } else if (is_mono) {
         memset(rc->surf->rgba, br, npx * 4u);
     } else {
@@ -2894,13 +2893,8 @@ static void image_samples_to_rgba_mt(const pgb_cs *cs, const uint8_t *data, size
         ctx.lut8 = lut8_buf;
     }
     int n_bands = (ih + 31) / 32;
-    size_t par_thr = (ctx.is_1bpc_1comp || ctx.lut8) ? 131072u
-                   : (cmyk != NULL || (cs && ncomp >= 3 && pgb_cs_get_kind(cs) != PGB_CS_RGB)) ? 32768u : 262144u;
-    if (nthreads > 1 && n_bands > 1 && npx >= par_thr && !pgb_in_parallel()) {
-        pgb_parallel_for(n_bands, nthreads, image_samples_rows_task, &ctx);
-    } else {
-        for (int b = 0; b < n_bands; b++) image_samples_rows_task(b, 0, &ctx);
-    }
+    const uint64_t px_cost = (cmyk != NULL || (cs && ncomp >= 3 && pgb_cs_get_kind(cs) != PGB_CS_RGB)) ? 12u : 2u;
+    pgb_parallel_for_work(n_bands, nthreads, (uint64_t)npx * px_cost, image_samples_rows_task, &ctx);
 }
 
 static void image_samples_to_rgba(const pgb_cs *cs, const uint8_t *data, size_t len, int iw, int ih,
@@ -4366,11 +4360,8 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                 (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip && !g->smask), lut, box
             };
             int ntasks = (box.y1 - box.y0 + 15) / 16;
-            if (ntasks <= 1 || (size_t)(box.x1 - box.x0) * (size_t)(box.y1 - box.y0) < 16384) {
-                for (int i = 0; i < ntasks; i++) axial_sh_band_task(i, 0, &actx);
-            } else {
-                pgb_parallel_for(ntasks, rc->nthreads, axial_sh_band_task, &actx);
-            }
+            const uint64_t sh_work = (uint64_t)(box.x1 - box.x0) * (uint64_t)(box.y1 - box.y0) * (lut ? 8u : 6u);
+            pgb_parallel_for_work(ntasks, rc->nthreads, sh_work, axial_sh_band_task, &actx);
             free(lut);
         }
     } else if (sh_type == 3) {
@@ -4404,11 +4395,8 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                 g->smask, lut, box
             };
             int ntasks = (box.y1 - box.y0 + 15) / 16;
-            if (ntasks <= 1 || (size_t)(box.x1 - box.x0) * (size_t)(box.y1 - box.y0) < 16384) {
-                for (int i = 0; i < ntasks; i++) radial_sh_band_task(i, 0, &rctx);
-            } else {
-                pgb_parallel_for(ntasks, rc->nthreads, radial_sh_band_task, &rctx);
-            }
+            const uint64_t sh_work = (uint64_t)(box.x1 - box.x0) * (uint64_t)(box.y1 - box.y0) * 12u;
+            pgb_parallel_for_work(ntasks, rc->nthreads, sh_work, radial_sh_band_task, &rctx);
             free(lut);
         }
     }
@@ -4787,11 +4775,7 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                                                            rc->depth + 1, true, NULL);
                                     smask_extract_ctx ectx = { msurf.rgba, mbuf, W, gx0, gy0, gw, gh, is_lum, has_tr, tr_lut };
                                     int nb = (gh + 31) / 32;
-                                    if ((uint64_t)gw * (uint64_t)gh >= 65536ULL && rc->nthreads > 1 && nb > 1) {
-                                        pgb_parallel_for(nb, rc->nthreads, smask_extract_task, &ectx);
-                                    } else {
-                                        for (int b = 0; b < nb; b++) smask_extract_task(b, 0, &ectx);
-                                    }
+                                    pgb_parallel_for_work(nb, rc->nthreads, (uint64_t)gw * (uint64_t)gh * 2u, smask_extract_task, &ectx);
                                     pgb_surface_free(&msurf);
                                 } else {
                                     memset(mbuf, bg_mv, npx);
@@ -7222,11 +7206,8 @@ static void composite_cov_to_rgba16(pgb_surface *dst, const uint8_t *cov, int st
         memcpy(&ctx.opaque_px, ctx.lut[255], 8);
     }
     int nb = (by1 - by0 + 31) / 32;
-    if (nthreads > 1 && nb > 1 && (uint64_t)(bx1 - bx0) * (uint64_t)(by1 - by0) >= 65536ULL && !pgb_in_parallel()) {
-        pgb_parallel_for(nb, nthreads, composite_cov_to_rgba16_task, &ctx);
-    } else {
-        for (int b = 0; b < nb; b++) composite_cov_to_rgba16_task(b, 0, &ctx);
-    }
+    const uint64_t cov_work = (uint64_t)(bx1 - bx0) * (uint64_t)(by1 - by0) * (ctx.use_lut ? 2u : 6u);
+    pgb_parallel_for_work(nb, nthreads, cov_work, composite_cov_to_rgba16_task, &ctx);
 }
 
 static bool stroke_box(const render_ctx *rc, const pgb_path *path, pgb_mat m, int box[4]);
@@ -13977,10 +13958,6 @@ int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,
         .rgba = out_rgba, .w = w, .h = h, .bg_rgba = bg_rgba,
         .paper = { bg_rgba >> 24, (bg_rgba >> 16) & 0xFFu, (bg_rgba >> 8) & 0xFFu, bg_rgba & 0xFFu }
     };
-    if (nthreads > 1 && (size_t)w * (size_t)h >= 65536u) {
-        pgb_parallel_for(h, nthreads, paper_comp_row_task, &ctx);
-    } else {
-        for (int y = 0; y < h; y++) paper_comp_row_task(y, 0, &ctx);
-    }
+    pgb_parallel_for_work(h, nthreads, (uint64_t)w * (uint64_t)h / 4u, paper_comp_row_task, &ctx);
     return rc;
 }

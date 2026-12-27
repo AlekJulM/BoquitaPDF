@@ -161,6 +161,7 @@ typedef struct pgb_job {
     atomic_int active; /* workers inside right now */
     bool last;         /* of a pgb_async: only for workers with nothing else, who look again after each piece */
     int turn;          /* its place among all that came */
+    bool waiting_done; /* caller thread is sleeping on cv_done; protected by pool mutex */
     bool used;
 } pgb_job;
 
@@ -170,6 +171,7 @@ typedef struct pgb_pool {
     pthread_cond_t cv_done;
     pthread_t tids[PGB_POOL_MAX_WORKERS];
     int n_workers; /* number of background threads (total = n_workers + 1) */
+    int sleeping;  /* workers currently blocked in cv_work; protected by pool mutex */
     pgb_job jobs[PGB_POOL_JOBS];
     atomic_int generation; /* one more with every job */
 } pgb_pool;
@@ -245,15 +247,18 @@ static void *pgb_pool_worker_main(void *arg) {
             if (piece >= 0) j->fn(piece, 0, j->ctx);
             else            job_run(j, wid);
             pthread_mutex_lock(&g_pool.mu);
-            if (atomic_fetch_sub_explicit(&j->active, 1, memory_order_acq_rel) == 1) pthread_cond_broadcast(&g_pool.cv_done);
+            if (atomic_fetch_sub_explicit(&j->active, 1, memory_order_acq_rel) == 1 && j->waiting_done)
+                pthread_cond_broadcast(&g_pool.cv_done);
             continue;
         }
         pthread_mutex_unlock(&g_pool.mu);
-        /* Brief spin: in back-to-back jobs the next one comes in under a microsecond */
-        for (int sp = 0; sp < 4096 && atomic_load_explicit(&g_pool.generation, memory_order_acquire) == seen; sp++) cpu_relax();
+        /* Brief spin (~10-15 us on modern x86): catches back-to-back jobs without starving thread 0 on VMs */
+        for (int sp = 0; sp < 256 && atomic_load_explicit(&g_pool.generation, memory_order_acquire) == seen; sp++) cpu_relax();
         pthread_mutex_lock(&g_pool.mu);
+        g_pool.sleeping++;
         while (atomic_load_explicit(&g_pool.generation, memory_order_relaxed) == seen)
             pthread_cond_wait(&g_pool.cv_work, &g_pool.mu);
+        g_pool.sleeping--;
     }
     return NULL;
 }
@@ -298,11 +303,15 @@ static pgb_job *job_open(int count, int nt, int max_helpers, bool last, pgb_para
         j->max_helpers = nw;
         j->joined = 0;
         j->last = last;
+        j->waiting_done = false;
         atomic_store_explicit(&j->next_idx, 0, memory_order_relaxed);
         atomic_store_explicit(&j->active, 0, memory_order_relaxed);
         j->used = j->live = true;
         j->turn = atomic_fetch_add_explicit(&g_pool.generation, 1, memory_order_release);
-        pthread_cond_broadcast(&g_pool.cv_work);
+        if (g_pool.sleeping > 0) {
+            if (nw == 1) pthread_cond_signal(&g_pool.cv_work);
+            else         pthread_cond_broadcast(&g_pool.cv_work);
+        }
     }
     pthread_mutex_unlock(&g_pool.mu);
     return j;
@@ -313,10 +322,15 @@ static void job_finish(pgb_job *j) {
     tls_in_pool = 1;
     job_run(j, 0);
     tls_in_pool = 0;
-    for (int sp = 0; sp < 4096 && atomic_load_explicit(&j->active, memory_order_acquire) > 0; sp++) cpu_relax();
+    for (int sp = 0; sp < 512 && atomic_load_explicit(&j->active, memory_order_acquire) > 0; sp++) cpu_relax();
     pthread_mutex_lock(&g_pool.mu);
     j->live = false;
-    while (atomic_load_explicit(&j->active, memory_order_acquire) > 0) pthread_cond_wait(&g_pool.cv_done, &g_pool.mu);
+    if (atomic_load_explicit(&j->active, memory_order_acquire) > 0) {
+        j->waiting_done = true;
+        while (atomic_load_explicit(&j->active, memory_order_acquire) > 0)
+            pthread_cond_wait(&g_pool.cv_done, &g_pool.mu);
+        j->waiting_done = false;
+    }
     j->used = false;
     pthread_mutex_unlock(&g_pool.mu);
 }
@@ -361,6 +375,34 @@ void pgb_parallel_for_all_cpus(int count, pgb_parallel_fn fn, void *ctx) {
     pgb_parallel_for(count, pgb_num_all_cpus(), fn, ctx);
 }
 #endif
+
+bool pgb_parallel_worth(uint64_t work, int max_threads) {
+    int nt = max_threads > 0 ? max_threads : pgb_num_cpus();
+    return nt > 1 && work >= PGB_PAR_WORK_MIN && !pgb_in_parallel();
+}
+
+void pgb_parallel_for_work(int count, int max_threads, uint64_t work, pgb_parallel_fn fn, void *ctx) {
+    if (count <= 0) return;
+    int nt = max_threads > 0 ? max_threads : pgb_num_cpus();
+    if (count == 1 || nt <= 1 || work < PGB_PAR_WORK_MIN || pgb_in_parallel()) {
+        for (int i = 0; i < count; i++) fn(i, 0, ctx);
+        return;
+    }
+    uint64_t want = work / (PGB_PAR_WORK_MIN / 2ULL);
+    if (want < (uint64_t)nt) nt = (int)want;
+    if (nt < 2) nt = 2;
+    pgb_parallel_for(count, nt, fn, ctx);
+}
+
+void pgb_parallel_for_all_cpus_work(int count, uint64_t work, pgb_parallel_fn fn, void *ctx) {
+    if (count <= 0) return;
+    int nt = pgb_num_all_cpus();
+    if (count == 1 || nt <= 1 || work < PGB_PAR_WORK_MIN || pgb_in_parallel()) {
+        for (int i = 0; i < count; i++) fn(i, 0, ctx);
+        return;
+    }
+    pgb_parallel_for_all_cpus(count, fn, ctx);
+}
 
 #ifdef PGB_DISPATCH_PROF
 #include <stdio.h>
@@ -444,6 +486,23 @@ void pgb_parallel_for_all_cpus_prof(int count, pgb_parallel_fn fn, void *ctx, co
     bool dispatched = (count > 1 && nt > 1 && !pgb_in_parallel());
     double t0 = pgb_now_s();
     pgb_parallel_for_all_cpus(count, fn, ctx);
+    double us = (pgb_now_s() - t0) * 1e6;
+    dprof_record(tag, count, us, dispatched);
+}
+
+void pgb_parallel_for_work_prof(int count, int max_threads, uint64_t work, pgb_parallel_fn fn, void *ctx, const char *tag) {
+    bool dispatched = (count > 1 && pgb_parallel_worth(work, max_threads));
+    double t0 = pgb_now_s();
+    pgb_parallel_for_work(count, max_threads, work, fn, ctx);
+    double us = (pgb_now_s() - t0) * 1e6;
+    dprof_record(tag, count, us, dispatched);
+}
+
+void pgb_parallel_for_all_cpus_work_prof(int count, uint64_t work, pgb_parallel_fn fn, void *ctx, const char *tag) {
+    int nt = pgb_num_all_cpus();
+    bool dispatched = (count > 1 && nt > 1 && work >= PGB_PAR_WORK_MIN && !pgb_in_parallel());
+    double t0 = pgb_now_s();
+    pgb_parallel_for_all_cpus_work(count, work, fn, ctx);
     double us = (pgb_now_s() - t0) * 1e6;
     dprof_record(tag, count, us, dispatched);
 }

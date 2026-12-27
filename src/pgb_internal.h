@@ -114,6 +114,13 @@ typedef void (*pgb_parallel_fn)(int task_idx, int worker_id, void *ctx);
 void pgb_parallel_for(int count, int max_threads, pgb_parallel_fn fn, void *ctx);
 void pgb_parallel_for_all_cpus(int count, pgb_parallel_fn fn, void *ctx);
 
+/* Minimum estimated serial work (in normalized ~ns work units: 1 unit ~ 1 simple pixel op)
+ * needed to justify dispatching worker threads across both GCD (macOS) and pthread pool (Linux). */
+#define PGB_PAR_WORK_MIN 400000ULL
+bool pgb_parallel_worth(uint64_t work, int max_threads);
+void pgb_parallel_for_work(int count, int max_threads, uint64_t work, pgb_parallel_fn fn, void *ctx);
+void pgb_parallel_for_all_cpus_work(int count, uint64_t work, pgb_parallel_fn fn, void *ctx);
+
 double pgb_now_s(void); /* clock for lapses of time */
 
 bool pgb_in_parallel(void); /* inside a task: what it shares out it does alone */
@@ -140,10 +147,14 @@ void pgb_async_drop(pgb_async *a); /* what nobody has started is not done */
 #define PGB_STR(x) PGB_STR1(x)
 void pgb_parallel_for_prof(int count, int max_threads, pgb_parallel_fn fn, void *ctx, const char *tag);
 void pgb_parallel_for_all_cpus_prof(int count, pgb_parallel_fn fn, void *ctx, const char *tag);
+void pgb_parallel_for_work_prof(int count, int max_threads, uint64_t work, pgb_parallel_fn fn, void *ctx, const char *tag);
+void pgb_parallel_for_all_cpus_work_prof(int count, uint64_t work, pgb_parallel_fn fn, void *ctx, const char *tag);
 void pgb_async_go_prof(pgb_async *a, const char *tag);
 #ifndef PGB_THREADS_IMPL
 #define pgb_parallel_for(c, m, f, x) pgb_parallel_for_prof((c), (m), (f), (x), __FILE__ ":" PGB_STR(__LINE__) ":" #f)
 #define pgb_parallel_for_all_cpus(c, f, x) pgb_parallel_for_all_cpus_prof((c), (f), (x), __FILE__ ":" PGB_STR(__LINE__) ":" #f)
+#define pgb_parallel_for_work(c, m, w, f, x) pgb_parallel_for_work_prof((c), (m), (w), (f), (x), __FILE__ ":" PGB_STR(__LINE__) ":" #f)
+#define pgb_parallel_for_all_cpus_work(c, w, f, x) pgb_parallel_for_all_cpus_work_prof((c), (w), (f), (x), __FILE__ ":" PGB_STR(__LINE__) ":" #f)
 #define pgb_async_go(a) pgb_async_go_prof((a), __FILE__ ":" PGB_STR(__LINE__) ":async")
 #endif
 #endif

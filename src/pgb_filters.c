@@ -1349,7 +1349,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, int nthr
         jpeg_bitr br = { src + pos, src + len, 0, 0, false };
         int mcu_count = 0;
         int dummy_eob = 0;
-        bool use_par = (nthreads > 1 && mcus_y >= 8 && (uint64_t)out_w * (uint64_t)out_h >= 120000ULL);
+        bool use_par = (mcus_y >= 8 && pgb_parallel_worth((uint64_t)out_w * (uint64_t)out_h * 2u, nthreads));
         int stripe_rows = 0;
         int16_t *stripe = NULL;
         int *row_valid = NULL;
@@ -1408,7 +1408,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, int nthr
                     mcus_x, scale, transform_mode, blk_stride, mcu_i16,
                     comps, qt, q4, q2, stripe, row_valid, my0, NULL, NULL
                 };
-                pgb_parallel_for(nrows, nthreads, jpeg_stripe_row_task, &pctx);
+                pgb_parallel_for_work(nrows, nthreads, (uint64_t)nrows * (uint64_t)out_mcu_h * (uint64_t)out_w * 2u, jpeg_stripe_row_task, &pctx);
             }
             free(stripe);
             free(row_valid);
@@ -1448,11 +1448,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, int nthr
             mcus_x, scale, transform_mode, blk_stride, mcu_i16,
             comps, qt, q4, q2, NULL, NULL, 0, coeffs, alloc_bx
         };
-        if (nthreads > 1 && mcus_y >= 8 && (uint64_t)out_w * (uint64_t)out_h >= 65536ULL) {
-            pgb_parallel_for(mcus_y, nthreads, jpeg_prog_row_task, &pctx);
-        } else {
-            for (int my = 0; my < mcus_y; my++) jpeg_prog_row_task(my, 0, &pctx);
-        }
+        pgb_parallel_for_work(mcus_y, nthreads, (uint64_t)out_w * (uint64_t)out_h * 2u, jpeg_prog_row_task, &pctx);
     }
 
 done_decode:

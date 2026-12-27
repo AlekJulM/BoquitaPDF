@@ -124,11 +124,7 @@ void pgb_surface_16_to_8(pgb_surface *s) {
     int nb = (s->h + 63) / 64;
     int nt = pgb_num_all_cpus();
     if (nt > 4) nt = 4;
-    if (nb > 1 && nt > 1 && (size_t)s->w * (size_t)s->h >= 262144u && !pgb_in_parallel()) {
-        pgb_parallel_for(nb, nt, surf_16_to_8_band, &ctx);
-    } else {
-        for (int b = 0; b < nb; b++) surf_16_to_8_band(b, 0, &ctx);
-    }
+    pgb_parallel_for_work(nb, nt, (uint64_t)s->w * (uint64_t)s->h, surf_16_to_8_band, &ctx);
 }
 
 static void surf_8_to_16_band(int band, int wid, void *v) {
@@ -165,11 +161,7 @@ void pgb_surface_8_to_16(pgb_surface *s) {
     int nb = (s->h + 63) / 64;
     int nt = pgb_num_all_cpus();
     if (nt > 4) nt = 4;
-    if (nb > 1 && nt > 1 && (size_t)s->w * (size_t)s->h >= 262144u && !pgb_in_parallel()) {
-        pgb_parallel_for(nb, nt, surf_8_to_16_band, &ctx);
-    } else {
-        for (int b = 0; b < nb; b++) surf_8_to_16_band(b, 0, &ctx);
-    }
+    pgb_parallel_for_work(nb, nt, (uint64_t)s->w * (uint64_t)s->h, surf_8_to_16_band, &ctx);
 }
 
 /* ISO 32000-1 non-separable blend mode helpers (Lum, SetLum, Sat, SetSat) */
@@ -2666,11 +2658,10 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
                           x_spans, dx0, dx1, su0, su1, upright, turned, boxes, is_ident };
     int rows = y1 - y0;
     int ntasks = (rows + 15) / 16;
-    if (ntasks <= 1 || (size_t)(x1 - x0) * (size_t)rows < 16384) {
-        for (int i = 0; i < ntasks; i++) task_fn(i, 0, &ctx);
-    } else {
-        pgb_parallel_for(ntasks, nthreads, task_fn, &ctx);
-    }
+    const uint64_t px_cost = (src_hi || dst_hi) ? (boxes ? 20u : (bm != PGB_BM_NORMAL ? 16u : 8u))
+                                                : (is_ident ? 2u : (boxes ? 6u : 5u));
+    const uint64_t comp_work = (uint64_t)(x1 - x0) * (uint64_t)rows * px_cost;
+    pgb_parallel_for_work(ntasks, nthreads, comp_work, task_fn, &ctx);
     if (x_spans && x_spans != x_spans_stk) free(x_spans);
 }
 
@@ -5001,12 +4992,15 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
     }
 
     groups_look look = { p, list, start, signs, most_pts, most_subs, {{0}} };
-    const int pieces = nthreads > 1 && p->pts_len >= 8192u ? PGB_MIN(PGB_MIN(nthreads * 2, 32), (int)(p->pts_len / 2048u)) : 1;
+    const uint64_t look_work = (uint64_t)p->pts_len * 10u;
+    const int pieces = pgb_parallel_worth(look_work, nthreads)
+                     ? PGB_MIN(PGB_MIN(nthreads * 2, 32), (int)(p->pts_len / 4096u))
+                     : 1;
     for (int k = 0; k < pieces; k++) {
         look.piece[k].from = n * (size_t)k / (size_t)pieces;
         look.piece[k].to = n * ((size_t)k + 1u) / (size_t)pieces;
     }
-    pgb_parallel_for(pieces, nthreads, groups_look_task, &look);
+    pgb_parallel_for_work(pieces, nthreads, look_work, groups_look_task, &look);
     bool failed = false;
     for (int k = 0; k < pieces; k++) {
         failed |= look.piece[k].failed;
@@ -5351,20 +5345,27 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                 if (in_x0 > in_x1) in_x0 = in_x1 = ix0;
                 size_t area_px = (size_t)(ix1 - ix0) * (size_t)(iy1 - iy0);
                 if (!out_mask && !plan && row0 == 0 && row1 == H) pgb_surface_mark_dirty(surf, ix0, iy0, ix1, iy1);
-                if (fast_norm && area_px >= 131072u && nthreads > 1) {
+                const uint64_t rect_work = fast_norm ? (base_a == 255u ? (uint64_t)area_px / 3u : (uint64_t)area_px)
+                                                     : (uint64_t)area_px * 3u;
+                if (fast_norm && pgb_parallel_worth(rect_work, nthreads)) {
                     int bh = 128;
                     int nb = ((iy1 - iy0) + bh - 1) / bh;
-                    rect_fill_band_ctx rctx = {
-                        surf, ix0, ix1, iy0, iy1, in_x0, in_x1, rx0, rx1, ry0, ry1,
-                        r, g, b, alpha, px_u32, base_a, base_sr, base_sg, base_sb, base_inv, bh
-                    };
-                    pgb_parallel_for_all_cpus(nb, rect_fill_band_task, &rctx);
-                    return;
+                    if (nb > 1) {
+                        rect_fill_band_ctx rctx = {
+                            surf, ix0, ix1, iy0, iy1, in_x0, in_x1, rx0, rx1, ry0, ry1,
+                            r, g, b, alpha, px_u32, base_a, base_sr, base_sg, base_sb, base_inv, bh
+                        };
+                        pgb_parallel_for_all_cpus_work(nb, rect_work, rect_fill_band_task, &rctx);
+                        return;
+                    }
                 }
-                if (!fast_norm && area_px >= 60000u && nthreads > 1 && row0 == 0 && row1 == H) {
-                    fill_rows_ctx all = { surf, path, ctm, r, g, b, alpha, bm, smask, iy0, iy1 };
-                    pgb_parallel_for((iy1 - iy0 + FILL_ROWS - 1) / FILL_ROWS, nthreads, fill_rows_task, &all);
-                    return;
+                if (!fast_norm && pgb_parallel_worth(rect_work, nthreads) && row0 == 0 && row1 == H) {
+                    int nrf = (iy1 - iy0 + FILL_ROWS - 1) / FILL_ROWS;
+                    if (nrf > 1) {
+                        fill_rows_ctx all = { surf, path, ctm, r, g, b, alpha, bm, smask, iy0, iy1 };
+                        pgb_parallel_for_work(nrf, nthreads, rect_work, fill_rows_task, &all);
+                        return;
+                    }
                 }
                 for (int y = PGB_MAX(iy0, row0); y < PGB_MIN(iy1, row1); y++) {
                     float cy0 = (float)y > ry0 ? (float)y : ry0;
@@ -5923,18 +5924,18 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         plan->boxes = over.v;
         return;
     }
-    if (use_exact && n_bands > 1 && nt > 1) {
-        pgb_parallel_for_all_cpus(n_bands, task_fn, &bctx);
-    } else if (n_bands > 1 && nt > 1 &&
-               (ne >= 512 || (ne >= 128 && (y_max - y_min) >= 64 && bw >= 64) ||
-                ((uint64_t)(y_max - y_min) * (uint64_t)bw >= 131072u && (y_max - y_min) >= 32))) {
-        pgb_parallel_for(n_bands, nt, task_fn, &bctx);
+    if (use_exact) {
+        const uint64_t exact_work = (uint64_t)ne * 256u + (uint64_t)(y_max - y_min) * (uint64_t)bw * 4u;
+        pgb_parallel_for_all_cpus_work(n_bands, exact_work, task_fn, &bctx);
     } else {
-        for (int bi = 0; bi < n_bands; bi++) task_fn(bi, 0, &bctx);
+        const uint64_t px_wt = ((surf && surf->rgba16 && surf->hi_state == 1) || bm != PGB_BM_NORMAL) ? 4u : 2u;
+        const uint64_t scan_work = (uint64_t)ne * (uint64_t)(8u * (uint32_t)sub_y_cnt)
+                                 + (uint64_t)(y_max - y_min) * (uint64_t)bw * px_wt;
+        pgb_parallel_for_work(n_bands, nt, scan_work, task_fn, &bctx);
     }
     if (bctx.pairs && !pairs) {
         two_ways t = { &bctx, across, down };
-        pgb_parallel_for(y_max - y_min, nt, two_ways_row, &t);
+        pgb_parallel_for_work(y_max - y_min, nt, (uint64_t)(y_max - y_min) * (uint64_t)bw * 4u, two_ways_row, &t);
     }
     free(across);
     free(down);
@@ -6997,11 +6998,12 @@ void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, s
     if (nbands > span) nbands = span;
     stroke_batch_ctx ctx = { surf, segs, n_segs, bx0, bx1, y_min, y_max, nbands, flushed };
     pgb_parallel_fn fn = all_same_microdash ? stroke_batch_microdash_band_task : stroke_batch_band_task;
-    if (nbands <= 1 || n_segs < 8) {
+    const uint64_t sb_work = (uint64_t)n_segs * 200u + (uint64_t)span * (uint64_t)(bx1 - bx0);
+    if (nbands <= 1 || n_segs < 8 || !pgb_parallel_worth(sb_work, nthreads)) {
         ctx.n_bands = 1;
         fn(0, 0, &ctx);
     } else {
-        pgb_parallel_for(nbands, nthreads, fn, &ctx);
+        pgb_parallel_for_work(nbands, nthreads, sb_work, fn, &ctx);
     }
 }
 
@@ -8031,11 +8033,8 @@ static void draw_dashed_moments_batch(pgb_surface *surf, mom_seg *segs, size_t n
     if (nbands < min_bands) nbands = min_bands;
     if (nbands > span) nbands = span;
     mom_band_ctx ctx = { surf, segs, kept, ctm, inv_ctm, det_abs, dm, r, g, b, alpha, bm, smask, y_min, y_max, nbands };
-    if (nbands <= 1 || nthreads <= 1) {
-        for (int bi = 0; bi < nbands; bi++) mom_band_task(bi, 0, &ctx);
-    } else {
-        pgb_parallel_for(nbands, nthreads, mom_band_task, &ctx);
-    }
+    const uint64_t mom_work = (uint64_t)kept * 2000u + (uint64_t)span * 400u;
+    pgb_parallel_for_work(nbands, nthreads, mom_work, mom_band_task, &ctx);
 }
 
 /* Emit intermediate vertices of a circular arc around (cx, cy) of radius rad sweeping da radians. */
@@ -8468,8 +8467,8 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     double half_w = 0.5 * line_width;
     double tol_u = 0.01 / scale; /* of an arc from its chords: under 3 levels in 255 */
 
-    if (!has_dash && use_outline && path->subs_len >= 64 && path->pts_len >= 1024 &&
-        nthreads > 1 && !pgb_in_parallel()) {
+    const uint64_t stroke_work = (uint64_t)path->pts_len * 40u;
+    if (!has_dash && use_outline && path->subs_len >= 64 && pgb_parallel_worth(stroke_work, nthreads)) {
         int nb = nthreads < 16 ? nthreads : 16;
         if ((size_t)nb > path->subs_len) nb = (int)path->subs_len;
         size_t s_lo[16], s_hi[16];
@@ -8490,7 +8489,7 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         stroke_outline_ctx sctx = {
             path, parts, s_lo, s_hi, ctm, same, thin, half_w, tol_u, line_cap, line_join, miter_limit
         };
-        pgb_parallel_for(n_parts, nthreads, stroke_outline_chunk_task, &sctx);
+        pgb_parallel_for_work(n_parts, nthreads, stroke_work, stroke_outline_chunk_task, &sctx);
         size_t tot_pts = 0, tot_subs = 0;
         for (int b = 0; b < n_parts; b++) {
             tot_pts += parts[b].pts_len;

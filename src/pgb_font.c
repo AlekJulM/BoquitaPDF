@@ -2102,8 +2102,9 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
  * goes in strips and each one takes what reaches it in the order it came, so it ends up as if drawn one by one */
 typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE } later_kind;
 
-enum { LATER_STRIP = 16, LATER_SPIN = 2000, LATER_JOBS = 4096, LATER_FEW = 48, LATER_PIECE = 2, LATER_LINES = 8, LATER_PTS = 16384, LATER_DASH = 4,
+enum { LATER_STRIP = 16, LATER_SPIN = 2000, LATER_JOBS = 4096, LATER_PIECE = 2, LATER_LINES = 8, LATER_PTS = 16384, LATER_DASH = 4,
        LATER_ROWS = 32, LATER_BATCH = 1024, LATER_BEHIND = 16 };
+#define LATER_WORK_NS 2000.0 /* 1 later_job work unit (~1 small glyph) ~ 2 us of single-core work */
 
 typedef struct later_job {
     later_kind kind;
@@ -2157,6 +2158,7 @@ struct pgb_later {
     bool is_out;               /* it is being drawn */
     pgb_async planning, painting;
     atomic_int to_plan, to_paint; /* pieces, strips */
+    int paint_s0;                 /* first active strip for behind_paint_task */
     int32_t (*span)[2];
     bool is_painted;
 };
@@ -2403,12 +2405,13 @@ typedef struct later_rows {
     const pgb_later *l;
     size_t from, to;
     const int32_t (*span)[2]; /* the rows of each job, together: every strip goes through all of them */
+    int strip0;               /* first strip covered by [from, to) */
 } later_rows;
 
 static void later_rows_task(int idx, int wid, void *v) {
     (void)wid;
     const later_rows *const r = (const later_rows *)v;
-    const int y0 = idx * LATER_ROWS, y1 = y0 + LATER_ROWS;
+    const int y0 = (r->strip0 + idx) * LATER_ROWS, y1 = y0 + LATER_ROWS;
     for (size_t i = r->from; i < r->to; i++) {
         if (r->span[i][0] < y1 && r->span[i][1] > y0) pgb_raster_fill_rows(r->l->jobs[i].plan, y0, y1);
     }
@@ -2442,7 +2445,8 @@ static void later_piled_free(pgb_later *l) {
 /* Jobs that lie one on another: they are made ready all at once, and then each strip of the page goes through them */
 static void later_draw_piled(pgb_later *l, bool ready) {
     if (!ready) {
-        pgb_parallel_for((int)((l->n + LATER_PIECE - 1u) / LATER_PIECE), l->nthreads, later_plan_task, l);
+        const uint64_t plan_work = (uint64_t)(l->work * (LATER_WORK_NS * 0.5));
+        pgb_parallel_for_work((int)((l->n + LATER_PIECE - 1u) / LATER_PIECE), l->nthreads, plan_work, later_plan_task, l);
         (void)later_spans(l);
     }
     int32_t (*const span)[2] = l->span;
@@ -2452,12 +2456,29 @@ static void later_draw_piled(pgb_later *l, bool ready) {
             pgb_path_init(&room);
             if (!l->jobs[i].own_pts) later_outline(l, &l->jobs[i], &room);
             pgb_path_free(&room);
-            later_draw(l, &l->jobs[i++], l->nthreads);
+            const int jnt = pgb_parallel_worth((uint64_t)((double)l->jobs[i].work * LATER_WORK_NS), l->nthreads) ? l->nthreads : 1;
+            later_draw(l, &l->jobs[i++], jnt);
             continue;
         }
-        later_rows r = { l, i, i, (const int32_t (*)[2])span };
-        while (r.to < l->n && (l->jobs[r.to].nothing || l->jobs[r.to].plan)) r.to++;
-        pgb_parallel_for((l->surf->h + LATER_ROWS - 1) / LATER_ROWS, l->nthreads, later_rows_task, &r);
+        later_rows r = { l, i, i, (const int32_t (*)[2])span, 0 };
+        int min_y = l->surf->h, max_y = 0;
+        double seg_work = 0.0;
+        while (r.to < l->n && (l->jobs[r.to].nothing || l->jobs[r.to].plan)) {
+            if (span[r.to][0] < span[r.to][1]) {
+                if (span[r.to][0] < min_y) min_y = span[r.to][0];
+                if (span[r.to][1] > max_y) max_y = span[r.to][1];
+                seg_work += (double)l->jobs[r.to].work;
+            }
+            r.to++;
+        }
+        if (min_y < 0) min_y = 0;
+        if (max_y > l->surf->h) max_y = l->surf->h;
+        if (min_y < max_y) {
+            const int s0 = min_y / LATER_ROWS;
+            const int s1 = (max_y + LATER_ROWS - 1) / LATER_ROWS;
+            r.strip0 = s0;
+            pgb_parallel_for_work(s1 - s0, l->nthreads, (uint64_t)(seg_work * LATER_WORK_NS), later_rows_task, &r);
+        }
         i = r.to;
     }
     later_piled_free(l);
@@ -2465,7 +2486,7 @@ static void later_draw_piled(pgb_later *l, bool ready) {
 
 static void behind_paint_task(int idx, int wid, void *v) {
     const pgb_later *const l = (const pgb_later *)v;
-    later_rows r = { l, 0, l->n, (const int32_t (*)[2])l->span };
+    later_rows r = { l, 0, l->n, (const int32_t (*)[2])l->span, l->paint_s0 };
     later_rows_task(idx, wid, &r);
     atomic_fetch_sub_explicit(&((pgb_later *)v)->to_paint, 1, memory_order_release);
 }
@@ -2477,7 +2498,29 @@ static void behind_plan_task(int idx, int wid, void *v) {
     later_plan(l, (size_t)idx * LATER_BEHIND, PGB_MIN(((size_t)idx + 1u) * LATER_BEHIND, l->n));
     if (atomic_fetch_sub_explicit(&l->to_plan, 1, memory_order_acq_rel) != 1) return;
     l->is_painted = later_spans(l);
-    if (l->is_painted) pgb_async_go(&l->painting);
+    if (l->is_painted) {
+        int min_y = l->surf->h, max_y = 0;
+        for (size_t i = 0; i < l->n; i++) {
+            if (l->span[i][0] < l->span[i][1]) {
+                if (l->span[i][0] < min_y) min_y = l->span[i][0];
+                if (l->span[i][1] > max_y) max_y = l->span[i][1];
+            }
+        }
+        if (min_y < 0) min_y = 0;
+        if (max_y > l->surf->h) max_y = l->surf->h;
+        if (min_y < max_y) {
+            const int s0 = min_y / LATER_ROWS;
+            const int s1 = (max_y + LATER_ROWS - 1) / LATER_ROWS;
+            l->paint_s0 = s0;
+            l->painting.count = s1 - s0;
+            atomic_store_explicit(&l->to_paint, s1 - s0, memory_order_release);
+            pgb_async_go(&l->painting);
+        } else {
+            l->painting.count = 0;
+            l->painting.gone = true;
+            atomic_store_explicit(&l->to_paint, 0, memory_order_release);
+        }
+    }
 }
 
 /* The queue behind is on the page when this returns */
@@ -2498,7 +2541,7 @@ static void later_wait(pgb_later *l) {
 
 /* Has the other cores draw what is in the queue while it is filled again. Only fills: strokes go another way */
 static bool later_hand_out(pgb_later *l) {
-    if (l->is_out || l->nthreads < 2 || l->work < LATER_FEW) return false;
+    if (l->is_out || !pgb_parallel_worth((uint64_t)(l->work * LATER_WORK_NS), l->nthreads)) return false;
     for (size_t i = 0; i < l->n; i++) if (l->jobs[i].kind == LATER_STROKE) return false;
     if (!l->behind && !(l->behind = pgb_later_new(l->surf, l->nthreads))) return false;
     pgb_later *const b = l->behind;
@@ -2511,6 +2554,7 @@ static bool later_hand_out(pgb_later *l) {
 #undef LATER_SWAP
     const int pieces = (int)((b->n + LATER_BEHIND - 1u) / LATER_BEHIND), strips = (b->surf->h + LATER_ROWS - 1) / LATER_ROWS;
     b->is_painted = false;
+    b->paint_s0 = 0;
     atomic_store_explicit(&b->to_plan, pieces, memory_order_relaxed);
     atomic_store_explicit(&b->to_paint, strips, memory_order_relaxed);
     b->planning = (pgb_async){ .fn = behind_plan_task, .ctx = b, .count = pieces, .max_threads = b->nthreads };
@@ -2533,19 +2577,35 @@ void pgb_later_settle(pgb_later *l) {
     g_later = NULL;
     later_wait(l);
     if (l->n == 0) { g_later = was; return; }
-    if (l->work < LATER_FEW || l->n < 2) {
+    const uint64_t total_work = (uint64_t)(l->work * LATER_WORK_NS);
+    if (!pgb_parallel_worth(total_work, l->nthreads) || l->n < 2) {
         pgb_path room;
         pgb_path_init(&room);
-        for (size_t i = 0; i < l->n; i++) { later_outline(l, &l->jobs[i], &room); later_draw(l, &l->jobs[i], l->nthreads); }
+        for (size_t i = 0; i < l->n; i++) {
+            later_job *const j = &l->jobs[i];
+            const int jnt = pgb_parallel_worth((uint64_t)((double)j->work * LATER_WORK_NS), l->nthreads) ? l->nthreads : 1;
+            if (j->kind == LATER_TEXT) {
+                later_text_path(l, j, &room);
+                if (room.subs_len > 0) {
+                    pgb_raster_fill(l->surf, &room, pgb_mat_ident(), false,
+                                    j->r, j->g, j->b, j->alpha, j->bm, j->smask, jnt);
+                }
+            } else {
+                later_draw(l, j, jnt);
+            }
+        }
         pgb_path_free(&room);
     } else {
         size_t strokes = 0;
         for (size_t i = 0; i < l->n; i++) strokes += l->jobs[i].kind == LATER_STROKE;
         /* In strips nobody waits for anybody, but strokes cannot be drawn so: the queue is for when there are many */
         const bool many = strokes * 16 > l->n;
-        if (many && l->n_items > 0) pgb_parallel_for((int)((l->n + LATER_LINES - 1u) / LATER_LINES), l->nthreads, later_outline_task, l);
+        if (many && l->n_items > 0) {
+            pgb_parallel_for_work((int)((l->n + LATER_LINES - 1u) / LATER_LINES), l->nthreads,
+                                  total_work / 2u, later_outline_task, l);
+        }
         if (many && later_deal(l)) {
-            pgb_parallel_for(l->nthreads, l->nthreads, later_work_task, l);
+            pgb_parallel_for_work(l->nthreads, l->nthreads, total_work, later_work_task, l);
             for (size_t i = 0; i < l->n; i++) { free(l->jobs[i].own_pts); free(l->jobs[i].own_subs); } /* off the page */
         } else {
             later_draw_piled(l, false);
@@ -2600,7 +2660,7 @@ static bool later_add_path(pgb_later *l, later_job *j, const pgb_surface *surf, 
         !later_room((void **)&l->subs, &l->cap_subs, l->n_subs, path->subs_len, sizeof(pgb_subpath))) return false;
     later_reach(l, j, y0 - reach, y1 + reach);
     const double w = pgb_clampd(x1 - x0, 0.0, surf->w), h = pgb_clampd(y1 - y0, 0.0, surf->h);
-    j->work = (float)(1.0 + (double)path->pts_len * (j->kind == LATER_STROKE ? 0.4 : 0.15) + w * h / 20000.0);
+    j->work = (float)(1.0 + (double)path->pts_len * (j->kind == LATER_STROKE ? 0.4 : 0.15) + w * h / 2000.0);
     j->pts = l->n_pts;
     j->subs = l->n_subs;
     j->n_pts = path->pts_len;

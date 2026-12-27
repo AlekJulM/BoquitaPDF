@@ -812,11 +812,7 @@ static void lt_flush_dead(pgb_clip_lt *lt) {
     int span = lt->dirty_y1 - lt->dirty_y0;
     int actual_bands = (span + LT_BAND_ROWS - 1) / LT_BAND_ROWS;
     lt_band_task_ctx bc = { lt, lt->dirty_y0, lt->dirty_y1, LT_BAND_ROWS, lt->dead, lt->n_dead };
-    if (lt->n_dead < 64 || lt->nthreads <= 1) {
-        for (int b = 0; b < actual_bands; b++) lt_band_worker(b, 0, &bc);
-    } else {
-        pgb_parallel_for(actual_bands, lt->nthreads, lt_band_worker, &bc);
-    }
+    pgb_parallel_for_work(actual_bands, lt->nthreads, (uint64_t)lt->n_dead * 1000u, lt_band_worker, &bc);
     lt->n_dead = 0;
 }
 
@@ -2726,11 +2722,9 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
                     lt_pack_q23_rgba8(lt->q_cur), lt->overlay_mode
                 };
                 int n_tile_rows = (surf->h + 7) / 8;
-                if (lt->nthreads <= 1 || n_tile_rows < 4) {
-                    for (int r = 0; r < n_tile_rows; r++) lt_disk_tile_row_worker(r, 0, &dctx);
-                } else {
-                    pgb_parallel_for(n_tile_rows, lt->nthreads, lt_disk_tile_row_worker, &dctx);
-                }
+                pgb_parallel_for_work(n_tile_rows, lt->nthreads,
+                                      (uint64_t)surf->w * (uint64_t)surf->h * (uint64_t)N / 16u,
+                                      lt_disk_tile_row_worker, &dctx);
             }
             free(b1);
             free(b2);
@@ -2776,11 +2770,7 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
                            lt->dirty_y0, lt->dirty_y1,
                            { lt->q_u0[0], lt->q_u0[1], lt->q_u0[2], lt->q_u0[3] },
                            lt->overlay_mode, band_rows };
-        if (span < 32 || lt->nthreads <= 1) {
-            for (int b = 0; b < actual_bands; b++) lt_scan_worker(b, 0, &sc);
-        } else {
-            pgb_parallel_for(actual_bands, lt->nthreads, lt_scan_worker, &sc);
-        }
+        pgb_parallel_for_work(actual_bands, lt->nthreads, (uint64_t)span * (uint64_t)lt->w * 2u, lt_scan_worker, &sc);
     }
     lt->dirty_y0 = lt->h;
     lt->dirty_y1 = 0;
