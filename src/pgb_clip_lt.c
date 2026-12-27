@@ -1,5 +1,4 @@
 #include "pgb_internal.h"
-#include <sys/mman.h>
 
 /* ============================================================================
  * Streaming Lifetime-Telescoping Clip-Paint Engine (ISO 32000-1 §8.5.4 & §11.3)
@@ -71,13 +70,12 @@ typedef struct lt_disk_blk {
 /* What tells whether an arc has anything to do with a sector */
 typedef struct lt_arc_key { double th0, th1, r2_lo; } lt_arc_key;
 
-/* The plane, in blocks of 1 << shift columns, and which ones of each row were written: the rest is zero, and its memory is
- * not even read. The same block of the next row goes after each one, since edges go mostly down the page */
+/* The plane, in blocks of 1 << shift columns, and which ones of each row were written: the rest counts as zero, whatever its
+ * memory holds. The same block of the next row goes after each one, since edges go mostly down the page */
 typedef struct lt_plane {
     uint32_t *diff;
     uint64_t *seen; /* a bit for each block */
     int w, h, shift;
-    size_t mapped; /* bytes, or 0 if it comes from calloc */
 } lt_plane;
 
 /* A clip that waits: its arcs, up to those of the next one, and the colour there was when it came */
@@ -568,6 +566,14 @@ static PGB_ALWAYS_INLINE uint32_t *lt_plane_at(const lt_plane *pl, int row, int 
     return pl->diff + ((block << pl->shift) + ((size_t)col & (((size_t)1 << pl->shift) - 1u))) * 4u;
 }
 
+/* Clears a block the first time that something is written on it */
+static PGB_ALWAYS_INLINE void lt_mark(const lt_plane *pl, int row, int col) {
+    const uint64_t bit = 1ULL << (col >> pl->shift);
+    if (pl->seen[row] & bit) return;
+    pl->seen[row] |= bit;
+    memset(lt_plane_at(pl, row, col & -(1 << pl->shift)), 0, (size_t)16 << pl->shift);
+}
+
 static inline void lt_emit_cell(const lt_plane *pl, int row, int col,
                                 double dy, double x_dy,
                                 int32_t dr, int32_t dg, int32_t db, int32_t da) {
@@ -579,7 +585,7 @@ static inline void lt_emit_cell(const lt_plane *pl, int row, int col,
     if (col >= W) {
         /* Entirely at/right of x=W: contributes full L to all columns 0..W-1 -> add L at W-1 */
         uint32_t *p = lt_plane_at(pl, row, W - 1);
-        pl->seen[row] |= 1ULL << ((W - 1) >> pl->shift);
+        lt_mark(pl, row, W - 1);
         p[0] += (uint32_t)(int32_t)llround((double)dr * dy);
         p[1] += (uint32_t)(int32_t)llround((double)dg * dy);
         p[2] += (uint32_t)(int32_t)llround((double)db * dy);
@@ -595,7 +601,8 @@ static inline void lt_emit_cell(const lt_plane *pl, int row, int col,
     int32_t pb = (int32_t)llround((double)db * x_dy);
     int32_t pa = da ? (int32_t)llround((double)da * x_dy) : 0;
     uint32_t *pk = lt_plane_at(pl, row, col);
-    pl->seen[row] |= (1ULL << (col >> pl->shift)) | (1ULL << (PGB_MAX(col - 1, 0) >> pl->shift));
+    lt_mark(pl, row, col);
+    if (col > 0) lt_mark(pl, row, col - 1);
     pk[0] += (uint32_t)pr;
     pk[1] += (uint32_t)pg;
     pk[2] += (uint32_t)pb;
@@ -815,21 +822,8 @@ static void lt_band_worker(int task_idx, int wid, void *v) {
     }
 }
 
-/* Zeros that are only there once they are touched. When calloc gives memory that has served before, as it does from the third
- * page on, it clears it all */
-static uint32_t *lt_plane_new(lt_plane *pl, size_t bytes) {
-    pl->mapped = 0;
-#ifndef __SANITIZE_ADDRESS__
-    if (bytes >= ((size_t)1 << 20)) {
-        void *const p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p != MAP_FAILED) { pl->mapped = bytes; return (uint32_t *)p; }
-    }
-#endif
-    return (uint32_t *)calloc(1, bytes);
-}
-
 static void lt_plane_free(lt_plane *pl) {
-    if (pl->mapped) munmap(pl->diff, pl->mapped); else free(pl->diff);
+    free(pl->diff);
     free(pl->seen);
     pl->diff = NULL;
     pl->seen = NULL;
@@ -842,7 +836,7 @@ static bool lt_ensure_diff(pgb_clip_lt *lt) {
     pl->h = lt->h;
     for (pl->shift = 4; (lt->w - 1) >> pl->shift >= 64;) pl->shift++;
     const size_t n = ((((size_t)lt->w - 1u) >> pl->shift) + 1u) * ((size_t)lt->h << pl->shift) * 4u;
-    pl->diff = lt_plane_new(pl, n * sizeof(uint32_t));
+    pl->diff = (uint32_t *)malloc(n * sizeof(uint32_t));
     pl->seen = pl->diff ? (uint64_t *)calloc((size_t)lt->h, sizeof(uint64_t)) : NULL;
     if (!pl->seen) { lt_plane_free(pl); return false; }
     lt->diff_ready = true;
@@ -2347,7 +2341,7 @@ static void lt_scan_worker(int task_idx, int wid, void *v) {
         uint32_t ar = (uint32_t)sc->u0[0], ag = (uint32_t)sc->u0[1], ab = (uint32_t)sc->u0[2], aa = (uint32_t)sc->u0[3];
         for (int to = pl->w, from; to > 0; to = from) {
             const bool written = lt_next_run(pl, seen, to, &from);
-            uint32_t *const cell = written ? lt_plane_at(pl, y, from) : NULL;
+            const uint32_t *const cell = written ? lt_plane_at(pl, y, from) : NULL;
             if (!written) { /* the same colour all along */
                 const int32_t sa = sc->overlay ? (int32_t)aa : LT_SCALE_I;
                 if (sa <= 0) continue;
@@ -2382,7 +2376,6 @@ static void lt_scan_worker(int task_idx, int wid, void *v) {
                     dp[3] = lt_q23_blend_u8(sa, dp[3], inv_q);
                 }
             }
-            if (written) memset(cell, 0, (size_t)(to - from) * 4u * sizeof(uint32_t));
         }
         pl->seen[y] = 0;
     }
@@ -2420,12 +2413,11 @@ static void lt_mask_from_plane(pgb_clip_lt *lt, const pgb_lt_mask *mask) {
                 if (crow) memset(crow + (from - x0), lt_q23_to_u8((int32_t)acc), (size_t)(to - from));
                 continue;
             }
-            uint32_t *const cell = lt_plane_at(pl, y, from);
+            const uint32_t *const cell = lt_plane_at(pl, y, from);
             for (int x = to - 1; x >= from; x--) {
                 acc += cell[(size_t)(x - from) * 4u];
                 if (crow) crow[x - x0] = lt_q23_to_u8((int32_t)acc);
             }
-            memset(cell, 0, (size_t)(to - from) * 4u * sizeof(uint32_t));
         }
         pl->seen[y] = 0;
     }
