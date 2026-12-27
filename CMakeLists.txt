@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 project(boquitapdf VERSION 3.2.1 LANGUAGES C)
 
 option(BOQUITA_BUILD_CLI "Build standalone boquitapdf CLI" ON)
+option(BOQUITA_LTO "Enable IPO/LTO in Release builds" OFF)
 
 set(PGB_SOURCES
     src/pgb_threads.c
@@ -88,4 +89,17 @@ if(BOQUITA_BUILD_CLI)
         C_EXTENSIONS ON
     )
     target_link_libraries(boquitapdf_cli PRIVATE boquitapdf::boquitapdf)
+endif()
+
+if(BOQUITA_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT BOQUITA_IPO_OK OUTPUT BOQUITA_IPO_ERR)
+    if(BOQUITA_IPO_OK)
+        set_property(TARGET boquitapdf PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        if(BOQUITA_BUILD_CLI)
+            set_property(TARGET boquitapdf_cli PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        endif()
+    else()
+        message(WARNING "IPO/LTO requested but not supported: ${BOQUITA_IPO_ERR}")
+    endif()
 endif()

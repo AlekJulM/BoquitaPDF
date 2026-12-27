@@ -1,19 +1,16 @@
 name: Internet Corpus Accuracy & Interactivity Benchmark
 
 on:
-  push:
-    branches: [ v5-wip ]
-    paths: [ .github/workflows/internet-check.yml ]
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Mode: diag, timed, both, profile, or escala'
+        description: 'Mode: diag, timed, both, profile, escala, or lto'
         required: false
         default: 'both'
 
 jobs:
   internet:
-    if: github.event.inputs.mode != 'escala'
+    if: github.event.inputs.mode != 'escala' && github.event.inputs.mode != 'lto'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -668,4 +665,223 @@ jobs:
                       print(f"    {tag:<38} disp={disp:5d}/{calls:5d}  4T={us4/1000:6.1f}ms (avg {avg4:6.1f}us)  1T={us1/1000:6.1f}ms (avg {avg1:6.1f}us)  delta={(us4-us1)/1000:+6.1f}ms  bk={bk}", flush=True)
               assert not mismatch, f"Thread hash mismatches: {mismatch}"
               print("\nBIT-IDENTITY ACROSS 1/2/4 THREADS: ALL 26 PAGES IDENTICAL!", flush=True)
+          PY
+
+  lto:
+    if: github.event.inputs.mode == 'lto'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-15 ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build BoquitaPDF (Release nolto vs lto + adapter + numbers.c check)
+        run: |
+          cmake -B build-nolto -DCMAKE_BUILD_TYPE=Release -DBOQUITA_LTO=OFF
+          cmake --build build-nolto --parallel
+          cmake -B build-lto -DCMAKE_BUILD_TYPE=Release -DBOQUITA_LTO=ON
+          cmake --build build-lto --parallel
+          echo "=== Verify LTO enabled in CMake ==="
+          grep -E "BOQUITA_IPO_OK|INTERPROCEDURAL|LTO" build-lto/CMakeCache.txt || true
+          cmake --build build-lto --target boquitapdf_cli --clean-first --verbose | grep -E "flto|lto|boquitapdf" | head -n 10 || true
+          echo "=== Check adapter build with LTO ==="
+          cmake -S adapters/pdf-arena -B build-adapter-lto -DCMAKE_BUILD_TYPE=Release -DBOQUITAPDF_FUENTE="$PWD" -DBOQUITA_LTO=ON
+          cmake --build build-adapter-lto --parallel
+          echo "=== Check standalone numbers.c link against LTO static lib ==="
+          ARCH_FLAGS=""
+          if [ "$(uname)" = Darwin ]; then ARCH_FLAGS="-mcpu=apple-m1 -lz"; elif [ "$(uname -m)" = x86_64 ]; then ARCH_FLAGS="-mavx2 -mfma"; fi
+          if cc -O2 -Isrc -Iinclude tests/numbers.c build-lto/libboquitapdf.a -lm -lpthread $ARCH_FLAGS -o /tmp/numbers-nolto-cc; then
+            /tmp/numbers-nolto-cc && echo "numbers.c WITHOUT -flto: PASS"
+          else
+            echo "numbers.c WITHOUT -flto: FAILED (needs -flto)"
+            cc -O2 -flto -Isrc -Iinclude tests/numbers.c build-lto/libboquitapdf.a -lm -lpthread $ARCH_FLAGS -o /tmp/numbers-lto-cc
+            /tmp/numbers-lto-cc && echo "numbers.c WITH -flto: PASS"
+          fi
+          ls -lh build-nolto/boquitapdf build-lto/boquitapdf build-adapter-lto/boquitapdf
+
+      - name: Fetch 25 escala PDFs and generate 6 seeded monsters
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q numpy
+          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git /tmp/pdf-arena
+          /tmp/venv/bin/python3 - <<'PY'
+          import hashlib, os, subprocess, sys
+          from concurrent.futures import ThreadPoolExecutor
+          sys.path.insert(0, "/tmp/pdf-arena/medir")
+          import internet as I
+
+          want = {
+              "6799406","5944466","4912683","0205071","1359506","0760406","6799213","6251869","1716905","7719268",
+              "6152984","0760925","6347492","6024984","4086840","0064401","4252843","0760413","7258337","6347408",
+              "3949072","3949713","0064966","5612918","4471199",
+          }
+          items = [d for d in I.lista() if d["id"] in want]
+          os.makedirs(I.DIR, exist_ok=True)
+          def fetch_one(d):
+              p = I.ruta(d["id"])
+              if os.path.exists(p) and hashlib.sha256(open(p, "rb").read()).hexdigest() == d["sha256"]:
+                  return 0
+              data = I._sacar(d)
+              assert hashlib.sha256(data).hexdigest() == d["sha256"]
+              open(p, "wb").write(data)
+              return 1
+          with ThreadPoolExecutor(16) as pool:
+              n = sum(pool.map(fetch_one, items))
+          print(f"Fetched {n} new PDFs ({len(items)} total)", flush=True)
+
+          os.makedirs("/tmp/monsters", exist_ok=True)
+          specs = [
+              ["fractal"],
+              ["oraculo"],
+              ["firmamento"],
+              ["guiones"],
+              ["cebolla"],
+              ["malla", "--rejilla", "1000"],
+              ["infinito", "--paginas", "50000"],
+          ]
+          for sp in specs:
+              r = subprocess.run(["/tmp/venv/bin/python3", "/tmp/pdf-arena/generar.py", *sp, "--out", "/tmp/monsters", "--semilla", "42"],
+                                 capture_output=True, text=True)
+              assert r.returncode == 0, f"generar {sp} failed: {r.stderr}"
+          print("Generated monsters:", sorted(os.listdir("/tmp/monsters")), flush=True)
+          PY
+
+      - name: Same-VM interleaved A/B nolto vs lto (1/2/4 threads, escala + monsters + SHA-256 bit-identity)
+        run: |
+          /tmp/venv/bin/python3 - <<'PY'
+          import hashlib, os, re, subprocess, tempfile
+
+          exes = {
+              "nolto": os.path.abspath("build-nolto/boquitapdf"),
+              "lto": os.path.abspath("build-lto/boquitapdf"),
+          }
+          D = "/tmp/pdf-arena/out/internet/"
+          G = {
+              "abrir": (1000, "6799406|2 5944466|1 4912683|2 0205071|2 1359506|2 0760406|2 6799213|7 6251869|2 1716905|4 7719268|2"),
+              "ampliar": (4000, "6152984|1 0760925|1 6347492|3 6024984|26 4086840|48 0064401|2 4252843|3 0760413|23 7258337|1 6347408|1"),
+              "pasar": (1000, "3949072|13 3949713|18 3949713|9 0064966|14 5612918|15 4471199|18"),
+          }
+          rx_pg = re.compile(r'"pagina".*?"s":([\d.]+)')
+          rx_op = re.compile(r'"abrir".*?"s":([\d.]+)')
+
+          def pct(a, b):
+              return 100.0 * (b - a) / max(a, 1e-6)
+
+          with tempfile.TemporaryDirectory() as T:
+              mismatch = []
+              grand = {k: {1: 0.0, 2: 0.0, 4: 0.0} for k in exes}
+              for grp, (px, L) in G.items():
+                  tot = {k: {1: 0.0, 2: 0.0, 4: 0.0} for k in exes}
+                  rows = []
+                  for q in L.split():
+                      d, p = q.split("|")
+                      B = {k: {1: 1e9, 2: 1e9, 4: 1e9} for k in exes}
+                      hashes = {}
+                      for k in range(6):
+                          order = ("nolto", "lto") if (k % 2 == 0) else ("lto", "nolto")
+                          for h in (1, 2, 4):
+                              for tag in order:
+                                  pref = os.path.join(T, f"{tag}_{h}")
+                                  r = subprocess.run([exes[tag], D + d + ".pdf", str(px), pref, p],
+                                                     capture_output=True, text=True,
+                                                     env=dict(os.environ, PGB_THREADS=str(h)))
+                                  m = rx_pg.search(r.stdout)
+                                  ms = 1000.0 * float(m.group(1)) if m else 1e9
+                                  if ms < B[tag][h]:
+                                      B[tag][h] = ms
+                                  ppm = f"{pref}_p{p}.ppm"
+                                  if k == 0 and os.path.exists(ppm):
+                                      hashes[(tag, h)] = hashlib.sha256(open(ppm, "rb").read()).hexdigest()
+                                  if os.path.exists(ppm):
+                                      os.unlink(ppm)
+                      if len(set(hashes.values())) != 1 or len(hashes) != 6:
+                          mismatch.append((grp, q, hashes))
+                      for tag in exes:
+                          for h in (1, 2, 4):
+                              tot[tag][h] += B[tag][h]
+                              grand[tag][h] += B[tag][h]
+                      rows.append(
+                          f"  {q:<11} 1T: {B['nolto'][1]:6.1f}->{B['lto'][1]:6.1f} ({pct(B['nolto'][1],B['lto'][1]):+5.1f}%) | "
+                          f"2T: {B['nolto'][2]:6.1f}->{B['lto'][2]:6.1f} ({pct(B['nolto'][2],B['lto'][2]):+5.1f}%) | "
+                          f"4T: {B['nolto'][4]:6.1f}->{B['lto'][4]:6.1f} ({pct(B['nolto'][4],B['lto'][4]):+5.1f}%)"
+                      )
+                  print(f"\n================ {grp} (px={px}) ================", flush=True)
+                  for ln in rows:
+                      print(ln, flush=True)
+                  print(
+                      f"  TOTAL {grp:<7} 1T: {tot['nolto'][1]:6.1f}->{tot['lto'][1]:6.1f} ({pct(tot['nolto'][1],tot['lto'][1]):+5.2f}%) | "
+                      f"2T: {tot['nolto'][2]:6.1f}->{tot['lto'][2]:6.1f} ({pct(tot['nolto'][2],tot['lto'][2]):+5.2f}%) | "
+                      f"4T: {tot['nolto'][4]:6.1f}->{tot['lto'][4]:6.1f} ({pct(tot['nolto'][4],tot['lto'][4]):+5.2f}%)",
+                      flush=True,
+                  )
+
+              print(
+                  f"\n=== ESCALA GRAND TOTAL (26 pages) ===\n"
+                  f"  1T: {grand['nolto'][1]:7.1f}->{grand['lto'][1]:7.1f} ms ({pct(grand['nolto'][1],grand['lto'][1]):+5.2f}%)\n"
+                  f"  2T: {grand['nolto'][2]:7.1f}->{grand['lto'][2]:7.1f} ms ({pct(grand['nolto'][2],grand['lto'][2]):+5.2f}%)\n"
+                  f"  4T: {grand['nolto'][4]:7.1f}->{grand['lto'][4]:7.1f} ms ({pct(grand['nolto'][4],grand['lto'][4]):+5.2f}%)",
+                  flush=True,
+              )
+
+              monsters = [
+                  ("fractal", "/tmp/monsters/singularidad_fractal.pdf", 1000, ["1"]),
+                  ("oraculo", "/tmp/monsters/singularidad_oraculo.pdf", 1000, ["1"]),
+                  ("firmamento", "/tmp/monsters/singularidad_firmamento.pdf", 1000, ["1"]),
+                  ("guiones", "/tmp/monsters/singularidad_guiones.pdf", 1000, ["1"]),
+                  ("cebolla", "/tmp/monsters/singularidad_cebolla.pdf", 1000, ["1"]),
+                  ("malla", "/tmp/monsters/singularidad_malla.pdf", 1000, ["1"]),
+                  ("infinito", "/tmp/monsters/singularidad_infinito.pdf", 1000, ["1", "25000", "50000"]),
+              ]
+              print("\n================ MONSTERS (seeded 42, best of 3) ================", flush=True)
+              mtot = {k: {1: 0.0, 2: 0.0, 4: 0.0} for k in exes}
+              for name, pdf, px, pgs in monsters:
+                  B = {k: {1: 1e9, 2: 1e9, 4: 1e9} for k in exes}
+                  hashes = {}
+                  for k in range(3):
+                      order = ("nolto", "lto") if (k % 2 == 0) else ("lto", "nolto")
+                      for h in (1, 2, 4):
+                          for tag in order:
+                              pref = os.path.join(T, f"m_{tag}_{h}")
+                              r = subprocess.run([exes[tag], pdf, str(px), pref, *pgs],
+                                                 capture_output=True, text=True,
+                                                 env=dict(os.environ, PGB_THREADS=str(h)))
+                              op = sum(float(x) for x in rx_op.findall(r.stdout))
+                              pg = sum(float(x) for x in rx_pg.findall(r.stdout))
+                              ms = 1000.0 * (op + pg) if pg > 0 else 1e9
+                              if ms < B[tag][h]:
+                                  B[tag][h] = ms
+                              hs = []
+                              for p in pgs:
+                                  ppm = f"{pref}_p{p}.ppm"
+                                  if k == 0 and os.path.exists(ppm):
+                                      hs.append(hashlib.sha256(open(ppm, "rb").read()).hexdigest())
+                                  if os.path.exists(ppm):
+                                      os.unlink(ppm)
+                              if k == 0:
+                                  hashes[(tag, h)] = tuple(hs)
+                  if len(set(hashes.values())) != 1 or len(hashes) != 6:
+                      mismatch.append(("monster", name, hashes))
+                  for tag in exes:
+                      for h in (1, 2, 4):
+                          mtot[tag][h] += B[tag][h]
+                  print(
+                      f"  {name:<11} 1T: {B['nolto'][1]:6.1f}->{B['lto'][1]:6.1f} ({pct(B['nolto'][1],B['lto'][1]):+5.1f}%) | "
+                      f"2T: {B['nolto'][2]:6.1f}->{B['lto'][2]:6.1f} ({pct(B['nolto'][2],B['lto'][2]):+5.1f}%) | "
+                      f"4T: {B['nolto'][4]:6.1f}->{B['lto'][4]:6.1f} ({pct(B['nolto'][4],B['lto'][4]):+5.1f}%)",
+                      flush=True,
+                  )
+              print(
+                  f"  TOTAL MONST 1T: {mtot['nolto'][1]:6.1f}->{mtot['lto'][1]:6.1f} ({pct(mtot['nolto'][1],mtot['lto'][1]):+5.2f}%) | "
+                  f"2T: {mtot['nolto'][2]:6.1f}->{mtot['lto'][2]:6.1f} ({pct(mtot['nolto'][2],mtot['lto'][2]):+5.2f}%) | "
+                  f"4T: {mtot['nolto'][4]:6.1f}->{mtot['lto'][4]:6.1f} ({pct(mtot['nolto'][4],mtot['lto'][4]):+5.2f}%)",
+                  flush=True,
+              )
+
+              assert not mismatch, f"Bit-identity mismatch between nolto and lto: {mismatch}"
+              print("\nBIT-IDENTITY (nolto vs lto across 1/2/4 threads, 26 escala + 6 monsters): 100% IDENTICAL!", flush=True)
           PY
