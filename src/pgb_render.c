@@ -6084,6 +6084,14 @@ static bool mask_inside_rect(pgb_mask_ref *m, int w, int h, float x0, float y0, 
 enum { OUTLINE_KEY_PTS = 4096 };
 static bool outline_key_of(const pgb_path *path, pgb_mat ctm, bool eo, outline_key *key) {
     if (path->pts_len == 0 || path->pts_len > OUTLINE_KEY_PTS || path->has_deferred_cubics) return false;
+    float rect[4];
+    if (path_is_axis_aligned_rect(path, ctm, &rect[0], &rect[1], &rect[2], &rect[3])) {
+        /* A rectangle is the same outline however it was written */
+        key->a = 0x52454354u;
+        key->b = 0;
+        for (int i = 0; i < 4; i++) key->b = (key->b ^ (uint64_t)llrint(pgb_clampd(rect[i] * 64.0, -1e15, 1e15))) * 0x100000001B3ULL;
+        return true;
+    }
     uint64_t a = eo ? 0x9E3779B97F4A7C15ULL : 0xC2B2AE3D27D4EB4FULL, b = path->subs_len;
     for (size_t si = 0; si < path->subs_len; si++) {
         const pgb_subpath *sp = &path->subs[si];
