@@ -4997,7 +4997,7 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
     }
 
     groups_look look = { p, list, start, signs, most_pts, most_subs, {{0}} };
-    const uint64_t look_work = (uint64_t)(p->pts_len - over_pts) * 5u + (uint64_t)over_pts * 40u;
+    const uint64_t look_work = (uint64_t)(p->pts_len - over_pts) * 3u + (uint64_t)over_pts * 15u;
     const int pieces = pgb_parallel_worth(look_work, nthreads)
                      ? PGB_MIN(PGB_MIN(nthreads * 2, 32), (int)(p->pts_len / 2048u))
                      : 1;
@@ -5940,8 +5940,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         pgb_parallel_for_all_cpus_work(n_bands, exact_work, task_fn, &bctx);
     } else {
         const uint64_t px_wt = ((surf && surf->rgba16 && surf->hi_state == 1) || bm != PGB_BM_NORMAL) ? 4u : 2u;
-        const uint64_t scan_work = (uint64_t)(dy_sum + (double)ne) * 14u
-                                 + (uint64_t)bctx.n_doubt * 35u
+        const uint64_t scan_work = (uint64_t)(dy_sum + (double)ne) * 20u
+                                 + (uint64_t)bctx.n_doubt * 60u
                                  + (uint64_t)(y_max - y_min) * (uint64_t)bw * px_wt;
         pgb_parallel_for_work(n_bands, nt, scan_work, task_fn, &bctx);
     }
