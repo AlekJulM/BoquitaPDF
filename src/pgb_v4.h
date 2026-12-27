@@ -110,8 +110,9 @@ static PGB_ALWAYS_INLINE pgb_i4 i4_load(const int32_t *p) { return vld1q_s32(p);
 static PGB_ALWAYS_INLINE void i4_store(int32_t *p, pgb_i4 a) { vst1q_s32(p, a); }
 static PGB_ALWAYS_INLINE pgb_i4 i4_all(int32_t v) { return vdupq_n_s32(v); }
 static PGB_ALWAYS_INLINE pgb_i4 i4_of(int32_t a, int32_t b, int32_t c, int32_t d) { const int32_t v[4] = { a, b, c, d }; return vld1q_s32(v); }
-static PGB_ALWAYS_INLINE pgb_i4 i4_add(pgb_i4 a, pgb_i4 b) { return vaddq_s32(a, b); }
-static PGB_ALWAYS_INLINE pgb_i4 i4_sub(pgb_i4 a, pgb_i4 b) { return vsubq_s32(a, b); }
+/* They wrap around, as in SSE: vaddq_s32 may not */
+static PGB_ALWAYS_INLINE pgb_i4 i4_add(pgb_i4 a, pgb_i4 b) { return vreinterpretq_s32_u32(vaddq_u32(vreinterpretq_u32_s32(a), vreinterpretq_u32_s32(b))); }
+static PGB_ALWAYS_INLINE pgb_i4 i4_sub(pgb_i4 a, pgb_i4 b) { return vreinterpretq_s32_u32(vsubq_u32(vreinterpretq_u32_s32(a), vreinterpretq_u32_s32(b))); }
 static PGB_ALWAYS_INLINE pgb_i4 i4_and(pgb_i4 a, pgb_i4 b) { return vandq_s32(a, b); }
 static PGB_ALWAYS_INLINE pgb_i4 i4_or(pgb_i4 a, pgb_i4 b) { return vorrq_s32(a, b); }
 static PGB_ALWAYS_INLINE pgb_i4 i4_xor(pgb_i4 a, pgb_i4 b) { return veorq_s32(a, b); }
@@ -127,15 +128,15 @@ static PGB_ALWAYS_INLINE unsigned i4_bits(pgb_i4 m) {
 static PGB_ALWAYS_INLINE int32_t i4_last(pgb_i4 a) { return vgetq_lane_s32(a, 3); }
 static PGB_ALWAYS_INLINE pgb_i4 i4_sums(pgb_i4 a) {
     const int32x4_t zero = vdupq_n_s32(0);
-    a = vaddq_s32(a, vextq_s32(zero, a, 3));
-    return vaddq_s32(a, vextq_s32(zero, a, 2));
+    a = i4_add(a, vextq_s32(zero, a, 3));
+    return i4_add(a, vextq_s32(zero, a, 2));
 }
 static PGB_ALWAYS_INLINE void i4_turn(pgb_i4 *a, pgb_i4 *b, pgb_i4 *c, pgb_i4 *d) {
     const int32x4_t p = vzip1q_s32(*a, *c), q = vzip2q_s32(*a, *c), r = vzip1q_s32(*b, *d), s = vzip2q_s32(*b, *d);
     *a = vzip1q_s32(p, r); *b = vzip2q_s32(p, r); *c = vzip1q_s32(q, s); *d = vzip2q_s32(q, s);
 }
 static PGB_ALWAYS_INLINE void i4_over(uint8_t *dst, pgb_i4 src, pgb_i4 a) {
-    const uint8x16_t k = vreinterpretq_u8_u32(vmulq_n_u32(vreinterpretq_u32_s32(vsubq_s32(vdupq_n_s32(255), a)), 0x01010101u)), d = vld1q_u8(dst);
+    const uint8x16_t k = vreinterpretq_u8_u32(vmulq_n_u32(vreinterpretq_u32_s32(i4_sub(vdupq_n_s32(255), a)), 0x01010101u)), d = vld1q_u8(dst);
     const uint16x8_t lo = vmlal_u8(vdupq_n_u16(128), vget_low_u8(d), vget_low_u8(k)), hi = vmlal_u8(vdupq_n_u16(128), vget_high_u8(d), vget_high_u8(k));
     const uint8x16_t q = vcombine_u8(vshrn_n_u16(vsraq_n_u16(lo, lo, 8), 8), vshrn_n_u16(vsraq_n_u16(hi, hi, 8), 8));
     vst1q_u8(dst, vaddq_u8(q, vreinterpretq_u8_s32(src)));

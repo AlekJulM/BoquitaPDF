@@ -129,7 +129,7 @@ static size_t thin(vertex *v, size_t n, double most) {
         size_t out = 1, i = 1;
         while (i + 1 < n && out + (n - i) > 3) {
             const vertex *const b = &v[i], *const c = &v[i + 1], *const d = &v[i + 2 < n ? i + 2 : 0];
-            double x, y, moved = b->moved + c->moved;
+            double x = 0.0, y = 0.0, moved = b->moved + c->moved;
             if (moved < most && (moved += fuse(&v[out - 1], b, c, d, &x, &y)) <= most) {
                 v[out++] = (vertex){ x, y, moved };
                 i += 2;
@@ -144,7 +144,7 @@ static size_t thin(vertex *v, size_t n, double most) {
     } while (gone * 32u > n);
     for (int k = 0; k < 2 && n > 3; k++) { /* and the two edges of v[0] */
         const vertex *const b = k ? &v[0] : &v[n - 1], *const c = k ? &v[1] : &v[0];
-        double x, y;
+        double x = 0.0, y = 0.0;
         const double moved = b->moved + c->moved + fuse(k ? &v[n - 1] : &v[n - 2], b, c, k ? &v[2] : &v[1], &x, &y);
         if (!(moved <= most)) continue;
         v[0] = (vertex){ x, y, moved };
