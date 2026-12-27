@@ -7716,7 +7716,7 @@ static void path_append(pgb_path *dst, const pgb_path *src) {
 }
 
 /* Type 3 text: directly, or on its own surface when a group or a pattern has to take it as one object */
-static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *adv_y) {
+static bool show_type3_text(render_ctx *rc, const pgb_obj *font, bool paints, double *adv_x, double *adv_y) {
     gs_state *g = &rc->stk[rc->sp];
     bool pat = g->fill_is_pat && paints, apart = paints && (rc->grp || pat);
     pgb_surface obj = { 0 };
@@ -7727,7 +7727,7 @@ static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *
         int cx0, cy0, cx1, cy1;
         pgb_surf_clip_bounds(rc->surf, &cx0, &cy0, &cx1, &cy1);
         if (cx1 <= cx0 || cy1 <= cy0) {
-            return pgb_render_font_text(rc->doc, rc->resources, rc->font_name, rc->str_buf, rc->str_len,
+            return pgb_render_font_text(rc->doc, rc->resources, font, rc->str_buf, rc->str_len,
                                         rc->font_size, g->tc, g->tw, g->tz, g->trise, rc->tm, g->ctm,
                                         rc->surf, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask,
                                         3, adv_x, adv_y, rc->nthreads, rc->depth);
@@ -7763,7 +7763,7 @@ static bool show_type3_text(render_ctx *rc, bool paints, double *adv_x, double *
     if (snap.dash_len > 0) memcpy(snap.dash, gs_dash(g), (size_t)snap.dash_len * sizeof(double));
     const t3_gs_snap *outer = g_t3_text_gs;
     g_t3_text_gs = &snap;
-    bool ok = pgb_render_font_text(rc->doc, rc->resources, rc->font_name, rc->str_buf, rc->str_len,
+    bool ok = pgb_render_font_text(rc->doc, rc->resources, font, rc->str_buf, rc->str_len,
                                    rc->font_size, g->tc, g->tw, g->tz, g->trise, rc->tm, use_ctm,
                                    apart ? &obj : rc->surf, g->fr, g->fg, g->fb, apart ? 1.0f : g->ca,
                                    apart ? PGB_BM_NORMAL : g->bm, apart ? NULL : g->smask,
@@ -8854,7 +8854,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     if (!can_wait) later_settle(rc);
                     bool text_strokes = (trm == 1 || trm == 2 || trm == 5 || trm == 6);
                     if (is_type3) {
-                        handled = show_type3_text(rc, trm != 3 && trm != 7, &adv_x, &adv_y);
+                        handled = show_type3_text(rc, font_obj, trm != 3 && trm != 7, &adv_x, &adv_y);
                     } else if (font_obj && (text_strokes || (g->fill_is_pat && text_fills))) {
                         /* Outlines in device space, painted like any other path */
                         pgb_path glyphs;

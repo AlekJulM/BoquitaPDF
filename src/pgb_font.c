@@ -6691,37 +6691,14 @@ bool pgb_render_font_text_ex(pgb_doc *doc, const pgb_obj *font_dict,
                                  render_mode, clip_out, out_adv_x, out_adv_y, 1, 0);
 }
 
-bool pgb_render_font_text(pgb_doc *doc, const pgb_obj *resources, const char *font_name,
+bool pgb_render_font_text(pgb_doc *doc, const pgb_obj *resources, const pgb_obj *font,
                           const uint8_t *str, size_t len,
                           double font_size, double tc, double tw, double tz, double trise,
                           pgb_mat tm, pgb_mat ctm,
                           pgb_surface *surf, float r, float g, float b, float alpha,
                           pgb_blend_mode bm, const uint8_t *smask, int render_mode,
                           double *out_adv_x, double *out_adv_y, int nthreads, int depth) {
-    if (!resources || !font_name || !font_name[0] || len == 0 || depth > 16) return false;
-    pgb_obj *fdict_map = pgb_dict_get(resources, "Font");
-    bool fm_o = false;
-    fdict_map = pgb_resolve(doc, fdict_map, &fm_o);
-    if (!fdict_map || fdict_map->type != PGB_OBJ_DICT) {
-        if (fm_o) pgb_obj_free(fdict_map);
-        return false;
-    }
-    pgb_obj *font_raw = pgb_dict_get(fdict_map, font_name);
-    bool f_o = false;
-    pgb_obj *font = pgb_resolve(doc, font_raw, &f_o);
-    if (!font || font->type != PGB_OBJ_DICT) {
-        if (f_o) pgb_obj_free(font);
-        if (fm_o) pgb_obj_free(fdict_map);
-        return false;
-    }
-
-    bool handled = render_font_dict_impl(doc, resources, font, str, len,
-                                         font_size, tc, tw, tz, trise,
-                                         tm, ctm, surf,
-                                         r, g, b, alpha, bm, smask,
-                                         render_mode, NULL, out_adv_x, out_adv_y, nthreads, depth);
-
-    if (f_o) pgb_obj_free(font);
-    if (fm_o) pgb_obj_free(fdict_map);
-    return handled;
+    if (!resources) return false;
+    return render_font_dict_impl(doc, resources, font, str, len, font_size, tc, tw, tz, trise, tm, ctm, surf,
+                                 r, g, b, alpha, bm, smask, render_mode, NULL, out_adv_x, out_adv_y, nthreads, depth);
 }

@@ -1235,7 +1235,7 @@ typedef struct pgb_tj_adj {
 void pgb_font_set_tj(const pgb_tj_adj *adj, int n);
 void pgb_font_cache_drop_doc(uint64_t doc_uid);
 
-bool pgb_render_font_text(pgb_doc *doc, const pgb_obj *resources, const char *font_name,
+bool pgb_render_font_text(pgb_doc *doc, const pgb_obj *resources, const pgb_obj *font,
                           const uint8_t *str, size_t len,
                           double font_size, double tc, double tw, double tz, double trise,
                           pgb_mat tm, pgb_mat ctm,
