@@ -1094,6 +1094,7 @@ typedef struct pgb_chunk_res {
     uint64_t actual_end_bit;
     bool ok;
     bool hit_bfinal;
+    bool     too_long;  /* it failed because more came out than a chunk may give */
     uint64_t failed_at; /* if not ok, how far the input was read. What came out before, with a known window, is clean */
 
     /* Tainted prefix (contains unresolved markers 0x8000 | back_dist). Before it, what stands for the unknown window */
@@ -1388,10 +1389,13 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
     out->end_bit = stop_bit;
     out->actual_end_bit = 0;
     out->failed_at = start_bit;
+    out->too_long = false;
     out->ok = false;
     out->hit_bfinal = false;
     out->pre_len = 0;
     out->clean_len = 0;
+    /* What is decoded for good, one chunk at a time, may be all that so many bytes can say */
+    const size_t most_out = (has_known_window ? 1024u : 128u) * (size_t)1048576;
 
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
     /* Exact Two-Probe Dictionary Reconstruction via Apple's hand-assembled ARM64 libz (Report 2 §2):
@@ -1693,10 +1697,10 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
 
                 while (zs.avail_in > 0 && zrc == Z_OK) {
                     if (clean_pos + 262144 > clean_cap) {
-                        if (clean_pos + 262144 > 128ULL * 1024ULL * 1024ULL) { zrc = Z_MEM_ERROR; break; }
+                        if (clean_pos + 262144 > most_out) { out->too_long = true; zrc = Z_MEM_ERROR; break; }
                         size_t nc = clean_cap * 2;
                         while (nc < clean_pos + 524288) nc *= 2;
-                        if (nc > 128ULL * 1024ULL * 1024ULL + 524288ULL) nc = 128ULL * 1024ULL * 1024ULL + 524288ULL;
+                        if (nc > most_out + 524288ULL) nc = most_out + 524288ULL;
                         uint8_t *nb = (uint8_t *)realloc(clean, nc);
                         if (!nb) { zrc = Z_MEM_ERROR; break; }
                         clean = nb; clean_cap = nc;
@@ -1725,10 +1729,10 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                     zs.avail_in = (uInt)(tail_rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : tail_rem);
                     while (zrc == Z_OK) {
                         if (clean_pos + 262144 > clean_cap) {
-                            if (clean_pos + 262144 > 128ULL * 1024ULL * 1024ULL) { zrc = Z_MEM_ERROR; break; }
+                            if (clean_pos + 262144 > most_out) { out->too_long = true; zrc = Z_MEM_ERROR; break; }
                             size_t nc = clean_cap * 2;
                             while (nc < clean_pos + 524288) nc *= 2;
-                            if (nc > 128ULL * 1024ULL * 1024ULL + 524288ULL) nc = 128ULL * 1024ULL * 1024ULL + 524288ULL;
+                            if (nc > most_out + 524288ULL) nc = most_out + 524288ULL;
                             uint8_t *nb = (uint8_t *)realloc(clean, nc);
                             if (!nb) { zrc = Z_MEM_ERROR; break; }
                             clean = nb; clean_cap = nc;
@@ -1804,7 +1808,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                 }
             } else {
                 if (clean_pos + len + 64 > clean_cap) {
-                    if (clean_pos + len + 64 > 128ULL * 1024ULL * 1024ULL) goto spec_fail;
+                    if (clean_pos + len + 64 > most_out) { out->too_long = true; goto spec_fail; }
                     size_t nc = clean_cap * 2;
                     while (nc < clean_pos + len + 65536) nc *= 2;
                     uint8_t *nc_buf = (uint8_t *)realloc(clean, nc);
@@ -1832,7 +1836,7 @@ static void decode_speculative_chunk(const uint8_t *raw, size_t raw_len,
                 if (!in_pre) {
                     /* ============== ZERO-MARKER ULTRA-FAST LOOP ============== */
                     if (PGB_UNLIKELY(clean_pos + 320 > clean_cap)) {
-                        if (clean_pos + 320 > 128ULL * 1024ULL * 1024ULL) goto spec_fail;
+                        if (clean_pos + 320 > most_out) { out->too_long = true; goto spec_fail; }
                         size_t nc = clean_cap * 2;
                         while (nc < clean_pos + 65536) nc *= 2;
                         uint8_t *nb = (uint8_t *)realloc(clean, nc);
@@ -2074,10 +2078,24 @@ static void decode_chunk_task(int idx, int wid, void *v) {
 
 /* How the next waves are cut, so that all the cores end at once. The span stays the same, since what comes next may be
  * already read */
-typedef struct wave_cut { size_t span, size[32]; } wave_cut;
+typedef struct wave_cut { size_t span, usual, size[32]; uint64_t grown_at; } wave_cut;
 
 static void cut_even(wave_cut *c, int n) {
     for (int i = 0; i < n; i++) c->size[i] = c->span / (size_t)n;
+}
+
+/* A block longer than a wave makes the waves grow, from the bit it was tried at */
+static void cut_grow(wave_cut *c, int n, uint64_t at) {
+    c->span *= 2;
+    c->grown_at = at;
+    cut_even(c, n);
+}
+
+/* They go back once they give too much: what can come out of long ones is up to a thousand times as long */
+static void cut_shrink(wave_cut *c, int n, size_t out) {
+    if (c->span <= c->usual || out <= 256u * (size_t)1048576) return;
+    c->span = PGB_MAX(c->usual, c->span / 2u);
+    cut_even(c, n);
 }
 
 /* Each chunk starts when a core gets free, and the first one, the only one that knows what came before it, goes several
@@ -2737,8 +2755,7 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, int at, bool known) {
         }
         if (valid_chunks == 0) {
             if (!covers_eof) {
-                w->cut.span *= 2;
-                cut_even(&w->cut, max_wave);
+                cut_grow(&w->cut, max_wave, cur_bit);
                 continue;
             }
             clean_b[1] = UINT64_MAX;
@@ -2858,7 +2875,8 @@ static inflate_waves *waves_new(const uint8_t *mem_raw, int fd, size_t raw_file_
     }
     w->mem_raw = mem_raw; w->fd = fd; w->stream_len = raw_len; w->raw_file_off = raw_file_off;
     w->nt = nt;
-    w->cut.span = cbytes * (size_t)max_wave;
+    w->cut.span = w->cut.usual = cbytes * (size_t)max_wave;
+    w->cut.grown_at = UINT64_MAX;
     cut_even(&w->cut, max_wave);
     if (fd >= 0 && raw_len >= 16 * 1024 * 1024) {
         io_prefetch_init(&w->pf, fd, raw_file_off);
@@ -2913,6 +2931,7 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
     int final_rc = 0;
 
     for (;; is_open = waves_step(w, cur_bit)) {
+        const uint64_t wave_from = out_offset;
         if (finished) break;
         if (!is_open && !wave_open(w, cur_bit, w->cur, true)) { final_rc = -1; goto cleanup; }
         inflate_wave *const o = w->slots[w->cur];
@@ -3287,12 +3306,13 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 }
             }
 #endif
+            cut_shrink(&w->cut, max_wave, (size_t)(out_offset - wave_from));
             continue;
         }
 
         /* Rare fallback path if any boundary misaligned */
         uint64_t local_cur = local_start_bit;
-        bool reread = false;
+        bool reread = false, shorter = false;
         for (int i = 0; i < valid_chunks; i++) {
             pgb_chunk_res *r = &results[i];
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
@@ -3306,6 +3326,10 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                                          true, window, false, NULL, r);
                 if (!r->ok && o->more && r->failed_at + 1024u >= (uint64_t)local_len * 8u) {
                     reread = true; /* a block that goes on past what was read */
+                    break;
+                }
+                if (!r->ok && r->too_long && w->cut.span > w->cut.usual && w->cut.grown_at != cur_bit) {
+                    shorter = true;
                     break;
                 }
             }
@@ -3357,9 +3381,12 @@ static int inflate_parallel_stream_core(const uint8_t *mem_raw, int fd,
                 break;
             }
         }
-        if (reread) {
-            w->cut.span *= 2;
-            cut_even(&w->cut, max_wave);
+        if (shorter) {
+            cut_shrink(&w->cut, max_wave, SIZE_MAX);
+        } else if (reread) {
+            cut_grow(&w->cut, max_wave, cur_bit);
+        } else {
+            cut_shrink(&w->cut, max_wave, (size_t)(out_offset - wave_from));
         }
     }
 

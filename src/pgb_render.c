@@ -9539,6 +9539,9 @@ static void exec_content_chunk(render_ctx *rc, const uint8_t *chunk, size_t chun
             chunk += from - n;
             chunk_len -= from - n;
         }
+        const size_t rest = comment_rest(rc, chunk, chunk_len); /* of one that began in what was joined */
+        chunk += rest;
+        chunk_len -= rest;
     }
     if (chunk_len == 0) return;
     if (PGB_UNLIKELY(rc->bi_len > 0)) {
@@ -9784,8 +9787,6 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                             if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
                             if (rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash) flush_stroke_batch(rc);
                             uint8_t cap_code = (uint8_t)g->line_cap;
-                            float ma = (float)g->ctm.a, mb = (float)g->ctm.b, mc = (float)g->ctm.c, md = (float)g->ctm.d;
-                            float me = (float)g->ctm.e, mf = (float)g->ctm.f;
                             for (size_t si = 0; si < rc->path.subs_len; si++) {
                                 const pgb_subpath *sp = &rc->path.subs[si];
                                 if (sp->count < 2) continue;
@@ -9793,10 +9794,9 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                                 size_t nseg = sp->closed ? sp->count : (sp->count - 1);
                                 for (size_t k = 0; k < nseg; k++) {
                                     size_t j = (k + 1 == sp->count) ? 0 : (k + 1);
-                                    float x0 = ma * pts[k].x + mc * pts[k].y + me;
-                                    float y0 = mb * pts[k].x + md * pts[k].y + mf;
-                                    float x1 = ma * pts[j].x + mc * pts[j].y + me;
-                                    float y1 = mb * pts[j].x + md * pts[j].y + mf;
+                                    double x0, y0, x1, y1; /* rounded as end_path does it, or the threads would show */
+                                    pgb_mat_apply(g->ctm, pts[k].x, pts[k].y, &x0, &y0);
+                                    pgb_mat_apply(g->ctm, pts[j].x, pts[j].y, &x1, &y1);
                                     push_stroke_seg(rc, x0, y0, x1, y1, even ? wpx : stroke_box_width(g, pts[j].x - pts[k].x, pts[j].y - pts[k].y), cap_code,
                                                     g->sr, g->sg, g->sb, g->CA, cr, cg, cb, ca, 0);
                                 }
@@ -11906,6 +11906,7 @@ static void ir_dots_task(int idx, int wid, void *v) {
 
 static void ir_dots_pay(render_ctx *rc, ir_owed *o) {
     if (o->n_runs == 0) return;
+    pgb_surface_begin_u8_write(rc->surf);
     o->surf = rc->surf;
     /* A task looks at all the dots to find its own: worth it with a good many dots, and in few tasks */
     const int bands = o->dots >= 16384u ? PGB_MAX(1, PGB_MIN(rc->nthreads, 8)) : 1;
@@ -12547,10 +12548,13 @@ static void exec_content_parallel_wave(render_ctx *rc, const uint8_t *const *buf
     for (int tries = 0; s0 < m; tries++) {
         const bool token = rc->tail_len > 0 || rc->in_comment, object = rc->in_text || rc->in_array || rc->clip_pending;
         if ((!token && !object) || (token && tries >= 16) || halfway >= HALFWAY_MOST) break;
-        size_t take = rc->in_comment ? comment_rest(rc, seg_p[s0], seg_l[s0]) : 0;
-        if (rc->tail_len > 0 || (object && !token)) {
+        size_t take;
+        if (rc->in_comment) { /* what is kept from before it waits */
+            take = comment_rest(rc, seg_p[s0], seg_l[s0]);
+        } else {
             const size_t lim = PGB_MIN(seg_l[s0], (size_t)3072);
             take = PGB_MIN(ir_find_stmt_split(seg_p[s0], 0, lim), lim);
+            if (take == 0) break; /* an inline image comes first */
             exec_content_bytes(rc, seg_p[s0], take, false);
         }
         halfway += take;

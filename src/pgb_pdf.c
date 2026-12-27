@@ -2407,8 +2407,9 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
         nf++;
     } else if (flt->type == PGB_OBJ_ARRAY) {
         for (size_t i = 0; i < flt->u.arr.len && nf < 8; i++) {
-            if (flt->u.arr.items[i]->type == PGB_OBJ_NAME) {
-                fnames[nf] = flt->u.arr.items[i]->u.name;
+            const pgb_obj *name = pgb_val(doc, flt->u.arr.items[i]);
+            if (name && name->type == PGB_OBJ_NAME) {
+                fnames[nf] = name->u.name;
                 fparms[nf] = (dp_top && dp_top->type == PGB_OBJ_ARRAY && i < dp_top->u.arr.len &&
                               dp_top->u.arr.items[i]->type == PGB_OBJ_DICT)
                              ? dp_top->u.arr.items[i] : NULL;
