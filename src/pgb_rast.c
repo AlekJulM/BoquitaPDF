@@ -4854,19 +4854,13 @@ static void deal_edges(band_scan_ctx *c, int n_bands, pgb_plan_room *room) {
 
 static inline int32_t in_parts(float v) { return (int32_t)lrintf(v * (float)WHOLE); }
 
-/* An edge between xl and xr that goes down by dy */
-static void row_add_edge(int32_t *row, int x0, int x1, float xl, float xr, int32_t dy) {
+/* The same as row_add_edge, wherever it is */
+static void row_add_any(int32_t *row, int x0, int x1, float xl, float xr, int32_t dy) {
     if (xr <= (float)x0) { row[0] += dy; return; }
     if (xl >= (float)x1) return;
     int ix = xl > (float)x0 ? (int)xl : x0;
     const int end = xr < (float)x1 ? (int)xr : x1 - 1;
     int32_t *q = row + (ix - x0);
-    if (ix == end && xl >= (float)ix && xr < (float)x1) { /* all in this pixel */
-        const int32_t after = (int32_t)lrintf((float)dy * (0.5f * (xl + xr) - (float)ix));
-        q[0] += dy - after;
-        q[1] += after;
-        return;
-    }
     const float per = (float)dy / (xr - xl);
     int32_t before = 0; /* what the pixel on the left has */
     if (xl > (float)ix && ix < end) {
@@ -4884,6 +4878,21 @@ static void row_add_edge(int32_t *row, int x0, int x1, float xl, float xr, int32
     const int32_t v = (int32_t)lrintf(per * (PGB_MAX((float)ix - xl, 0.0f) + (to - from) * (1.0f - 0.5f * (from + to))));
     q[0] += v - before;
     if (xr < (float)x1) q[1] += dy - v;
+}
+
+/* An edge between xl and xr that goes down by dy */
+static PGB_ALWAYS_INLINE void row_add_edge(int32_t *row, int x0, int x1, float xl, float xr, int32_t dy) {
+    if (dy == 0) return;
+    if (PGB_LIKELY(xl >= (float)x0 && xr < (float)x1)) {
+        const int ix = (int)xl;
+        if (PGB_LIKELY(ix == (int)xr)) { /* all in this pixel */
+            const int32_t after = (int32_t)lrintf((float)dy * (0.5f * (xl + xr) - (float)ix));
+            row[ix - x0] += dy - after;
+            row[ix - x0 + 1] += after;
+            return;
+        }
+    }
+    row_add_any(row, x0, x1, xl, xr, dy);
 }
 
 /* The rows of a band, from the pixel (x0, y0) on */
