@@ -1069,6 +1069,11 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
 void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                      bool even_odd, float r, float g, float b, float alpha,
                      pgb_blend_mode bm, const uint8_t *smask, int nthreads);
+/* Refcounted CoW clip/soft-mask handle owned by pgb_render.c (retained by display-list ops). */
+typedef struct pgb_mask_ref pgb_mask_ref;
+pgb_mask_ref *pgb_mask_ref_retain(pgb_mask_ref *m);
+void pgb_mask_ref_release(pgb_mask_ref *m);
+
 /* The same fill in two steps: what it takes to know what to draw, and then drawing it, some rows here and some there, as
  * long as no row is drawn twice. NULL if it is to be drawn at once. The path is not needed for the second one */
 typedef struct pgb_fill_plan pgb_fill_plan;
@@ -1076,11 +1081,21 @@ typedef struct pgb_fill_plan pgb_fill_plan;
 typedef struct pgb_plan_room { struct plan_block *first, *last; } pgb_plan_room;
 void pgb_plan_room_empty(pgb_plan_room *room);
 void pgb_plan_room_free(pgb_plan_room *room);
-pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, bool even_odd,
+pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm, bool even_odd,
                                     float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_plan_room *room);
 void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1);
 void pgb_raster_fill_span(const pgb_fill_plan *f, int *y0, int *y1); /* the rows it has, none if y0 >= y1 */
 void pgb_raster_fill_plan_free(pgb_fill_plan *f);
+
+typedef struct pgb_stroke_plan pgb_stroke_plan;
+pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm,
+                                        double line_width, int line_cap, int line_join, double miter_limit,
+                                        const double *dash, int dash_len, double dash_phase,
+                                        float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask,
+                                        pgb_plan_room *room);
+void pgb_raster_stroke_rows(const pgb_stroke_plan *s, int y0, int y1);
+void pgb_raster_stroke_span(const pgb_stroke_plan *s, int *y0, int *y1);
+void pgb_raster_stroke_plan_free(pgb_stroke_plan *s);
 
 void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
                           int w, int h, uint8_t *mask, bool intersect);
@@ -1174,18 +1189,21 @@ bool pgb_render_font_text_ex(pgb_doc *doc, const pgb_obj *font_dict,
                              int render_mode, pgb_path *clip_out,
                              double *out_adv_x, double *out_adv_y);
 
-/* What is left to be drawn later, all at once: text, with what pgb_render_font_text_ex is given between
- * pgb_font_set_later(l) and pgb_font_set_later(NULL), and the fills and strokes it takes (true). pgb_later_settle draws
- * it, and has to come before anything else is painted and before the clip or the soft mask change */
+/* Strip display list for deferred page drawing: collects text, fills, and strokes across
+ * clip/soft-mask changes and replays each horizontal strip once in L2 cache. */
 typedef struct pgb_later pgb_later;
 pgb_later *pgb_later_new(pgb_surface *surf, int nthreads);
 void pgb_later_settle(pgb_later *l);
 void pgb_later_free(pgb_later *l);
+void pgb_later_set_clear(pgb_later *l, uint32_t bg_rgba);
 void pgb_font_set_later(pgb_later *l);
-bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, const pgb_path *path, pgb_mat m, bool even_odd,
-                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask);
-bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width, int cap, int join, double miter,
-                      const double *dash, int n_dash, double phase, float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask);
+void pgb_font_set_later_refs(pgb_later *l, pgb_mask_ref *clip_ref, pgb_mask_ref *smask_ref);
+bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat m, bool even_odd,
+                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref);
+bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat ctm,
+                      double width, int cap, int join, double miter,
+                      const double *dash, int n_dash, double phase,
+                      float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref);
 
 /* Execute a PDF content stream fragment into a surface (used by Type 3 glyph CharProcs). */
 void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,

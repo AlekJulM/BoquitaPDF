@@ -75,6 +75,9 @@ static inline void mask_ref_release(pgb_mask_ref *m) {
     }
 }
 
+pgb_mask_ref *pgb_mask_ref_retain(pgb_mask_ref *m) { return mask_ref_retain(m); }
+void pgb_mask_ref_release(pgb_mask_ref *m) { mask_ref_release(m); }
+
 static inline bool mask_ref_ensure_unique_box(pgb_mask_ref **mp) {
     if (!*mp) return false;
     if ((*mp)->refs > 1) {
@@ -958,6 +961,18 @@ static void ensure_bg_cleared(render_ctx *rc) {
     }
 }
 
+static inline void ensure_bg_for_later(render_ctx *rc) {
+    if (PGB_UNLIKELY(rc->bg_pending)) {
+        if (rc->later && !rc->grp && !rc->surf->rgba16) {
+            pgb_later_set_clear(rc->later, rc->bg_rgba);
+            rc->bg_pending = false;
+            rc->later_waits = true;
+        } else {
+            ensure_bg_cleared(rc);
+        }
+    }
+}
+
 static inline bool path_covers_full_surface_opaque_rect(const pgb_path *path, pgb_mat ctm,
                                                         int W, int H) {
     if (path->has_deferred_cubics || path->subs_len != 1 || path->subs[0].count != 4) return false;
@@ -1544,6 +1559,7 @@ static void lt_over_mask(render_ctx *rc, bool need_clip_mask) {
 
 static inline void materialize_lt_if_active(render_ctx *rc, bool need_clip_mask) {
     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) {
+        later_settle(rc);
         bool any_deferred_q = false;
         for (int k = rc->lt_base_sp + 1; k <= rc->sp; k++) {
             if (rc->stk[k].lt_saved_clip) { any_deferred_q = true; break; }
@@ -4615,7 +4631,6 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
 
         pgb_obj *sm = pgb_dict_val(rc->doc, gs, "SMask");
         if (sm) {
-            later_settle(rc);
             touched = true;
             bool sm_owned = false;
             sm = pgb_resolve(rc->doc, sm, &sm_owned);
@@ -6157,7 +6172,6 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
     int nx1 = PGB_MIN(ox1, px1), ny1 = PGB_MIN(oy1, py1);
     int nbw = nx1 - nx0, nbh = ny1 - ny0;
 
-    later_settle(rc);
     if (rc->dot_active || rc->stroke_len > 0) flush_stroke_batch(rc);
 
     if (nbw <= 0 || nbh <= 0) {
@@ -6219,7 +6233,6 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
 }
 
 static void commit_text_clip(render_ctx *rc) {
-    if (rc->has_text_clip) later_settle(rc);
     if (!rc->has_text_clip) return;
     rc->has_text_clip = false;
     if (rc->text_clip_path.subs_len > 0) {
@@ -7376,7 +7389,7 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
         pgb_path_free(&box);
     }
     if (rc->later && !rc->grp && !keep_hi && !g->fill_is_pat && !rc->clip_pending &&
-        pgb_later_fill(rc->later, rc->surf, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask)) {
+        pgb_later_fill(rc->later, rc->surf, rc->clip_ref, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, g->smask_ref)) {
         rc->later_waits = true;
         return;
     }
@@ -7473,8 +7486,8 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
         path = &user;
     }
     if (rc->later && !rc->grp && !keep_hi && !g->stroke_is_pat && !rc->clip_pending && path->subs_len < 4096 && /* those may be hairlines */
-        pgb_later_stroke(rc->later, rc->surf, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit, gs_dash(g), g->dash_len,
-                         g->dash_phase, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask)) {
+        pgb_later_stroke(rc->later, rc->surf, rc->clip_ref, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit, gs_dash(g), g->dash_len,
+                         g->dash_phase, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, g->smask_ref)) {
         rc->later_waits = true;
         pgb_path_free(&user);
         return;
@@ -7772,7 +7785,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
                     path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
                     rc->bg_pending = false;
                 } else {
-                    ensure_bg_cleared(rc);
+                    ensure_bg_for_later(rc);
                 }
             }
             if (do_stroke) paint_both(rc, &rc->path, g->ctm, fill_eo);
@@ -7783,7 +7796,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
 
     if (do_stroke && !do_fill) {
         materialize_lt_if_active(rc, true);
-        if (!rc->grp) ensure_bg_cleared(rc);
+        if (!rc->grp) ensure_bg_for_later(rc);
         pgb_path_ensure_flat(&rc->path);
         rc->surf_is_uniform = false;
         bool batched = (!rc->grp && !g->stroke_is_pat && !rc->clip_pending && (try_stroke_specks(rc, g) || try_stroke_zero_len_dots(rc, g)));
@@ -7875,7 +7888,6 @@ static void end_path(render_ctx *rc, path_end_op op) {
                                     rc->seen_box[k][0] == b[0] && rc->seen_box[k][1] == b[1] &&
                                     rc->seen_box[k][2] == b[2] && rc->seen_box[k][3] == b[3])) k++;
                 if (k < cap) {
-                    later_settle(rc);
                     if (rc->dot_active || rc->stroke_len > 0) flush_stroke_batch(rc);
                     if (rc->seen_mask[k]) {
                         rc->clip_ref = mask_ref_retain(rc->seen_mask[k]);
@@ -7922,8 +7934,8 @@ static void end_path(render_ctx *rc, path_end_op op) {
                 }
             }
         }
-        if (!rc->grp && rc->lt && !skip_lt_small_hi && (!rc->surf->clip || over_mask || rc->lt_session > 0)) {
-            later_settle(rc);
+        const bool skip_lt_later = (!was_active && !over_mask && rc->lt_session == 0 && rc->later_waits);
+        if (!rc->grp && rc->lt && !skip_lt_small_hi && !skip_lt_later && (!rc->surf->clip || over_mask || rc->lt_session > 0)) {
             bool use_overlay = !rc->surf_is_uniform || rc->sp > 0 || over_mask;
             float q[4];
             const bool box = !rc->surf->clip && !over_mask && rc->lt_session == 0 && (!was_active || rc->lt_is_box) &&
@@ -8383,8 +8395,6 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 const bool clip_changes = pgb_clip_lt_is_active(rc->lt) ? !g->lt_saved_clip : (g->saved_clip_ref != rc->clip_ref);
                 if (rc->stroke_len > 0 && clip_changes)
                     flush_stroke_batch(rc);
-                if (rc->later_waits && (clip_changes || g->smask != rc->stk[rc->sp - 1].smask))
-                    later_settle(rc);
                 if (pgb_clip_lt_is_active(rc->lt)) {
                     if (!g->lt_saved_clip) {
                         /* lt started inside this q..Q frame -> materialize pixels and restore outer clip */
@@ -8686,7 +8696,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     bool paints = (trm != 3 && trm != 7);
                     if (paints) {
                         materialize_lt_if_active(rc, true);
-                        if (!rc->grp) ensure_bg_cleared(rc);
+                        if (!rc->grp) ensure_bg_for_later(rc);
                         flush_stroke_batch(rc);
                         rc->surf_is_uniform = false;
                     }
@@ -8760,7 +8770,11 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                             }
                         } else {
                             if (paints) pgb_surface_begin_u8_write(rc->surf);
-                            if (can_wait) { rc->later_waits = true; pgb_font_set_later(rc->later); }
+                            if (can_wait) {
+                                rc->later_waits = true;
+                                pgb_font_set_later(rc->later);
+                                pgb_font_set_later_refs(rc->later, rc->clip_ref, g->smask_ref);
+                            }
                             handled = pgb_render_font_text_ex(rc->doc, font_obj, rc->str_buf, rc->str_len,
                                                               rc->font_size, g->tc, g->tw, g->tz, g->trise,
                                                               rc->tm, g->ctm, rc->surf,
