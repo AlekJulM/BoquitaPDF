@@ -4450,7 +4450,7 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
  * Path Building (hot ops inlined in pgb_internal.h; cold growth & cubic here)
  * ============================================================================ */
 void pgb_path_init(pgb_path *p) { memset(p, 0, sizeof(*p)); }
-void pgb_path_free(pgb_path *p) { free(p->pts); free(p->subs); memset(p, 0, sizeof(*p)); }
+void pgb_path_free(pgb_path *p) { free(p->pts); free(p->subs); free(p->ctl); pgb_shape_free(p->shape); memset(p, 0, sizeof(*p)); }
 
 void pgb_path_grow_pts(pgb_path *p, size_t need) {
     size_t nc = p->pts_cap ? (p->pts_cap + (p->pts_cap >> 1) + 64) : 256;
@@ -4529,6 +4529,13 @@ static void flatten_curve(pgb_path *p, double x1, double y1, double x2, double y
 
 void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3) {
     if (!p->has_cur) pgb_path_moveto(p, x1, y1);
+    if (p->keep_curves) {
+        pgb_path_mark_curve(p, p->pts_len, false);
+        pgb_path_lineto(p, x1, y1);
+        pgb_path_lineto(p, x2, y2);
+        pgb_path_lineto(p, x3, y3);
+        return;
+    }
     if (PGB_UNLIKELY(!p->raw_overflow)) {
         if (p->raw_len < 64) {
             p->raw[p->raw_len++] = (pgb_raw_seg){ 2, p->cur_x, p->cur_y, x1, y1, x2, y2, x3, y3 };

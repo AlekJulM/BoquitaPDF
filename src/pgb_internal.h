@@ -931,6 +931,10 @@ typedef struct pgb_path {
     pgb_pt bends[PGB_MAX_BENDS]; /* points within a curve where it turns sharply: no corners, a stroke is round there */
     int n_bends;
     bool simple; /* known to go in and out only once anywhere: no outline meets itself or another */
+    bool keep_curves; /* curves are kept as they are: pts has their control points too, that start where ctl says */
+    uint32_t *ctl;    /* index << 1, and 1 more if it is only one */
+    size_t n_ctl, cap_ctl;
+    struct pgb_shape *shape; /* of a glyph that is kept: its outline at every size (see pgb_path_take_shape), and it goes with the path */
 } pgb_path;
 
 void pgb_path_init(pgb_path *p);
@@ -972,7 +976,7 @@ bool pgb_path_piece_apart(const pgb_path *p, size_t prev, size_t mid, float ux, 
 static inline void pgb_path_reset(pgb_path *p) {
     p->pts_len = 0; p->subs_len = 0; p->has_cur = false;
     p->raw_len = 0; p->raw_overflow = false; p->has_deferred_cubics = false; p->simple = false;
-    p->n_bends = 0;
+    p->n_bends = 0; p->n_ctl = 0;
 }
 
 static inline void pgb_path_moveto(pgb_path *p, double x, double y) {
@@ -1062,6 +1066,41 @@ static inline void pgb_path_rect(pgb_path *p, double x, double y, double w, doub
     p->cur_y = p->start_y = y;
     p->has_cur = true;
 }
+
+/* A curve of a path that keeps them: pts[i] is its only control point, or the first of two */
+static inline void pgb_path_mark_curve(pgb_path *p, size_t i, bool quadratic) {
+    if (p->n_ctl == p->cap_ctl) {
+        const size_t cap = p->cap_ctl * 2u + 64u;
+        uint32_t *q = (uint32_t *)realloc(p->ctl, cap * sizeof(*q));
+        if (!q) return;
+        p->ctl = q;
+        p->cap_ctl = cap;
+    }
+    p->ctl[p->n_ctl++] = (uint32_t)(i << 1) | quadratic;
+}
+
+/* The outline of a glyph, as it is or with the vertices that one size needs (pgb_outline.c). In one block */
+typedef struct pgb_outline {
+    uint32_t n_pts, n_subs, n_ctl;
+    pgb_pt *pts;
+    pgb_subpath *subs;
+    uint32_t *ctl; /* see pgb_path */
+} pgb_outline;
+typedef _Atomic(pgb_outline *) pgb_outline_at;
+enum { PGB_SIZES = 72 };
+/* A glyph at every size it is drawn: what is not there yet is made by whoever needs it, always the same */
+typedef struct pgb_shape {
+    pgb_outline *curves;
+    pgb_outline_at at[PGB_SIZES];
+} pgb_shape;
+int pgb_size_of(double det); /* of the matrix from the outline to pixels; -1: none fits */
+pgb_outline pgb_outline_of(const pgb_path *p); /* only a view */
+pgb_outline *pgb_outline_keep(const pgb_path *p);
+pgb_outline *pgb_outline_fit(const pgb_outline *curves, int size);
+const pgb_outline *pgb_outline_publish(pgb_outline_at *at, pgb_outline *mine); /* if another was there before, it stays */
+const pgb_outline *pgb_shape_at(pgb_shape *s, int size); /* NULL without memory */
+void pgb_shape_free(pgb_shape *s);
+void pgb_path_take_shape(pgb_path *p); /* p was made with keep_curves: it gets its shape, and the points of any other path */
 
 /* Streaming lifetime-telescoping clip-paint engine (pgb_clip_lt.c) */
 typedef struct pgb_clip_lt pgb_clip_lt;
