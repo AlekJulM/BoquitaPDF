@@ -2562,16 +2562,16 @@ static int giant_pred_wave(const uint8_t *const *bufs, const size_t *lens, int n
 
 enum { GIANT_PRED_PX = 16000000 }; /* smaller ones fit in memory */
 
-static bool giant_pred_run(giant_img_ctx *g, render_ctx *rc, const pgb_obj *img, bool tagged) {
+static bool giant_pred_run(giant_img_ctx *g, render_ctx *rc, const pgb_flate_src *f, bool tagged) {
     const size_t rb = g->src_row_bytes;
     uint8_t *mem = (uint8_t *)calloc(3u * rb + 1u, 1);
     if (!mem) return false;
     g->nthreads = rc->nthreads;
     giant_pred c = { .g = g, .tag = tagged ? 1u : 0u, .stride = rb + (tagged ? 1u : 0u), .above = mem, .next = mem + rb, .carry = mem + 2u * rb };
-    if (rc->doc->fd >= 0) {
-        pgb_inflate_zlib_parallel_stream_fd_wave(rc->doc->fd, img->u.stm.data_off, img->u.stm.data_len, rc->nthreads, giant_pred_wave, &c);
+    if (f->fd >= 0) {
+        pgb_inflate_zlib_parallel_stream_fd_wave(f->fd, f->off, f->len, rc->nthreads, giant_pred_wave, &c);
     } else {
-        pgb_inflate_zlib_parallel_stream_wave(rc->doc->map + img->u.stm.data_off, img->u.stm.data_len, rc->nthreads, giant_pred_wave, &c);
+        pgb_inflate_zlib_parallel_stream_wave(f->data, f->len, rc->nthreads, giant_pred_wave, &c);
     }
     free(mem);
     return !c.failed;
@@ -3385,21 +3385,13 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
 
         pgb_surface_begin_u8_write(rc->surf);
         pgb_surface_mark_dirty_full(gi.dst);
-        int pred = 1, p_colors = 1, p_bpc = 8, p_cols = 1;
-        bool is_enc = (rc->doc->crypt && rc->doc->crypt->active);
-        const bool in_file = !dec && !is_enc && !img_obj->u.stm.mem && pgb_stream_is_flate(rc->doc, img_obj, &pred, &p_colors, &p_bpc, &p_cols);
-        if (in_file && (pred == 2 || pred >= 10) && p_colors == ncomp && p_bpc == 8 && p_cols == iw && total_px >= GIANT_PRED_PX) {
-            giant_pred_run(&gi, rc, img_obj, pred >= 10);
-        } else if (in_file && pred <= 1) {
-            if (rc->doc->fd >= 0) {
-                pgb_inflate_zlib_parallel_stream_fd_par(rc->doc->fd, img_obj->u.stm.data_off,
-                                                        img_obj->u.stm.data_len, rc->nthreads,
-                                                        giant_img_par_cb, &gi);
-            } else {
-                const uint8_t *raw = rc->doc->map + img_obj->u.stm.data_off;
-                pgb_inflate_zlib_parallel_stream_par(raw, img_obj->u.stm.data_len, rc->nthreads,
-                                                     giant_img_par_cb, &gi);
-            }
+        pgb_flate_src f = { .fd = -1 };
+        const bool flate = !dec && pgb_flate_open(rc->doc, img_obj, rc->nthreads, &f);
+        if (flate && (f.pred == 2 || f.pred >= 10) && f.colors == ncomp && f.bpc == 8 && f.cols == iw && total_px >= GIANT_PRED_PX) {
+            giant_pred_run(&gi, rc, &f, f.pred >= 10);
+        } else if (flate && f.pred <= 1) {
+            if (f.fd >= 0) pgb_inflate_zlib_parallel_stream_fd_par(f.fd, f.off, f.len, rc->nthreads, giant_img_par_cb, &gi);
+            else pgb_inflate_zlib_parallel_stream_par(f.data, f.len, rc->nthreads, giant_img_par_cb, &gi);
         } else {
             if (dec || pgb_decode_stream(rc->doc, img_obj, rc->nthreads, &dec, &dlen) == 0) {
                 if (dlen < (size_t)gi.src_h * gi.src_row_bytes || !giant_mem_render(&gi, dec, rc->nthreads)) {
@@ -3408,6 +3400,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
                 free(dec);
             }
         }
+        pgb_flate_close(&f);
 
         for (int wi = 0; wi < PGB_GIANT_MAX_WORKERS; wi++) {
             giant_flush_worker_to_slot(&gi, &gi.workers[wi]);
@@ -4428,6 +4421,15 @@ static int render_shading(render_ctx *rc, const char *sh_name) {
 static void exec_content_bytes(render_ctx *rc, const uint8_t *buf, size_t len, bool is_final);
 static void exec_content_end(render_ctx *rc);
 static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm);
+static bool content_is_long(const pgb_obj *stm);
+/* The content of a form, given whole if it is short */
+static bool form_text(pgb_doc *doc, const pgb_obj *form_obj, int nthreads, uint8_t **code, size_t *len) {
+    return content_is_long(form_obj) || pgb_decode_stream(doc, form_obj, nthreads, code, len) == 0;
+}
+static void exec_form_text(render_ctx *sub, const pgb_obj *form_obj, const uint8_t *code, size_t len) {
+    if (code) exec_content_bytes(sub, code, len, true);
+    else run_content_stream_obj(sub, form_obj);
+}
 static void free_ir_pool(render_ctx *rc);
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
                                   pgb_mat ctm, pgb_surface *dst, pgb_group_plane *parent_grp,
@@ -5414,7 +5416,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         pgb_obj *res = form_resources(doc, form_obj, &r_owned);
 
         uint8_t *code = NULL; size_t clen = 0;
-        if (pgb_decode_stream(doc, form_obj, nthreads, &code, &clen) == 0) {
+        if (form_text(doc, form_obj, nthreads, &code, &clen)) {
             render_ctx sub;
             memset(&sub, 0, sizeof(sub));
             gs_stack_init(&sub);
@@ -5424,9 +5426,10 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             form_inherits(&sub, from, full_ctm, sub_ctm);
             pgb_path_init(&sub.path);
             pgb_path_init(&sub.text_clip_path);
-            exec_content_bytes(&sub, code, clen, true);
+            exec_form_text(&sub, form_obj, code, clen);
             exec_content_end(&sub);
             flush_stroke_batch(&sub);
+            free_ir_pool(&sub);
             free(sub.dot_mask);
             free(sub.hair_room.p);
             free(sub.specks);
@@ -5645,14 +5648,14 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         uint8_t *box_clip = tex.clip;
 
         uint8_t *code = NULL; size_t clen = 0;
-        if ((tex.rgba || tex.rgba16) && pgb_decode_stream(doc, form_obj, nthreads, &code, &clen) == 0) {
+        if ((tex.rgba || tex.rgba16) && form_text(doc, form_obj, nthreads, &code, &clen)) {
             render_ctx sub;
             memset(&sub, 0, sizeof(sub));
             gs_stack_init(&sub);
             sub.doc = doc; sub.surf = &tex; sub.resources = res;
             sub.ext_clip = pgb_surf_save_clip(&tex);
             sub.page_to_dev = form_to_tex; sub.nthreads = nthreads; sub.depth = depth + 1;
-            if (nthreads > 1 && !pgb_in_parallel() && !tex.rgba16 && clen >= 2048 && (uint64_t)cw * (uint64_t)ch >= 32768ULL)
+            if (nthreads > 1 && !pgb_in_parallel() && !tex.rgba16 && (!code || clen >= 2048) && (uint64_t)cw * (uint64_t)ch >= 32768ULL)
                 sub.later = pgb_later_new(&tex, nthreads);
             form_inherits(&sub, from, full_ctm, form_to_tex);
             pgb_path_init(&sub.path);
@@ -5663,7 +5666,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                 sub.surf_is_uniform = true;
             }
             doc->tex_nesting++;
-            exec_content_bytes(&sub, code, clen, true);
+            exec_form_text(&sub, form_obj, code, clen);
             exec_content_end(&sub);
             materialize_lt_if_active(&sub, false);
             flush_stroke_batch(&sub);
@@ -5671,6 +5674,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             pgb_later_free(sub.later);
             doc->tex_nesting--;
             pgb_clip_lt_free(sub.lt);
+            free_ir_pool(&sub);
             free(sub.dot_mask);
             free(sub.hair_room.p);
             free(sub.specks);
@@ -13063,35 +13067,24 @@ static uint8_t *content_ahead_take(content_ahead *a, size_t *len) {
     return NULL;
 }
 
+static bool content_is_long(const pgb_obj *stm) {
+    return stm && stm->type == PGB_OBJ_STREAM && stm->u.stm.data_len >= 256u * 1024u;
+}
+
 static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
     if (!stm || stm->type != PGB_OBJ_STREAM) return;
-    int pred = 1;
-    bool is_enc = (rc->doc->crypt && rc->doc->crypt->active);
     content_run run = { .rc = rc };
-    /* Stream directly through wave-parallel DEFLATE for large unencrypted content streams (>= 8 MB:
-     * abismo 118 MB, cebolla 19 MB, ovillo), and low-RSS overlapped pipelined inflate for medium streams. */
-    if (!is_enc && pgb_stream_is_flate(rc->doc, stm, &pred, NULL, NULL, NULL) && pred <= 1 && stm->u.stm.data_len >= 8 * 1024 * 1024) {
+    /* What is long goes through in waves, or a bit at a time with one thread: the whole text may not fit in memory */
+    pgb_flate_src f = { .fd = -1 };
+    const bool flate = content_is_long(stm) && pgb_flate_open(rc->doc, stm, rc->nthreads, &f);
+    if (flate && f.pred <= 1) {
         rc->at_start = true;
-        if (rc->doc->fd >= 0) {
-            if (rc->nthreads > 1) {
-                pgb_inflate_zlib_parallel_stream_fd_wave(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
-                                                         rc->nthreads, content_wave_cb, &run);
-            } else {
-                pgb_inflate_zlib_pipelined_fd(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
-                                              content_stream_cb, rc);
-            }
-        } else {
-            const uint8_t *raw = rc->doc->map + stm->u.stm.data_off;
-            pgb_inflate_zlib_parallel_stream_wave(raw, stm->u.stm.data_len, rc->nthreads, content_wave_cb, &run);
-        }
-    } else if (content_is_middling(rc->doc, stm)) {
         if (rc->nthreads > 1) {
-            rc->at_start = true;
-            pgb_inflate_zlib_parallel_stream_fd_wave(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
-                                                     rc->nthreads, content_wave_cb, &run);
+            if (f.fd >= 0) pgb_inflate_zlib_parallel_stream_fd_wave(f.fd, f.off, f.len, rc->nthreads, content_wave_cb, &run);
+            else pgb_inflate_zlib_parallel_stream_wave(f.data, f.len, rc->nthreads, content_wave_cb, &run);
         } else {
-            pgb_inflate_zlib_pipelined_fd(rc->doc->fd, stm->u.stm.data_off, stm->u.stm.data_len,
-                                          content_stream_cb, rc);
+            if (f.fd >= 0) pgb_inflate_zlib_pipelined_fd(f.fd, f.off, f.len, content_stream_cb, rc);
+            else pgb_inflate_zlib_parallel_stream(f.data, f.len, rc->nthreads, content_stream_cb, rc);
         }
     } else {
         uint8_t *dec = NULL; size_t dlen = 0;
@@ -13100,6 +13093,7 @@ static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
             free(dec);
         }
     }
+    pgb_flate_close(&f);
     content_run_end(&run);
 }
 

@@ -2631,8 +2631,8 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, int at, bool known) {
     memset(&o->job, 0, sizeof(o->job));
     o->next_bit = UINT64_MAX;
     for (;;) {
-        const size_t wave_byte_base = (fd >= 0) ? (size_t)(cur_bit >> 3) : 0;
-        size_t rem_bytes = raw_len - (size_t)(cur_bit >> 3);
+        const size_t wave_byte_base = (size_t)(cur_bit >> 3);
+        size_t rem_bytes = raw_len - wave_byte_base;
 
         /* Compute how many chunks fit in rem_bytes with weighted Chunk 0 */
         int n_chunks = 0;
@@ -2647,17 +2647,12 @@ static bool wave_open(inflate_waves *w, uint64_t cur_bit, int at, bool known) {
         if (n_chunks < 1) n_chunks = 1;
 
         /* Acquire local raw slice (zero-copy mmap OR async double-buffered pread()!) */
-        const uint8_t *local_raw = mem_raw;
-        size_t local_len = raw_len;
-        bool covers_eof = true;
+        size_t need_read = wave_span + 640 * 1024;
+        bool covers_eof = need_read >= rem_bytes;
+        if (covers_eof) need_read = rem_bytes;
+        const uint8_t *local_raw = mem_raw ? mem_raw + wave_byte_base : NULL;
+        size_t local_len = need_read;
         if (fd >= 0) {
-            size_t need_read = wave_span + 640 * 1024;
-            if (wave_byte_base + need_read >= raw_len) {
-                need_read = raw_len - wave_byte_base;
-                covers_eof = true;
-            } else {
-                covers_eof = false;
-            }
             bool used_pf = false;
             if (w->has_prefetched) {
                 bool pf_ok = io_prefetch_wait(&w->pf);

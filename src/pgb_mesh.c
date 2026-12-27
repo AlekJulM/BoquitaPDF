@@ -601,18 +601,10 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
         if (!st.prev_row) { free(mesh_rgba); return -1; }
         st.out_rgba = (uint32_t *)mesh_rgba;
 
-        int pred = 1;
-        bool is_flate = pgb_stream_is_flate(doc, sh_obj, &pred, NULL, NULL, NULL);
-        if (is_flate && pred <= 1) {
-            if (doc->fd >= 0) {
-                pgb_inflate_zlib_parallel_stream_fd(doc->fd, sh_obj->u.stm.data_off,
-                                                    sh_obj->u.stm.data_len, nthreads,
-                                                    mesh_chunk_cb, &st);
-            } else {
-                const uint8_t *raw = doc->map + sh_obj->u.stm.data_off;
-                pgb_inflate_zlib_parallel_stream(raw, sh_obj->u.stm.data_len, nthreads,
-                                                 mesh_chunk_cb, &st);
-            }
+        pgb_flate_src f = { .fd = -1 };
+        if (pgb_flate_open(doc, sh_obj, nthreads, &f) && f.pred <= 1) {
+            if (f.fd >= 0) pgb_inflate_zlib_parallel_stream_fd(f.fd, f.off, f.len, nthreads, mesh_chunk_cb, &st);
+            else pgb_inflate_zlib_parallel_stream(f.data, f.len, nthreads, mesh_chunk_cb, &st);
         } else {
             uint8_t *dec = NULL;
             size_t dlen = 0;
@@ -621,6 +613,7 @@ int pgb_render_shading_mesh(pgb_doc *doc, const pgb_obj *sh_obj, int sh_obj_num,
                 free(dec);
             }
         }
+        pgb_flate_close(&f);
 
         /* Flush remaining rows */
         if (st.row_buf_len >= st.row_bytes) {

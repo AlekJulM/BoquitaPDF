@@ -13,74 +13,129 @@
 /* ============================================================================
  * 1. ASCII85Decode
  * ============================================================================ */
-int pgb_decode_ascii85(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len) {
-    size_t cap = (len / 5u) * 4u + 64u;
-    if (cap > PGB_FILTER_MAX_OUT) cap = PGB_FILTER_MAX_OUT;
-    uint8_t *out = (uint8_t *)malloc(cap);
-    if (!out) return -1;
-    size_t o = 0;
+typedef struct a85_piece {
+    size_t from, to;        /* of the text */
+    size_t digits, zeros;   /* in it, and then before it */
+} a85_piece;
 
-    uint32_t tuple = 0;
-    int count = 0;
-    static const uint32_t pow85[5] = { 52200625u, 614125u, 7225u, 85u, 1u };
+typedef struct a85_job {
+    const uint8_t *src;
+    size_t len, n_out;
+    uint8_t *out;
+    a85_piece *p;
+    atomic_bool bad;
+} a85_job;
 
-    for (size_t i = 0; i < len; i++) {
-        uint8_t c = src[i];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\0') continue;
-        if (c == '~') {
-            /* EOD `~>` */
-            break;
+static void a85_count(int k, int wid, void *v) {
+    (void)wid;
+    a85_job *const j = (a85_job *)v;
+    a85_piece *const p = &j->p[k];
+    for (size_t i = p->from; i < p->to;) {
+        const size_t stop = PGB_MIN(p->to, i + 128u);
+        uint8_t d = 0, z = 0;
+        for (; i < stop; i++) {
+            d = (uint8_t)(d + ((uint8_t)(j->src[i] - '!') < 85u));
+            z = (uint8_t)(z + (j->src[i] == 'z'));
         }
-        if (c == 'z') {
-            if (count != 0) { free(out); return -1; }
-            if (o + 4 > cap) {
-                if (o + 4 > PGB_FILTER_MAX_OUT) { free(out); return -1; }
-                cap = (cap * 2u > PGB_FILTER_MAX_OUT) ? PGB_FILTER_MAX_OUT : (cap * 2u);
-                uint8_t *nb = (uint8_t *)realloc(out, cap);
-                if (!nb) { free(out); return -1; }
-                out = nb;
+        p->digits += d;
+        p->zeros += z;
+    }
+}
+
+/* The groups that start in the piece; the last one may end in the next */
+static void a85_decode(int k, int wid, void *v) {
+    (void)wid;
+    a85_job *const j = (a85_job *)v;
+    const a85_piece *const p = &j->p[k];
+    const uint8_t *const s = j->src;
+    uint8_t *o = j->out + 4u * (p->zeros + (p->digits + 4u) / 5u);
+    size_t i = p->from;
+    for (unsigned skip = (unsigned)((5u - p->digits % 5u) % 5u); skip && i < p->to; i++) {
+        if ((uint8_t)(s[i] - '!') < 85u) skip--;
+        else if (s[i] == 'z') { atomic_store(&j->bad, true); return; }
+    }
+    while (i < p->to) {
+        if (j->len - i >= 5) {
+            const uint32_t a = (uint8_t)(s[i] - '!'), b = (uint8_t)(s[i + 1] - '!'), c = (uint8_t)(s[i + 2] - '!'),
+                           d = (uint8_t)(s[i + 3] - '!'), e = (uint8_t)(s[i + 4] - '!');
+            if ((a < 85u) & (b < 85u) & (c < 85u) & (d < 85u) & (e < 85u)) {
+                const uint64_t t = (uint64_t)a * 52200625u + (b * 614125u + c * 7225u + d * 85u + e);
+                if (t >> 32) { atomic_store(&j->bad, true); return; }
+                o[0] = (uint8_t)(t >> 24); o[1] = (uint8_t)(t >> 16); o[2] = (uint8_t)(t >> 8); o[3] = (uint8_t)t;
+                o += 4;
+                i += 5;
+                continue;
             }
-            out[o++] = 0; out[o++] = 0; out[o++] = 0; out[o++] = 0;
+        }
+        if (s[i] == 'z') {
+            memset(o, 0, 4);
+            o += 4;
+            i++;
             continue;
         }
-        if (c < '!' || c > 'u') continue;
-        uint64_t next = (uint64_t)tuple + (uint64_t)(c - '!') * (uint64_t)pow85[count];
-        if (next > 0xFFFFFFFFULL) { free(out); return -1; }
-        tuple = (uint32_t)next;
-        count++;
-        if (count == 5) {
-            if (o + 4 > cap) {
-                if (o + 4 > PGB_FILTER_MAX_OUT) { free(out); return -1; }
-                cap = (cap * 2u > PGB_FILTER_MAX_OUT) ? PGB_FILTER_MAX_OUT : (cap * 2u);
-                uint8_t *nb = (uint8_t *)realloc(out, cap);
-                if (!nb) { free(out); return -1; }
-                out = nb;
-            }
-            out[o++] = (uint8_t)(tuple >> 24);
-            out[o++] = (uint8_t)(tuple >> 16);
-            out[o++] = (uint8_t)(tuple >> 8);
-            out[o++] = (uint8_t)(tuple);
-            tuple = 0;
-            count = 0;
+        if ((uint8_t)(s[i] - '!') >= 85u) { i++; continue; }
+        /* A group with something in between, or cut short by the end */
+        uint64_t t = 0;
+        int n = 0;
+        for (; n < 5 && i < j->len; i++) {
+            const uint8_t d = (uint8_t)(s[i] - '!');
+            if (d < 85u) { t = t * 85u + d; n++; }
+            else if (s[i] == 'z') { atomic_store(&j->bad, true); return; }
         }
+        const int have = n;
+        uint64_t least = t; /* what it says with nothing after it has to fit; with what stands for the rest, not so */
+        for (; n < 5; n++) { t = t * 85u + 84u; least *= 85u; }
+        if (least >> 32) { atomic_store(&j->bad, true); return; }
+        if (t >> 32) t = 0xFFFFFFFFu;
+        for (int b = 0; b < have - 1; b++) *o++ = (uint8_t)(t >> (24 - 8 * b));
     }
+}
 
-    if (count >= 2) {
-        for (int k = count; k < 5; k++) {
-            uint64_t next = (uint64_t)tuple + 84ULL * (uint64_t)pow85[k];
-            if (next > 0xFFFFFFFFULL) next = 0xFFFFFFFFULL;
-            tuple = (uint32_t)next;
-        }
-        if (o + 4 > cap) {
-            uint8_t *nb = (uint8_t *)realloc(out, o + 16u);
-            if (!nb) { free(out); return -1; }
-            out = nb;
-        }
-        for (int k = 0; k < count - 1; k++) {
-            out[o++] = (uint8_t)(tuple >> (24 - 8 * k));
-        }
+int pgb_decode_ascii85(const uint8_t *src, size_t len, int nthreads, uint8_t **out_data, size_t *out_len) {
+    enum { PIECE = 1 << 20 };
+    const uint8_t *const eod = len ? (const uint8_t *)memchr(src, '~', len) : NULL;
+    if (eod) len = (size_t)(eod - src);
+    const int n = (int)PGB_MIN(len / PIECE + 1u, (size_t)4096);
+    a85_job j = { .src = src, .len = len, .p = (a85_piece *)calloc((size_t)n, sizeof(a85_piece)) };
+    if (!j.p) return -1;
+    for (int k = 0; k < n; k++) {
+        j.p[k].from = len / (size_t)n * (size_t)k;
+        j.p[k].to = k + 1 < n ? len / (size_t)n * (size_t)(k + 1) : len;
     }
+    pgb_parallel_for(n, nthreads, a85_count, &j);
+    size_t digits = 0, zeros = 0;
+    for (int k = 0; k < n; k++) {
+        const size_t d = j.p[k].digits, z = j.p[k].zeros;
+        j.p[k].digits = digits;
+        j.p[k].zeros = zeros;
+        digits += d;
+        zeros += z;
+    }
+    const size_t tail = digits % 5u;
+    j.n_out = 4u * (zeros + digits / 5u) + (tail > 1 ? tail - 1u : 0u);
+    /* Longer than its text only with many `z` */
+    if (j.n_out <= PGB_MAX(len, (size_t)PGB_FILTER_MAX_OUT)) j.out = (uint8_t *)malloc(j.n_out + 16u);
+    if (j.out) pgb_parallel_for(n, nthreads, a85_decode, &j);
+    free(j.p);
+    if (!j.out || atomic_load(&j.bad)) { free(j.out); return -1; }
+    *out_data = j.out;
+    *out_len = j.n_out;
+    return 0;
+}
 
+int pgb_decode_asciihex(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len) {
+    uint8_t *out = (uint8_t *)malloc(len / 2u + 16u);
+    if (!out) return -1;
+    size_t o = 0;
+    int hi = -1;
+    for (size_t i = 0; i < len && src[i] != '>'; i++) {
+        const uint8_t c = src[i], l = (uint8_t)(c | 32u);
+        const int d = c >= '0' && c <= '9' ? c - '0' : l >= 'a' && l <= 'f' ? l - 'a' + 10 : -1;
+        if (d < 0) continue;
+        if (hi < 0) hi = d;
+        else { out[o++] = (uint8_t)(hi << 4 | d); hi = -1; }
+    }
+    if (hi >= 0) out[o++] = (uint8_t)(hi << 4);
     *out_data = out;
     *out_len = o;
     return 0;

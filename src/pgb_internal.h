@@ -634,7 +634,8 @@ int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
 int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_image_info *info,
                      uint8_t **out_data, size_t *out_len);
 bool pgb_image_self_described(pgb_doc *doc, const pgb_obj *stm_obj); /* last filter is DCT or JPX */
-int pgb_decode_ascii85(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len);
+int pgb_decode_ascii85(const uint8_t *src, size_t len, int nthreads, uint8_t **out_data, size_t *out_len);
+int pgb_decode_asciihex(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len);
 extern const uint16_t pgb_cjk_unicode[4][126 * 191];
 int pgb_decode_brotli(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len);
 extern const uint8_t pgb_brotli_utf8_ctx[512], pgb_brotli_affixes[217], pgb_brotli_transforms[363], pgb_brotli_words[122784];
@@ -660,6 +661,19 @@ int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads,
 bool pgb_ocg_is_hidden(const pgb_doc *doc, int ocg_num);
 bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj);
 bool pgb_stream_is_flate(pgb_doc *doc, const pgb_obj *stm_obj, int *predictor, int *colors, int *bpc, int *columns);
+
+/* The deflated bytes of a stream whose last filter is Flate, to be inflated a piece at a time however much comes out: in the
+ * file, or in memory once decrypted and out of ASCII85 or ASCIIHex */
+typedef struct pgb_flate_src {
+    int fd;              /* < 0: they are in `data` */
+    size_t off, len;
+    const uint8_t *data;
+    uint8_t *own;
+    int pred, colors, bpc, cols;
+} pgb_flate_src;
+/* False if it has another filter, or is damaged before the last one */
+bool pgb_flate_open(pgb_doc *doc, const pgb_obj *stm, int nthreads, pgb_flate_src *s);
+void pgb_flate_close(pgb_flate_src *s);
 size_t pgb_stream_raw_len(pgb_doc *doc, const pgb_obj *stm_obj);
 
 /* Page lookup with inherited attributes */
