@@ -1559,14 +1559,17 @@ static void lt_over_mask(render_ctx *rc, bool need_clip_mask) {
 
 static inline void materialize_lt_if_active(render_ctx *rc, bool need_clip_mask) {
     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) {
-        later_settle(rc);
+        const bool ink = pgb_clip_lt_has_ink(rc->lt) || rc->surf->rgba16;
+        if (ink) later_settle(rc); /* its pixels go over what waits; a mask alone does not touch them */
         bool any_deferred_q = false;
         for (int k = rc->lt_base_sp + 1; k <= rc->sp; k++) {
             if (rc->stk[k].lt_saved_clip) { any_deferred_q = true; break; }
         }
         if (any_deferred_q) need_clip_mask = true;
-        ensure_bg_cleared(rc);
-        pgb_surface_begin_u8_write(rc->surf);
+        if (ink) {
+            ensure_bg_cleared(rc);
+            pgb_surface_begin_u8_write(rc->surf);
+        }
         if (need_clip_mask && !rc->clip_ref) {
             rc->clip_ref = mask_ref_alloc_box(0, 0, rc->surf->w, rc->surf->h);
             rc_apply_clip(rc);
@@ -7971,8 +7974,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
                 }
             }
         }
-        const bool skip_lt_later = (!was_active && !over_mask && rc->lt_session == 0 && rc->later_waits);
-        if (!rc->grp && rc->lt && !skip_lt_small_hi && !skip_lt_later && (!rc->surf->clip || over_mask || rc->lt_session > 0)) {
+        if (!rc->grp && rc->lt && !skip_lt_small_hi && (!rc->surf->clip || over_mask || rc->lt_session > 0)) {
             bool use_overlay = !rc->surf_is_uniform || rc->sp > 0 || over_mask;
             float q[4];
             const bool box = !rc->surf->clip && !over_mask && rc->lt_session == 0 && (!was_active || rc->lt_is_box) &&

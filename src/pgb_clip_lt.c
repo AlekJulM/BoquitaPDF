@@ -109,6 +109,7 @@ struct pgb_clip_lt {
     bool diff_ready;
     bool overlay_mode;
     bool disk_mode;
+    bool has_ink; /* something was painted since it began */
 
     /* Current witness point inside S_t */
     double ox, oy;
@@ -1674,6 +1675,9 @@ bool pgb_clip_lt_is_active(const pgb_clip_lt *lt) {
     return lt && lt->active;
 }
 
+/* False: its pixels are those the surface has already, and only the clip mask counts */
+bool pgb_clip_lt_has_ink(const pgb_clip_lt *lt) { return lt && lt->active && lt->has_ink; }
+
 bool pgb_clip_lt_is_disk_mode(const pgb_clip_lt *lt) {
     return lt && lt->active && lt->disk_mode;
 }
@@ -1874,6 +1878,7 @@ bool pgb_clip_lt_add_disk(pgb_clip_lt *lt, double cx, double cy, double r_in, do
         lt_init_uniform_state(lt, overlay);
         lt->disk_mode = true;
         lt->active = true;
+        lt->has_ink = false;
         lt->is_empty = false;
         lt->n_disks = 0;
         lt->live_x0 = 0.0; lt->live_y0 = 0.0;
@@ -2056,6 +2061,7 @@ bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bo
         lt_init_page_rect(lt, ox, oy);
         if (lt->n_chunks == 0) return false;
         lt->active = true;
+        lt->has_ink = false;
         lt->n_merged = 0;
         lt_merge_clip(lt, inc, n_inc);
         return true;
@@ -2200,6 +2206,7 @@ bool pgb_clip_lt_paint_full(pgb_clip_lt *lt, float r, float g, float b, float al
     if (!lt || !lt->active) return false;
     if (lt->is_empty || alpha <= 0.0f) return true;
 
+    lt->has_ink = true;
     if (lt->overlay_mode) {
         if (bm == PGB_BM_NORMAL) {
             if (alpha >= 1.0f) {

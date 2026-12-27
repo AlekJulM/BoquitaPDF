@@ -1109,6 +1109,7 @@ typedef struct pgb_clip_lt pgb_clip_lt;
 pgb_clip_lt *pgb_clip_lt_create(int w, int h, uint32_t bg_rgba, int nthreads);
 void pgb_clip_lt_free(pgb_clip_lt *lt);
 bool pgb_clip_lt_is_active(const pgb_clip_lt *lt);
+bool pgb_clip_lt_has_ink(const pgb_clip_lt *lt);
 bool pgb_clip_lt_is_disk_mode(const pgb_clip_lt *lt);
 bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_mat ctm,
                                      double *out_cx, double *out_cy,
