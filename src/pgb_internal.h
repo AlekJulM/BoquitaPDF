@@ -1136,6 +1136,7 @@ void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
 typedef struct pgb_mask_ref pgb_mask_ref;
 pgb_mask_ref *pgb_mask_ref_retain(pgb_mask_ref *m);
 void pgb_mask_ref_release(pgb_mask_ref *m);
+size_t pgb_mask_ref_bytes(const pgb_mask_ref *m);
 
 /* The same fill in two steps: what it takes to know what to draw, and then drawing it, some rows here and some there, as
  * long as no row is drawn twice. NULL if it is to be drawn at once. The path is not needed for the second one */

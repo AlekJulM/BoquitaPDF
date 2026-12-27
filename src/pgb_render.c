@@ -77,6 +77,7 @@ static inline void mask_ref_release(pgb_mask_ref *m) {
 
 pgb_mask_ref *pgb_mask_ref_retain(pgb_mask_ref *m) { return mask_ref_retain(m); }
 void pgb_mask_ref_release(pgb_mask_ref *m) { mask_ref_release(m); }
+size_t pgb_mask_ref_bytes(const pgb_mask_ref *m) { return m ? m->size : 0; }
 
 static inline bool mask_ref_ensure_unique_box(pgb_mask_ref **mp) {
     if (!*mp) return false;
@@ -1698,7 +1699,10 @@ static void arr_push(render_ctx *rc, double v) {
 }
 /* Makes room for one more level. Moves the stack: gs_state pointers must be taken again. */
 static bool gs_push_room(render_ctx *rc) {
-    if (rc->sp >= 32 && atomic_load_explicit(&g_mask_bytes, memory_order_relaxed) > PGB_MASK_BYTES_MAX) return false;
+    if (rc->sp >= 32 && atomic_load_explicit(&g_mask_bytes, memory_order_relaxed) > PGB_MASK_BYTES_MAX) {
+        later_settle(rc); /* the masks of what waits do not count */
+        if (atomic_load_explicit(&g_mask_bytes, memory_order_relaxed) > PGB_MASK_BYTES_MAX) return false;
+    }
     if (rc->sp + 1 < rc->stk_cap) return true;
     int cap = rc->stk_cap * 2;
     if (cap > 65536) return false;

@@ -2113,7 +2113,8 @@ enum {
     LATER_ROWS = 32,
     LATER_BATCH = 512,                    /* jobs, or the work of so many small glyphs: enough to hand out */
     LATER_AHEAD = 1 << 18,                /* points that may wait while others are drawn */
-    LATER_MEM_CAP = 32 << 20
+    LATER_MEM_CAP = 32 << 20,
+    LATER_MASK_CAP = 16 << 20             /* of the masks that are kept for those that wait */
 };
 #define LATER_WORK_NS 2000.0 /* 1 later_job work unit (~1 small glyph) ~ 2 us of single-core work */
 
@@ -2166,6 +2167,7 @@ struct pgb_later {
     pgb_pt *bends;
     size_t n_bends, cap_bends;
     double work;
+    size_t mask_bytes;
     bool clear_bg;
     uint32_t bg_rgba;
     pgb_mask_ref *cur_clip_ref;
@@ -2235,6 +2237,7 @@ static void later_release_jobs(pgb_later *l) {
     for (int i = 0; i < l->n_rooms; i++) pgb_plan_room_empty(&l->rooms[i].plans);
     l->n = l->n_items = l->n_pts = l->n_subs = l->n_bends = 0;
     l->work = 0.0;
+    l->mask_bytes = 0;
 }
 
 static void later_wait(pgb_later *l);
@@ -2587,6 +2590,7 @@ static bool later_hand_out(pgb_later *l) {
     LATER_SWAP(pgb_subpath *, subs);     LATER_SWAP(size_t, n_subs);  LATER_SWAP(size_t, cap_subs);
     LATER_SWAP(pgb_pt *, bends);         LATER_SWAP(size_t, n_bends); LATER_SWAP(size_t, cap_bends);
     LATER_SWAP(double, work);            LATER_SWAP(bool, clear_bg);
+    LATER_SWAP(size_t, mask_bytes);
 #undef LATER_SWAP
     b->bg_rgba = l->bg_rgba;
     b->as_was = *l->surf;
@@ -2610,7 +2614,7 @@ static size_t later_mem_used(const pgb_later *l) {
 
 /* Room for one more in the list */
 static void later_next(pgb_later *l) {
-    const bool full = l->n >= LATER_JOBS || later_mem_used(l) >= LATER_MEM_CAP;
+    const bool full = l->n >= LATER_JOBS || later_mem_used(l) >= LATER_MEM_CAP || l->mask_bytes >= LATER_MASK_CAP;
     if (!full && (l->n % 16u != 0 || (l->n < LATER_BATCH && l->work < 2 * LATER_BATCH))) return;
     if (l->is_out && (full || l->n_pts >= LATER_AHEAD || atomic_load_explicit(&l->behind->to_paint, memory_order_acquire) == 0)) later_wait(l);
     if (!later_hand_out(l) && full) pgb_later_settle(l);
@@ -2651,6 +2655,16 @@ void pgb_later_settle(pgb_later *l) {
     g_later = was;
 }
 
+/* The job that was put last keeps its masks, which most of the time are those of the one before */
+static void later_keep_masks(pgb_later *l, pgb_mask_ref *clip_ref, pgb_mask_ref *smask_ref) {
+    later_job *const j = &l->jobs[l->n - 1];
+    const later_job *const was = l->n > 1 ? j - 1 : NULL;
+    if (!was || was->clip_ref != clip_ref) l->mask_bytes += pgb_mask_ref_bytes(clip_ref);
+    if (!was || was->smask_ref != smask_ref) l->mask_bytes += pgb_mask_ref_bytes(smask_ref);
+    j->clip_ref = pgb_mask_ref_retain(clip_ref);
+    j->smask_ref = pgb_mask_ref_retain(smask_ref);
+}
+
 static bool later_add_text(pgb_later *l, const later_job *j, const glyph_run_item *items) {
     later_next(l);
     if (!later_room((void **)&l->jobs, &l->cap, l->n, 1, sizeof(*l->jobs)) ||
@@ -2659,9 +2673,8 @@ static bool later_add_text(pgb_later *l, const later_job *j, const glyph_run_ite
     later_job nj = *j;
     nj.items = l->n_items;
     nj.clip = pgb_surf_save_clip(l->surf);
-    nj.clip_ref = pgb_mask_ref_retain(l->cur_clip_ref);
-    nj.smask_ref = pgb_mask_ref_retain(l->cur_smask_ref);
     l->jobs[l->n++] = nj;
+    later_keep_masks(l, l->cur_clip_ref, l->cur_smask_ref);
     l->n_items += j->n_items;
     l->work += j->work;
     return true;
@@ -2696,8 +2709,6 @@ static bool later_add_path(pgb_later *l, later_job *j, const pgb_surface *surf, 
     j->bends_off = l->n_bends;
     j->n_bends = nb;
     j->clip = pgb_surf_save_clip(surf);
-    j->clip_ref = pgb_mask_ref_retain(clip_ref);
-    j->smask_ref = pgb_mask_ref_retain(smask_ref);
     memcpy(l->pts + l->n_pts, path->pts, path->pts_len * sizeof(pgb_pt));
     memcpy(l->subs + l->n_subs, path->subs, path->subs_len * sizeof(pgb_subpath));
     if (nb > 0) memcpy(l->bends + l->n_bends, path->bends, (size_t)nb * sizeof(pgb_pt));
@@ -2705,6 +2716,7 @@ static bool later_add_path(pgb_later *l, later_job *j, const pgb_surface *surf, 
     l->n_subs += path->subs_len;
     l->n_bends += (size_t)nb;
     l->jobs[l->n++] = *j;
+    later_keep_masks(l, clip_ref, smask_ref);
     l->work += j->work;
     return true;
 }
