@@ -5021,9 +5021,10 @@ static bool extgstate_dict_has_transparency(pgb_doc *doc, const pgb_obj *res) {
 /* Exact ISO 32000-1 §11.4.4 backdrop-dependency check for non-knockout (/K false), non-isolated (/I false) groups:
  * By Porter-Duff associativity of Normal blend mode, a /K=false /I=false group produces identical (C_g, alpha_g)
  * to an isolated group UNLESS some elementary object or non-isolated child group in its transitive closure uses
- * a non-Normal /BM or knockout /K=true! Memoized by visited obj_num so Form DAGs are O(V). */
+ * a non-Normal /BM or knockout /K=true! Memoized by visited obj_num so Form DAGs are O(V).
+ * `deep`: also in Type 3 glyphs and shading patterns */
 static bool form_may_use_backdrop_rec(pgb_doc *doc, const pgb_obj *form_obj,
-                                      int *visited, int *n_vis, int depth) {
+                                      int *visited, int *n_vis, int depth, bool deep) {
     if (depth > 24) return true;
     bool ro = false;
     pgb_obj *res = form_resources(doc, form_obj, &ro);
@@ -5047,8 +5048,14 @@ static bool form_may_use_backdrop_rec(pgb_doc *doc, const pgb_obj *form_obj,
                 int64_t ptype = 0;
                 pgb_obj_as_int(pgb_dict_val(doc, pat, "PatternType"), &ptype);
                 if (ptype == 1) {
-                    pat_bm = form_may_use_backdrop_rec(doc, pat, visited, n_vis, depth + 1);
+                    pat_bm = form_may_use_backdrop_rec(doc, pat, visited, n_vis, depth + 1, deep);
                 }
+            } else if (deep && pat && pat->type == PGB_OBJ_DICT) {
+                bool gso = false;
+                pgb_obj *gs = pgb_resolve(doc, pgb_dict_get(pat, "ExtGState"), &gso);
+                const char *const bn = gs && gs->type == PGB_OBJ_DICT ? blend_mode_name(doc, pgb_dict_val(doc, gs, "BM")) : NULL;
+                pat_bm = bn && strcmp(bn, "Normal") != 0 && strcmp(bn, "Compatible") != 0;
+                if (gso) pgb_obj_free(gs);
             }
             if (pto) pgb_obj_free(pat);
             if (pat_bm) {
@@ -5059,6 +5066,24 @@ static bool form_may_use_backdrop_rec(pgb_doc *doc, const pgb_obj *form_obj,
         }
     }
     if (po) pgb_obj_free(pats);
+
+    if (deep) {
+        bool fo = false, uses = false;
+        pgb_obj *fonts = pgb_resolve(doc, pgb_dict_get(res, "Font"), &fo);
+        for (size_t i = 0; fonts && fonts->type == PGB_OBJ_DICT && i < fonts->u.dict.len && !uses; i++) {
+            bool o = false;
+            pgb_obj *f = pgb_resolve(doc, fonts->u.dict.items[i].val, &o);
+            const pgb_obj *st = f && f->type == PGB_OBJ_DICT ? pgb_dict_val(doc, f, "Subtype") : NULL;
+            if (st && st->type == PGB_OBJ_NAME && strcmp(st->u.name, "Type3") == 0)
+                uses = form_may_use_backdrop_rec(doc, f, visited, n_vis, depth + 1, deep);
+            if (o) pgb_obj_free(f);
+        }
+        if (fo) pgb_obj_free(fonts);
+        if (uses) {
+            if (ro) pgb_obj_free(res);
+            return true;
+        }
+    }
 
     /* Recursively inspect only non-isolated child Form XObjects (Images & /I true groups ignore parent backdrop) */
     bool xo_o = false;
@@ -5101,7 +5126,7 @@ static bool form_may_use_backdrop_rec(pgb_doc *doc, const pgb_obj *form_obj,
                                 uses = true;
                             }
                         }
-                        if (!uses && form_may_use_backdrop_rec(doc, child, visited, n_vis, depth + 1)) {
+                        if (!uses && form_may_use_backdrop_rec(doc, child, visited, n_vis, depth + 1, deep)) {
                             uses = true;
                         }
                     }
@@ -5119,7 +5144,7 @@ static bool form_may_use_backdrop_rec(pgb_doc *doc, const pgb_obj *form_obj,
 static bool form_may_use_backdrop(pgb_doc *doc, const pgb_obj *form_obj) {
     int visited[64];
     int n_vis = 0;
-    return form_may_use_backdrop_rec(doc, form_obj, visited, &n_vis, 0);
+    return form_may_use_backdrop_rec(doc, form_obj, visited, &n_vis, 0, false);
 }
 
 static inline void clear_cached_font(render_ctx *rc) {
@@ -8252,6 +8277,95 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
     rc->tail_cap = saved_tail_cap;
 }
 
+/* Whether this box and the clip in force cut s only between pixels, or at its border. Objects painted straight on are
+ * cut one by one, which leaves what a surface cut once would only where each pixel is wholly in or out */
+static bool cuts_whole_pixels(const pgb_surface *s, double x0, double y0, double x1, double y1) {
+    const double side[4] = { x0, y0, x1, y1 }, rim[4] = { 1.0, 1.0, s->w - 1.0, s->h - 1.0 };
+    for (int i = 0; i < 4; i++) {
+        if (i < 2 ? side[i] <= rim[i] : side[i] >= rim[i]) continue;
+        if (!(fabs(side[i] - nearbyint(side[i])) <= 1.0 / 16.0)) return false;
+    }
+    if (!s->clip) return true;
+    int cx0, cy0, cx1, cy1;
+    pgb_surf_clip_bounds(s, &cx0, &cy0, &cx1, &cy1);
+    const int ax = PGB_MAX(PGB_MAX(cx0, 1), (int)pgb_clampd(floor(x0), 0.0, s->w));
+    const int ay = PGB_MAX(PGB_MAX(cy0, 1), (int)pgb_clampd(floor(y0), 0.0, s->h));
+    const int bx = PGB_MIN(PGB_MIN(cx1, s->w - 1), (int)pgb_clampd(ceil(x1), 0.0, s->w));
+    const int by = PGB_MIN(PGB_MIN(cy1, s->h - 1), (int)pgb_clampd(ceil(y1), 0.0, s->h));
+    const int ox = s->clip_bounded ? s->clip_x0 : 0, oy = s->clip_bounded ? s->clip_y0 : 0;
+    const size_t stride = (size_t)(s->clip_bounded ? s->clip_w : s->w);
+    for (int y = ay; y < by; y++) {
+        const uint8_t *m = s->clip + (size_t)(y - oy) * stride;
+        unsigned part = 0;
+        for (int x = ax - ox; x < bx - ox; x++) part |= (unsigned)((uint8_t)(m[x] - 1u) < 254u);
+        if (part) return false;
+    }
+    return true;
+}
+
+/* A transparency group drawn with Normal, opaque and without mask, onto something that is not a knockout, needs no
+ * surface of its own (ISO 32000-1 §11.4): painted straight on, the result is the same if it is not a knockout itself
+ * and, when isolated, nothing in it looks behind, as long as no edge that cuts it splits a pixel. Drawn many times, it
+ * keeps its texture instead. False if not drawn */
+static bool dissolve_group(render_ctx *rc, int num, const pgb_obj *form_obj) {
+    enum { USES = 16, ROOM = 256 * 1024 * 1024 };
+    pgb_doc *doc = rc->doc;
+    const gs_state *g = &rc->stk[rc->sp];
+    if (num <= 0 || rc->grp || g->bm != PGB_BM_NORMAL || g->ca < 0.999f || g->CA < 0.999f || g->smask || rc->depth > 24 ||
+        rc->in_text || rc->clip_pending || rc->path.pts_len) /* what is left open would run into the content */
+        return false;
+    const unsigned slot = (unsigned)num % (sizeof(doc->group_memo) / sizeof(doc->group_memo[0]));
+    if (doc->group_memo[slot].num != num || doc->group_memo[slot].page_seq != doc->page_seq) {
+        bool o = false, ro = false, plain = false;
+        pgb_obj *grp = pgb_resolve(doc, pgb_dict_get(form_obj, "Group"), &o);
+        pgb_obj *res = pgb_resolve(doc, pgb_dict_get(form_obj, "Resources"), &ro);
+        if (grp && grp->type == PGB_OBJ_DICT && res && res->type == PGB_OBJ_DICT) {
+            const pgb_obj *iso = pgb_dict_val(doc, grp, "I"), *ko = pgb_dict_val(doc, grp, "K");
+            plain = !(ko && ko->type == PGB_OBJ_BOOL && ko->u.b);
+            if (plain && iso && iso->type == PGB_OBJ_BOOL && iso->u.b) {
+                /* A gray group turns what it holds gray: that takes its texture */
+                pgb_cs *space = pgb_cs_load(doc, NULL, pgb_dict_get(grp, "CS"));
+                const bool gray = space && pgb_cs_components(space) == 1 && pgb_cs_get_kind(space) != PGB_CS_INDEXED;
+                pgb_cs_free(doc, space);
+                int visited[64], n_vis = 0;
+                plain = !gray && !form_may_use_backdrop_rec(doc, form_obj, visited, &n_vis, 0, true);
+            }
+        }
+        if (ro) pgb_obj_free(res);
+        if (o) pgb_obj_free(grp);
+        doc->group_memo[slot].num = num;
+        doc->group_memo[slot].page_seq = doc->page_seq;
+        doc->group_memo[slot].uses = 0;
+        doc->group_memo[slot].plain = plain;
+    }
+    if (!doc->group_memo[slot].plain || doc->group_memo[slot].uses >= USES) return false;
+
+    double bbox[4];
+    pgb_mat fmat;
+    parse_form_bbox_matrix(doc, form_obj, bbox, &fmat);
+    const pgb_mat full_ctm = pgb_mat_mul(fmat, g->ctm);
+    const double bw = bbox[2] - bbox[0], bh = bbox[3] - bbox[1];
+    if (!(bw > 1e-9 && bh > 1e-9)) return false;
+    if (hypot(full_ctm.a * bw, full_ctm.b * bw) < 0.05 && hypot(full_ctm.c * bh, full_ctm.d * bh) < 0.05) return false;
+    double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+    for (int i = 0; i < 4; i++) {
+        double x, y;
+        pgb_mat_apply(full_ctm, i & 1 ? bbox[2] : bbox[0], i & 2 ? bbox[3] : bbox[1], &x, &y);
+        x0 = fmin(x0, x); x1 = fmax(x1, x); y0 = fmin(y0, y); y1 = fmax(y1, y);
+    }
+    const double W = rc->surf->w, H = rc->surf->h, btol = 1.0 / 512.0;
+    if (mat_turns(full_ctm) || !(x1 > 0.0 && y1 > 0.0 && x0 < W && y0 < H)) return false;
+    materialize_lt_if_active(rc, true);
+    if (!cuts_whole_pixels(rc->surf, x0, y0, x1, y1)) return false;
+    const double seen = (fmin(x1, W) - fmax(x0, 0.0)) * (fmin(y1, H) - fmax(y0, 0.0));
+    const uint64_t work = (uint64_t)seen + 64u * (uint64_t)form_obj->u.stm.data_len + 20000u;
+    if (doc->dissolved_work + work > ROOM) return false;
+    doc->dissolved_work += work;
+    doc->group_memo[slot].uses++;
+    inline_form_xobject(rc, form_obj, bbox, full_ctm, x0 <= btol && y0 <= btol && x1 >= W - btol && y1 >= H - btol);
+    return true;
+}
+
 /* Colour operators (§8.6.8), shared by the fill and stroke sides of the state */
 static void set_rgb(gs_state *g, bool stroke, float r, float gr, float b) {
     if (stroke) { g->sr = r; g->sg = gr; g->sb = b; }
@@ -8554,9 +8668,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                 } else if (strcmp(st->u.name, "Form") == 0 && xo->u.stm.data_len == 0) {
                                     /* Empty Form XObject draws nothing and leaves caller state intact (§8.10.1) */
                                 } else if (strcmp(st->u.name, "Form") == 0) {
-                                    /* Fast check: if Form has /Group, skip inline analysis & go straight to render_form_xobject_ex! */
+                                    /* A group is painted in place if it needs no surface, else by render_form_xobject_ex */
                                     bool has_group_key = (pgb_dict_get(xo, "Group") != NULL);
-                                    bool did_inline = false;
+                                    bool did_inline = has_group_key && dissolve_group(rc, xnum, xo);
                                     if (!has_group_key) {
                                         double bbox[4];
                                         pgb_mat fmat;
@@ -13679,6 +13793,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     doc->window_groups = 0;
     doc->n_forms_open = 0;
     doc->inline_work = 0;
+    doc->dissolved_work = 0;
     doc->page_res = res;
     doc->page_obj_num = pr.page_obj_num;
     doc->page_seq++;
