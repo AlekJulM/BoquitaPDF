@@ -3129,7 +3129,7 @@ typedef struct image_shrink_ctx {
     const double *dec;
     const int64_t *ck_min, *ck_max;
     bool two;          /* one bit for each pixel: just two colours */
-    uint8_t tone[2][4];
+    _Alignas(uint32_t) uint8_t tone[2][4];
     uint8_t *out;
     atomic_bool failed;
 } image_shrink_ctx;
@@ -9540,8 +9540,10 @@ static void exec_content_chunk(render_ctx *rc, const uint8_t *chunk, size_t chun
             chunk_len -= from - n;
         }
         const size_t rest = comment_rest(rc, chunk, chunk_len); /* of one that began in what was joined */
-        chunk += rest;
-        chunk_len -= rest;
+        if (rest > 0) { /* there may be no chunk */
+            chunk += rest;
+            chunk_len -= rest;
+        }
     }
     if (chunk_len == 0) return;
     if (PGB_UNLIKELY(rc->bi_len > 0)) {
