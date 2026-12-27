@@ -4076,6 +4076,7 @@ static bool render_cff_text(pgb_doc *doc, const pgb_obj *font_dict, const pgb_ob
         }
         if (have_w) gw = pdf_w * 0.001;
         items[i].gid = gid;
+        items[i].vertical = false;
         items[i].off_x = 0.0;
         items[i].off_y = 0.0;
         items[i].adv_x = ((gw + tj_take(&tj, i + 1u)) * font_size + tc + (code == 0x20 ? tw : 0.0)) * th;
@@ -6581,6 +6582,7 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
                     }
                 }
                 items[i].gid = gid;
+                items[i].vertical = false;
                 items[i].off_x = 0.0;
                 items[i].off_y = 0.0;
                 double pdf_w = 0.0;
