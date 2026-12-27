@@ -59,7 +59,7 @@ void pgb_surface_free(pgb_surface *s) {
     s->rgba16 = NULL;
     s->clip = NULL;
     s->hi_state = 0;
-    s->clip_bounded = false;
+    s->clip_bounded = s->clip_flat = false;
     s->clip_x0 = s->clip_y0 = s->clip_w = s->clip_h = 0;
 }
 
@@ -7192,6 +7192,67 @@ static ptrdiff_t outline_edges(rast_edge *to, const pgb_pt *p, size_t n, pgb_mat
     return (ptrdiff_t)out;
 }
 
+/* An upright rectangle, on w x h pixels */
+typedef struct mask_rect {
+    double x0, y0, x1, y1;
+    int ix0, iy0, ix1, iy1; /* the pixels it reaches: ix0 >= ix1 if none */
+    int in_x0, in_x1;       /* those that it covers from side to side */
+} mask_rect;
+
+static bool mask_rect_of(const pgb_path *path, pgb_mat ctm, int w, int h, mask_rect *q) {
+    if (path->subs_len != 1 || path->subs[0].count != 4) return false;
+    const pgb_pt *pts = path->pts + path->subs[0].start;
+    double tx[4], ty[4];
+    double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
+    for (int i = 0; i < 4; i++) {
+        pgb_mat_apply(ctm, pts[i].x, pts[i].y, &tx[i], &ty[i]);
+        if (!isfinite(tx[i]) || !isfinite(ty[i])) return false;
+        if (tx[i] < minx) minx = tx[i];
+        if (tx[i] > maxx) maxx = tx[i];
+        if (ty[i] < miny) miny = ty[i];
+        if (ty[i] > maxy) maxy = ty[i];
+    }
+    if (!((fabs(tx[0] - tx[1]) < 1e-4 && fabs(ty[1] - ty[2]) < 1e-4 && fabs(tx[2] - tx[3]) < 1e-4 && fabs(ty[3] - ty[0]) < 1e-4) ||
+          (fabs(ty[0] - ty[1]) < 1e-4 && fabs(tx[1] - tx[2]) < 1e-4 && fabs(ty[2] - ty[3]) < 1e-4 && fabs(tx[3] - tx[0]) < 1e-4))) return false;
+    memset(q, 0, sizeof(*q));
+    if (maxx <= 0.0 || minx >= (double)w || maxy <= 0.0 || miny >= (double)h || maxx - minx <= 1e-6 || maxy - miny <= 1e-6) return true;
+    q->x0 = minx < 0.0 ? 0.0 : minx; q->x1 = maxx > (double)w ? (double)w : maxx;
+    q->y0 = miny < 0.0 ? 0.0 : miny; q->y1 = maxy > (double)h ? (double)h : maxy;
+    q->iy0 = PGB_MAX(pgb_ifloor(q->y0), 0); q->iy1 = PGB_MIN(pgb_iceil(q->y1), h);
+    q->ix0 = PGB_MAX(pgb_ifloor(q->x0), 0); q->ix1 = PGB_MIN(pgb_iceil(q->x1), w);
+    if (q->iy0 >= q->iy1) q->ix1 = q->ix0;
+    q->in_x0 = PGB_MAX(pgb_iceil(q->x0), q->ix0);
+    q->in_x1 = PGB_MIN(pgb_ifloor(q->x1), q->ix1);
+    if (q->in_x0 > q->in_x1) q->in_x0 = q->in_x1 = q->ix0;
+    return true;
+}
+
+/* Row y of the mask, that is w long */
+static void mask_rect_row(const mask_rect *q, int y, int w, uint8_t *mrow, bool intersect) {
+    const double cov_y = PGB_MIN((double)y + 1.0, q->y1) - PGB_MAX((double)y, q->y0);
+    if (q->ix0 >= q->ix1 || y < q->iy0 || y >= q->iy1 || cov_y <= 0.0) { memset(mrow, 0, (size_t)w); return; }
+    if (q->ix0 > 0) memset(mrow, 0, (size_t)q->ix0);
+    if (q->ix1 < w) memset(mrow + q->ix1, 0, (size_t)(w - q->ix1));
+    const uint8_t all = (uint8_t)(cov_y * 255.0 + 0.5);
+    if (!intersect || all == 0u) memset(mrow + q->in_x0, all, (size_t)(q->in_x1 - q->in_x0));
+    else if (all < 255u) for (int x = q->in_x0; x < q->in_x1; x++) mrow[x] = (uint8_t)(((uint32_t)mrow[x] * all + 127u) / 255u);
+    for (int x = q->ix0; x < q->ix1; x++) {
+        if (x == q->in_x0 && q->in_x1 > x) { x = q->in_x1 - 1; continue; }
+        const double cx0 = PGB_MAX((double)x, q->x0), cx1 = PGB_MIN((double)x + 1.0, q->x1);
+        const uint8_t m = (uint8_t)((cx1 - cx0) * cov_y * 255.0 + 0.5);
+        mrow[x] = intersect ? (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u) : m;
+    }
+}
+
+bool pgb_raster_clip_mask_flat(const pgb_path *path, pgb_mat ctm, int w, int h, uint8_t *mask, bool intersect) {
+    mask_rect q;
+    if (h < 3 || w < 1 || !mask_rect_of(path, ctm, w, h, &q)) return false;
+    if (q.ix0 < q.ix1 && !(q.y0 <= 1.0 && q.y1 >= (double)h - 1.0)) return false;
+    static const int8_t at[3] = { 0, 1, -1 };
+    for (int i = 0; i < 3; i++) mask_rect_row(&q, at[i] < 0 ? h - 1 : at[i], w, mask + (size_t)i * (size_t)w, intersect);
+    return true;
+}
+
 static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_intersect,
                              int W, int H, const pgb_path *path, pgb_mat ctm,
                              bool even_odd, float r, float g, float b, float alpha,
@@ -7202,85 +7263,10 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     }
 
     /* Fast-path M0: axis-aligned rectangle into 8-bit mask (clip masks & 16-bit hi-res rect fills) */
-    if (out_mask && !plan && path->subs_len == 1 && path->subs[0].count == 4) {
-        const pgb_pt *pts = path->pts + path->subs[0].start;
-        double tx[4], ty[4];
-        double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
-        bool ok = true;
-        for (int i = 0; i < 4; i++) {
-            double dx, dy;
-            pgb_mat_apply(ctm, pts[i].x, pts[i].y, &dx, &dy);
-            if (!isfinite(dx) || !isfinite(dy)) { ok = false; break; }
-            tx[i] = dx; ty[i] = dy;
-            if (dx < minx) minx = dx;
-            if (dx > maxx) maxx = dx;
-            if (dy < miny) miny = dy;
-            if (dy > maxy) maxy = dy;
-        }
-        const bool rect = ok &&
-            ((fabs(tx[0] - tx[1]) < 1e-4 && fabs(ty[1] - ty[2]) < 1e-4 &&
-              fabs(tx[2] - tx[3]) < 1e-4 && fabs(ty[3] - ty[0]) < 1e-4) ||
-             (fabs(ty[0] - ty[1]) < 1e-4 && fabs(tx[1] - tx[2]) < 1e-4 &&
-              fabs(ty[2] - ty[3]) < 1e-4 && fabs(tx[3] - tx[0]) < 1e-4));
-        if (rect) {
-            if (maxx <= 0.0 || minx >= (double)W || maxy <= 0.0 || miny >= (double)H ||
-                maxx - minx <= 1e-6 || maxy - miny <= 1e-6) {
-                memset(out_mask, 0, (size_t)W * (size_t)H);
-                return;
-            }
-            double rx0 = minx < 0.0 ? 0.0 : minx;
-            double rx1 = maxx > (double)W ? (double)W : maxx;
-            double ry0 = miny < 0.0 ? 0.0 : miny;
-            double ry1 = maxy > (double)H ? (double)H : maxy;
-            int iy0 = pgb_ifloor(ry0); if (iy0 < 0) iy0 = 0;
-            int iy1 = pgb_iceil(ry1);  if (iy1 > H) iy1 = H;
-            int ix0 = pgb_ifloor(rx0); if (ix0 < 0) ix0 = 0;
-            int ix1 = pgb_iceil(rx1);  if (ix1 > W) ix1 = W;
-            if (iy0 >= iy1 || ix0 >= ix1) {
-                memset(out_mask, 0, (size_t)W * (size_t)H);
-                return;
-            }
-            if (iy0 > 0) memset(out_mask, 0, (size_t)iy0 * (size_t)W);
-            if (iy1 < H) memset(out_mask + (size_t)iy1 * (size_t)W, 0, (size_t)(H - iy1) * (size_t)W);
-            int in_x0 = pgb_iceil(rx0); if (in_x0 < ix0) in_x0 = ix0;
-            int in_x1 = pgb_ifloor(rx1); if (in_x1 > ix1) in_x1 = ix1;
-            if (in_x0 > in_x1) in_x0 = in_x1 = ix0;
-            for (int y = iy0; y < iy1; y++) {
-                uint8_t *mrow = out_mask + (size_t)y * (size_t)W;
-                if (ix0 > 0) memset(mrow, 0, (size_t)ix0);
-                if (ix1 < W) memset(mrow + ix1, 0, (size_t)(W - ix1));
-                double cy0 = (double)y > ry0 ? (double)y : ry0;
-                double cy1 = (double)(y + 1) < ry1 ? (double)(y + 1) : ry1;
-                double cov_y = cy1 - cy0;
-                if (cov_y <= 0.0) {
-                    memset(mrow + ix0, 0, (size_t)(ix1 - ix0));
-                    continue;
-                }
-                for (int x = ix0; x < in_x0; x++) {
-                    double cx0 = (double)x > rx0 ? (double)x : rx0;
-                    double cx1 = (double)(x + 1) < rx1 ? (double)(x + 1) : rx1;
-                    uint8_t m = (uint8_t)((cx1 - cx0) * cov_y * 255.0 + 0.5);
-                    mrow[x] = mask_intersect ? (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u) : m;
-                }
-                if (in_x1 > in_x0) {
-                    uint8_t m = (uint8_t)(cov_y * 255.0 + 0.5);
-                    if (!mask_intersect || m == 0u) {
-                        memset(mrow + in_x0, m, (size_t)(in_x1 - in_x0));
-                    } else if (m < 255u) {
-                        for (int x = in_x0; x < in_x1; x++) {
-                            mrow[x] = (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u);
-                        }
-                    }
-                }
-                for (int x = in_x1; x < ix1; x++) {
-                    double cx0 = (double)x > rx0 ? (double)x : rx0;
-                    double cx1 = (double)(x + 1) < rx1 ? (double)(x + 1) : rx1;
-                    uint8_t m = (uint8_t)((cx1 - cx0) * cov_y * 255.0 + 0.5);
-                    mrow[x] = mask_intersect ? (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u) : m;
-                }
-            }
-            return;
-        }
+    mask_rect mr;
+    if (out_mask && !plan && mask_rect_of(path, ctm, W, H, &mr)) {
+        for (int y = 0; y < H; y++) mask_rect_row(&mr, y, W, out_mask + (size_t)y * (size_t)W, mask_intersect);
+        return;
     }
 
     /* Fast-path A: single small polygon (e.g. abismo's 1M buildings, bbox <= 48x48 px!)

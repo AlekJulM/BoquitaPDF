@@ -18,6 +18,7 @@ typedef struct pgb_mask_ref {
     uint32_t refs;
     size_t size;
     int x0, y0, bw, bh;     /* pixel bbox of data[] (bw*bh bytes; bw==0||bh==0 => empty 1-byte mask) */
+    bool flat;              /* data[] is three rows: see pgb_clip_flat_row */
     bool has_box;           /* box[] = pixels that are not zero, x0 y0 x1 y1 in surface coords; computed on demand */
     int box[4];
     uint8_t data[];
@@ -36,7 +37,7 @@ static inline pgb_mask_ref *mask_ref_alloc(size_t n) {
         m->refs = 1;
         m->size = n;
         m->x0 = m->y0 = m->bw = m->bh = 0;
-        m->has_box = false;
+        m->has_box = m->flat = false;
         m->n_cut = 0;
         atomic_fetch_add_explicit(&g_mask_bytes, n, memory_order_relaxed);
     }
@@ -63,6 +64,19 @@ static inline pgb_mask_ref *mask_ref_alloc_box(int x0, int y0, int bw, int bh) {
     return m;
 }
 
+static inline pgb_mask_ref *mask_ref_alloc_flat(int x0, int y0, int bw, int bh) {
+    pgb_mask_ref *m = mask_ref_alloc_box(x0, y0, bw, 3);
+    if (m) {
+        m->bh = bh;
+        m->flat = true;
+    }
+    return m;
+}
+
+static inline const uint8_t *mask_ref_row(const pgb_mask_ref *m, int y) {
+    return m->data + (size_t)(m->flat ? pgb_clip_flat_row(y, m->bh) : y) * (size_t)m->bw;
+}
+
 static inline pgb_mask_ref *mask_ref_retain(pgb_mask_ref *m) {
     if (m) m->refs++;
     return m;
@@ -83,7 +97,7 @@ static inline bool mask_ref_ensure_unique_box(pgb_mask_ref **mp) {
     if (!*mp) return false;
     if ((*mp)->refs > 1) {
         pgb_mask_ref *src = *mp;
-        pgb_mask_ref *copy = mask_ref_alloc_box(src->x0, src->y0, src->bw, src->bh);
+        pgb_mask_ref *copy = src->flat ? mask_ref_alloc_flat(src->x0, src->y0, src->bw, src->bh) : mask_ref_alloc_box(src->x0, src->y0, src->bw, src->bh);
         if (!copy) return false;
         memcpy(copy->data, src->data, src->size);
         memcpy(copy->cut, src->cut, sizeof(copy->cut));
@@ -104,7 +118,7 @@ static inline void surf_copy_clip_to_full(const pgb_surface *s, uint8_t *dst_ful
     memset(dst_full, 0, npx);
     for (int y = 0; y < s->clip_h; y++) {
         memcpy(dst_full + (size_t)(s->clip_y0 + y) * (size_t)s->w + (size_t)s->clip_x0,
-               s->clip + (size_t)y * (size_t)s->clip_w, (size_t)s->clip_w);
+               s->clip + (size_t)(s->clip_flat ? pgb_clip_flat_row(y, s->clip_h) : y) * (size_t)s->clip_w, (size_t)s->clip_w);
     }
 }
 
@@ -129,8 +143,40 @@ static inline void surf_copy_clip_subrect(const pgb_surface *s, int nx0, int ny0
     int cw = ix1 - ix0;
     for (int y = 0; y < iy1 - iy0; y++) {
         memcpy(dst + (size_t)(iy0 - ny0 + y) * (size_t)nbw + (size_t)(ix0 - nx0),
-               s->clip + (size_t)(src_yoff + y) * (size_t)src_stride + (size_t)src_xoff, (size_t)cw);
+               s->clip + (size_t)(s->clip_flat ? pgb_clip_flat_row(src_yoff + y, s->clip_h) : src_yoff + y) * (size_t)src_stride + (size_t)src_xoff, (size_t)cw);
     }
+}
+
+enum { FLAT_FROM = 4096 }; /* pixels of a mask, for it to be worth keeping as three rows */
+
+/* What the clip of `s` lets through of the box, and of an upright rectangle in it, as a flat mask of three rows; false if
+ * it is not one */
+static bool surf_cut_flat(const pgb_surface *s, const pgb_path *rect, pgb_mat box_ctm, int x0, int y0, int bw, int bh, uint8_t *rows) {
+    if (s->clip && !s->clip_flat) return false;
+    for (int i = 0; s->clip && i < 3; i++) surf_copy_clip_subrect(s, x0, i < 2 ? y0 + i : y0 + bh - 1, bw, 1, rows + (size_t)i * (size_t)bw);
+    return pgb_raster_clip_mask_flat(rect, box_ctm, bw, bh, rows, s->clip != NULL);
+}
+
+/* Clips `s` to a rectangle too, in the box given, with a new mask that is returned; NULL if there is no memory */
+static uint8_t *surf_cut_box(pgb_surface *s, const pgb_path *rect, pgb_mat ctm, int x0, int y0, int bw, int bh, int nthreads) {
+    const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)x0, -(double)y0 };
+    const pgb_mat box_ctm = x0 == 0 && y0 == 0 ? ctm : pgb_mat_mul(ctm, shift);
+    const size_t n = (size_t)bw * (size_t)bh;
+    uint8_t *mask;
+    if (n >= FLAT_FROM && bh > 3 && (!s->clip || s->clip_flat) && (mask = (uint8_t *)malloc((size_t)bw * 3u))) {
+        if (surf_cut_flat(s, rect, box_ctm, x0, y0, bw, bh, mask)) {
+            pgb_surf_set_clip_box(s, mask, x0, y0, bw, bh, true);
+            return mask;
+        }
+        free(mask);
+    }
+    if (!(mask = (uint8_t *)malloc(n))) return NULL;
+    const bool had = s->clip != NULL;
+    if (had) surf_copy_clip_subrect(s, x0, y0, bw, bh, mask);
+    pgb_raster_clip_mask_mt(rect, box_ctm, false, bw, bh, mask, had, nthreads);
+    if (x0 == 0 && y0 == 0 && bw == s->w && bh == s->h) pgb_surf_set_clip_full(s, mask);
+    else pgb_surf_set_clip_box(s, mask, x0, y0, bw, bh, false);
+    return mask;
 }
 
 /* ============================================================================
@@ -1290,10 +1336,10 @@ static inline bool box_is_speck(const pgb_pt *p, uint32_t n, pgb_mat m, double b
 static inline void rc_apply_clip(render_ctx *rc) {
     if (rc->clip_ref) {
         pgb_mask_ref *m = rc->clip_ref;
-        if (m->x0 == 0 && m->y0 == 0 && m->bw == rc->surf->w && m->bh == rc->surf->h) {
+        if (!m->flat && m->x0 == 0 && m->y0 == 0 && m->bw == rc->surf->w && m->bh == rc->surf->h) {
             pgb_surf_set_clip_full(rc->surf, m->data);
         } else {
-            pgb_surf_set_clip_box(rc->surf, m->data, m->x0, m->y0, m->bw, m->bh);
+            pgb_surf_set_clip_box(rc->surf, m->data, m->x0, m->y0, m->bw, m->bh, m->flat);
         }
     } else {
         pgb_surf_restore_clip(rc->surf, rc->ext_clip);
@@ -3911,7 +3957,8 @@ static bool clip_px_box(const pgb_surface *surf, px_box *b) {
     if (cw <= 0 || ch <= 0) { *b = (px_box){ 0, 0, 0, 0 }; return false; }
     int x0 = cw, x1 = 0, y0 = ch, y1 = 0;
     for (int y = 0; y < ch; y++) {
-        const uint8_t *row = surf->clip + (size_t)y * (size_t)cw;
+        if (surf->clip_flat && y == 2) y = ch - 1; /* the ones between are like the second */
+        const uint8_t *row = surf->clip + (size_t)(surf->clip_flat ? pgb_clip_flat_row(y, ch) : y) * (size_t)cw;
         int a = 0, e = cw;
         while (a + 64 <= e && memcmp(row + a, zero, 64) == 0) a += 64;
         while (a < e && row[a] == 0) a++;
@@ -4191,10 +4238,7 @@ static int render_shading_obj(render_ctx *rc, const pgb_obj *sh, int sh_num, pgb
     int ny1 = PGB_MIN(oy1, (int)pgb_clampd(ceil(bmaxy) + 1.0, 0.0, (double)rc->surf->h));
     if (nx0 >= nx1 || ny0 >= ny1) return 0;
     int nbw = nx1 - nx0, nbh = ny1 - ny0;
-    uint8_t *clip = (uint8_t *)malloc((size_t)nbw * (size_t)nbh);
-    if (!clip) return -1;
-    pgb_clip_state old = pgb_surf_save_clip(rc->surf);
-    if (old.clip) surf_copy_clip_subrect(rc->surf, nx0, ny0, nbw, nbh, clip);
+    const pgb_clip_state old = pgb_surf_save_clip(rc->surf);
     pgb_path box;
     pgb_path_init(&box);
     pgb_path_moveto(&box, bb[0], bb[1]);
@@ -4202,14 +4246,9 @@ static int render_shading_obj(render_ctx *rc, const pgb_obj *sh, int sh_num, pgb
     pgb_path_lineto(&box, bb[2], bb[3]);
     pgb_path_lineto(&box, bb[0], bb[3]);
     pgb_path_close(&box);
-    pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)nx0, -(double)ny0 };
-    pgb_mat sctm = (nx0 == 0 && ny0 == 0) ? sh_ctm : pgb_mat_mul(sh_ctm, shift);
-    pgb_raster_clip_mask_mt(&box, sctm, false, nbw, nbh, clip, old.clip != NULL, rc->nthreads);
+    uint8_t *const clip = surf_cut_box(rc->surf, &box, sh_ctm, nx0, ny0, nbw, nbh, rc->nthreads);
     pgb_path_free(&box);
-    if (nx0 == 0 && ny0 == 0 && nbw == rc->surf->w && nbh == rc->surf->h)
-        pgb_surf_set_clip_full(rc->surf, clip);
-    else
-        pgb_surf_set_clip_box(rc->surf, clip, nx0, ny0, nbw, nbh);
+    if (!clip) return -1;
     int r = render_shading_body(rc, sh, sh_num, sh_ctm);
     pgb_surf_restore_clip(rc->surf, old);
     free(clip);
@@ -5591,22 +5630,11 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             int nx1 = PGB_MIN(dcx1, (int)pgb_clampd(ceil(bmaxx) + 1.0, 0.0, (double)dst->w));
             int ny1 = PGB_MIN(dcy1, (int)pgb_clampd(ceil(bmaxy) + 1.0, 0.0, (double)dst->h));
             if (nx0 < nx1 && ny0 < ny1) {
-                int nbw = nx1 - nx0, nbh = ny1 - ny0;
-                box_clip = (uint8_t *)calloc((size_t)nbw * (size_t)nbh, 1);
-                if (box_clip) {
-                    if (dst_clip.clip) surf_copy_clip_subrect(dst, nx0, ny0, nbw, nbh, box_clip);
-                    pgb_path box;
-                    pgb_path_init(&box);
-                    pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
-                    pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)nx0, -(double)ny0 };
-                    pgb_mat sctm = (nx0 == 0 && ny0 == 0) ? full_ctm : pgb_mat_mul(full_ctm, shift);
-                    pgb_raster_clip_mask_mt(&box, sctm, false, nbw, nbh, box_clip, dst_clip.clip != NULL, nthreads);
-                    pgb_path_free(&box);
-                    if (nx0 == 0 && ny0 == 0 && nbw == dst->w && nbh == dst->h)
-                        pgb_surf_set_clip_full(dst, box_clip);
-                    else
-                        pgb_surf_set_clip_box(dst, box_clip, nx0, ny0, nbw, nbh);
-                }
+                pgb_path box;
+                pgb_path_init(&box);
+                pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
+                box_clip = surf_cut_box(dst, &box, full_ctm, nx0, ny0, nx1 - nx0, ny1 - ny0, nthreads);
+                pgb_path_free(&box);
             }
         }
         sub.doc = doc; sub.surf = dst; sub.resources = res;
@@ -5691,13 +5719,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             pgb_path box;
             pgb_path_init(&box);
             pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
-            if (!rect_covers_all(&box, form_to_tex, cw, ch)) {
-                uint8_t *wclip = (uint8_t *)calloc((size_t)cw * (size_t)ch, 1);
-                if (wclip) {
-                    pgb_raster_clip_mask_mt(&box, form_to_tex, false, cw, ch, wclip, false, nthreads);
-                    pgb_surf_set_clip_full(&tex, wclip);
-                }
-            }
+            if (!rect_covers_all(&box, form_to_tex, cw, ch)) (void)surf_cut_box(&tex, &box, form_to_tex, 0, 0, cw, ch, nthreads);
             pgb_path_free(&box);
         }
         uint8_t *box_clip = tex.clip;
@@ -6108,7 +6130,8 @@ static bool mask_inside_rect(pgb_mask_ref *m, int w, int h, float x0, float y0, 
         int bw = m->bw, bh = m->bh;
         int bx0 = bw, by0 = bh, bx1 = 0, by1 = 0;
         for (int y = 0; y < bh; y++) {
-            const uint8_t *row = m->data + (size_t)y * (size_t)bw;
+            if (m->flat && y == 2) y = bh - 1;
+            const uint8_t *row = mask_ref_row(m, y);
             int a = 0, b = bw;
             while (a + 8 <= bw) {
                 uint64_t v;
@@ -6238,18 +6261,24 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
     pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)nx0, -(double)ny0 };
     pgb_mat sctm = (nx0 == 0 && ny0 == 0) ? ctm : pgb_mat_mul(ctm, shift);
 
-    if (rc->clip_ref && rc->clip_ref->refs == 1 &&
+    pgb_mask_ref *flat = NULL;
+    if ((size_t)nbw * (size_t)nbh >= FLAT_FROM && nbh > 3 && (!had || rc->surf->clip_flat) && (flat = mask_ref_alloc_flat(nx0, ny0, nbw, nbh)) &&
+        !surf_cut_flat(rc->surf, cpath, sctm, nx0, ny0, nbw, nbh, flat->data)) {
+        mask_ref_release(flat);
+        flat = NULL;
+    }
+    if (!flat && rc->clip_ref && rc->clip_ref->refs == 1 && !rc->clip_ref->flat &&
         rc->clip_ref->x0 == nx0 && rc->clip_ref->y0 == ny0 &&
         rc->clip_ref->bw == nbw && rc->clip_ref->bh == nbh) {
         rc->clip_ref->has_box = false;
         pgb_raster_clip_mask_mt(cpath, sctm, eo, nbw, nbh, rc->clip_ref->data, had, rc->nthreads);
         rc_apply_clip(rc);
     } else {
-        pgb_mask_ref *nm = mask_ref_alloc_box(nx0, ny0, nbw, nbh);
+        pgb_mask_ref *nm = flat ? flat : mask_ref_alloc_box(nx0, ny0, nbw, nbh);
         if (!nm) return;
-        if (had) surf_copy_clip_subrect(rc->surf, nx0, ny0, nbw, nbh, nm->data);
-        pgb_raster_clip_mask_mt(cpath, sctm, eo, nbw, nbh, nm->data, had, rc->nthreads);
-        if (rc->clip_ref &&
+        if (had && !flat) surf_copy_clip_subrect(rc->surf, nx0, ny0, nbw, nbh, nm->data);
+        if (!flat) pgb_raster_clip_mask_mt(cpath, sctm, eo, nbw, nbh, nm->data, had, rc->nthreads);
+        if (rc->clip_ref && rc->clip_ref->flat == nm->flat &&
             rc->clip_ref->x0 == nx0 && rc->clip_ref->y0 == ny0 &&
             rc->clip_ref->bw == nbw && rc->clip_ref->bh == nbh &&
             memcmp(rc->clip_ref->data, nm->data, nm->size) == 0) {
@@ -6705,7 +6734,7 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
     if (mx0 == 0 && my0 == 0 && mw == ref_surf->w && mh == ref_surf->h)
         pgb_surf_set_clip_full(&probe, (uint8_t *)mask);
     else
-        pgb_surf_set_clip_box(&probe, (uint8_t *)mask, mx0, my0, mw, mh);
+        pgb_surf_set_clip_box(&probe, (uint8_t *)mask, mx0, my0, mw, mh, false);
     px_box box;
     if (!(t.xs > 1e-9) || !(t.ys > 1e-9) || !pgb_mat_invert(p2d, &d2p) || !clip_px_box(&probe, &box)) return true;
     if (pgb_decode_stream(rc->doc, po, rc->nthreads, &t.code, &t.clen) != 0) return true;
@@ -6849,7 +6878,7 @@ static void paint_pattern_mask_box(render_ctx *rc, const pgb_obj *po, int num, b
         /* Straight onto the page, with the bounded shape as the clip */
         pgb_clip_state old = pgb_surf_save_clip(surf);
         if (full_box) pgb_surf_set_clip_full(surf, mask);
-        else pgb_surf_set_clip_box(surf, mask, mx0, my0, mw, mh);
+        else pgb_surf_set_clip_box(surf, mask, mx0, my0, mw, mh, false);
         g->ca = alpha;
         render_shading_obj(rc, sh, sh_num, m);
         g->ca = saved.ca;
@@ -7742,7 +7771,7 @@ static bool show_type3_text(render_ctx *rc, const pgb_obj *font, bool paints, do
             ox = cx0; oy = cy0; bounded = true;
             obj = pgb_surface_create(cx1 - cx0, cy1 - cy0, 0);
             if (!obj.rgba) return false;
-            pgb_surf_set_clip_full(&obj, rc->surf->clip);
+            pgb_surf_set_clip_box(&obj, rc->surf->clip, 0, 0, obj.w, obj.h, rc->surf->clip_flat);
             pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ox, -(double)oy };
             use_ctm = pgb_mat_mul(g->ctm, shift);
         } else {
@@ -8322,7 +8351,8 @@ static bool cuts_whole_pixels(const pgb_surface *s, double x0, double y0, double
     const int ox = s->clip_bounded ? s->clip_x0 : 0, oy = s->clip_bounded ? s->clip_y0 : 0;
     const size_t stride = (size_t)(s->clip_bounded ? s->clip_w : s->w);
     for (int y = ay; y < by; y++) {
-        const uint8_t *m = s->clip + (size_t)(y - oy) * stride;
+        if (s->clip_flat && y > ay + 1 && y < by - 1) continue; /* like the one before */
+        const uint8_t *m = s->clip + (size_t)(s->clip_flat ? pgb_clip_flat_row(y - oy, s->clip_h) : y - oy) * stride;
         unsigned part = 0;
         for (int x = ax - ox; x < bx - ox; x++) part |= (unsigned)((uint8_t)(m[x] - 1u) < 254u);
         if (part) return false;

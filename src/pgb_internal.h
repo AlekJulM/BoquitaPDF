@@ -756,6 +756,7 @@ typedef struct pgb_surface {
     uint16_t *rgba16; /* optional premultiplied RGBA16 [0..65535] (8 bytes/px) */
     uint8_t hi_state; /* 0 = no rgba16, 1 = rgba16 authoritative, 2 = rgba8 authoritative */
     bool clip_bounded; /* when true and clip != NULL, clip covers [clip_x0..+clip_w) x [clip_y0..+clip_h) */
+    bool clip_flat; /* with clip_bounded: all rows but the first and the last are alike, and clip has three: see pgb_clip_flat_row */
     int clip_x0, clip_y0, clip_w, clip_h;
     bool sharp_enlarge; /* image without /Interpolate: exact flat-texel box filter when enlarged */
     bool track_dirty;   /* when true, rasterizers update dirty_x0..dirty_y1 bounds on main thread */
@@ -800,28 +801,33 @@ static inline void pgb_surface_mark_dirty_full(pgb_surface *s) {
     s->dirty_x1 = s->w; s->dirty_y1 = s->h;
 }
 
+/* Which of the three rows of a flat mask that is h high has its row y */
+static inline int pgb_clip_flat_row(int y, int h) { return y <= 0 ? 0 : y >= h - 1 ? 2 : 1; }
+
 typedef struct pgb_clip_state {
     uint8_t *clip;
-    bool bounded;
+    bool bounded, flat;
     int x0, y0, w, h;
 } pgb_clip_state;
 
 static inline pgb_clip_state pgb_surf_save_clip(const pgb_surface *s) {
-    return (pgb_clip_state){ s->clip, s->clip_bounded, s->clip_x0, s->clip_y0, s->clip_w, s->clip_h };
+    return (pgb_clip_state){ s->clip, s->clip_bounded, s->clip_flat, s->clip_x0, s->clip_y0, s->clip_w, s->clip_h };
 }
 
 static inline void pgb_surf_restore_clip(pgb_surface *s, pgb_clip_state c) {
     s->clip = c.clip;
     s->clip_bounded = c.bounded;
+    s->clip_flat = c.flat;
     s->clip_x0 = c.x0;
     s->clip_y0 = c.y0;
     s->clip_w = c.w;
     s->clip_h = c.h;
 }
 
-static inline void pgb_surf_set_clip_box(pgb_surface *s, uint8_t *data, int x0, int y0, int w, int h) {
+static inline void pgb_surf_set_clip_box(pgb_surface *s, uint8_t *data, int x0, int y0, int w, int h, bool flat) {
     s->clip = data;
     s->clip_bounded = (data != NULL);
+    s->clip_flat = flat && data != NULL;
     s->clip_x0 = x0;
     s->clip_y0 = y0;
     s->clip_w = w;
@@ -830,7 +836,7 @@ static inline void pgb_surf_set_clip_box(pgb_surface *s, uint8_t *data, int x0, 
 
 static inline void pgb_surf_set_clip_full(pgb_surface *s, uint8_t *data) {
     s->clip = data;
-    s->clip_bounded = false;
+    s->clip_bounded = s->clip_flat = false;
     s->clip_x0 = 0;
     s->clip_y0 = 0;
     s->clip_w = data ? s->w : 0;
@@ -839,7 +845,7 @@ static inline void pgb_surf_set_clip_full(pgb_surface *s, uint8_t *data) {
 
 static inline void pgb_surf_clear_clip(pgb_surface *s) {
     s->clip = NULL;
-    s->clip_bounded = false;
+    s->clip_bounded = s->clip_flat = false;
     s->clip_x0 = s->clip_y0 = s->clip_w = s->clip_h = 0;
 }
 
@@ -859,6 +865,7 @@ static inline uint8_t pgb_surf_clip_px(const pgb_surface *s, int x, int y) {
     if (!s->clip_bounded) return s->clip[(size_t)y * (size_t)s->w + (size_t)x];
     int rx = x - s->clip_x0, ry = y - s->clip_y0;
     if ((unsigned)rx >= (unsigned)s->clip_w || (unsigned)ry >= (unsigned)s->clip_h) return 0u;
+    if (s->clip_flat) ry = pgb_clip_flat_row(ry, s->clip_h);
     return s->clip[(size_t)ry * (size_t)s->clip_w + (size_t)rx];
 }
 
@@ -867,6 +874,7 @@ static inline const uint8_t *pgb_surf_clip_row(const pgb_surface *s, int y, int 
     if (!s->clip_bounded) { *cx0 = 0; *cx1 = s->w; return s->clip + (size_t)y * (size_t)s->w; }
     int ry = y - s->clip_y0;
     if ((unsigned)ry >= (unsigned)s->clip_h || s->clip_w <= 0) { *cx0 = 0; *cx1 = 0; return NULL; }
+    if (s->clip_flat) ry = pgb_clip_flat_row(ry, s->clip_h);
     *cx0 = s->clip_x0;
     *cx1 = s->clip_x0 + s->clip_w;
     return s->clip + (size_t)ry * (size_t)s->clip_w;
@@ -1173,6 +1181,9 @@ void pgb_raster_stroke_span(const pgb_stroke_plan *s, int *y0, int *y1);
 
 void pgb_raster_clip_mask(const pgb_path *path, pgb_mat ctm, bool even_odd,
                           int w, int h, uint8_t *mask, bool intersect);
+/* Cuts an upright rectangle out of a mask that is w x h and flat (see pgb_clip_flat_row), or that would be so: false, and
+ * nothing done, if it is no such rectangle or the mask would not */
+bool pgb_raster_clip_mask_flat(const pgb_path *path, pgb_mat ctm, int w, int h, uint8_t *mask, bool intersect);
 void pgb_raster_clip_mask_mt(const pgb_path *path, pgb_mat ctm, bool even_odd,
                              int w, int h, uint8_t *mask, bool intersect, int nthreads);
 
