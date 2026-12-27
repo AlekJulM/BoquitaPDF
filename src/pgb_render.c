@@ -1494,16 +1494,26 @@ static inline void flush_stroke_batch_for_path(render_ctx *rc, const pgb_path *p
 
 enum { LT_RUN_NEED = 8, LT_BOX_PAINTS = 64 };
 
+static uint8_t *lt_mask_room(void *to, int x0, int y0, int w, int h) {
+    pgb_mask_ref **m = (pgb_mask_ref **)to;
+    mask_ref_release(*m);
+    *m = mask_ref_alloc_box(x0, y0, w, h);
+    return *m ? (*m)->data : NULL;
+}
+
 /* What the session of rc->lt gathered over a clip mask: its pixels through that mask, and the mask cut by its clips */
 static void lt_over_mask(render_ctx *rc, bool need_clip_mask) {
     pgb_surface_mark_dirty_full(rc->surf);
     const int W = rc->surf->w, H = rc->surf->h;
-    const size_t npx = (size_t)W * (size_t)H;
     if (rc->lt_session < 2 * LT_RUN_NEED && rc->lt_run_need < (1 << 20)) rc->lt_run_need *= 2;
     rc->lt_session = 0;
-    pgb_surface own = pgb_surface_create(W, H, 0);
-    pgb_clip_lt_materialize(rc->lt, &own, need_clip_mask);
-    if (own.rgba) {
+    const bool ink = pgb_clip_lt_has_ink(rc->lt);
+    pgb_surface own = { .w = W, .h = H };
+    if (ink || pgb_clip_lt_is_disk_mode(rc->lt)) own = pgb_surface_create(W, H, 0);
+    pgb_mask_ref *cut = NULL;
+    const pgb_lt_mask want = { lt_mask_room, &cut };
+    pgb_clip_lt_materialize(rc->lt, &own, need_clip_mask ? &want : NULL);
+    if (own.rgba && ink) {
         for (int y = 0; y < H; y++) {
             int rcx0 = 0, rcx1 = W;
             const uint8_t *crow = pgb_surf_clip_row(rc->surf, y, &rcx0, &rcx1);
@@ -1525,35 +1535,33 @@ static void lt_over_mask(render_ctx *rc, bool need_clip_mask) {
             }
         }
     }
-    if (need_clip_mask && own.clip) {
-        if (!rc->clip_ref) {
-            rc->clip_ref = mask_ref_alloc_box(0, 0, W, H);
+    if (cut) {
+        /* What both let through, in the box they share */
+        int x0, y0, x1, y1;
+        pgb_surf_clip_bounds(rc->surf, &x0, &y0, &x1, &y1);
+        x0 = PGB_MAX(x0, cut->x0); y0 = PGB_MAX(y0, cut->y0);
+        x1 = PGB_MIN(x1, cut->x0 + cut->bw); y1 = PGB_MIN(y1, cut->y0 + cut->bh);
+        pgb_mask_ref *both = mask_ref_alloc_box(x0, y0, x1 - x0, y1 - y0);
+        if (both) {
             if (rc->clip_ref) {
-                if (rc->surf->clip) {
-                    surf_copy_clip_to_full(rc->surf, rc->clip_ref->data);
-                    for (size_t i = 0; i < npx; i++) {
-                        rc->clip_ref->data[i] = (uint8_t)(((uint32_t)rc->clip_ref->data[i] * own.clip[i] + 127u) / 255u);
-                    }
-                } else {
-                    memcpy(rc->clip_ref->data, own.clip, npx);
-                }
+                memcpy(both->cut, rc->clip_ref->cut, sizeof(both->cut));
+                both->n_cut = rc->clip_ref->n_cut;
             }
-        } else if (mask_ref_ensure_unique_box(&rc->clip_ref)) {
-            pgb_mask_ref *m = rc->clip_ref;
-            for (int y = 0; y < m->bh; y++) {
-                uint8_t *dst_row = m->data + (size_t)y * (size_t)m->bw;
-                const uint8_t *src_row = own.clip + (size_t)(m->y0 + y) * (size_t)W + (size_t)m->x0;
-                for (int x = 0; x < m->bw; x++) {
-                    dst_row[x] = (uint8_t)(((uint32_t)dst_row[x] * src_row[x] + 127u) / 255u);
-                }
+            for (int y = 0; y < both->bh; y++) {
+                int cx0 = 0, cx1 = 0;
+                const uint8_t *const old = pgb_surf_clip_row(rc->surf, y0 + y, &cx0, &cx1);
+                const uint8_t *const own_row = cut->data + (size_t)(y0 + y - cut->y0) * (size_t)cut->bw + (size_t)(x0 - cut->x0);
+                uint8_t *const dst = both->data + (size_t)y * (size_t)both->bw;
+                for (int x = 0; x < both->bw; x++)
+                    dst[x] = old ? (uint8_t)(((uint32_t)old[x0 + x - cx0] * own_row[x] + 127u) / 255u) : own_row[x];
             }
-            m->has_box = false;
+            mask_ref_release(rc->clip_ref);
+            rc->clip_ref = both;
         }
+        mask_ref_release(cut);
         rc_apply_clip(rc);
         rc->stk[rc->sp].clip_is_rect = false;
     }
-    free(own.clip);
-    pgb_surf_clear_clip(&own);
     pgb_surface_free(&own);
 }
 
@@ -1570,13 +1578,13 @@ static inline void materialize_lt_if_active(render_ctx *rc, bool need_clip_mask)
             ensure_bg_cleared(rc);
             pgb_surface_begin_u8_write(rc->surf);
         }
-        if (need_clip_mask && !rc->clip_ref) {
-            rc->clip_ref = mask_ref_alloc_box(0, 0, rc->surf->w, rc->surf->h);
-            rc_apply_clip(rc);
+        if (rc->lt_session > 0) {
+            lt_over_mask(rc, need_clip_mask);
+        } else {
+            const pgb_lt_mask want = { lt_mask_room, &rc->clip_ref };
+            pgb_clip_lt_materialize(rc->lt, rc->surf, need_clip_mask ? &want : NULL);
+            if (need_clip_mask) rc_apply_clip(rc);
         }
-        if (rc->lt_session > 0) lt_over_mask(rc, need_clip_mask);
-        else pgb_clip_lt_materialize(rc->lt, rc->surf, need_clip_mask);
-        if (rc->clip_ref) rc->clip_ref->has_box = false;
         if (need_clip_mask && rc->lt_is_box) {
             for (int k = rc->lt_base_sp; k <= rc->sp; k++) {
                 rc->stk[k].clip_is_rect = true;

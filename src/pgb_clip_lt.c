@@ -70,6 +70,13 @@ typedef struct lt_disk_blk {
 /* What tells whether an arc has anything to do with a sector */
 typedef struct lt_arc_key { double th0, th1, r2_lo; } lt_arc_key;
 
+/* The plane, and which blocks of each row were written: the rest is zero, and its memory is not even read */
+typedef struct lt_plane {
+    uint32_t *diff;
+    uint64_t *seen; /* a bit for each 1 << shift columns */
+    int w, shift;
+} lt_plane;
+
 /* A clip that waits: its arcs, up to those of the next one, and the colour there was when it came */
 typedef struct lt_waiting {
     int arcs_end;
@@ -143,7 +150,7 @@ struct pgb_clip_lt {
     int dirty_y0, dirty_y1;
 
     /* Right-to-left modular Q23 suffix-difference plane (W*H*4 * 4 bytes = 16 MB @ 1000^2) */
-    uint32_t *diff;
+    lt_plane plane;
 };
 
 static PGB_ALWAYS_INLINE double lt_min(double a, double b) { return a < b ? a : b; }
@@ -552,16 +559,18 @@ static inline double lt_solve_mono_coord(double p0, double p1, double p2, double
     return t;
 }
 
-static inline void lt_emit_cell(uint32_t *diff, int W, int row, int col,
+static inline void lt_emit_cell(const lt_plane *pl, int row, int col,
                                 double dy, double x_dy,
                                 int32_t dr, int32_t dg, int32_t db, int32_t da) {
+    const int W = pl->w;
     if (col < 0) {
         /* Entirely to the left of x=0: contributes zero to all columns 0..W-1 */
         return;
     }
     if (col >= W) {
         /* Entirely at/right of x=W: contributes full L to all columns 0..W-1 -> add L at W-1 */
-        uint32_t *p = diff + ((size_t)row * (size_t)W + (size_t)(W - 1)) * 4u;
+        uint32_t *p = pl->diff + ((size_t)row * (size_t)W + (size_t)(W - 1)) * 4u;
+        pl->seen[row] |= 1ULL << ((W - 1) >> pl->shift);
         p[0] += (uint32_t)(int32_t)llround((double)dr * dy);
         p[1] += (uint32_t)(int32_t)llround((double)dg * dy);
         p[2] += (uint32_t)(int32_t)llround((double)db * dy);
@@ -576,7 +585,8 @@ static inline void lt_emit_cell(uint32_t *diff, int W, int row, int col,
     int32_t pg = (int32_t)llround((double)dg * x_dy);
     int32_t pb = (int32_t)llround((double)db * x_dy);
     int32_t pa = da ? (int32_t)llround((double)da * x_dy) : 0;
-    uint32_t *pk = diff + ((size_t)row * (size_t)W + (size_t)col) * 4u;
+    uint32_t *pk = pl->diff + ((size_t)row * (size_t)W + (size_t)col) * 4u;
+    pl->seen[row] |= (1ULL << (col >> pl->shift)) | (1ULL << (PGB_MAX(col - 1, 0) >> pl->shift));
     pk[0] += (uint32_t)pr;
     pk[1] += (uint32_t)pg;
     pk[2] += (uint32_t)pb;
@@ -592,8 +602,9 @@ static inline void lt_emit_cell(uint32_t *diff, int W, int row, int col,
 
 /* Integrate one x- and y-monotone cubic piece clipped to horizontal row band [band_y0, band_y1). */
 static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
-                                   uint32_t *diff, int W,
+                                   const lt_plane *pl,
                                    int32_t dr, int32_t dg, int32_t db, int32_t da) {
+    const int W = pl->w;
     double y0 = m->y0, y1 = m->y3;
     if (fabs(y1 - y0) < 1e-12) return;
     bool y_inc = (y1 > y0);
@@ -630,7 +641,7 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
     if (r0 == r1 && col0 == col1) {
         double dy = cy1 - cy0;
         double x_dy = (col0 >= 0 && col0 < W) ? lt_cubic_x_dy_integral(&c, (double)col0) : 0.0;
-        lt_emit_cell(diff, W, r0, col0, dy, x_dy, dr, dg, db, da);
+        lt_emit_cell(pl, r0, col0, dy, x_dy, dr, dg, db, da);
         return;
     }
 
@@ -651,7 +662,7 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
                 next_y = cy1;
                 un = 1.0;
             }
-            lt_emit_cell(diff, W, cur_r, W, next_y - cur_y, 0.0, dr, dg, db, da);
+            lt_emit_cell(pl, cur_r, W, next_y - cur_y, 0.0, dr, dg, db, da);
             u = un;
             cur_y = next_y;
             cur_r += y_inc ? 1 : -1;
@@ -705,7 +716,7 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
         double dy = seg.y3 - seg.y0;
         if (fabs(dy) > 1e-13) {
             double x_dy = (cur_c >= 0 && cur_c < W) ? lt_cubic_x_dy_integral(&seg, (double)cur_c) : 0.0;
-            lt_emit_cell(diff, W, cur_r, cur_c, dy, x_dy, dr, dg, db, da);
+            lt_emit_cell(pl, cur_r, cur_c, dy, x_dy, dr, dg, db, da);
         }
         u = un;
         cur_x = seg.x3;
@@ -717,7 +728,7 @@ static void lt_integrate_mono_band(const lt_cubic *m, int band_y0, int band_y1,
 
 /* Split an arbitrary cubic at its x- and y-extrema and integrate each monotone piece in [band_y0, band_y1). */
 static void lt_integrate_cubic_band(const lt_cubic *c, int band_y0, int band_y1,
-                                    uint32_t *diff, int W,
+                                    const lt_plane *pl,
                                     int32_t dr, int32_t dg, int32_t db, int32_t da) {
     /* Fast path: control polygon already x- and y-monotone -> zero quadratic roots / zero sqrt()! */
     bool x_mono = (c->x0 <= c->x1 && c->x1 <= c->x2 && c->x2 <= c->x3) ||
@@ -725,7 +736,7 @@ static void lt_integrate_cubic_band(const lt_cubic *c, int band_y0, int band_y1,
     bool y_mono = (c->y0 <= c->y1 && c->y1 <= c->y2 && c->y2 <= c->y3) ||
                   (c->y0 >= c->y1 && c->y1 >= c->y2 && c->y2 >= c->y3);
     if (x_mono && y_mono) {
-        lt_integrate_mono_band(c, band_y0, band_y1, diff, W, dr, dg, db, da);
+        lt_integrate_mono_band(c, band_y0, band_y1, pl, dr, dg, db, da);
         return;
     }
 
@@ -760,7 +771,7 @@ static void lt_integrate_cubic_band(const lt_cubic *c, int band_y0, int band_y1,
         double t1 = (i < ns) ? splits[i] : 1.0;
         if (t1 - t0 > 1e-9) {
             lt_cubic sub = lt_sub_cubic(c, t0, t1);
-            lt_integrate_mono_band(&sub, band_y0, band_y1, diff, W, dr, dg, db, da);
+            lt_integrate_mono_band(&sub, band_y0, band_y1, pl, dr, dg, db, da);
         }
         t0 = t1;
     }
@@ -786,13 +797,11 @@ static void lt_band_worker(int task_idx, int wid, void *v) {
 
     const lt_dead_arc *dead = bc->dead;
     int nd = bc->n_dead;
-    uint32_t *diff = lt->diff;
-    int W = lt->w;
     float fy0 = (float)y0, fy1 = (float)y1;
 
     for (int i = 0; i < nd; i++) {
         if (dead[i].ymax <= fy0 || dead[i].ymin >= fy1) continue;
-        lt_integrate_cubic_band(&dead[i].c, y0, y1, diff, W,
+        lt_integrate_cubic_band(&dead[i].c, y0, y1, &lt->plane,
                                 dead[i].dr, dead[i].dg, dead[i].db, dead[i].da);
     }
 }
@@ -800,8 +809,12 @@ static void lt_band_worker(int task_idx, int wid, void *v) {
 static bool lt_ensure_diff(pgb_clip_lt *lt) {
     if (lt->diff_ready) return true;
     size_t n = (size_t)lt->w * (size_t)lt->h * 4u;
-    lt->diff = (uint32_t *)calloc(n, sizeof(uint32_t));
-    if (!lt->diff) return false;
+    lt_plane *pl = &lt->plane;
+    pl->w = lt->w;
+    for (pl->shift = 4; (lt->w - 1) >> pl->shift >= 64;) pl->shift++;
+    pl->diff = (uint32_t *)calloc(n, sizeof(uint32_t));
+    pl->seen = pl->diff ? (uint64_t *)calloc((size_t)lt->h, sizeof(uint64_t)) : NULL;
+    if (!pl->seen) { free(pl->diff); pl->diff = NULL; return false; }
     lt->diff_ready = true;
     return true;
 }
@@ -1667,7 +1680,8 @@ void pgb_clip_lt_free(pgb_clip_lt *lt) {
     free(lt->scratch);
     free(lt->dead);
     free(lt->disks);
-    free(lt->diff);
+    free(lt->plane.diff);
+    free(lt->plane.seen);
     free(lt);
 }
 
@@ -2265,14 +2279,22 @@ bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
  * ============================================================================ */
 
 typedef struct lt_scan_ctx {
-    uint32_t *diff;
+    const lt_plane *plane;
     uint8_t *rgba;
-    int w, h;
     int base_y, end_y;
     int32_t u0[4];
     bool overlay;
     int band_rows;
 } lt_scan_ctx;
+
+/* Going left from `to`: the start of the columns that are all written (true) or all zero (false) */
+static inline bool lt_next_run(const lt_plane *pl, uint64_t seen, int to, int *from) {
+    const int b = (to - 1) >> pl->shift;
+    const bool written = (seen >> b) & 1u;
+    const uint64_t other = (written ? ~seen : seen) & ((1ULL << b) - 1u);
+    *from = other ? (64 - __builtin_clzll(other)) << pl->shift : 0;
+    return written;
+}
 
 static inline uint8_t lt_q23_blend_u8(int32_t premul_q23, uint8_t dst_u8, int32_t inv_q23) {
     int64_t v = ((int64_t)premul_q23 * 255 + (int64_t)dst_u8 * (int64_t)inv_q23 + (LT_SCALE_I >> 1)) >> 23;
@@ -2283,47 +2305,40 @@ static inline uint8_t lt_q23_blend_u8(int32_t premul_q23, uint8_t dst_u8, int32_
 
 static void lt_scan_worker(int task_idx, int wid, void *v) {
     (void)wid;
-    lt_scan_ctx *sc = (lt_scan_ctx *)v;
-    int y0 = sc->base_y + task_idx * sc->band_rows;
-    int y1 = y0 + sc->band_rows;
-    if (y1 > sc->end_y) y1 = sc->end_y;
-    int W = sc->w;
-    size_t row_bytes = (size_t)W * 4u * sizeof(uint32_t);
+    const lt_scan_ctx *sc = (const lt_scan_ctx *)v;
+    const lt_plane *const pl = sc->plane;
+    const int y0 = sc->base_y + task_idx * sc->band_rows, y1 = PGB_MIN(y0 + sc->band_rows, sc->end_y);
+    const size_t W = (size_t)pl->w;
+    /* Sums this small are what is left of rounding: over any pixel they leave it as it was */
+    enum { NOTHING = 8000 };
 
-    if (!sc->overlay) {
-        for (int y = y0; y < y1; y++) {
-            uint32_t *drow = sc->diff + (size_t)y * (size_t)W * 4u;
-            uint8_t *out = sc->rgba + (size_t)y * (size_t)W * 4u;
-            uint32_t ar = (uint32_t)sc->u0[0];
-            uint32_t ag = (uint32_t)sc->u0[1];
-            uint32_t ab = (uint32_t)sc->u0[2];
-            for (int x = W - 1; x >= 0; x--) {
-                ar += drow[x * 4 + 0];
-                ag += drow[x * 4 + 1];
-                ab += drow[x * 4 + 2];
-                out[x * 4 + 0] = lt_q23_to_u8((int32_t)ar);
-                out[x * 4 + 1] = lt_q23_to_u8((int32_t)ag);
-                out[x * 4 + 2] = lt_q23_to_u8((int32_t)ab);
-                out[x * 4 + 3] = 255;
-            }
-            memset(drow, 0, row_bytes);
-        }
-    } else {
-        for (int y = y0; y < y1; y++) {
-            uint32_t *drow = sc->diff + (size_t)y * (size_t)W * 4u;
-            uint8_t *out = sc->rgba + (size_t)y * (size_t)W * 4u;
-            uint32_t ar = (uint32_t)sc->u0[0];
-            uint32_t ag = (uint32_t)sc->u0[1];
-            uint32_t ab = (uint32_t)sc->u0[2];
-            uint32_t aa = (uint32_t)sc->u0[3];
-            for (int x = W - 1; x >= 0; x--) {
-                ar += drow[x * 4 + 0];
-                ag += drow[x * 4 + 1];
-                ab += drow[x * 4 + 2];
-                aa += drow[x * 4 + 3];
-                int32_t sa = (int32_t)aa;
+    for (int y = y0; y < y1; y++) {
+        uint32_t *const drow = pl->diff + (size_t)y * W * 4u;
+        uint8_t *const out = sc->rgba + (size_t)y * W * 4u;
+        const uint64_t seen = pl->seen[y];
+        uint32_t ar = (uint32_t)sc->u0[0], ag = (uint32_t)sc->u0[1], ab = (uint32_t)sc->u0[2], aa = (uint32_t)sc->u0[3];
+        for (int to = pl->w, from; to > 0; to = from) {
+            const bool written = lt_next_run(pl, seen, to, &from);
+            if (!written) { /* the same colour all along */
+                const int32_t sa = sc->overlay ? (int32_t)aa : LT_SCALE_I;
                 if (sa <= 0) continue;
-                uint8_t *dp = out + x * 4;
+                if (sa >= LT_SCALE_I) {
+                    const uint8_t px[4] = { lt_q23_to_u8((int32_t)ar), lt_q23_to_u8((int32_t)ag), lt_q23_to_u8((int32_t)ab), 255 };
+                    for (int x = from; x < to; x++) memcpy(out + (size_t)x * 4u, px, 4);
+                    continue;
+                }
+                if (sa <= NOTHING && abs((int32_t)ar) <= NOTHING && abs((int32_t)ag) <= NOTHING && abs((int32_t)ab) <= NOTHING) continue;
+            }
+            for (int x = to - 1; x >= from; x--) {
+                if (written) {
+                    ar += drow[x * 4 + 0];
+                    ag += drow[x * 4 + 1];
+                    ab += drow[x * 4 + 2];
+                    aa += drow[x * 4 + 3];
+                }
+                uint8_t *dp = out + (size_t)x * 4u;
+                const int32_t sa = sc->overlay ? (int32_t)aa : LT_SCALE_I;
+                if (sa <= 0) continue;
                 if (sa >= LT_SCALE_I) {
                     dp[0] = lt_q23_to_u8((int32_t)ar);
                     dp[1] = lt_q23_to_u8((int32_t)ag);
@@ -2337,8 +2352,53 @@ static void lt_scan_worker(int task_idx, int wid, void *v) {
                     dp[3] = lt_q23_blend_u8(sa, dp[3], inv_q);
                 }
             }
-            memset(drow, 0, row_bytes);
+            if (written) memset(drow + (size_t)from * 4u, 0, (size_t)(to - from) * 4u * sizeof(uint32_t));
         }
+        pl->seen[y] = 0;
+    }
+}
+
+/* The clip that is left, out of what its arcs wrote on the plane: only the box outside which it is zero is asked for */
+static void lt_mask_from_plane(pgb_clip_lt *lt, const pgb_lt_mask *mask) {
+    const lt_plane *const pl = &lt->plane;
+    const size_t W = (size_t)pl->w;
+    int x0 = pl->w, x1 = 0;
+    for (int y = lt->dirty_y0; y < lt->dirty_y1; y++) {
+        const uint64_t seen = pl->seen[y];
+        if (!seen) continue;
+        const int lo = __builtin_ctzll(seen) << pl->shift, hi = PGB_MIN((64 - __builtin_clzll(seen)) << pl->shift, pl->w);
+        x1 = PGB_MAX(x1, hi);
+        if (lo >= x0) continue;
+        /* To the left of all that is written there is nothing, unless the clip goes on past the edge of the page */
+        uint32_t acc = 0;
+        for (int to = hi, from; to > lo; to = from)
+            if (lt_next_run(pl, seen, to, &from))
+                for (int x = from; x < to; x++) acc += pl->diff[((size_t)y * W + (size_t)x) * 4u];
+        x0 = lt_q23_to_u8((int32_t)acc) ? 0 : lo;
+    }
+    const int y0 = lt->dirty_y0, y1 = lt->dirty_y1, bw = x1 - x0;
+    const bool none = x0 >= x1 || y0 >= y1;
+    uint8_t *const m = none ? mask->room(mask->to, 0, 0, 0, 0) : mask->room(mask->to, x0, y0, bw, y1 - y0);
+    if (none) return;
+    for (int y = y0; y < y1; y++) {
+        uint32_t *const drow = pl->diff + (size_t)y * W * 4u;
+        uint8_t *const crow = m ? m + (size_t)(y - y0) * (size_t)bw : NULL;
+        const uint64_t seen = pl->seen[y];
+        uint32_t acc = 0;
+        for (int to = x1, from; to > x0; to = from) {
+            const bool written = lt_next_run(pl, seen, to, &from);
+            from = PGB_MAX(from, x0);
+            if (!written) {
+                if (crow) memset(crow + (from - x0), lt_q23_to_u8((int32_t)acc), (size_t)(to - from));
+                continue;
+            }
+            for (int x = to - 1; x >= from; x--) {
+                acc += drow[(size_t)x * 4u];
+                if (crow) crow[x - x0] = lt_q23_to_u8((int32_t)acc);
+            }
+            memset(drow + (size_t)from * 4u, 0, (size_t)(to - from) * 4u * sizeof(uint32_t));
+        }
+        pl->seen[y] = 0;
     }
 }
 
@@ -2681,7 +2741,7 @@ static void lt_disk_tile_row_worker(int ty_idx, int wid, void *v) {
     }
 }
 
-void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_mask) {
+void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, const pgb_lt_mask *mask) {
     if (!lt || !lt->active) return;
 
     if (lt->disk_mode) {
@@ -2720,12 +2780,9 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
                     }
                     b2[s] = (lt_disk_blk){ cx, cy, rin };
                 }
-                if (need_clip_mask && !surf->clip) {
-                    pgb_surf_set_clip_full(surf, (uint8_t *)malloc((size_t)surf->w * (size_t)surf->h));
-                }
                 lt_disk_mat_ctx dctx = {
                     lt->disks, N, b1, nb1, b2, nb2,
-                    surf->rgba, need_clip_mask ? surf->clip : NULL,
+                    surf->rgba, mask ? mask->room(mask->to, 0, 0, surf->w, surf->h) : NULL,
                     surf->w, surf->h,
                     lt_pack_q23_rgba8(lt->q_cur), lt->overlay_mode
                 };
@@ -2736,10 +2793,9 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
             }
             free(b1);
             free(b2);
-        } else if (need_clip_mask) {
-            size_t npx = (size_t)surf->w * (size_t)surf->h;
-            if (!surf->clip) pgb_surf_set_clip_full(surf, (uint8_t *)malloc(npx));
-            if (surf->clip) memset(surf->clip, lt->is_empty ? 0u : 255u, npx);
+        } else if (mask) {
+            uint8_t *m = mask->room(mask->to, 0, 0, surf->w, surf->h);
+            if (m) memset(m, lt->is_empty ? 0u : 255u, (size_t)surf->w * (size_t)surf->h);
         }
         lt->n_disks = 0;
         lt->disk_mode = false;
@@ -2768,58 +2824,34 @@ void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_
     /* 2. Materialize accumulated pixels onto surf->rgba over dirty rows (zeroes diff in-place!) */
     if (lt->diff_ready && lt->dirty_y0 < lt->dirty_y1) {
         pgb_surface_mark_dirty(surf, 0, lt->dirty_y0, surf->w, lt->dirty_y1);
-        int span = lt->dirty_y1 - lt->dirty_y0;
-        int n_bands = lt->nthreads * 4;
-        if (n_bands < 4) n_bands = 4;
-        if (n_bands > span) n_bands = span;
-        int band_rows = (span + n_bands - 1) / n_bands;
-        int actual_bands = (span + band_rows - 1) / band_rows;
-        lt_scan_ctx sc = { lt->diff, surf->rgba, lt->w, lt->h,
-                           lt->dirty_y0, lt->dirty_y1,
+        const int span = lt->dirty_y1 - lt->dirty_y0;
+        lt_scan_ctx sc = { &lt->plane, surf->rgba, lt->dirty_y0, lt->dirty_y1,
                            { lt->q_u0[0], lt->q_u0[1], lt->q_u0[2], lt->q_u0[3] },
-                           lt->overlay_mode, band_rows };
-        pgb_parallel_for_work(actual_bands, lt->nthreads, (uint64_t)span * (uint64_t)lt->w * 2u, lt_scan_worker, &sc);
+                           lt->overlay_mode, LT_BAND_ROWS };
+        uint64_t cols = 0;
+        for (int y = lt->dirty_y0; y < lt->dirty_y1; y++) cols += (uint64_t)__builtin_popcountll(lt->plane.seen[y]) << lt->plane.shift;
+        pgb_parallel_for_work((span + LT_BAND_ROWS - 1) / LT_BAND_ROWS, lt->nthreads,
+                              cols * 4u + (uint64_t)span * (uint64_t)lt->w / 4u, lt_scan_worker, &sc);
     }
     lt->dirty_y0 = lt->h;
     lt->dirty_y1 = 0;
 
-    /* 3. If continuing mid-page, materialize exact live boundary S_t into surf->clip! */
-    if (need_clip_mask) {
-        size_t npx = (size_t)surf->w * (size_t)surf->h;
-        if (!surf->clip) pgb_surf_set_clip_full(surf, (uint8_t *)malloc(npx));
-        if (surf->clip) {
-            if (lt->is_empty || lt->n_chunks == 0) {
-                memset(surf->clip, 0, npx);
-            } else {
-                /* Reuse already-zeroed diff to integrate indicator 1_{S_t} with exact Green's theorem! */
-                if (lt_ensure_diff(lt)) {
-                    lt->n_dead = 0;
-                    lt->dirty_y0 = lt->h;
-                    lt->dirty_y1 = 0;
-                    for (int ci = 0; ci < lt->n_chunks; ci++) {
-                        const lt_chunk *ch = &lt->chunks[ci];
-                        for (int i = 0; i < ch->n; i++) {
-                            lt_push_dead(lt, &ch->arcs[i].c, 0, 0, 0, 0, LT_SCALE_I, 0, 0, 0);
-                        }
-                    }
-                    lt_flush_dead(lt);
-                    memset(surf->clip, 0, npx);
-                    size_t row_bytes = (size_t)lt->w * 4u * sizeof(uint32_t);
-                    for (int y = lt->dirty_y0; y < lt->dirty_y1; y++) {
-                        uint32_t *drow = lt->diff + (size_t)y * (size_t)lt->w * 4u;
-                        uint8_t *crow = surf->clip + (size_t)y * (size_t)lt->w;
-                        uint32_t acc = 0;
-                        for (int x = lt->w - 1; x >= 0; x--) {
-                            acc += drow[x * 4 + 0];
-                            crow[x] = lt_q23_to_u8((int32_t)acc);
-                        }
-                        memset(drow, 0, row_bytes);
-                    }
-                    lt->dirty_y0 = lt->h;
-                    lt->dirty_y1 = 0;
+    /* 3. If continuing mid-page, the exact live boundary S_t as a clip mask */
+    if (mask) {
+        if (!lt->is_empty && lt->n_chunks > 0 && lt_ensure_diff(lt)) {
+            /* Reuse already-zeroed diff to integrate indicator 1_{S_t} with exact Green's theorem! */
+            lt->n_dead = 0;
+            for (int ci = 0; ci < lt->n_chunks; ci++) {
+                const lt_chunk *ch = &lt->chunks[ci];
+                for (int i = 0; i < ch->n; i++) {
+                    lt_push_dead(lt, &ch->arcs[i].c, 0, 0, 0, 0, LT_SCALE_I, 0, 0, 0);
                 }
             }
+            lt_flush_dead(lt);
         }
+        lt_mask_from_plane(lt, mask);
+        lt->dirty_y0 = lt->h;
+        lt->dirty_y1 = 0;
     }
 
     /* Reset engine to inactive while keeping zeroed diff buffer for next group (zero page faults!) */

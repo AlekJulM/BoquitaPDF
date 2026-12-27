@@ -1119,7 +1119,14 @@ bool pgb_clip_lt_paint_full(pgb_clip_lt *lt, float r, float g, float b, float al
 bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bool overlay);
 bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
                        float r, float g, float b, float alpha, pgb_blend_mode bm);
-void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, bool need_clip_mask);
+/* Who takes the clip mask: it is asked for w * h bytes for the box at x0, y0, outside which there is nothing (all of it if
+ * empty). NULL if there is no memory */
+typedef struct pgb_lt_mask {
+    uint8_t *(*room)(void *to, int x0, int y0, int w, int h);
+    void *to;
+} pgb_lt_mask;
+/* Its pixels onto the surface and, if `mask` is not NULL, the clip that is left */
+void pgb_clip_lt_materialize(pgb_clip_lt *lt, pgb_surface *surf, const pgb_lt_mask *mask);
 
 /* Rasterize filled path into surface (or into 8-bit clip mask if out_mask != NULL). */
 void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
