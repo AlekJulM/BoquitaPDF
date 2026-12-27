@@ -812,7 +812,8 @@ static void lt_flush_dead(pgb_clip_lt *lt) {
     int span = lt->dirty_y1 - lt->dirty_y0;
     int actual_bands = (span + LT_BAND_ROWS - 1) / LT_BAND_ROWS;
     lt_band_task_ctx bc = { lt, lt->dirty_y0, lt->dirty_y1, LT_BAND_ROWS, lt->dead, lt->n_dead };
-    pgb_parallel_for_work(actual_bands, lt->nthreads, (uint64_t)lt->n_dead * 1000u, lt_band_worker, &bc);
+    const uint64_t lt_work = (lt->n_dead >= 64) ? ((uint64_t)lt->n_dead * 4000u) : 0u;
+    pgb_parallel_for_work(actual_bands, lt->nthreads, lt_work, lt_band_worker, &bc);
     lt->n_dead = 0;
 }
 

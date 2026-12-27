@@ -2451,7 +2451,7 @@ static void later_piled_free(pgb_later *l) {
 /* Jobs that lie one on another: they are made ready all at once, and then each strip of the page goes through them */
 static void later_draw_piled(pgb_later *l, bool ready) {
     if (!ready) {
-        const uint64_t plan_work = (uint64_t)(l->work * (LATER_WORK_NS * 0.5));
+        const uint64_t plan_work = (uint64_t)(l->work * (LATER_WORK_NS * 0.25));
         pgb_parallel_for_work((int)((l->n + LATER_PIECE - 1u) / LATER_PIECE), l->nthreads, plan_work, later_plan_task, l);
         (void)later_spans(l);
     }
