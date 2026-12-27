@@ -4947,7 +4947,10 @@ static void groups_look_task(int idx, int wid, void *v) {
 static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign, overlap_list *over, int nthreads) {
     const size_t n = p->subs_len;
     if (n > 1000000u || p->pts_len >= SUB_MAY_OVERLAP) return false;
-    sub_box *box = (sub_box *)malloc(n * (sizeof(sub_box) + 3u * sizeof(uint32_t) + 1u) + sizeof(uint32_t));
+    enum { SUB_STK = 64 };
+    uint64_t box_stk[(SUB_STK * (sizeof(sub_box) + 3u * sizeof(uint32_t) + 1u) + sizeof(uint32_t) + 7u) / 8u];
+    const size_t box_bytes = n * (sizeof(sub_box) + 3u * sizeof(uint32_t) + 1u) + sizeof(uint32_t);
+    sub_box *box = (n <= SUB_STK) ? (sub_box *)box_stk : (sub_box *)malloc(box_bytes);
     if (!box) return false;
     uint32_t *up = (uint32_t *)(box + n), *start = up + n, *list = start + n + 1u;
     int8_t *signs = (int8_t *)(list + n); /* by place in `list` */
@@ -4956,7 +4959,7 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
         const pgb_pt *q = p->pts + sp->start;
         sub_box v = { 1e30f, -1e30f, 1e30f, -1e30f, (uint32_t)i };
         for (uint32_t k = 0; k < sp->count; k++) {
-            if (!isfinite(q[k].x) || !isfinite(q[k].y)) { free(box); return false; }
+            if (!isfinite(q[k].x) || !isfinite(q[k].y)) { if (box != (sub_box *)box_stk) free(box); return false; }
             v.x0 = PGB_MIN(v.x0, q[k].x); v.x1 = PGB_MAX(v.x1, q[k].x);
             v.y0 = PGB_MIN(v.y0, q[k].y); v.y1 = PGB_MAX(v.y1, q[k].y);
         }
@@ -4971,7 +4974,7 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
     for (size_t i = 0; i < n; i++) {
         const uint16_t pi = p->subs[box[i].sub].sign != 0 ? p->subs[box[i].sub].piece : 0u;
         for (size_t j = i + 1; j < n && box[j].x0 <= box[i].x1; j++) {
-            if (budget-- == 0) { free(cvx.q); free(box); return false; }
+            if (budget-- == 0) { free(cvx.q); if (box != (sub_box *)box_stk) free(box); return false; }
             if (box[j].y0 > box[i].y1 || box[j].y1 < box[i].y0) continue;
             if (find_root(up, (uint32_t)i) == find_root(up, (uint32_t)j)) continue;
             const uint16_t pj = p->subs[box[j].sub].sign != 0 ? p->subs[box[j].sub].piece : 0u;
@@ -4992,9 +4995,9 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
     }
 
     groups_look look = { p, list, start, signs, most_pts, most_subs, {{0}} };
-    const uint64_t look_work = (uint64_t)p->pts_len * 10u;
+    const uint64_t look_work = (uint64_t)p->pts_len * (most_subs > 1u ? 50u : 12u);
     const int pieces = pgb_parallel_worth(look_work, nthreads)
-                     ? PGB_MIN(PGB_MIN(nthreads * 2, 32), (int)(p->pts_len / 4096u))
+                     ? PGB_MIN(PGB_MIN(nthreads * 2, 32), (int)(p->pts_len / 2048u))
                      : 1;
     for (int k = 0; k < pieces; k++) {
         look.piece[k].from = n * (size_t)k / (size_t)pieces;
@@ -5008,7 +5011,7 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
         for (size_t i = 0; i < look.piece[k].over.n; i++) overlap_add(over, look.piece[k].over.v[i]);
         free(look.piece[k].over.v);
     }
-    if (failed) { free(box); return false; }
+    if (failed) { if (box != (sub_box *)box_stk) free(box); return false; }
     int first = 0;
     for (int pass = 0; pass < 2 && first == 0; pass++) {
         for (size_t k = 0; k < n && first == 0; k++) {
@@ -5028,7 +5031,7 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
         }
         overlap_add(over, v);
     }
-    free(box);
+    if (box != (sub_box *)box_stk) free(box);
     *sign = first;
     return true;
 }
@@ -5658,17 +5661,21 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
 
     /* General exact analytical scanline rasterizer (zero brittle thin-needle shortcuts)! */
     /* Build edge list + per-row bucket list (clipped to [0, H)) */
+    enum { EDGE_STK = 256, SUB_NE_STK = 64 };
+    rast_edge edges_stk[EDGE_STK];
+    uint32_t sub_ne_stk[SUB_NE_STK];
     size_t max_edges = path->pts_len + path->subs_len;
-    rast_edge *edges = (rast_edge *)malloc(max_edges * sizeof(rast_edge));
+    rast_edge *edges = (!plan && max_edges <= EDGE_STK) ? edges_stk : (rast_edge *)malloc(max_edges * sizeof(rast_edge));
     if (!edges) {
         if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H);
         return;
     }
     size_t ne = 0;
+    double dy_sum = 0.0;
     int y_min = H, y_max = 0;
     int x_min = W, x_max = 0;
     float ylo = 1e30f, yhi = -1e30f, xlo = 1e30f, xhi = -1e30f;
-    uint32_t *sub_ne = path->simple ? NULL : (uint32_t *)malloc(path->subs_len * sizeof(uint32_t)); /* edges up to each one */
+    uint32_t *sub_ne = path->simple ? NULL : (path->subs_len <= SUB_NE_STK ? sub_ne_stk : (uint32_t *)malloc(path->subs_len * sizeof(uint32_t))); /* edges up to each one */
 
     for (size_t si = 0; si < path->subs_len; si++) {
         const pgb_subpath *sp = &path->subs[si];
@@ -5705,6 +5712,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                         const float exmin = x0 < x1 ? x0 : x1, exmax = x0 > x1 ? x0 : x1;
                         xlo = exmin < xlo ? exmin : xlo;
                         xhi = exmax > xhi ? exmax : xhi;
+                        dy_sum += (double)((y1 < fH ? y1 : fH) - (y0 > 0.0f ? y0 : 0.0f));
                         edges[ne++] = (rast_edge){ x0, y0, x1, y1, dir };
                     }
                 }
@@ -5727,6 +5735,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                         int c1 = (exmax <= 0.0f) ? 0 : ((exmax >= fW) ? W : pgb_iceilf(exmax));
                         if (c0 < x_min) x_min = c0;
                         if (c1 > x_max) x_max = c1;
+                        dy_sum += (double)((y1 < fH ? y1 : fH) - (y0 > 0.0f ? y0 : 0.0f));
                         edges[ne++] = (rast_edge){ x0, y0, x1, y1, dir };
                     }
                 }
@@ -5755,13 +5764,13 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
 
     if (ne == 0 || y_min >= y_max || x_min >= x_max) {
         if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H);
-        free(sub_ne);
-        free(edges);
+        if (sub_ne != sub_ne_stk) free(sub_ne);
+        if (edges != edges_stk) free(edges);
         return;
     }
     if (!out_mask && !plan && row0 == 0 && row1 == H) pgb_surface_mark_dirty(surf, x_min, y_min, x_max, y_max);
 
-    if (ne * 4u < max_edges * 3u) {
+    if (edges != edges_stk && ne * 4u < max_edges * 3u) {
         rast_edge *shrunk = (rast_edge *)realloc(edges, ne * sizeof(rast_edge));
         if (shrunk) edges = shrunk;
     }
@@ -5867,11 +5876,11 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     };
     if (pairs && !use_exact) { /* out of memory */
         pairs[0].seen = -1.0f;
-        free(sub_ne);
+        if (sub_ne != sub_ne_stk) free(sub_ne);
         free(g_row_off);
         free(g_row_idx);
         free(g_row_max_y1);
-        free(edges);
+        if (edges != edges_stk) free(edges);
         return;
     }
     line_pair *across = NULL, *down = NULL;
@@ -5915,7 +5924,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             bctx.n_doubt = left;
         }
     }
-    free(sub_ne);
+    if (sub_ne != sub_ne_stk) free(sub_ne);
     if (!use_exact) deal_edges(&bctx, n_bands);
     pgb_parallel_fn task_fn = use_exact ? exact_scan_band_task : band_scan_task;
     if (plan) { /* never exact: see pgb_raster_fill_plan */
@@ -5929,7 +5938,8 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         pgb_parallel_for_all_cpus_work(n_bands, exact_work, task_fn, &bctx);
     } else {
         const uint64_t px_wt = ((surf && surf->rgba16 && surf->hi_state == 1) || bm != PGB_BM_NORMAL) ? 4u : 2u;
-        const uint64_t scan_work = (uint64_t)ne * (uint64_t)(8u * (uint32_t)sub_y_cnt)
+        const uint64_t scan_work = (uint64_t)(dy_sum + (double)ne) * 20u
+                                 + (uint64_t)bctx.n_doubt * 60u
                                  + (uint64_t)(y_max - y_min) * (uint64_t)bw * px_wt;
         pgb_parallel_for_work(n_bands, nt, scan_work, task_fn, &bctx);
     }
@@ -5944,7 +5954,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     free(g_row_max_y1);
     free((void *)bctx.band_edges);
     free((void *)bctx.band_off);
-    free(edges);
+    if (edges != edges_stk) free(edges);
     free(over.v);
 }
 

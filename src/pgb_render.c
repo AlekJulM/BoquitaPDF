@@ -5554,7 +5554,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         sub.doc = doc; sub.surf = dst; sub.resources = res;
         sub.ext_clip = pgb_surf_save_clip(dst);
         sub.page_to_dev = full_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
-        if (nthreads > 1 && !pgb_in_parallel() && !dst->rgba16) sub.later = pgb_later_new(dst, nthreads);
+        if (nthreads > 1 && !pgb_in_parallel() && !dst->rgba16 && form_obj->u.stm.data_len >= 1024)
+            sub.later = pgb_later_new(dst, nthreads);
         form_inherits(&sub, from, full_ctm, full_ctm);
         pgb_path_init(&sub.path);
         pgb_path_init(&sub.text_clip_path);
@@ -5651,7 +5652,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             sub.doc = doc; sub.surf = &tex; sub.resources = res;
             sub.ext_clip = pgb_surf_save_clip(&tex);
             sub.page_to_dev = form_to_tex; sub.nthreads = nthreads; sub.depth = depth + 1;
-            if (nthreads > 1 && !pgb_in_parallel() && !tex.rgba16) sub.later = pgb_later_new(&tex, nthreads);
+            if (nthreads > 1 && !pgb_in_parallel() && !tex.rgba16 && clen >= 2048 && (uint64_t)cw * (uint64_t)ch >= 32768ULL)
+                sub.later = pgb_later_new(&tex, nthreads);
             form_inherits(&sub, from, full_ctm, form_to_tex);
             pgb_path_init(&sub.path);
             pgb_path_init(&sub.text_clip_path);
@@ -7902,7 +7904,8 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     sub.doc = doc; sub.surf = &tex; sub.resources = res;
     sub.ext_clip = pgb_surf_save_clip(&tex);
     sub.page_to_dev = kf->ctm; sub.nthreads = rc->nthreads; sub.depth = rc->depth + 1;
-    if (sub.nthreads > 1) sub.later = pgb_later_new(&tex, sub.nthreads);
+    if (sub.nthreads > 1 && clen >= 2048 && (uint64_t)tex.w * (uint64_t)tex.h >= 32768ULL)
+        sub.later = pgb_later_new(&tex, sub.nthreads);
     gs_state *g = &sub.stk[0];
     gs_init_default(g, kf->ctm);
     g->lw = k->lw; g->miter_limit = k->miter_limit; g->line_cap = k->line_cap; g->line_join = k->line_join;

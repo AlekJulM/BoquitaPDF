@@ -2147,6 +2147,7 @@ struct pgb_later {
     /* Those that no other before them holds up: at most one for each strip */
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    bool sync_init;
     uint32_t *ready;
     int waiting;
     size_t left;
@@ -2186,8 +2187,6 @@ pgb_later *pgb_later_new(pgb_surface *surf, int nthreads) {
         l->n_rooms = PGB_MAX(nthreads, pgb_num_all_cpus()) + 1;
         l->rooms = (struct later_room *)calloc((size_t)l->n_rooms, sizeof(*l->rooms));
         if (!l->rooms) { free(l); return NULL; }
-        pthread_mutex_init(&l->mu, NULL);
-        pthread_cond_init(&l->cv, NULL);
     }
     return l;
 }
@@ -2204,8 +2203,10 @@ void pgb_later_free(pgb_later *l) {
     free(l->items);
     free(l->pts);
     free(l->subs);
-    pthread_mutex_destroy(&l->mu);
-    pthread_cond_destroy(&l->cv);
+    if (l->sync_init) {
+        pthread_mutex_destroy(&l->mu);
+        pthread_cond_destroy(&l->cv);
+    }
     free(l);
 }
 
@@ -2364,6 +2365,11 @@ static bool later_deal(pgb_later *l) {
     atomic_store_explicit(&l->n_ready, 0, memory_order_relaxed);
     l->waiting = 0;
     for (int t = 0; t < l->n_strips; t++) later_step(l, t);
+    if (!l->sync_init) {
+        pthread_mutex_init(&l->mu, NULL);
+        pthread_cond_init(&l->cv, NULL);
+        l->sync_init = true;
+    }
     return true;
 }
 
@@ -2578,7 +2584,7 @@ void pgb_later_settle(pgb_later *l) {
     later_wait(l);
     if (l->n == 0) { g_later = was; return; }
     const uint64_t total_work = (uint64_t)(l->work * LATER_WORK_NS);
-    if (!pgb_parallel_worth(total_work, l->nthreads) || l->n < 2) {
+    if (!pgb_parallel_worth(total_work, l->nthreads) || l->n < 4) {
         pgb_path room;
         pgb_path_init(&room);
         for (size_t i = 0; i < l->n; i++) {
@@ -2660,7 +2666,7 @@ static bool later_add_path(pgb_later *l, later_job *j, const pgb_surface *surf, 
         !later_room((void **)&l->subs, &l->cap_subs, l->n_subs, path->subs_len, sizeof(pgb_subpath))) return false;
     later_reach(l, j, y0 - reach, y1 + reach);
     const double w = pgb_clampd(x1 - x0, 0.0, surf->w), h = pgb_clampd(y1 - y0, 0.0, surf->h);
-    j->work = (float)(1.0 + (double)path->pts_len * (j->kind == LATER_STROKE ? 0.4 : 0.15) + w * h / 2000.0);
+    j->work = (float)(1.0 + (double)path->pts_len * (j->kind == LATER_STROKE ? 0.4 : 0.15) + w * h / 8000.0);
     j->pts = l->n_pts;
     j->subs = l->n_subs;
     j->n_pts = path->pts_len;
