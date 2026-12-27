@@ -6965,8 +6965,93 @@ typedef struct cov16_ctx {
     const uint8_t *smask;
     bool use_lut;
     uint16_t lut[256][4];
-    uint64_t opaque_px;
 } cov16_ctx;
+
+static PGB_ALWAYS_INLINE void over_premul16_lut_px(uint16_t *q, const uint16_t L[4]) {
+    uint32_t sa = L[3];
+    if (sa >= 65535u) {
+        memcpy(q, L, 8);
+    } else if (sa > 0u) {
+#if PGB_ARM64
+        uint16x4_t dv = vld1_u16(q);
+        uint16x4_t sv = vld1_u16(L);
+        uint32x4_t t = vaddq_u32(vmull_n_u16(dv, (uint16_t)(65535u - sa)), vdupq_n_u32(32768u));
+        t = vsraq_n_u32(t, t, 16);
+        vst1_u16(q, vqadd_u16(sv, vshrn_n_u32(t, 16)));
+#elif defined(__SSE2__)
+        __m128i dv = _mm_loadl_epi64((const __m128i *)q);
+        __m128i sv = _mm_loadl_epi64((const __m128i *)L);
+        __m128i inv = _mm_set1_epi16((short)(65535u - sa));
+        __m128i lo = _mm_mullo_epi16(dv, inv);
+        __m128i hi = _mm_mulhi_epu16(dv, inv);
+        __m128i t = _mm_add_epi32(_mm_unpacklo_epi16(lo, hi), _mm_set1_epi32(32768));
+        t = _mm_srli_epi32(_mm_add_epi32(t, _mm_srli_epi32(t, 16)), 16);
+        __m128i prod = _mm_xor_si128(_mm_packs_epi32(_mm_sub_epi32(t, _mm_set1_epi32(32768)), _mm_setzero_si128()),
+                                     _mm_set1_epi16((short)0x8000));
+        _mm_storel_epi64((__m128i *)q, _mm_adds_epu16(sv, prod));
+#else
+        uint32_t inv = 65535u - sa;
+        uint32_t t0 = q[0] * inv + 32768u; uint32_t r16 = L[0] + ((t0 + (t0 >> 16)) >> 16);
+        uint32_t t1 = q[1] * inv + 32768u; uint32_t g16 = L[1] + ((t1 + (t1 >> 16)) >> 16);
+        uint32_t t2 = q[2] * inv + 32768u; uint32_t b16 = L[2] + ((t2 + (t2 >> 16)) >> 16);
+        uint32_t t3 = q[3] * inv + 32768u; uint32_t a16 = sa   + ((t3 + (t3 >> 16)) >> 16);
+        q[0] = (uint16_t)(r16 > 65535u ? 65535u : r16);
+        q[1] = (uint16_t)(g16 > 65535u ? 65535u : g16);
+        q[2] = (uint16_t)(b16 > 65535u ? 65535u : b16);
+        q[3] = (uint16_t)(a16 > 65535u ? 65535u : a16);
+#endif
+    }
+}
+
+static void over_premul16_const_span(uint16_t *q, int n, const uint16_t L[4]) {
+    const uint32_t sa = L[3];
+    if (sa == 0u || n <= 0) return;
+    int i = 0;
+    if (sa >= 65535u) {
+#if PGB_ARM64
+        uint16x8_t v_src = vcombine_u16(vld1_u16(L), vld1_u16(L));
+        for (; i + 2 <= n; i += 2) vst1q_u16(q + (size_t)i * 4u, v_src);
+#elif defined(__SSE2__)
+        __m128i s64 = _mm_loadl_epi64((const __m128i *)L);
+        __m128i v_src = _mm_unpacklo_epi64(s64, s64);
+        for (; i + 2 <= n; i += 2) _mm_storeu_si128((__m128i *)(q + (size_t)i * 4u), v_src);
+#endif
+        for (; i < n; i++) memcpy(q + (size_t)i * 4u, L, 8);
+        return;
+    }
+#if PGB_ARM64
+    const uint16_t inv16 = (uint16_t)(65535u - sa);
+    const uint32x4_t c32768 = vdupq_n_u32(32768u);
+    const uint16x8_t v_src = vcombine_u16(vld1_u16(L), vld1_u16(L));
+    for (; i + 2 <= n; i += 2) {
+        uint16x8_t dv = vld1q_u16(q + (size_t)i * 4u);
+        uint32x4_t lo = vaddq_u32(vmull_n_u16(vget_low_u16(dv), inv16), c32768);
+        uint32x4_t hi = vaddq_u32(vmull_high_n_u16(dv, inv16), c32768);
+        lo = vsraq_n_u32(lo, lo, 16);
+        hi = vsraq_n_u32(hi, hi, 16);
+        uint16x8_t prod = vshrn_high_n_u32(vshrn_n_u32(lo, 16), hi, 16);
+        vst1q_u16(q + (size_t)i * 4u, vqaddq_u16(v_src, prod));
+    }
+#elif defined(__SSE2__)
+    const __m128i v_inv = _mm_set1_epi16((short)(65535u - sa));
+    const __m128i c32 = _mm_set1_epi32(32768);
+    const __m128i bias = _mm_set1_epi16((short)0x8000);
+    const __m128i s64 = _mm_loadl_epi64((const __m128i *)L);
+    const __m128i v_src = _mm_unpacklo_epi64(s64, s64);
+    for (; i + 2 <= n; i += 2) {
+        __m128i dv = _mm_loadu_si128((const __m128i *)(q + (size_t)i * 4u));
+        __m128i p_lo = _mm_mullo_epi16(dv, v_inv);
+        __m128i p_hi = _mm_mulhi_epu16(dv, v_inv);
+        __m128i t0 = _mm_add_epi32(_mm_unpacklo_epi16(p_lo, p_hi), c32);
+        __m128i t1 = _mm_add_epi32(_mm_unpackhi_epi16(p_lo, p_hi), c32);
+        t0 = _mm_srli_epi32(_mm_add_epi32(t0, _mm_srli_epi32(t0, 16)), 16);
+        t1 = _mm_srli_epi32(_mm_add_epi32(t1, _mm_srli_epi32(t1, 16)), 16);
+        __m128i prod = _mm_xor_si128(_mm_packs_epi32(_mm_sub_epi32(t0, c32), _mm_sub_epi32(t1, c32)), bias);
+        _mm_storeu_si128((__m128i *)(q + (size_t)i * 4u), _mm_adds_epu16(v_src, prod));
+    }
+#endif
+    for (; i < n; i++) over_premul16_lut_px(q + (size_t)i * 4u, L);
+}
 
 static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
     (void)wid;
@@ -6988,7 +7073,6 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
         const uint8_t *mrow = c->smask ? (c->smask + (size_t)y * (size_t)dw) : NULL;
         const uint8_t *srow = c->cov + (size_t)(y - c->by0) * (size_t)c->stride + (size_t)c->px_off + (size_t)(sx0 - c->bx0) * (size_t)px_step;
         if (c->use_lut && !crow && !mrow) {
-            const bool opaque_255 = (c->lut[255][3] >= 65535u);
             for (int x = sx0; x < sx1;) {
                 if (px_step == 1 && *srow == 0u) {
                     while (x + 8 <= sx1) {
@@ -7000,46 +7084,26 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
                     while (x < sx1 && *srow == 0u) { x++; srow++; }
                     if (x >= sx1) break;
                 }
-                if (px_step == 1 && opaque_255 && *srow == 255u) {
+                if (px_step == 1 && *srow == 255u) {
+                    int rx0 = x;
                     while (x + 8 <= sx1) {
                         uint64_t z;
                         memcpy(&z, srow, 8);
                         if (z != ~0ULL) break;
-                        uint16_t *q = drow + (size_t)x * 4u;
-                        for (int k = 0; k < 8; k++) memcpy(q + k * 4, &c->opaque_px, 8);
                         x += 8; srow += 8;
                     }
-                    while (x < sx1 && *srow == 255u) {
-                        memcpy(drow + (size_t)x * 4u, &c->opaque_px, 8);
-                        x++; srow++;
-                    }
+                    while (x < sx1 && *srow == 255u) { x++; srow++; }
+                    over_premul16_const_span(drow + (size_t)rx0 * 4u, x - rx0, c->lut[255]);
                     continue;
                 }
                 uint8_t c8 = *srow;
                 srow += px_step;
-                if (c8 == 0u) { x++; continue; }
-                uint16_t *q = drow + (size_t)x * 4u;
-                const uint16_t *L = c->lut[c8];
-                uint32_t sa = L[3];
-                if (sa >= 65535u) {
-                    memcpy(q, &c->opaque_px, 8);
-                } else if (sa > 0u) {
-                    uint32_t inv = 65535u - sa;
-                    uint32_t t0 = q[0] * inv + 32768u; uint32_t r16 = L[0] + ((t0 + (t0 >> 16)) >> 16);
-                    uint32_t t1 = q[1] * inv + 32768u; uint32_t g16 = L[1] + ((t1 + (t1 >> 16)) >> 16);
-                    uint32_t t2 = q[2] * inv + 32768u; uint32_t b16 = L[2] + ((t2 + (t2 >> 16)) >> 16);
-                    uint32_t t3 = q[3] * inv + 32768u; uint32_t a16 = sa   + ((t3 + (t3 >> 16)) >> 16);
-                    q[0] = (uint16_t)(r16 > 65535u ? 65535u : r16);
-                    q[1] = (uint16_t)(g16 > 65535u ? 65535u : g16);
-                    q[2] = (uint16_t)(b16 > 65535u ? 65535u : b16);
-                    q[3] = (uint16_t)(a16 > 65535u ? 65535u : a16);
-                }
+                if (c8 != 0u) over_premul16_lut_px(drow + (size_t)x * 4u, c->lut[c8]);
                 x++;
             }
             continue;
         }
         if (c->use_lut && crow && !mrow) {
-            const bool opaque_255 = (c->lut[255][3] >= 65535u);
             for (int x = sx0; x < sx1;) {
                 uint8_t cv = crow[x - rcx0];
                 if (cv == 0u) {
@@ -7062,20 +7126,17 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
                     while (x < sx1 && *srow == 0u) { x++; srow++; }
                     continue;
                 }
-                if (px_step == 1 && opaque_255 && cv == 255u && *srow == 255u) {
+                if (px_step == 1 && cv == 255u && *srow == 255u) {
+                    int rx0 = x;
                     while (x + 8 <= sx1) {
                         uint64_t zs, zc;
                         memcpy(&zs, srow, 8);
                         memcpy(&zc, crow + (x - rcx0), 8);
                         if ((zs & zc) != ~0ULL) break;
-                        uint16_t *q = drow + (size_t)x * 4u;
-                        for (int k = 0; k < 8; k++) memcpy(q + k * 4, &c->opaque_px, 8);
                         x += 8; srow += 8;
                     }
-                    while (x < sx1 && crow[x - rcx0] == 255u && *srow == 255u) {
-                        memcpy(drow + (size_t)x * 4u, &c->opaque_px, 8);
-                        x++; srow++;
-                    }
+                    while (x < sx1 && crow[x - rcx0] == 255u && *srow == 255u) { x++; srow++; }
+                    over_premul16_const_span(drow + (size_t)rx0 * 4u, x - rx0, c->lut[255]);
                     continue;
                 }
                 uint8_t c8 = *srow;
@@ -7083,38 +7144,19 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
                 if (c8 == 0u) { x++; continue; }
                 uint16_t *q = drow + (size_t)x * 4u;
                 if (cv == 255u) {
-                    const uint16_t *L = c->lut[c8];
-                    uint32_t sa = L[3];
-                    if (sa >= 65535u) {
-                        memcpy(q, &c->opaque_px, 8);
-                    } else if (sa > 0u) {
-                        uint32_t inv = 65535u - sa;
-                        uint32_t t0 = q[0] * inv + 32768u; uint32_t r16 = L[0] + ((t0 + (t0 >> 16)) >> 16);
-                        uint32_t t1 = q[1] * inv + 32768u; uint32_t g16 = L[1] + ((t1 + (t1 >> 16)) >> 16);
-                        uint32_t t2 = q[2] * inv + 32768u; uint32_t b16 = L[2] + ((t2 + (t2 >> 16)) >> 16);
-                        uint32_t t3 = q[3] * inv + 32768u; uint32_t a16 = sa   + ((t3 + (t3 >> 16)) >> 16);
-                        q[0] = (uint16_t)(r16 > 65535u ? 65535u : r16);
-                        q[1] = (uint16_t)(g16 > 65535u ? 65535u : g16);
-                        q[2] = (uint16_t)(b16 > 65535u ? 65535u : b16);
-                        q[3] = (uint16_t)(a16 > 65535u ? 65535u : a16);
-                    }
+                    over_premul16_lut_px(q, c->lut[c8]);
                 } else {
                     float a = (float)c8 * (1.0f / 255.0f) * c->alpha * ((float)cv * (1.0f / 255.0f));
                     uint32_t sa = (uint32_t)(a * 65535.0f + 0.5f);
                     if (sa > 65535u) sa = 65535u;
                     if (sa > 0u) {
-                        uint32_t sr = (uint32_t)(c->cr * a * 65535.0f + 0.5f);
-                        uint32_t sg = (uint32_t)(c->cg * a * 65535.0f + 0.5f);
-                        uint32_t sb = (uint32_t)(c->cb * a * 65535.0f + 0.5f);
-                        uint32_t inv = 65535u - sa;
-                        uint32_t t0 = q[0] * inv + 32768u; uint32_t r16 = sr + ((t0 + (t0 >> 16)) >> 16);
-                        uint32_t t1 = q[1] * inv + 32768u; uint32_t g16 = sg + ((t1 + (t1 >> 16)) >> 16);
-                        uint32_t t2 = q[2] * inv + 32768u; uint32_t b16 = sb + ((t2 + (t2 >> 16)) >> 16);
-                        uint32_t t3 = q[3] * inv + 32768u; uint32_t a16 = sa + ((t3 + (t3 >> 16)) >> 16);
-                        q[0] = (uint16_t)(r16 > 65535u ? 65535u : r16);
-                        q[1] = (uint16_t)(g16 > 65535u ? 65535u : g16);
-                        q[2] = (uint16_t)(b16 > 65535u ? 65535u : b16);
-                        q[3] = (uint16_t)(a16 > 65535u ? 65535u : a16);
+                        uint16_t Lpx[4] = {
+                            (uint16_t)PGB_MIN((uint32_t)(c->cr * a * 65535.0f + 0.5f), 65535u),
+                            (uint16_t)PGB_MIN((uint32_t)(c->cg * a * 65535.0f + 0.5f), 65535u),
+                            (uint16_t)PGB_MIN((uint32_t)(c->cb * a * 65535.0f + 0.5f), 65535u),
+                            (uint16_t)sa
+                        };
+                        over_premul16_lut_px(q, Lpx);
                     }
                 }
                 x++;
@@ -7190,7 +7232,6 @@ static void composite_cov_to_rgba16(pgb_surface *dst, const uint8_t *cov, int st
     ctx.cr = cr; ctx.cg = cg; ctx.cb = cb; ctx.alpha = alpha;
     ctx.bm = bm; ctx.smask = smask;
     ctx.use_lut = (bm == PGB_BM_NORMAL && !smask);
-    ctx.opaque_px = 0;
     if (ctx.use_lut) {
         ctx.lut[0][0] = ctx.lut[0][1] = ctx.lut[0][2] = ctx.lut[0][3] = 0u;
         for (int c8 = 1; c8 < 256; c8++) {
@@ -7205,7 +7246,6 @@ static void composite_cov_to_rgba16(pgb_surface *dst, const uint8_t *cov, int st
             ctx.lut[c8][2] = (uint16_t)(sb > 65535u ? 65535u : sb);
             ctx.lut[c8][3] = (uint16_t)sa;
         }
-        memcpy(&ctx.opaque_px, ctx.lut[255], 8);
     }
     int nb = (by1 - by0 + 31) / 32;
     const uint64_t cov_work = (uint64_t)(bx1 - bx0) * (uint64_t)(by1 - by0) * (ctx.use_lut ? 2u : 6u);
@@ -7297,13 +7337,15 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
         }
         if (ix1 > ix0 && iy1 > iy0) {
             int bw = ix1 - ix0, bh = iy1 - iy0;
-            uint8_t *mask = (uint8_t *)calloc((size_t)bw * (size_t)bh, 1);
+            uint8_t mask_stk[4096];
+            size_t msz = (size_t)bw * (size_t)bh;
+            uint8_t *mask = msz <= sizeof(mask_stk) ? (memset(mask_stk, 0, msz), mask_stk) : (uint8_t *)calloc(msz, 1);
             if (mask) {
                 pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ix0, -(double)iy0 };
                 pgb_raster_clip_mask_mt(path, pgb_mat_mul(path_mat, shift), eo, bw, bh, mask, false, rc->nthreads);
                 composite_cov_to_rgba16(rc->surf, mask, bw, 1, 0, ix0, iy0, ix1, iy1,
                                         g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
-                free(mask);
+                if (mask != mask_stk) free(mask);
             } else {
                 pgb_surface_begin_u8_write(rc->surf);
                 pgb_raster_fill(rc->surf, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, rc->nthreads);
