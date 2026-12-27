@@ -7073,6 +7073,7 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
         const uint8_t *mrow = c->smask ? (c->smask + (size_t)y * (size_t)dw) : NULL;
         const uint8_t *srow = c->cov + (size_t)(y - c->by0) * (size_t)c->stride + (size_t)c->px_off + (size_t)(sx0 - c->bx0) * (size_t)px_step;
         if (c->use_lut && !crow && !mrow) {
+            const bool step4_a = (px_step == 4 && c->px_off == 3);
             for (int x = sx0; x < sx1;) {
                 if (px_step == 1 && *srow == 0u) {
                     while (x + 8 <= sx1) {
@@ -7082,6 +7083,24 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
                         x += 8; srow += 8;
                     }
                     while (x < sx1 && *srow == 0u) { x++; srow++; }
+                    if (x >= sx1) break;
+                } else if (step4_a && *srow == 0u) {
+#if PGB_ARM64
+                    const uint32x4_t am = vdupq_n_u32(0xFF000000u);
+                    while (x + 4 <= sx1) {
+                        uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(srow - 3));
+                        if (vmaxvq_u32(vandq_u32(v, am)) != 0u) break;
+                        x += 4; srow += 16;
+                    }
+#elif defined(__SSE2__)
+                    const __m128i am = _mm_set1_epi32((int)0xFF000000u), z0 = _mm_setzero_si128();
+                    while (x + 4 <= sx1) {
+                        __m128i v = _mm_loadu_si128((const __m128i *)(srow - 3));
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(v, am), z0)) != 0xFFFF) break;
+                        x += 4; srow += 16;
+                    }
+#endif
+                    while (x < sx1 && *srow == 0u) { x++; srow += 4; }
                     if (x >= sx1) break;
                 }
                 if (px_step == 1 && *srow == 255u) {
@@ -7095,6 +7114,26 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
                     while (x < sx1 && *srow == 255u) { x++; srow++; }
                     over_premul16_const_span(drow + (size_t)rx0 * 4u, x - rx0, c->lut[255]);
                     continue;
+                } else if (step4_a && *srow == 255u) {
+                    int rx0 = x;
+#if PGB_ARM64
+                    const uint32x4_t am = vdupq_n_u32(0xFF000000u);
+                    while (x + 4 <= sx1) {
+                        uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(srow - 3));
+                        if (vminvq_u32(vandq_u32(v, am)) != 0xFF000000u) break;
+                        x += 4; srow += 16;
+                    }
+#elif defined(__SSE2__)
+                    const __m128i am = _mm_set1_epi32((int)0xFF000000u);
+                    while (x + 4 <= sx1) {
+                        __m128i v = _mm_loadu_si128((const __m128i *)(srow - 3));
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(v, am), am)) != 0xFFFF) break;
+                        x += 4; srow += 16;
+                    }
+#endif
+                    while (x < sx1 && *srow == 255u) { x++; srow += 4; }
+                    over_premul16_const_span(drow + (size_t)rx0 * 4u, x - rx0, c->lut[255]);
+                    continue;
                 }
                 uint8_t c8 = *srow;
                 srow += px_step;
@@ -7104,6 +7143,7 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
             continue;
         }
         if (c->use_lut && crow && !mrow) {
+            const bool step4_a = (px_step == 4 && c->px_off == 3);
             for (int x = sx0; x < sx1;) {
                 uint8_t cv = crow[x - rcx0];
                 if (cv == 0u) {
@@ -7125,6 +7165,24 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
                     }
                     while (x < sx1 && *srow == 0u) { x++; srow++; }
                     continue;
+                } else if (step4_a && *srow == 0u) {
+#if PGB_ARM64
+                    const uint32x4_t am = vdupq_n_u32(0xFF000000u);
+                    while (x + 4 <= sx1) {
+                        uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(srow - 3));
+                        if (vmaxvq_u32(vandq_u32(v, am)) != 0u) break;
+                        x += 4; srow += 16;
+                    }
+#elif defined(__SSE2__)
+                    const __m128i am = _mm_set1_epi32((int)0xFF000000u), z0 = _mm_setzero_si128();
+                    while (x + 4 <= sx1) {
+                        __m128i v = _mm_loadu_si128((const __m128i *)(srow - 3));
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(v, am), z0)) != 0xFFFF) break;
+                        x += 4; srow += 16;
+                    }
+#endif
+                    while (x < sx1 && *srow == 0u) { x++; srow += 4; }
+                    continue;
                 }
                 if (px_step == 1 && cv == 255u && *srow == 255u) {
                     int rx0 = x;
@@ -7136,6 +7194,32 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
                         x += 8; srow += 8;
                     }
                     while (x < sx1 && crow[x - rcx0] == 255u && *srow == 255u) { x++; srow++; }
+                    over_premul16_const_span(drow + (size_t)rx0 * 4u, x - rx0, c->lut[255]);
+                    continue;
+                } else if (step4_a && cv == 255u && *srow == 255u) {
+                    int rx0 = x;
+#if PGB_ARM64
+                    const uint32x4_t am = vdupq_n_u32(0xFF000000u);
+                    while (x + 4 <= sx1) {
+                        uint32_t zc;
+                        memcpy(&zc, crow + (x - rcx0), 4);
+                        if (zc != 0xFFFFFFFFu) break;
+                        uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(srow - 3));
+                        if (vminvq_u32(vandq_u32(v, am)) != 0xFF000000u) break;
+                        x += 4; srow += 16;
+                    }
+#elif defined(__SSE2__)
+                    const __m128i am = _mm_set1_epi32((int)0xFF000000u);
+                    while (x + 4 <= sx1) {
+                        uint32_t zc;
+                        memcpy(&zc, crow + (x - rcx0), 4);
+                        if (zc != 0xFFFFFFFFu) break;
+                        __m128i v = _mm_loadu_si128((const __m128i *)(srow - 3));
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(v, am), am)) != 0xFFFF) break;
+                        x += 4; srow += 16;
+                    }
+#endif
+                    while (x < sx1 && crow[x - rcx0] == 255u && *srow == 255u) { x++; srow += 4; }
                     over_premul16_const_span(drow + (size_t)rx0 * 4u, x - rx0, c->lut[255]);
                     continue;
                 }
