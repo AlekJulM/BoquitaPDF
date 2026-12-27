@@ -1,4 +1,5 @@
 #include "pgb_internal.h"
+#include "pgb_v4.h"
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -416,18 +417,18 @@ static inline void blend_unpremul_cov(uint8_t *dst, float r, float g, float b, f
     else pgb_composite_pixel_premul(dst, sr, sg, sb, sa, bm);
 }
 
-/* blend_unpremul_cov in Normal mode over `n` pixels with one and the same coverage */
-static void blend_span_unpremul(uint8_t *dst, int n, float r, float g, float b, float alpha) {
-    if (alpha <= 1e-6f) return;
-    if (alpha > 1.0f) alpha = 1.0f;
-    uint8_t sa = (uint8_t)(alpha * 255.0f + 0.5f);
-    if (sa == 0) return;
-    const uint8_t src[4] = { (uint8_t)(r * alpha * 255.0f + 0.5f), (uint8_t)(g * alpha * 255.0f + 0.5f),
-                             (uint8_t)(b * alpha * 255.0f + 0.5f), sa };
-    const uint16_t inv = (uint16_t)(255u - sa);
+/* The premultiplied pixel px, of opacity sa, over n pixels */
+static void over_span(uint8_t *dst, int n, uint32_t px, uint32_t sa) {
+    if (sa == 0u) return;
     uint8_t s16[16];
-    for (int i = 0; i < 16; i++) s16[i] = src[i & 3];
+    for (int i = 0; i < 16; i += 4) memcpy(s16 + i, &px, 4);
     int k = 0;
+    if (sa == 255u) {
+        for (; k + 4 <= n; k += 4) memcpy(dst + k * 4, s16, 16);
+        for (; k < n; k++) memcpy(dst + k * 4, s16, 4);
+        return;
+    }
+    const uint16_t inv = (uint16_t)(255u - sa);
     for (; k + 4 <= n; k += 4, dst += 16) {
 #if defined(__SSE2__)
         const __m128i zero = _mm_setzero_si128(), vi = _mm_set1_epi16((short)inv), half = _mm_set1_epi16(128);
@@ -452,7 +453,19 @@ static void blend_span_unpremul(uint8_t *dst, int n, float r, float g, float b, 
         }
 #endif
     }
-    for (; k < n; k++, dst += 4) pgb_composite_pixel_premul(dst, src[0], src[1], src[2], sa, PGB_BM_NORMAL);
+    for (; k < n; k++, dst += 4) over_premul(dst, s16[0], s16[1], s16[2], s16[3]);
+}
+
+/* blend_unpremul_cov in Normal mode over `n` pixels with one and the same coverage */
+static void blend_span_unpremul(uint8_t *dst, int n, float r, float g, float b, float alpha) {
+    if (alpha <= 1e-6f) return;
+    if (alpha > 1.0f) alpha = 1.0f;
+    const uint8_t sa = (uint8_t)(alpha * 255.0f + 0.5f);
+    const uint8_t src[4] = { (uint8_t)(r * alpha * 255.0f + 0.5f), (uint8_t)(g * alpha * 255.0f + 0.5f),
+                             (uint8_t)(b * alpha * 255.0f + 0.5f), sa };
+    uint32_t px;
+    memcpy(&px, src, 4);
+    over_span(dst, n, px, sa);
 }
 
 /* What a pixel of the page takes along one axis of a surface: samples from..to, the ones at both ends in part */
@@ -4610,80 +4623,91 @@ typedef struct rast_edge {
     int32_t dir;          /* +1 or -1 (0 = cancelled) */
 } rast_edge;
 
-static inline uint32_t rast_f32_bits(float v) {
-    uint32_t u;
-    memcpy(&u, &v, 4);
-    if (u == 0x80000000u) u = 0u; /* canonicalize -0.0f == +0.0f */
-    return u;
+typedef struct edge_key { uint64_t p, q; } edge_key;
+
+static PGB_ALWAYS_INLINE edge_key key_of(const rast_edge *e) {
+    float v[4];
+    edge_key k;
+    f4_store(v, f4_add(f4_load(&e->x0), f4_all(0.0f))); /* one and the same zero */
+    memcpy(&k, v, sizeof(k));
+    return k;
 }
 
-/* Exact directed opposite-edge cancellation (Astra Pass 1 §6 C2):
- * Two edges with bit-identical (x0,y0,x1,y1) and opposite winding dir (+1/-1)
- * cancel to exact mathematical zero in the winding integral (eliminates 100% of
- * exact reverse bridges in large bridged paths without any geometric approximation!).
- * ends[0..n_ends), if given: where the edges of each outline end, before and after. */
+static PGB_ALWAYS_INLINE uint32_t key_hash(edge_key k) {
+    const uint64_t h = (k.p ^ (k.q << 32 | k.q >> 32)) * 0x9E3779B185EBCA87ULL + k.q;
+    return (uint32_t)(((h ^ (h >> 32)) * 0xC2B2AE3D27D4EB4FULL) >> 32);
+}
+
+/* Takes out each two edges that are the same but for going opposite ways: together they add nothing. Large paths that
+ * go in and out of their holes by bridges are full of them, and most others have none.
+ * ends[0..n_ends), if given: where the edges of each outline end, before and after */
 static size_t cancel_opposite_edges(rast_edge *edges, size_t ne, uint32_t *ends, size_t n_ends) {
-    if (ne < 4096 || ne > 4000000) return ne;
-    size_t hsz = 8192;
-    while (hsz < ne * 2) hsz <<= 1;
-    size_t hmask = hsz - 1;
-    /* Slot stores (edge_idx + 1); 0 = empty, UINT32_MAX = tombstone */
-    uint32_t *ht = (uint32_t *)calloc(hsz, sizeof(uint32_t));
-    if (!ht) return ne;
-
-    size_t cancelled = 0;
+    if (ne < 2 || ne > 4000000) return ne;
+    /* First, the edges that may have another going the opposite way: all that do, and one in some fifty of the others */
+    size_t words = 64;
+    while (words * 8u < ne) words <<= 1; /* 2^19 at most */
+    uint32_t *const at = (uint32_t *)malloc(ne * sizeof(uint32_t));
+    uint64_t *const seen = (uint64_t *)calloc(words * 2u, sizeof(uint64_t)); /* by turns, those going down and those going up */
+    if (!at || !seen) { free(at); free(seen); return ne; }
+    const uint32_t mask = (uint32_t)(words * 2u - 1u);
+#define SEEN_BITS(h) (1ULL << ((h) >> 26) | 1ULL << ((h) >> 20 & 63u))
+#define SEEN_WORD(h, up) ((((h) << 1) & mask) | (up))
     for (size_t i = 0; i < ne; i++) {
-        uint32_t a = rast_f32_bits(edges[i].x0);
-        uint32_t b = rast_f32_bits(edges[i].y0);
-        uint32_t c = rast_f32_bits(edges[i].x1);
-        uint32_t d = rast_f32_bits(edges[i].y1);
-        uint64_t h = ((uint64_t)a * 0x9E3779B185EBCA87ULL) ^
-                     ((uint64_t)b * 0xC2B2AE3D27D4EB4FULL) ^
-                     ((uint64_t)c * 0x165667B19E3779F9ULL) ^
-                     ((uint64_t)d * 0x85EBCA77C2B2AE63ULL);
-        h ^= h >> 33;
-        size_t slot = (size_t)h & hmask;
-        size_t first_tomb = hsz;
-        bool matched = false;
-        for (size_t probe = 0; probe < 32; probe++) {
-            uint32_t cur = ht[slot];
-            if (cur == 0u) {
-                size_t ins = (first_tomb < hsz) ? first_tomb : slot;
-                ht[ins] = (uint32_t)(i + 1u);
-                matched = true;
-                break;
-            }
-            if (cur == UINT32_MAX) {
-                if (first_tomb == hsz) first_tomb = slot;
-            } else {
-                size_t j = (size_t)(cur - 1u);
-                if (edges[j].dir == -edges[i].dir &&
-                    rast_f32_bits(edges[j].x0) == a && rast_f32_bits(edges[j].y0) == b &&
-                    rast_f32_bits(edges[j].x1) == c && rast_f32_bits(edges[j].y1) == d) {
-                    edges[j].dir = 0;
-                    edges[i].dir = 0;
-                    ht[slot] = UINT32_MAX;
-                    cancelled += 2;
-                    matched = true;
-                    break;
-                }
-            }
-            slot = (slot + 1u) & hmask;
-        }
-        (void)matched;
+        const uint32_t h = at[i] = key_hash(key_of(&edges[i]));
+        seen[SEEN_WORD(h, edges[i].dir < 0)] |= SEEN_BITS(h);
     }
-    free(ht);
-
-    if (cancelled == 0) return ne;
-    size_t out = 0, at = 0;
+    size_t n = 0;
     for (size_t i = 0; i < ne; i++) {
-        while (ends && at < n_ends && ends[at] <= i) ends[at++] = (uint32_t)out;
+        const uint32_t h = at[i];
+        const uint64_t bits = SEEN_BITS(h);
+        at[n] = (uint32_t)i;
+        n += (seen[SEEN_WORD(h, edges[i].dir > 0)] & bits) == bits;
+    }
+#undef SEEN_BITS
+#undef SEEN_WORD
+    free(seen);
+
+    /* Then those, by a table of edges without a match so far */
+    size_t size = 64, cancelled = 0;
+    while (size < n * 2u) size <<= 1;
+    uint32_t *const table = n > 1 ? (uint32_t *)calloc(size, sizeof(uint32_t)) : NULL; /* index + 1, 0: free, or GONE */
+    enum { PROBES = 32 };
+    const uint32_t GONE = UINT32_MAX;
+    for (size_t k = 0; k < n && table; k++) {
+        rast_edge *const e = &edges[at[k]];
+        const edge_key key = key_of(e);
+        size_t slot = key_hash(key) & (size - 1u), into = size;
+        for (int probe = 0; probe < PROBES; probe++, slot = (slot + 1u) & (size - 1u)) {
+            const uint32_t v = table[slot];
+            if (v == 0u || v == GONE) {
+                if (into == size) into = slot;
+                if (v == 0u) break;
+                continue;
+            }
+            rast_edge *const other = &edges[v - 1u];
+            const edge_key o = key_of(other);
+            if (other->dir != -e->dir || o.p != key.p || o.q != key.q) continue;
+            other->dir = e->dir = 0;
+            table[slot] = GONE;
+            cancelled += 2;
+            into = size;
+            break;
+        }
+        if (e->dir != 0 && into != size) table[into] = at[k] + 1u;
+    }
+    free(table);
+    free(at);
+    if (cancelled == 0) return ne;
+
+    size_t out = 0, end = 0;
+    for (size_t i = 0; i < ne; i++) {
+        while (ends && end < n_ends && ends[end] <= i) ends[end++] = (uint32_t)out;
         if (edges[i].dir != 0) {
             if (out != i) edges[out] = edges[i];
             out++;
         }
     }
-    while (ends && at < n_ends) ends[at++] = (uint32_t)out;
+    while (ends && end < n_ends) ends[end++] = (uint32_t)out;
     return out;
 }
 
@@ -4764,55 +4788,185 @@ static void deal_edges(band_scan_ctx *c, int n_bands) {
     c->band_off = off;
 }
 
-/* What an edge going from xl to xr over a height dy adds to its row: area_b, inside the pixels it touches; cov_b, to
- * every pixel after them */
-static PGB_ALWAYS_INLINE void row_add_edge(float *crow_b, float *arow_b, int x0_b, int x1_b,
-                                           float xl, float xr, float dy, float sdir) {
-    const int bw = x1_b - x0_b;
-    const float fx0_b = (float)x0_b;
-    if (xr <= fx0_b) {
-        crow_b[0] += dy * sdir;
-        return;
-    }
-    const float fx1_b = (float)x1_b;
-    if (xl >= fx1_b) return;
+/* A row takes in what each edge adds from one pixel to the next: going through it adding up gives how much of each
+ * pixel is covered, in parts of WHOLE. In whole numbers, what goes in comes out exactly, and in any order */
+#define WHOLE 65536
 
-    int ix0, ix1;
-    if (PGB_LIKELY(xl >= fx0_b && xr < fx1_b)) {
-        ix0 = (int)xl;
-        ix1 = (int)xr;
-    } else {
-        ix0 = (xl > -1e8f && xl < 1e8f) ? pgb_ifloorf(xl) : (xl < 0.0f ? x0_b - 1 : x1_b);
-        ix1 = (xr > -1e8f && xr < 1e8f) ? pgb_ifloorf(xr) : (xr < 0.0f ? x0_b - 1 : x1_b);
+static inline int32_t in_parts(float v) { return (int32_t)lrintf(v * (float)WHOLE); }
+
+/* An edge between xl and xr that goes down by dy */
+static void row_add_edge(int32_t *row, int x0, int x1, float xl, float xr, int32_t dy) {
+    if (xr <= (float)x0) { row[0] += dy; return; }
+    if (xl >= (float)x1) return;
+    int ix = xl > (float)x0 ? (int)xl : x0;
+    const int end = xr < (float)x1 ? (int)xr : x1 - 1;
+    int32_t *q = row + (ix - x0);
+    int32_t before = 0; /* what the pixel on the left has */
+    if (ix < end) {
+        const float per = (float)dy / (xr - xl);
+        if (xl > (float)ix) {
+            const float w = (float)(ix + 1) - xl;
+            before = (int32_t)lrintf(per * w * (0.5f * w));
+            *q++ += before;
+            ix++;
+        }
+        for (; ix < end; ix++, q++) {
+            const int32_t v = (int32_t)lrintf(per * ((float)ix + 0.5f - xl));
+            *q += v - before;
+            before = v;
+        }
+        const float in = PGB_MIN(xr, (float)x1) - (float)ix;
+        const int32_t v = (int32_t)lrintf(per * ((float)ix - xl + in * (1.0f - 0.5f * in)));
+        q[0] += v - before;
+        before = v;
+    } else { /* all in this pixel, but for what is off to the left */
+        const float per = xl < (float)ix ? (float)dy / (xr - xl) : 0.0f, from = PGB_MAX(xl, (float)ix), to = PGB_MIN(xr, (float)x1);
+        before = xl < (float)ix ? (int32_t)lrintf(per * ((float)ix - xl + (to - from) * (1.0f - 0.5f * (to - from))))
+                                : dy - (int32_t)lrintf((float)dy * (0.5f * (from + to) - (float)ix));
+        q[0] += before;
     }
-    if (ix0 == ix1) {
-        int lx = ix0 - x0_b;
-        if ((unsigned)lx < (unsigned)bw) {
-            float mid = 0.5f * (xl + xr) - (float)ix0;
-            arow_b[lx] += dy * sdir * (1.0f - mid);
-            crow_b[lx + 1] += dy * sdir;
-        } else if (lx < 0) {
-            crow_b[0] += dy * sdir;
+    if (xr < (float)x1) q[1] += dy - before;
+}
+
+/* The rows of a band, from the pixel (x0, y0) on */
+typedef struct band_rows {
+    int32_t *at;
+    size_t stride;
+    int x0, x1, y0, y1;
+    const uint8_t *skip; /* or NULL. Rows that take nothing */
+} band_rows;
+
+static PGB_ALWAYS_INLINE int32_t *band_row(const band_rows *b, int y) { return b->at + (size_t)(y - b->y0) * b->stride; }
+
+/* Four pieces of edge, each within a row: from xa to xb, in row y, going down by dy; those not in `on` do not count */
+static PGB_ALWAYS_INLINE void band_add_pieces(const band_rows *b, pgb_f4 xa, pgb_f4 xb, pgb_i4 y, pgb_i4 dy, pgb_i4 on) {
+    on = i4_and(on, i4_and(i4_gt(y, i4_all(b->y0 - 1)), i4_gt(i4_all(b->y1), y)));
+    if (b->skip) {
+        int32_t row[4], out[4];
+        i4_store(row, i4_pick(on, i4_sub(y, i4_all(b->y0)), i4_all(0)));
+        for (int k = 0; k < 4; k++) out[k] = b->skip[row[k]] ? 0 : -1;
+        on = i4_and(on, i4_load(out));
+    }
+    /* Where it takes two pixels at most, c0 goes to the first, c1 to the next and c2 to the one after: as much as dy in
+     * all, and as far from the left as the middle of the piece */
+    const pgb_f4 xl = f4_min(xa, xb), xr = f4_max(xa, xb), half = f4_all(0.5f);
+    const pgb_i4 ix = f4_trunc(xl);
+    const pgb_f4 fx = i4_float(ix), h = i4_float(dy);
+    const pgb_i4 two = i4_and(i4_and(f4_le(f4_all((float)b->x0), xl), f4_lt(xr, f4_all((float)b->x1))), f4_le(xr, f4_add(fx, f4_all(2.0f))));
+    const pgb_i4 ok = i4_and(on, two);
+    const pgb_f4 past = f4_max(f4_sub(xr, f4_add(fx, f4_all(1.0f))), f4_all(0.0f));
+    const pgb_f4 part = f4_div(f4_mul(f4_mul(half, past), past), f4_max(f4_sub(xr, xl), f4_all(1e-9f)));
+    pgb_i4 c2 = f4_round(f4_mul(h, part));
+    pgb_i4 c1 = i4_sub(f4_round(f4_mul(h, f4_sub(f4_mul(half, f4_add(xl, xr)), fx))), i4_add(c2, c2));
+    pgb_i4 c0 = i4_and(ok, i4_sub(dy, i4_add(c1, c2))), none = i4_all(0);
+    c1 = i4_and(ok, c1);
+    c2 = i4_and(ok, c2);
+    i4_turn(&c0, &c1, &c2, &none);
+    int32_t c[4][4], row[4], col[4];
+    i4_store(c[0], c0);
+    i4_store(c[1], c1);
+    i4_store(c[2], c2);
+    i4_store(c[3], none);
+    i4_store(row, i4_pick(ok, i4_sub(y, i4_all(b->y0)), i4_all(0)));
+    i4_store(col, i4_pick(ok, i4_sub(ix, i4_all(b->x0)), i4_all(0)));
+    for (int k = 0; k < 4; k++) {
+        int32_t *const q = b->at + (size_t)row[k] * b->stride + (size_t)col[k];
+        q[0] += c[k][0];
+        q[1] += c[k][1];
+        q[2] += c[k][2];
+    }
+    const unsigned wide = i4_bits(i4_and(on, i4_xor(two, i4_all(-1))));
+    if (PGB_UNLIKELY(wide)) {
+        float l[4], r[4];
+        int32_t v[4], at[4];
+        f4_store(l, xl);
+        f4_store(r, xr);
+        i4_store(v, dy);
+        i4_store(at, y);
+        for (int k = 0; k < 4; k++) if (wide >> k & 1u) row_add_edge(band_row(b, at[k]), b->x0, b->x1, l[k], r[k], v[k]);
+    }
+}
+
+/* What an edge adds to the rows from y on, where it has already begun */
+static void band_add_long(const band_rows *b, const rast_edge *e, int y) {
+    const int end = e->y1 < (float)b->y1 ? pgb_iceilf(e->y1) : b->y1;
+    const pgb_f4 ex = f4_all(e->x0), ey = f4_all(e->y0), ex1 = f4_all(e->x1), ey1 = f4_all(e->y1);
+    const pgb_f4 slope = f4_all((e->x1 - e->x0) / (e->y1 - e->y0));
+    const pgb_i4 sign = i4_all(e->dir >> 31);
+    for (y = PGB_MAX(y, b->y0); y < end; y += 4) {
+        const pgb_i4 row = i4_add(i4_all(y), i4_of(0, 1, 2, 3));
+        const pgb_f4 top = i4_float(row), bottom = f4_add(top, f4_all(1.0f));
+        const pgb_i4 through = f4_lt(bottom, ey1);
+        const pgb_f4 xa = f4_add(ex, f4_mul(f4_sub(top, ey), slope));
+        const pgb_f4 xb = f4_pick(through, f4_add(ex, f4_mul(f4_sub(bottom, ey), slope)), ex1);
+        const pgb_i4 dy = f4_round(f4_mul(f4_sub(f4_min(bottom, ey1), top), f4_all((float)WHOLE)));
+        band_add_pieces(b, xa, xb, row, i4_sub(i4_xor(dy, sign), sign), f4_lt(top, ey1));
+    }
+}
+
+/* The four edges from i on, one coordinate in each; past the last one, some that touch no row */
+static PGB_ALWAYS_INLINE const rast_edge *four_edges(const rast_edge *edges, size_t n, size_t i, rast_edge last[4], pgb_f4 v[4]) {
+    const rast_edge *e = edges + i;
+    if (n - i < 4) {
+        for (size_t k = 0; k < 4; k++) last[k] = i + k < n ? e[k] : (rast_edge){ 0.0f, -2.0f, 0.0f, -1.0f, 1 };
+        e = last;
+    }
+    for (int k = 0; k < 4; k++) v[k] = f4_load(&e[k].x0);
+    f4_turn(&v[0], &v[1], &v[2], &v[3]);
+    return e;
+}
+
+/* From where to where the edges go between two rows; *lo > *hi if none is there */
+static void edges_reach(const rast_edge *edges, size_t n, float y0, float y1, float *lo, float *hi) {
+    const pgb_f4 top = f4_all(y0), bottom = f4_all(y1), far = f4_all(1e30f), near = f4_all(-1e30f);
+    pgb_f4 l = far, h = near;
+    for (size_t i = 0; i < n; i += 4) {
+        rast_edge last[4];
+        pgb_f4 v[4];
+        four_edges(edges, n, i, last, v);
+        const pgb_i4 out = i4_or(f4_le(v[3], top), f4_le(bottom, v[1]));
+        if (i4_bits(out) == 15u) continue;
+        const pgb_f4 slope = f4_div(f4_sub(v[2], v[0]), f4_sub(v[3], v[1]));
+        const pgb_f4 xa = f4_pick(f4_lt(v[1], top), f4_add(v[0], f4_mul(f4_sub(top, v[1]), slope)), v[0]);
+        const pgb_f4 xb = f4_pick(f4_lt(bottom, v[3]), f4_add(v[0], f4_mul(f4_sub(bottom, v[1]), slope)), v[2]);
+        l = f4_min(l, f4_pick(out, far, f4_min(xa, xb)));
+        h = f4_max(h, f4_pick(out, near, f4_max(xa, xb)));
+    }
+    float a[4], b[4];
+    f4_store(a, l);
+    f4_store(b, h);
+    *lo = PGB_MIN(PGB_MIN(a[0], a[1]), PGB_MIN(a[2], a[3]));
+    *hi = PGB_MAX(PGB_MAX(b[0], b[1]), PGB_MAX(b[2], b[3]));
+}
+
+static void band_add_edges(const band_rows *b, const rast_edge *edges, size_t n) {
+    const pgb_f4 top = f4_all((float)b->y0), bottom = f4_all((float)b->y1), one = f4_all(1.0f), whole = f4_all((float)WHOLE);
+    for (size_t i = 0; i < n; i += 4) {
+        rast_edge last[4];
+        pgb_f4 v[4];
+        const rast_edge *const e = four_edges(edges, n, i, last, v);
+        const pgb_f4 x0 = v[0], y0 = v[1], x1 = v[2], y1 = v[3];
+        if (i4_bits(i4_or(f4_le(y1, top), f4_le(bottom, y0))) == 15u) continue;
+        const pgb_i4 sign = i4_sign(i4_of(e[0].dir, e[1].dir, e[2].dir, e[3].dir));
+        const pgb_i4 in = f4_le(f4_all(0.0f), y0); /* starts within the page */
+        const pgb_i4 row = f4_trunc(y0);
+        const pgb_f4 r0 = i4_float(row), r1 = f4_add(r0, one), r2 = f4_add(r1, one);
+        const pgb_f4 slope = f4_div(f4_sub(x1, x0), f4_sub(y1, y0));
+        const pgb_i4 past1 = f4_lt(r1, y1), past2 = f4_lt(r2, y1);
+        const pgb_f4 xa = f4_pick(past1, f4_add(x0, f4_mul(f4_sub(r1, y0), slope)), x1);
+        pgb_i4 dy = i4_sub(f4_round(f4_mul(f4_sub(f4_min(r1, y1), r0), whole)), f4_round(f4_mul(f4_sub(y0, r0), whole)));
+        band_add_pieces(b, x0, xa, row, i4_sub(i4_xor(dy, sign), sign), in);
+        const pgb_i4 second = i4_and(in, past1);
+        if (i4_bits(second)) {
+            const pgb_f4 xb = f4_pick(past2, f4_add(x0, f4_mul(f4_sub(r2, y0), slope)), x1);
+            dy = f4_round(f4_mul(f4_sub(f4_min(r2, y1), r1), whole));
+            band_add_pieces(b, xa, xb, i4_add(row, i4_all(1)), i4_sub(i4_xor(dy, sign), sign), second);
         }
-    } else {
-        float inv_dx = 1.0f / (xr - xl);
-        float cur_x = xl;
-        int start_i = ix0;
-        if (start_i < x0_b) {
-            crow_b[0] += (dy * ((fx0_b - xl) * inv_dx)) * sdir;
-            cur_x = fx0_b;
-            start_i = x0_b;
-        }
-        int end_i = ix1 < x1_b ? ix1 : x1_b - 1;
-        for (int ix = start_i; ix <= end_i; ix++) {
-            float nx = (float)(ix + 1);
-            if (nx > xr) nx = xr;
-            float seg_dy = dy * (nx - cur_x) * inv_dx;
-            float mid = 0.5f * (cur_x + nx) - (float)ix;
-            int lx = ix - x0_b;
-            arow_b[lx] += seg_dy * sdir * (1.0f - mid);
-            crow_b[lx + 1] += seg_dy * sdir;
-            cur_x = nx;
+        const unsigned more = i4_bits(i4_or(past2, i4_xor(in, i4_all(-1))));
+        if (more) {
+            int32_t from[4];
+            i4_store(from, i4_pick(in, i4_add(row, i4_all(2)), i4_all(0)));
+            for (int k = 0; k < 4; k++) if (more >> k & 1u) band_add_long(b, &e[k], from[k]);
         }
     }
 }
@@ -4838,7 +4992,7 @@ typedef struct row_scratch {
 } row_scratch;
 
 /* What the resolved edges are added to. `sign`: that of the signed areas already there */
-typedef struct row_out { float *crow, *arow; int x0, x1; float sign; bool even_odd; } row_out;
+typedef struct row_out { int32_t *row; int x0, x1; int32_t sign; bool even_odd; } row_out;
 
 static int cmp_float(const void *a, const void *b) {
     float x = *(const float *)a, y = *(const float *)b;
@@ -5078,7 +5232,7 @@ static inline void row_resolve_pair_span(const row_edge *r0, const row_edge *r1,
             for (int part = 0; part < 2; part++) {
                 float a0 = part ? xc0 : xa0, b0 = part ? xb0 : xc0;
                 float a1 = part ? xc1 : xa1, b1 = part ? xb1 : xc1;
-                float dy = part ? (1.0f - t) : t;
+                const int32_t dy = part ? WHOLE - in_parts(t) : in_parts(t);
                 int32_t da_p = d0, db_p = d1;
                 float sa = a0 + b0, sb = a1 + b1;
                 if (sa > sb || (sa == sb && da_p > db_p)) {
@@ -5091,11 +5245,11 @@ static inline void row_resolve_pair_span(const row_edge *r0, const row_edge *r1,
                 bool in0 = o->even_odd ? (w & 1) : (w != 0);
                 w += da_p;
                 bool in1 = o->even_odd ? (w & 1) : (w != 0);
-                if (in0 != in1) row_add_edge(o->crow, o->arow, o->x0, o->x1, PGB_MIN(a0, b0), PGB_MAX(a0, b0), dy, in1 ? o->sign : -o->sign);
+                if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, PGB_MIN(a0, b0), PGB_MAX(a0, b0), in1 == (o->sign > 0) ? dy : -dy);
                 in0 = in1;
                 w += db_p;
                 in1 = o->even_odd ? (w & 1) : (w != 0);
-                if (in0 != in1) row_add_edge(o->crow, o->arow, o->x0, o->x1, PGB_MIN(a1, b1), PGB_MAX(a1, b1), dy, in1 ? o->sign : -o->sign);
+                if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, PGB_MIN(a1, b1), PGB_MAX(a1, b1), in1 == (o->sign > 0) ? dy : -dy);
             }
             (void)ytop;
             return;
@@ -5105,11 +5259,11 @@ static inline void row_resolve_pair_span(const row_edge *r0, const row_edge *r1,
     bool in0 = o->even_odd ? (w & 1) : (w != 0);
     w += d0;
     bool in1 = o->even_odd ? (w & 1) : (w != 0);
-    if (in0 != in1) row_add_edge(o->crow, o->arow, o->x0, o->x1, PGB_MIN(xa0, xb0), PGB_MAX(xa0, xb0), 1.0f, in1 ? o->sign : -o->sign);
+    if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, PGB_MIN(xa0, xb0), PGB_MAX(xa0, xb0), in1 == (o->sign > 0) ? WHOLE : -WHOLE);
     in0 = in1;
     w += d1;
     in1 = o->even_odd ? (w & 1) : (w != 0);
-    if (in0 != in1) row_add_edge(o->crow, o->arow, o->x0, o->x1, PGB_MIN(xa1, xb1), PGB_MAX(xa1, xb1), 1.0f, in1 ? o->sign : -o->sign);
+    if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, PGB_MIN(xa1, xb1), PGB_MAX(xa1, xb1), in1 == (o->sign > 0) ? WHOLE : -WHOLE);
 }
 
 /* Adds the true outline of these edges, with winding w0 before them */
@@ -5121,6 +5275,7 @@ static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_
     for (size_t k = 0; k < nu; k++) rs->first[k + 1u] += rs->first[k];
     for (size_t i = 0; i < n; i++) if (re[i].k0 < nu) rs->order[rs->first[re[i].k0]++] = (uint32_t)i;
     size_t m = 0, next = 0;
+    const float ytop = ybot - 1.0f;
     float ya = ys[0]; /* the edges kept from one strip to the next have their xb there */
     for (size_t k = 0; k < nu; k++) {
         const float yend = (k + 1 < nu) ? ys[k + 1] : ybot;
@@ -5178,6 +5333,7 @@ static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_
                 continue;
             }
 
+            const int32_t dy = in_parts(yb - ytop) - in_parts(ya - ytop);
             int32_t w = w0;
             for (size_t i = 0; i < m; i++) {
                 bool in0 = o->even_odd ? (w & 1) : (w != 0);
@@ -5185,7 +5341,7 @@ static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_
                 bool in1 = o->even_odd ? (w & 1) : (w != 0);
                 if (in0 == in1) continue;
                 float xl = PGB_MIN(se[i].xa, se[i].xb), xr = PGB_MAX(se[i].xa, se[i].xb);
-                row_add_edge(o->crow, o->arow, o->x0, o->x1, xl, xr, yb - ya, in1 ? o->sign : -o->sign);
+                row_add_edge(o->row, o->x0, o->x1, xl, xr, in1 == (o->sign > 0) ? dy : -dy);
             }
             ya = yb;
             if (yb >= yend) break;
@@ -5194,6 +5350,11 @@ static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_
             sort_strip(se, m, true);
         }
     }
+}
+
+/* How much of the row an edge goes down */
+static inline int32_t row_edge_dy(const rast_edge *e, float ytop) {
+    return in_parts(PGB_MIN(e->y1, ytop + 1.0f) - ytop) - in_parts(PGB_MAX(e->y0, ytop) - ytop);
 }
 
 /* A whole row, by groups of edges with a gap of x between them */
@@ -5227,8 +5388,8 @@ static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, con
         if (re[a].xl > last) {
             /* All remaining edges lie strictly past every overlap box on this row */
             for (size_t i = a; i < n; i++) {
-                float dy = PGB_MIN(re[i].e->y1, ybot) - PGB_MAX(re[i].e->y0, ytop);
-                if (dy > 0.0f) row_add_edge(o->crow, o->arow, o->x0, o->x1, re[i].xl, re[i].xr, dy, (float)re[i].e->dir);
+                const int32_t dy = row_edge_dy(re[i].e, ytop);
+                if (dy > 0) row_add_edge(o->row, o->x0, o->x1, re[i].xl, re[i].xr, re[i].e->dir * dy);
             }
             break;
         }
@@ -5262,7 +5423,7 @@ static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, con
                 if (all_span) {
                     net = sum_dir;
                     for (size_t i = a; i < b; i++) {
-                        row_add_edge(o->crow, o->arow, o->x0, o->x1, re[i].xl, re[i].xr, 1.0f, (float)re[i].e->dir);
+                        row_add_edge(o->row, o->x0, o->x1, re[i].xl, re[i].xr, re[i].e->dir * WHOLE);
                     }
                     break;
                 }
@@ -5271,8 +5432,8 @@ static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, con
                 if (!same) row_strips(re + a, cnt, ytop, ybot, rs, &net, &same);
                 if (b < n && !same) continue;
                 for (size_t i = a; i < b; i++) {
-                    float dy = PGB_MIN(re[i].e->y1, ybot) - PGB_MAX(re[i].e->y0, ytop);
-                    if (dy > 0.0f) row_add_edge(o->crow, o->arow, o->x0, o->x1, re[i].xl, re[i].xr, dy, (float)re[i].e->dir);
+                    const int32_t dy = row_edge_dy(re[i].e, ytop);
+                    if (dy > 0) row_add_edge(o->row, o->x0, o->x1, re[i].xl, re[i].xr, re[i].e->dir * dy);
                 }
                 break;
             }
@@ -5280,7 +5441,7 @@ static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, con
                 net = sum_dir;
                 if (cnt == 1u) {
                     bool in0 = o->even_odd ? (w & 1) : (w != 0), in1 = o->even_odd ? ((w + net) & 1) : (w + net != 0);
-                    if (in0 != in1) row_add_edge(o->crow, o->arow, o->x0, o->x1, re[a].xl, re[a].xr, 1.0f, in1 ? o->sign : -o->sign);
+                    if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, re[a].xl, re[a].xr, in1 == (o->sign > 0) ? WHOLE : -WHOLE);
                 } else if (cnt == 2u) {
                     row_resolve_pair_span(&re[a], &re[a + 1u], ytop, w, o);
                 } else {
@@ -5297,8 +5458,8 @@ static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, con
                 net = re[a].e->dir;
                 bool in0 = o->even_odd ? (w & 1) : (w != 0), in1 = o->even_odd ? ((w + net) & 1) : (w + net != 0);
                 for (size_t i = a; i < b && in0 != in1; i++) {
-                    float dy = PGB_MIN(re[i].e->y1, ybot) - PGB_MAX(re[i].e->y0, ytop);
-                    row_add_edge(o->crow, o->arow, o->x0, o->x1, re[i].xl, re[i].xr, dy, in1 ? o->sign : -o->sign);
+                    const int32_t dy = row_edge_dy(re[i].e, ytop);
+                    row_add_edge(o->row, o->x0, o->x1, re[i].xl, re[i].xr, in1 == (o->sign > 0) ? dy : -dy);
                 }
                 break;
             }
@@ -5315,8 +5476,8 @@ static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, con
 }
 
 /* The rows of a band marked in doubt: where one of the boxes given reaches, by their true outline */
-static void band_resolve_overlaps(const rast_edge *edges, size_t ne, int by0, int by1, int H, float sign, bool even_odd,
-                                  float *cov, float *area, size_t stride, int x0_b, int x1_b, const uint8_t *doubt,
+static void band_resolve_overlaps(const rast_edge *edges, size_t ne, int by0, int by1, int H, int32_t sign, bool even_odd,
+                                  int32_t *add, size_t stride, int x0_b, int x1_b, const uint8_t *doubt,
                                   const overlap_box *box, size_t n_box) {
     enum { SMALL = 64 };
     const int bh = by1 - by0;
@@ -5383,7 +5544,7 @@ static void band_resolve_overlaps(const rast_edge *edges, size_t ne, int by0, in
                 rs.re[i] = v;
             }
             sort_row_edges(rs.re, n);
-            const row_out o = { cov + (size_t)r * stride, area + (size_t)r * stride, x0_b, x1_b, sign, even_odd };
+            const row_out o = { add + (size_t)r * stride, x0_b, x1_b, sign, even_odd };
             row_resolve(rs.re, n, ytop, &rs, &o, box, n_box);
         }
     }
@@ -5392,42 +5553,45 @@ static void band_resolve_overlaps(const rast_edge *edges, size_t ne, int by0, in
     free(mem);
 }
 
-static inline double cover_even_odd(double v) {
-    v = fabs(v);
-    if (PGB_UNLIKELY(v >= 2.0)) v = fmod(v, 2.0); /* slow, and hardly ever needed */
-    return v <= 1.0 ? v : 2.0 - v;
-}
-
 /* The first column from lx on where an edge adds something, or n */
-static inline int next_edge(const float *a, const float *b, int lx, int n) {
+static inline int next_edge(const int32_t *a, int lx, int n) {
 #if defined(__SSE2__)
     for (; lx + 8 <= n; lx += 8) {
         const __m128i zero = _mm_setzero_si128();
-        const __m128i lo = _mm_cmpeq_epi32(_mm_castps_si128(_mm_or_ps(_mm_loadu_ps(a + lx), _mm_loadu_ps(b + lx))), zero);
-        const __m128i hi = _mm_cmpeq_epi32(_mm_castps_si128(_mm_or_ps(_mm_loadu_ps(a + lx + 4), _mm_loadu_ps(b + lx + 4))), zero);
+        const __m128i lo = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(a + lx)), zero);
+        const __m128i hi = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(a + lx + 4)), zero);
         const unsigned none = (unsigned)_mm_movemask_epi8(_mm_packs_epi32(lo, hi));
         if (none != 0xffffu) return lx + (__builtin_ctz(~none) >> 1);
     }
 #elif PGB_ARM64
     for (; lx + 8 <= n; lx += 8) {
-        const uint32x4_t lo = vorrq_u32(vreinterpretq_u32_f32(vld1q_f32(a + lx)), vreinterpretq_u32_f32(vld1q_f32(b + lx)));
-        const uint32x4_t hi = vorrq_u32(vreinterpretq_u32_f32(vld1q_f32(a + lx + 4)), vreinterpretq_u32_f32(vld1q_f32(b + lx + 4)));
+        const uint32x4_t lo = vreinterpretq_u32_s32(vld1q_s32(a + lx)), hi = vreinterpretq_u32_s32(vld1q_s32(a + lx + 4));
         const uint16x8_t some = vcombine_u16(vmovn_u32(vtstq_u32(lo, lo)), vmovn_u32(vtstq_u32(hi, hi)));
         const uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(some)), 0);
         if (m) return lx + (__builtin_ctzll(m) >> 3);
     }
 #endif
-    while (lx < n && a[lx] == 0.0f && b[lx] == 0.0f) lx++;
+    while (lx < n && a[lx] == 0) lx++;
     return lx;
+}
+
+/* How much of a pixel is covered, out of WHOLE, from what the edges up to it add */
+static inline int32_t cover_of(int32_t v, bool even_odd) {
+    if (even_odd) {
+        v &= 2 * WHOLE - 1;
+        return v <= WHOLE ? v : 2 * WHOLE - v;
+    }
+    v = v < 0 ? (int32_t)(0u - (uint32_t)v) : v;
+    return v < 0 || v > WHOLE ? WHOLE : v;
 }
 
 /* Reusable per-thread scratch for wide band_scan_rows (avoids per-band calloc/mmap/page-faults at high DPI). */
 typedef struct band_tls_scratch {
-    float *mem;
-    size_t cap; /* floats per half (2 * cap allocated) */
+    int32_t *mem;
+    size_t cap;
 } band_tls_scratch;
 
-enum { BAND_TLS_MAX_FLOATS = 65536 };
+enum { BAND_TLS_MOST = 131072 };
 static pthread_key_t g_band_tls_key;
 static pthread_once_t g_band_tls_once = PTHREAD_ONCE_INIT;
 
@@ -5437,7 +5601,7 @@ static void band_tls_dtor(void *ptr) {
 }
 static void band_tls_init_key(void) { pthread_key_create(&g_band_tls_key, band_tls_dtor); }
 
-static float *band_tls_acquire(size_t nfloats) {
+static int32_t *band_tls_acquire(size_t n) {
     pthread_once(&g_band_tls_once, band_tls_init_key);
     band_tls_scratch *s = (band_tls_scratch *)pthread_getspecific(g_band_tls_key);
     if (!s) {
@@ -5445,13 +5609,12 @@ static float *band_tls_acquire(size_t nfloats) {
         if (!s) return NULL;
         pthread_setspecific(g_band_tls_key, s);
     }
-    if (nfloats > s->cap) {
-        size_t ncap = nfloats < 16384u ? 16384u : nfloats;
-        if (ncap > BAND_TLS_MAX_FLOATS) ncap = BAND_TLS_MAX_FLOATS;
-        float *nb = (float *)realloc(s->mem, ncap * 2u * sizeof(float));
-        if (!nb) return NULL;
-        s->mem = nb;
-        s->cap = ncap;
+    if (n > s->cap) {
+        const size_t cap = PGB_MIN(PGB_MAX(n, 32768u), (size_t)BAND_TLS_MOST);
+        int32_t *const mem = (int32_t *)realloc(s->mem, cap * sizeof(int32_t));
+        if (!mem) return NULL;
+        s->mem = mem;
+        s->cap = cap;
     }
     return s->mem;
 }
@@ -5462,6 +5625,118 @@ static void __attribute__((destructor)) band_tls_main_cleanup(void) {
     if (s) {
         pthread_setspecific(g_band_tls_key, NULL);
         band_tls_dtor(s);
+    }
+}
+
+/* Row y of a clip mask, from what its edges add from x0 on in n pixels */
+static void mask_cover_row(const band_scan_ctx *c, int y, const int32_t *row, int x0, int n) {
+    uint8_t *const all = c->out_mask + (size_t)y * (size_t)c->W, *const m = all + x0;
+    memset(all, 0, (size_t)x0);
+    memset(m + n, 0, (size_t)(c->W - x0 - n));
+    uint32_t sum = 0;
+    for (int x = 0; x < n;) {
+        const int to = row[x] == 0 ? next_edge(row, x, n) : x + 1;
+        sum += (uint32_t)row[x];
+        const uint32_t v = ((uint32_t)cover_of((int32_t)sum, c->even_odd) * 255u + WHOLE / 2u) / WHOLE;
+        if (!c->mask_intersect || v == 0u) memset(m + x, (int)v, (size_t)(to - x));
+        else if (v < 255u) for (int i = x; i < to; i++) m[i] = (uint8_t)((m[i] * v + 127u) / 255u);
+        x = to;
+    }
+}
+
+/* The colour of a fill for each part of WHOLE, 0 to 255 */
+typedef struct cover_color { pgb_f4 r, g, b, a; } cover_color;
+
+/* What four pixels covered this much take, and their opacity */
+static PGB_ALWAYS_INLINE pgb_i4 cover_pixels(const cover_color *k, pgb_f4 cover, pgb_i4 *a) {
+    const pgb_f4 half = f4_all(0.5f);
+    *a = f4_trunc(f4_add(f4_mul(cover, k->a), half));
+    const pgb_i4 r = f4_trunc(f4_add(f4_mul(cover, k->r), half)), g = f4_trunc(f4_add(f4_mul(cover, k->g), half));
+    const pgb_i4 b = f4_trunc(f4_add(f4_mul(cover, k->b), half));
+    return i4_or(i4_or(r, i4_shl(g, 8)), i4_or(i4_shl(b, 16), i4_shl(*a, 24)));
+}
+
+/* Paints the next four pixels, or what is left of the row. clip and mask, or NULL: how much of each shows */
+static PGB_ALWAYS_INLINE void paint_four(const cover_color *k, uint8_t *dst, int left, pgb_f4 cover, const uint8_t *clip, const uint8_t *mask) {
+    pgb_i4 a;
+    if (left >= 4) {
+        if (clip) cover = f4_mul(cover, f4_mul(f4_bytes(clip), f4_all(1.0f / 255.0f)));
+        if (mask) cover = f4_mul(cover, f4_mul(f4_bytes(mask), f4_all(1.0f / 255.0f)));
+        const pgb_i4 px = cover_pixels(k, cover, &a);
+        i4_over(dst, px, a);
+        return;
+    }
+    uint8_t to[16] = {0}, clip4[4] = {0}, mask4[4] = {0};
+    memcpy(to, dst, (size_t)left * 4u);
+    if (clip) cover = f4_mul(cover, f4_mul(f4_bytes(memcpy(clip4, clip, (size_t)left)), f4_all(1.0f / 255.0f)));
+    if (mask) cover = f4_mul(cover, f4_mul(f4_bytes(memcpy(mask4, mask, (size_t)left)), f4_all(1.0f / 255.0f)));
+    const pgb_i4 px = cover_pixels(k, cover, &a);
+    i4_over(to, px, a);
+    memcpy(dst, to, (size_t)left * 4u);
+}
+
+/* Row y of a fill, from what its edges add from x0 on in n pixels. `row` has up to 3 more, whatever they are */
+static void paint_cover_row(const band_scan_ctx *c, int y, const int32_t *row, int x0, int n) {
+    int rcx0 = 0, rcx1 = c->W;
+    const uint8_t *const clip = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
+    if (c->surf->clip && !clip) return;
+    const uint8_t *const smask = c->smask ? c->smask + (size_t)y * (size_t)c->W + (size_t)x0 : NULL;
+    uint8_t *const dst = c->surf->rgba + ((size_t)y * (size_t)c->W + (size_t)x0) * 4u;
+    const bool even_odd = c->even_odd;
+
+    if (c->bm != PGB_BM_NORMAL || rcx0 > x0 || rcx1 < x0 + n) {
+        const int from = PGB_MAX(rcx0 - x0, 0), end = PGB_MIN(rcx1 - x0, n);
+        uint32_t sum = 0;
+        for (int x = 0; x < end;) {
+            const int to = row[x] == 0 ? next_edge(row, x, end) : x + 1;
+            sum += (uint32_t)row[x];
+            const float cover = (float)cover_of((int32_t)sum, even_odd) * (1.0f / WHOLE) * c->alpha;
+            for (int i = PGB_MAX(x, from); i < to && cover > 0.0f; i++) {
+                float eff = cover;
+                if (clip) eff *= clip[x0 + i - rcx0] * (1.0f / 255.0f);
+                if (smask) eff *= smask[i] * (1.0f / 255.0f);
+                blend_unpremul_cov(dst + i * 4, c->r, c->g, c->b, eff, c->bm);
+            }
+            x = to;
+        }
+        return;
+    }
+
+    const float full = c->alpha * (255.0f / WHOLE);
+    const cover_color k = { f4_all(c->r * full), f4_all(c->g * full), f4_all(c->b * full), f4_all(full) };
+    const bool shaded = clip || smask;
+    const pgb_i4 whole = i4_all(WHOLE), twice = i4_all(2 * WHOLE), low = i4_all(2 * WHOLE - 1);
+    pgb_i4 sum = i4_all(0);
+    for (int x = 0; x < n;) {
+        const pgb_i4 add = i4_load(row + x);
+        if (i4_bits(i4_or(i4_gt(add, i4_all(0)), i4_sign(add))) == 0u) { /* up to the next edge, all the same */
+            const int to = next_edge(row, x, n);
+            const int32_t v = cover_of(i4_last(sum), even_odd);
+            if (v > 0 && shaded) {
+                for (; x < to; x += 4) paint_four(&k, dst + x * 4, to - x, f4_all((float)v), clip ? clip + (x0 - rcx0) + x : NULL, smask ? smask + x : NULL);
+            } else if (v > 0) {
+                pgb_i4 a;
+                int32_t px[4], pa[4];
+                i4_store(px, cover_pixels(&k, f4_all((float)v), &a));
+                i4_store(pa, a);
+                over_span(dst + x * 4, to - x, (uint32_t)px[0], (uint32_t)pa[0]);
+            }
+            x = to;
+            continue;
+        }
+        sum = i4_add(i4_all(i4_last(sum)), i4_sums(add));
+        pgb_i4 v;
+        if (even_odd) {
+            v = i4_and(sum, low);
+            v = i4_pick(i4_gt(v, whole), i4_sub(twice, v), v);
+        } else {
+            const pgb_i4 sign = i4_sign(sum);
+            v = i4_sub(i4_xor(sum, sign), sign);
+            v = i4_pick(i4_or(i4_gt(v, whole), i4_sign(v)), whole, v);
+        }
+        if (shaded) paint_four(&k, dst + x * 4, n - x, i4_float(v), clip ? clip + (x0 - rcx0) + x : NULL, smask ? smask + x : NULL);
+        else        paint_four(&k, dst + x * 4, n - x, i4_float(v), NULL, NULL);
+        x += 4;
     }
 }
 
@@ -5490,18 +5765,8 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
     int x0_b = c->x_min;
     int x1_b = c->x_max;
     if ((c->band_off && x1_b - x0_b > 64) || (!c->band_off && ne <= 4096 && x1_b - x0_b > 128)) {
-        float lx = 1e30f, hx = -1e30f;
-        const float fby0 = (float)by0, fby1 = (float)by1;
-        for (size_t ei = 0; ei < ne; ei++) {
-            const rast_edge *e = &edges[ei];
-            if (e->y1 <= fby0 || e->y0 >= fby1) continue;
-            float xa = (e->y0 < fby0) ? edge_x_at(e, fby0) : e->x0;
-            float xb = (e->y1 > fby1) ? edge_x_at(e, fby1) : e->x1;
-            float lo = xa < xb ? xa : xb;
-            float hi = xa < xb ? xb : xa;
-            if (lo < lx) lx = lo;
-            if (hi > hx) hx = hi;
-        }
+        float lx, hx;
+        edges_reach(edges, ne, (float)by0, (float)by1, &lx, &hx);
         if (lx <= hx) {
             int bx0 = lx <= (float)x0_b ? x0_b : (lx >= (float)x1_b ? x1_b : pgb_ifloorf(lx) - 1);
             int bx1 = hx >= (float)x1_b ? x1_b : (hx <= (float)x0_b ? x0_b : pgb_iceilf(hx) + 1);
@@ -5523,34 +5788,18 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
         return;
     }
 
-    size_t stride = (size_t)(bw + 2);
-    size_t nfloats = (size_t)bh * stride;
-    float cov_stk[8400], area_stk[8400];
-    float *cov = NULL, *area = NULL;
     bool on_heap = false;
-    if (nfloats <= 8400u) {
-        cov = cov_stk;
-        area = area_stk;
-        memset(cov, 0, nfloats * sizeof(float));
-        memset(area, 0, nfloats * sizeof(float));
-    } else if (nfloats <= BAND_TLS_MAX_FLOATS) {
-        float *buf = band_tls_acquire(nfloats);
-        if (buf) {
-            cov = buf;
-            area = buf + nfloats;
-            memset(buf, 0, nfloats * 2u * sizeof(float));
-        } else {
+    const size_t stride = ((size_t)bw + 6u) & ~(size_t)3u, n_add = (size_t)bh * stride; /* edges reach two more, and rows are read by fours */
+    int32_t add_stk[16800], *add = add_stk;
+    if (n_add > sizeof(add_stk) / sizeof(*add_stk)) {
+        add = n_add <= BAND_TLS_MOST ? band_tls_acquire(n_add) : NULL;
+        if (!add) {
+            add = (int32_t *)malloc(n_add * sizeof(int32_t));
+            if (!add) return;
             on_heap = true;
         }
-    } else {
-        on_heap = true;
     }
-    if (on_heap) {
-        cov = (float *)calloc(nfloats, sizeof(float));
-        area = (float *)calloc(nfloats, sizeof(float));
-        if (!cov || !area) { free(cov); free(area); return; }
-    }
-    float fH = (float)c->H;
+    memset(add, 0, n_add * sizeof(int32_t));
     /* Rows where outlines may overlap, and the boxes that reach this band */
     uint8_t doubt[32] = {0};
     overlap_box near_stk[32], *near = near_stk;
@@ -5566,203 +5815,22 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
         }
     }
     if (n_near > 0) {
-        band_resolve_overlaps(edges, n_doubt, by0, by1, c->H, c->sign < 0 ? -1.0f : 1.0f, c->even_odd,
-                              cov, area, stride, x0_b, x1_b, doubt, near, n_near);
+        band_resolve_overlaps(edges, n_doubt, by0, by1, c->H, c->sign < 0 ? -1 : 1, c->even_odd, add, stride,
+                              x0_b, x1_b, doubt, near, n_near);
     }
     if (near != near_stk) free(near);
 
-    const float fby0 = (float)by0, fby1 = (float)by1;
-    for (int part = 0; part < 2; part++) {
-        const bool check = part == 0 && n_near > 0;
-        const size_t e0 = part ? n_doubt : 0, e1 = part ? ne : n_doubt;
-        if (e0 == e1) continue;
+    band_rows rows = { add, stride, x0_b, x1_b, by0, by1, n_near > 0 ? doubt : NULL };
+    band_add_edges(&rows, edges, n_doubt);
+    rows.skip = NULL;
+    band_add_edges(&rows, edges + n_doubt, ne - n_doubt);
 
-        for (size_t ei = e0; ei < e1; ei++) {
-            const rast_edge *e = &edges[ei];
-            float ey0 = e->y0, ey1 = e->y1;
-            if (ey1 <= fby0 || ey0 >= fby1) continue;
-            int e_iy0 = (ey0 > 0.0f) ? (int)ey0 : 0;
-            int e_iy1 = (ey1 < fH) ? pgb_iceilf(ey1) : c->H;
-            if (e_iy1 <= by0 || e_iy0 >= by1) continue;
-            int r0 = e_iy0 > by0 ? e_iy0 : by0;
-            int r1 = e_iy1 < by1 ? e_iy1 : by1;
-            float ex0 = e->x0;
-            float sdir = (float)e->dir;
-
-            /* Fast path: edge contained within a single scanline (common in text glyphs — zero float division!) */
-            if (r1 == r0 + 1 && ey0 >= (float)r0 && ey1 <= (float)r1) {
-                if (check && doubt[r0 - by0]) continue;
-                float dy = ey1 - ey0;
-                if (dy > 1e-7f) {
-                    float ex1 = e->x1;
-                    size_t roff = (size_t)(r0 - by0) * stride;
-                    row_add_edge(cov + roff, area + roff, x0_b, x1_b,
-                                 ex0 < ex1 ? ex0 : ex1, ex0 < ex1 ? ex1 : ex0, dy, sdir);
-                }
-                continue;
-            }
-
-            float dxdy = (e->x1 - ex0) / (ey1 - ey0);
-            float prev_sx = 0.0f;
-            bool have_prev = false;
-            for (int y = r0; y < r1; y++) {
-                if (check && doubt[y - by0]) { have_prev = false; continue; }
-                float fy0 = (float)y;
-                float fy1 = (float)(y + 1);
-                float sx0, sx1, dy;
-                if (PGB_LIKELY(ey0 <= fy0 && ey1 >= fy1)) {
-                    dy = 1.0f;
-                    sx0 = have_prev ? prev_sx : (ex0 + (fy0 - ey0) * dxdy);
-                    sx1 = ex0 + (fy1 - ey0) * dxdy;
-                    prev_sx = sx1;
-                    have_prev = true;
-                } else {
-                    float sy0 = ey0 > fy0 ? ey0 : fy0;
-                    float sy1 = ey1 < fy1 ? ey1 : fy1;
-                    dy = sy1 - sy0;
-                    if (dy <= 1e-7f) { have_prev = false; continue; }
-                    sx0 = (ey0 <= fy0 && have_prev) ? prev_sx : (ex0 + (sy0 - ey0) * dxdy);
-                    sx1 = ex0 + (sy1 - ey0) * dxdy;
-                    prev_sx = sx1;
-                    have_prev = (ey1 >= fy1);
-                }
-                float xl = sx0 < sx1 ? sx0 : sx1;
-                float xr = sx0 < sx1 ? sx1 : sx0;
-
-                size_t roff = (size_t)(y - by0) * stride;
-                row_add_edge(cov + roff, area + roff, x0_b, x1_b, xl, xr, dy, sdir);
-            }
-        }
-    }
-
-    const float a255_b = c->alpha * 255.0f;
-    const float ra255_b = c->r * a255_b;
-    const float ga255_b = c->g * a255_b;
-    const float ba255_b = c->b * a255_b;
-
-    /* Double-precision prefix sum across each scanline eliminates float cancellation drift */
     for (int y = by0; y < by1; y++) {
-        size_t roff = (size_t)(y - by0) * stride;
-        const float *crow_b = cov + roff;
-        const float *arow_b = area + roff;
-        double wacc = 0.0;
-        if (c->out_mask) {
-            uint8_t *mrow = c->out_mask + (size_t)y * (size_t)W;
-            if (x0_b > 0) memset(mrow, 0, (size_t)x0_b);
-            if (x1_b < W) memset(mrow + x1_b, 0, (size_t)(W - x1_b));
-            for (int lx = 0; lx < bw; lx++) {
-                if (crow_b[lx] == 0.0f && arow_b[lx] == 0.0f) {
-                    const int to = next_edge(crow_b, arow_b, lx, bw);
-                    const double ac = c->even_odd ? cover_even_odd(wacc) : PGB_MIN(fabs(wacc), 1.0);
-                    const uint8_t m = (uint8_t)(ac * 255.0 + 0.5);
-                    if (!c->mask_intersect || m == 0u) {
-                        memset(mrow + x0_b + lx, m, (size_t)(to - lx));
-                    } else if (m < 255u) {
-                        for (int sx = lx; sx < to; sx++) {
-                            int x = x0_b + sx;
-                            mrow[x] = (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u);
-                        }
-                    }
-                    lx = to;
-                    if (lx >= bw) break;
-                }
-                int x = x0_b + lx;
-                wacc += (double)crow_b[lx];
-                double v = wacc + (double)arow_b[lx];
-                double ac;
-                if (c->even_odd) {
-                    ac = cover_even_odd(v);
-                } else {
-                    ac = fabs(v);
-                    if (ac > 1.0) ac = 1.0;
-                }
-                uint8_t m = (uint8_t)(ac * 255.0 + 0.5);
-                if (c->mask_intersect) mrow[x] = (uint8_t)(((uint32_t)mrow[x] * m + 127u) / 255u);
-                else mrow[x] = m;
-            }
-        } else {
-            uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
-            int rcx0 = 0, rcx1 = W;
-            const uint8_t *crow = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
-            if (c->surf->clip && !crow) continue;
-            const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
-            bool fast_solid = (c->bm == PGB_BM_NORMAL && c->alpha >= 0.999f && !crow && !srow);
-            uint32_t solid_u32 = 0;
-            if (fast_solid) {
-                uint8_t spx[4] = { pgb_f2u8(c->r), pgb_f2u8(c->g), pgb_f2u8(c->b), 255 };
-                memcpy(&solid_u32, spx, 4);
-            }
-            const bool plain = c->bm == PGB_BM_NORMAL && !crow && !srow;
-            for (int lx = 0; lx < bw; lx++) {
-                /* Up to the next edge, all as the last one */
-                if (crow_b[lx] == 0.0f && arow_b[lx] == 0.0f) {
-                    const int to = next_edge(crow_b, arow_b, lx, bw);
-                    const double ac = c->even_odd ? cover_even_odd(wacc) : PGB_MIN(fabs(wacc), 1.0);
-                    uint8_t *q = drow + (x0_b + lx) * 4;
-                    if (ac <= 1e-5) {
-                        lx = to;
-                    } else if (fast_solid && ac >= 0.9999) {
-#if defined(__SSE2__)
-                        __m128i vc = _mm_set1_epi32((int)solid_u32);
-                        for (; lx + 4 <= to; lx += 4, q += 16) _mm_storeu_si128((__m128i *)q, vc);
-#elif PGB_ARM64
-                        uint32x4_t vc = vdupq_n_u32(solid_u32);
-                        for (; lx + 4 <= to; lx += 4, q += 16) vst1q_u32((uint32_t *)q, vc);
-#endif
-                        for (; lx < to; lx++, q += 4) memcpy(q, &solid_u32, 4);
-                    } else if (plain) {
-                        blend_span_unpremul(q, to - lx, c->r, c->g, c->b, (float)ac * c->alpha);
-                        lx = to;
-                    } else {
-                        int s_from = crow ? PGB_MAX(lx, rcx0 - x0_b) : lx;
-                        int s_to = crow ? PGB_MIN(to, rcx1 - x0_b) : to;
-                        for (int sx = s_from; sx < s_to; sx++) {
-                            int x = x0_b + sx;
-                            float eff = (float)ac * c->alpha;
-                            if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
-                            if (srow) eff *= srow[x] * (1.0f / 255.0f);
-                            blend_unpremul_cov(drow + x * 4, c->r, c->g, c->b, eff, c->bm);
-                        }
-                        lx = to;
-                    }
-                    if (lx >= bw) break;
-                }
-                wacc += (double)crow_b[lx];
-                double v = wacc + (double)arow_b[lx];
-                double ac;
-                if (c->even_odd) {
-                    ac = cover_even_odd(v);
-                } else {
-                    ac = fabs(v);
-                    if (ac > 1.0) ac = 1.0;
-                }
-                if (ac <= 1e-5) continue;
-                int x = x0_b + lx;
-                if (fast_solid && ac >= 0.9999) {
-                    memcpy(drow + x * 4, &solid_u32, 4);
-                    continue;
-                }
-                if (plain) {
-                    float fac = (float)ac;
-                    uint8_t sa = (uint8_t)(fac * a255_b + 0.5f);
-                    if (sa > 0u) {
-                        over_premul(drow + x * 4,
-                                    (uint8_t)(fac * ra255_b + 0.5f),
-                                    (uint8_t)(fac * ga255_b + 0.5f),
-                                    (uint8_t)(fac * ba255_b + 0.5f), sa);
-                    }
-                    continue;
-                }
-                if (crow && (x < rcx0 || x >= rcx1)) continue;
-                float eff = (float)ac * c->alpha;
-                if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
-                if (srow) eff *= srow[x] * (1.0f / 255.0f);
-                blend_unpremul_cov(drow + x * 4, c->r, c->g, c->b, eff, c->bm);
-            }
-        }
+        const int32_t *const row = band_row(&rows, y);
+        if (c->out_mask) mask_cover_row(c, y, row, x0_b, bw);
+        else             paint_cover_row(c, y, row, x0_b, bw);
     }
-
-    if (on_heap) { free(cov); free(area); }
+    if (on_heap) free(add);
 }
 
 static void band_scan_task(int band_idx, int wid, void *v) {
@@ -6982,6 +7050,65 @@ typedef struct fill_rows_ctx {
 } fill_rows_ctx;
 static void fill_rows_task(int idx, int wid, void *v);
 
+/* How far edges get, by fours: each lane, that of some of them */
+typedef struct edge_reach {
+    pgb_f4 x0, y0, x1, y1;
+    pgb_f4 rows; /* their heights, all together */
+} edge_reach;
+
+/* The edges of a closed outline of n points, put at `to`, where there is room for n + 1; those that lie flat and those
+ * above the page or below row h are left out. Returns how many, or -1 if a point is infinitely far or not a number */
+static ptrdiff_t outline_edges(rast_edge *to, const pgb_pt *p, size_t n, pgb_mat m, float h, edge_reach *reach) {
+    enum { CHUNK = 256 };
+    float x[CHUNK + 4], y[CHUNK + 4], x_first = 0.0f, y_first = 0.0f;
+    const pgb_f4 a = f4_all((float)m.a), b = f4_all((float)m.b), c = f4_all((float)m.c), d = f4_all((float)m.d);
+    const pgb_f4 e = f4_all((float)m.e), f = f4_all((float)m.f), zero = f4_all(0.0f), bottom = f4_all(h);
+    const pgb_f4 far = f4_all(1e30f), near = f4_all(-1e30f);
+    edge_reach r = *reach;
+    size_t out = 0;
+    for (size_t at = 0; at < n; at += CHUNK) {
+        const size_t edges = PGB_MIN(n - at, (size_t)CHUNK), points = PGB_MIN(n - at, (size_t)CHUNK + 1u);
+        pgb_f4 off = zero;
+        for (size_t i = 0; i < points; i += 4) {
+            pgb_pt last[4] = { { 0.0f, 0.0f } };
+            const pgb_pt *const q = points - i >= 4 ? p + at + i : memcpy(last, p + at + i, (points - i) * sizeof(*q));
+            pgb_f4 u = f4_load(&q[0].x), v = f4_load(&q[2].x);
+            f4_part(&u, &v);
+            const pgb_f4 px = f4_add(f4_add(f4_mul(a, u), f4_mul(c, v)), e), py = f4_add(f4_add(f4_mul(b, u), f4_mul(d, v)), f);
+            off = f4_add(off, f4_add(f4_sub(px, px), f4_sub(py, py)));
+            f4_store(x + i, px);
+            f4_store(y + i, py);
+        }
+        if (i4_bits(f4_le(off, zero)) != 15u) return -1;
+        if (at == 0) { x_first = x[0]; y_first = y[0]; }
+        if (points == edges) { x[edges] = x_first; y[edges] = y_first; }
+        for (size_t i = 0; i < edges; i += 4) {
+            const pgb_f4 px = f4_load(x + i), py = f4_load(y + i), nx = f4_load(x + i + 1), ny = f4_load(y + i + 1);
+            const pgb_i4 down = f4_lt(py, ny);
+            pgb_f4 x0 = f4_pick(down, px, nx), y0 = f4_min(py, ny), x1 = f4_pick(down, nx, px), y1 = f4_max(py, ny);
+            const pgb_i4 on_page = i4_and(f4_lt(zero, y1), f4_lt(y0, bottom)), there = i4_gt(i4_all((int32_t)(edges - i)), i4_of(0, 1, 2, 3));
+            const pgb_i4 kept = i4_and(i4_and(on_page, there), f4_lt(f4_all(1e-7f), f4_sub(y1, y0)));
+            r.x0 = f4_min(r.x0, f4_pick(kept, f4_min(px, nx), far));
+            r.y0 = f4_min(r.y0, f4_pick(kept, y0, far));
+            r.x1 = f4_max(r.x1, f4_pick(kept, f4_max(px, nx), near));
+            r.y1 = f4_max(r.y1, f4_pick(kept, y1, near));
+            r.rows = f4_add(r.rows, f4_pick(kept, f4_sub(f4_min(y1, bottom), f4_max(y0, zero)), zero));
+            int32_t dir[4];
+            i4_store(dir, i4_sub(i4_all(-1), i4_add(down, down)));
+            f4_turn(&x0, &y0, &x1, &y1);
+            const pgb_f4 edge[4] = { x0, y0, x1, y1 };
+            const unsigned keep = i4_bits(kept);
+            for (unsigned k = 0; k < 4; k++) {
+                f4_store(&to[out].x0, edge[k]);
+                to[out].dir = dir[k];
+                out += keep >> k & 1u;
+            }
+        }
+    }
+    *reach = r;
+    return (ptrdiff_t)out;
+}
+
 static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_intersect,
                              int W, int H, const pgb_path *path, pgb_mat ctm,
                              bool even_odd, float r, float g, float b, float alpha,
@@ -7462,84 +7589,60 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     }
     size_t ne = 0;
     double dy_sum = 0.0;
-    int y_min = H, y_max = 0;
-    int x_min = W, x_max = 0;
-    float ylo = 1e30f, yhi = -1e30f, xlo = 1e30f, xhi = -1e30f;
     uint32_t *sub_ne = path->simple ? NULL : (path->subs_len <= SUB_NE_STK ? sub_ne_stk : (uint32_t *)malloc(path->subs_len * sizeof(uint32_t))); /* edges up to each one */
-
+    const bool near = fabs(ctm.e) < 1e6 && fabs(ctm.f) < 1e6 && fabs(ctm.a) < 1e5 && fabs(ctm.d) < 1e5;
+    const float fH = (float)H, fW = (float)W;
+    edge_reach reach = { f4_all(1e30f), f4_all(1e30f), f4_all(-1e30f), f4_all(-1e30f), f4_all(0.0f) };
+    float xlo = 1e30f, ylo = 1e30f, xhi = -1e30f, yhi = -1e30f;
     for (size_t si = 0; si < path->subs_len; si++) {
         const pgb_subpath *sp = &path->subs[si];
         if (sub_ne && si > 0) sub_ne[si - 1] = (uint32_t)ne;
         if (sp->count < 2) continue;
         const pgb_pt *p = path->pts + sp->start;
-        float ma = (float)ctm.a, mb = (float)ctm.b, mc = (float)ctm.c, md = (float)ctm.d;
-        float me = (float)ctm.e, mf = (float)ctm.f;
-        float fH = (float)H, fW = (float)W;
-        double px_d, py_d;
-        bool use_f32 = (fabs(ctm.e) < 1e6 && fabs(ctm.f) < 1e6 &&
-                        fabs(ctm.a) < 1e5 && fabs(ctm.d) < 1e5);
-        float px = 0.0f, py = 0.0f, fx = 0.0f, fy = 0.0f;
-        double fx_d = 0.0, fy_d = 0.0;
-        if (PGB_LIKELY(use_f32)) {
-            px = fx = ma * p[0].x + mc * p[0].y + me;
-            py = fy = mb * p[0].x + md * p[0].y + mf;
-        } else {
-            pgb_mat_apply(ctm, p[0].x, p[0].y, &px_d, &py_d);
-            fx_d = px_d; fy_d = py_d;
+        if (PGB_LIKELY(near)) {
+            const ptrdiff_t n = outline_edges(edges + ne, p, sp->count, ctm, fH, &reach);
+            if (n >= 0) { ne += (size_t)n; continue; }
         }
+        double px, py, fx, fy;
+        pgb_mat_apply(ctm, p[0].x, p[0].y, &px, &py);
+        fx = px; fy = py;
         for (size_t i = 1; i <= sp->count; i++) {
-            float x0, y0, x1, y1;
-            int32_t dir;
-            if (PGB_LIKELY(use_f32)) {
-                float nx = (i < sp->count) ? (ma * p[i].x + mc * p[i].y + me) : fx;
-                float ny = (i < sp->count) ? (mb * p[i].x + md * p[i].y + mf) : fy;
-                if (fabsf(ny - py) > 1e-7f && isfinite(px) && isfinite(py) && isfinite(nx) && isfinite(ny)) {
-                    if (py < ny) { x0 = px; y0 = py; x1 = nx; y1 = ny; dir = 1; }
-                    else         { x0 = nx; y0 = ny; x1 = px; y1 = py; dir = -1; }
-                    if (y1 > 0.0f && y0 < fH) {
-                        ylo = y0 < ylo ? y0 : ylo;
-                        yhi = y1 > yhi ? y1 : yhi;
-                        const float exmin = x0 < x1 ? x0 : x1, exmax = x0 > x1 ? x0 : x1;
-                        xlo = exmin < xlo ? exmin : xlo;
-                        xhi = exmax > xhi ? exmax : xhi;
-                        dy_sum += (double)((y1 < fH ? y1 : fH) - (y0 > 0.0f ? y0 : 0.0f));
-                        edges[ne++] = (rast_edge){ x0, y0, x1, y1, dir };
-                    }
+            double nx = fx, ny = fy;
+            if (i < sp->count) pgb_mat_apply(ctm, p[i].x, p[i].y, &nx, &ny);
+            if (isfinite(px) && isfinite(py) && isfinite(nx) && isfinite(ny) && fabs(ny - py) > 1e-7) {
+                const bool down = py < ny;
+                const rast_edge e = { (float)(down ? px : nx), (float)(down ? py : ny), (float)(down ? nx : px), (float)(down ? ny : py), down ? 1 : -1 };
+                if (isfinite(e.x0) && isfinite(e.y0) && isfinite(e.x1) && isfinite(e.y1) && e.y1 > 0.0f && e.y0 < fH) {
+                    xlo = PGB_MIN(xlo, PGB_MIN(e.x0, e.x1));
+                    xhi = PGB_MAX(xhi, PGB_MAX(e.x0, e.x1));
+                    ylo = PGB_MIN(ylo, e.y0);
+                    yhi = PGB_MAX(yhi, e.y1);
+                    dy_sum += (double)(PGB_MIN(e.y1, fH) - PGB_MAX(e.y0, 0.0f));
+                    edges[ne++] = e;
                 }
-                px = nx; py = ny;
-            } else {
-                double nx_d, ny_d;
-                if (i < sp->count) pgb_mat_apply(ctm, p[i].x, p[i].y, &nx_d, &ny_d);
-                else { nx_d = fx_d; ny_d = fy_d; }
-                if (isfinite(px_d) && isfinite(py_d) && isfinite(nx_d) && isfinite(ny_d) && fabs(ny_d - py_d) > 1e-7) {
-                    if (py_d < ny_d) { x0 = (float)px_d; y0 = (float)py_d; x1 = (float)nx_d; y1 = (float)ny_d; dir = 1; }
-                    else             { x0 = (float)nx_d; y0 = (float)ny_d; x1 = (float)px_d; y1 = (float)py_d; dir = -1; }
-                    if (isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && y1 > 0.0f && y0 < fH) {
-                        int r0 = (y0 > 0.0f) ? pgb_ifloorf(y0) : 0;
-                        int r1 = (y1 < fH) ? pgb_iceilf(y1) : H;
-                        if (r0 < y_min) y_min = r0;
-                        if (r1 > y_max) y_max = r1;
-                        float exmin = x0 < x1 ? x0 : x1;
-                        float exmax = x0 > x1 ? x0 : x1;
-                        int c0 = (exmin <= 0.0f) ? 0 : ((exmin >= fW) ? W : pgb_ifloorf(exmin));
-                        int c1 = (exmax <= 0.0f) ? 0 : ((exmax >= fW) ? W : pgb_iceilf(exmax));
-                        if (c0 < x_min) x_min = c0;
-                        if (c1 > x_max) x_max = c1;
-                        dy_sum += (double)((y1 < fH ? y1 : fH) - (y0 > 0.0f ? y0 : 0.0f));
-                        edges[ne++] = (rast_edge){ x0, y0, x1, y1, dir };
-                    }
-                }
-                px_d = nx_d; py_d = ny_d;
             }
+            px = nx; py = ny;
         }
     }
-
-    if (ylo <= yhi) {
-        const float fW = (float)W;
-        y_min = PGB_MIN(y_min, ylo > 0.0f ? (int)ylo : 0);
-        y_max = PGB_MAX(y_max, yhi < (float)H ? pgb_iceilf(yhi) : H);
-        x_min = PGB_MIN(x_min, xlo <= 0.0f ? 0 : xlo >= fW ? W : (int)xlo);
-        x_max = PGB_MAX(x_max, xhi <= 0.0f ? 0 : xhi >= fW ? W : (int)xhi + 1);
+    float lane[5][4];
+    f4_store(lane[0], reach.x0);
+    f4_store(lane[1], reach.y0);
+    f4_store(lane[2], reach.x1);
+    f4_store(lane[3], reach.y1);
+    f4_store(lane[4], reach.rows);
+    for (int k = 0; k < 4; k++) {
+        xlo = PGB_MIN(xlo, lane[0][k]);
+        ylo = PGB_MIN(ylo, lane[1][k]);
+        xhi = PGB_MAX(xhi, lane[2][k]);
+        yhi = PGB_MAX(yhi, lane[3][k]);
+        dy_sum += (double)lane[4][k];
+    }
+    int y_min = H, y_max = 0, x_min = W, x_max = 0;
+    if (ne > 0) {
+        y_min = ylo > 0.0f ? (int)ylo : 0;
+        y_max = yhi < fH ? pgb_iceilf(yhi) : H;
+        x_min = xlo <= 0.0f ? 0 : xlo >= fW ? W : (int)xlo;
+        x_max = xhi <= 0.0f ? 0 : xhi >= fW ? W : (int)xhi + 1;
     }
     if (!out_mask && surf && surf->clip) {
         int cx0_b, cy0_b, cx1_b, cy1_b;
@@ -7548,9 +7651,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         if (cy1_b < y_max) y_max = cy1_b;
     }
     if (sub_ne) sub_ne[path->subs_len - 1] = (uint32_t)ne;
-    if (ne >= 4096) {
-        ne = cancel_opposite_edges(edges, ne, sub_ne, path->subs_len);
-    }
+    enum { FEW_EDGES = 4096, MANY_EDGES = 32768 };
+    const bool many = ne >= MANY_EDGES;
+    if (many) ne = cancel_opposite_edges(edges, ne, sub_ne, path->subs_len);
 
     if (ne == 0 || y_min >= y_max || x_min >= x_max) {
         if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H);
@@ -7574,7 +7677,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     /* Adaptive sub-pixel Y sampling (SUB_Y=4 ONLY when sub-pixel-height horizontal features exist,
      * else SUB_Y=2) and tight band partitioning to minimize AET seeding overhead! */
     int bw = x_max - x_min;
-    bool use_exact = ((ne >= 32768 || pairs) && bw <= 65535);
+    bool use_exact = ((ne >= MANY_EDGES || pairs) && bw <= 65535);
     uint64_t rows = 0, cols = 0; /* that the edges go through, all together */
     if (use_exact) { /* sampled scanlines, only where so many edges share each row that walking them would not pay */
         for (size_t ei = 0; ei < ne; ei++) {
@@ -7616,7 +7719,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         band_h = ((y_max - y_min) + target_bands - 1) / target_bands;
         if (band_h < 16) band_h = 16;
     } else {
-        band_h = (bw <= 256) ? 32 : ((bw <= 512) ? 16 : 8);
+        band_h = (bw <= 512) ? 32 : ((bw <= 1024) ? 16 : 8);
     }
     int n_bands = ((y_max - y_min) + band_h - 1) / band_h;
 
@@ -7707,7 +7810,10 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             }
             if (!over.all) { bctx.box = over.v; bctx.n_box = over.n; }
         }
-        size_t left = edges_straighten(edges, bctx.n_doubt);
+        /* Only outlines that overlap have edges to cancel: the signed areas of the others do it by themselves */
+        const bool few = ne < FEW_EDGES || many;
+        size_t left = few ? bctx.n_doubt : cancel_opposite_edges(edges, bctx.n_doubt, NULL, 0);
+        left = edges_straighten(edges, left);
         if (left < bctx.n_doubt) {
             memmove(edges + left, edges + bctx.n_doubt, (ne - bctx.n_doubt) * sizeof(rast_edge));
             bctx.ne = ne -= bctx.n_doubt - left;
