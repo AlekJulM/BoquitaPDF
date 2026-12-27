@@ -5842,9 +5842,11 @@ static void band_scan_task(int band_idx, int wid, void *v) {
 /* A fill made ready: all but going through its rows */
 struct pgb_fill_plan {
     band_scan_ctx c; /* no rows if there is nothing to draw */
+    pgb_clip_state clip;
     rast_edge *edges;
     overlap_box *boxes;
     bool apart; /* too big for the room: it has its own memory */
+    bool need_exact; /* dense self-overlapping path: caller must use direct exact rasterizer */
     /* A small polygon, which is quicker to draw than to make ready: only what it is */
     bool quick;
     pgb_mat ctm;
@@ -7446,8 +7448,16 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         const int bw = bx1 - bx0;
         const bool narrow = simple && bw > 0 && bw <= 48;
         if (plan && (rect || in_pixel || narrow)) {
+            int qy0 = in0, qy1 = in1;
+            if (surf->clip) {
+                int cx0_b, cy0_b, cx1_b, cy1_b;
+                pgb_surf_clip_bounds(surf, &cx0_b, &cy0_b, &cx1_b, &cy1_b);
+                if (cy0_b > qy0) qy0 = cy0_b;
+                if (cy1_b < qy1) qy1 = cy1_b;
+            }
+            if (qy0 >= qy1) return;
             plan->quick = true;
-            plan->c = (band_scan_ctx){ .surf = surf, .W = W, .H = H, .y_min = in0, .y_max = in1, .even_odd = even_odd,
+            plan->c = (band_scan_ctx){ .surf = surf, .W = W, .H = H, .y_min = qy0, .y_max = qy1, .even_odd = even_odd,
                                        .r = r, .g = g, .b = b, .alpha = alpha, .bm = bm, .smask = smask };
             plan->ctm = ctm;
             memcpy(plan->pts, pts, n * sizeof(*pts));
@@ -7686,6 +7696,12 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         }
         use_exact = pairs || rows / (uint64_t)(y_max - y_min) >= 1024u;
     }
+    if (plan && use_exact) {
+        plan->need_exact = true;
+        if (sub_ne != sub_ne_stk) free(sub_ne);
+        if (edges != edges_stk) free(edges);
+        return;
+    }
     int nt = nthreads > 0 ? nthreads : 1;
     int sub_y_cnt = 2;
     int band_h;
@@ -7921,11 +7937,16 @@ static void plan_release(pgb_fill_plan *f) {
     free(f->boxes);
 }
 
-pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, bool even_odd,
+pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm, bool even_odd,
                                     float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_plan_room *room) {
-    if (path->pts_len + path->subs_len >= 32768u) return NULL;                                 /* may be drawn the exact way */
+    pgb_surface s_local = *surf;
+    pgb_surf_restore_clip(&s_local, clip);
+    s_local.track_dirty = false;
     pgb_fill_plan made = {0};
-    raster_fill_impl(surf, NULL, false, surf->w, surf->h, path, ctm, even_odd, r, g, b, alpha, bm, smask, 1, 0, surf->h, &made, NULL);
+    raster_fill_impl(&s_local, NULL, false, s_local.w, s_local.h, path, ctm, even_odd, r, g, b, alpha, bm, smask, 1, 0, s_local.h, &made, NULL);
+    if (made.need_exact) return NULL;
+    made.c.surf = surf;
+    made.clip = clip;
     /* There may be thousands, drawn by other threads: together in few blocks, nobody has to give back what others took */
     enum { SMALL = 32 * 1024 };
     const size_t own = made.quick ? sizeof(made) : offsetof(pgb_fill_plan, quick) + sizeof(made.quick);
@@ -7956,6 +7977,9 @@ void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
     y0 = PGB_MAX(y0, c->y_min);
     y1 = PGB_MIN(y1, c->y_max);
     if (y0 >= y1) return;
+    pgb_surface s_local = *c->surf;
+    pgb_surf_restore_clip(&s_local, f->clip);
+    s_local.track_dirty = false;
     if (f->quick) {
         pgb_path path;
         pgb_path_init(&path);
@@ -7964,10 +7988,12 @@ void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
         path.pts_len = path.pts_cap = f->sub.count;
         path.subs_len = path.subs_cap = 1;
         path.simple = f->simple;
-        raster_fill_impl(c->surf, NULL, false, c->W, c->H, &path, f->ctm, c->even_odd, c->r, c->g, c->b, c->alpha, c->bm, c->smask, 1, y0, y1, NULL, NULL);
+        raster_fill_impl(&s_local, NULL, false, c->W, c->H, &path, f->ctm, c->even_odd, c->r, c->g, c->b, c->alpha, c->bm, c->smask, 1, y0, y1, NULL, NULL);
         return;
     }
-    for (int b = (y0 - c->y_min) / c->band_h; c->y_min + b * c->band_h < y1; b++) band_scan_rows(c, b, y0, y1);
+    band_scan_ctx c_local = *c;
+    c_local.surf = &s_local;
+    for (int b = (y0 - c_local.y_min) / c_local.band_h; c_local.y_min + b * c_local.band_h < y1; b++) band_scan_rows(&c_local, b, y0, y1);
 }
 
 void pgb_raster_fill_span(const pgb_fill_plan *f, int *y0, int *y1) {
@@ -8123,13 +8149,17 @@ static void draw_capsule_rows(pgb_surface *surf, int by0, int by1, double x0, do
     if (cov != cov_stk) free(cov);
 }
 
-static void draw_segment_analytic(pgb_surface *surf,
-                                  double x0, double y0, double x1, double y1,
-                                  double wpx, int line_cap,
-                                  float r, float g, float b, float alpha,
-                                  pgb_blend_mode bm, const uint8_t *smask) {
+static void draw_segment_analytic_rows(pgb_surface *surf,
+                                       double x0, double y0, double x1, double y1,
+                                       double wpx, int line_cap,
+                                       float r, float g, float b, float alpha,
+                                       pgb_blend_mode bm, const uint8_t *smask,
+                                       int clip_y0, int clip_y1) {
     if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) || !isfinite(wpx)) return;
     int W = surf->w, H = surf->h;
+    if (clip_y0 < 0) clip_y0 = 0;
+    if (clip_y1 > H) clip_y1 = H;
+    if (clip_y0 >= clip_y1) return;
     if (wpx > (double)(W + H) * 2.0) wpx = (double)(W + H) * 2.0;
     double dx = x1 - x0, dy = y1 - y0;
     double len = hypot(dx, dy);
@@ -8141,8 +8171,8 @@ static void draw_segment_analytic(pgb_surface *surf,
         double rad2 = rad * rad;
         int ix0 = pgb_ifloor(x0 - rad); if (ix0 < 0) ix0 = 0;
         int ix1 = pgb_iceil(x0 + rad);  if (ix1 > W) ix1 = W;
-        int iy0 = pgb_ifloor(y0 - rad); if (iy0 < 0) iy0 = 0;
-        int iy1 = pgb_iceil(y0 + rad);  if (iy1 > H) iy1 = H;
+        int iy0 = pgb_ifloor(y0 - rad); if (iy0 < clip_y0) iy0 = clip_y0;
+        int iy1 = pgb_iceil(y0 + rad);  if (iy1 > clip_y1) iy1 = clip_y1;
         if (surf->clip) {
             int cx0_b, cy0_b, cx1_b, cy1_b;
             pgb_surf_clip_bounds(surf, &cx0_b, &cy0_b, &cx1_b, &cy1_b);
@@ -8186,11 +8216,13 @@ static void draw_segment_analytic(pgb_surface *surf,
     double pad = (line_cap == 2 ? half_w * M_SQRT2 : half_w) + 1.5; /* a square end reaches further at its corners */
     double fx0 = fmin(x0, x1) - pad, fx1 = fmax(x0, x1) + pad;
     double fy0 = fmin(y0, y1) - pad, fy1 = fmax(y0, y1) + pad;
-    if (fx1 <= 0.0 || fx0 >= (double)W || fy1 <= 0.0 || fy0 >= (double)H) return;
+    if (fx1 <= 0.0 || fx0 >= (double)W || fy1 <= (double)clip_y0 || fy0 >= (double)clip_y1) return;
     int ix0 = (fx0 > 0.0) ? pgb_ifloor(fx0) : 0;
     int ix1 = (fx1 < (double)W) ? pgb_iceil(fx1) : W;
-    int iy0 = (fy0 > 0.0) ? pgb_ifloor(fy0) : 0;
-    int iy1 = (fy1 < (double)H) ? pgb_iceil(fy1) : H;
+    int iy0 = (fy0 > (double)clip_y0) ? pgb_ifloor(fy0) : clip_y0;
+    int iy1 = (fy1 < (double)clip_y1) ? pgb_iceil(fy1) : clip_y1;
+    if (iy0 < clip_y0) iy0 = clip_y0;
+    if (iy1 > clip_y1) iy1 = clip_y1;
     if (ix0 >= ix1 || iy0 >= iy1) return;
 
     /* Fast path for thin sub-pixel segments (wpx < 1.0, e.g., abismo grids & small borders!) */
@@ -8224,7 +8256,7 @@ static void draw_segment_analytic(pgb_surface *surf,
         int nsteps = (int)steps;
         for (int i = 0; i < nsteps; i++, cx += sx, cy += sy) {
             int ix = pgb_ifloor(cx), iy = pgb_ifloor(cy);
-            if ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) {
+            if ((unsigned)ix < (unsigned)W && iy >= clip_y0 && iy < clip_y1) {
                 float eff = (float)(seg_cov * alpha);
                 if (surf->clip) eff *= pgb_surf_clip_px(surf, ix, iy) * (1.0f / 255.0f);
                 if (smask) eff *= smask[(size_t)iy * (size_t)W + (size_t)ix] * (1.0f / 255.0f);
@@ -8324,6 +8356,14 @@ static void draw_segment_analytic(pgb_surface *surf,
             blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
         }
     }
+}
+
+static void draw_segment_analytic(pgb_surface *surf,
+                                  double x0, double y0, double x1, double y1,
+                                  double wpx, int line_cap,
+                                  float r, float g, float b, float alpha,
+                                  pgb_blend_mode bm, const uint8_t *smask) {
+    draw_segment_analytic_rows(surf, x0, y0, x1, y1, wpx, line_cap, r, g, b, alpha, bm, smask, 0, surf->h);
 }
 
 /* Parallel horizontal-band batch stroke rasterizer (crushes guiones AND abismo block grids!) */
@@ -10744,6 +10784,274 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         pgb_path_free(&outline);
     }
     free(d_heap);
+}
+
+typedef enum stroke_plan_kind {
+    STROKE_PLAN_EMPTY = 0,
+    STROKE_PLAN_FILL  = 1,
+    STROKE_PLAN_SEG   = 2
+} stroke_plan_kind;
+
+struct pgb_stroke_plan {
+    stroke_plan_kind kind;
+    pgb_fill_plan *fp;
+    pgb_surface *surf;
+    pgb_clip_state clip;
+    double x0, y0, x1, y1, wpx;
+    int line_cap;
+    int y_min, y_max;
+    float r, g, b, alpha;
+    pgb_blend_mode bm;
+    const uint8_t *smask;
+};
+
+pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm,
+                                        double line_width, int line_cap, int line_join, double miter_limit,
+                                        const double *dash, int dash_len, double dash_phase,
+                                        float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask,
+                                        pgb_plan_room *room) {
+    if (!path || path->subs_len == 0) {
+        pgb_stroke_plan *sp = (pgb_stroke_plan *)plan_room_take(room, sizeof(*sp));
+        if (sp) memset(sp, 0, sizeof(*sp));
+        return sp;
+    }
+    if (!isfinite(miter_limit) || miter_limit <= 0.0) miter_limit = 10.0;
+    else if (miter_limit < 1.0) miter_limit = 1.0;
+
+    double scale = pgb_mat_scale(ctm);
+    if (!isfinite(scale) || scale <= 1e-18) {
+        pgb_stroke_plan *sp = (pgb_stroke_plan *)plan_room_take(room, sizeof(*sp));
+        if (sp) memset(sp, 0, sizeof(*sp));
+        return sp;
+    }
+    double wpx = line_width * scale;
+    if (!isfinite(wpx) || wpx <= 0.0) {
+        if (dash_len > 0) return NULL;
+        /* Hairline 0-width solid stroke: transform to device space at PGB_THINNEST_PX just like pgb_raster_stroke */
+        pgb_path page;
+        pgb_path_init(&page);
+        for (size_t i = 0; i < path->subs_len; i++) {
+            const pgb_subpath *sub = &path->subs[i];
+            for (uint32_t k = 0; k < sub->count; k++) {
+                double x, y;
+                pgb_mat_apply(ctm, path->pts[sub->start + k].x, path->pts[sub->start + k].y, &x, &y);
+                if (k == 0) pgb_path_moveto(&page, x, y);
+                else pgb_path_lineto(&page, x, y);
+            }
+            if (sub->closed) pgb_path_close(&page);
+        }
+        pgb_path_ensure_flat(&page);
+        pgb_stroke_plan *res = pgb_raster_stroke_plan(surf, clip, &page, pgb_mat_ident(), PGB_THINNEST_PX,
+                                                      line_cap, line_join, miter_limit, NULL, 0, 0.0,
+                                                      r, g, b, alpha, bm, smask, room);
+        pgb_path_free(&page);
+        return res;
+    }
+
+    /* Handle dashes: reject complex moment-dashes to fall back cleanly to pgb_raster_stroke */
+    float eff_alpha = alpha;
+    bool has_dash = false;
+    double d_stk[64], *d_arr = d_stk;
+    int d_cnt = 0;
+    double total_p = 0.0, on_p = 0.0;
+    if (dash && dash_len > 0) {
+        if (dash_len > 32) return NULL;
+        if (dash_len & 1) {
+            for (int i = 0; i < dash_len; i++) {
+                double v = (isfinite(dash[i]) && dash[i] > 0.0) ? dash[i] : 0.0;
+                d_arr[i] = v;
+                d_arr[i + dash_len] = v;
+            }
+            d_cnt = dash_len * 2;
+        } else {
+            for (int i = 0; i < dash_len; i++) {
+                d_arr[i] = (isfinite(dash[i]) && dash[i] > 0.0) ? dash[i] : 0.0;
+            }
+            d_cnt = dash_len;
+        }
+        for (int i = 0; i < d_cnt; i++) {
+            total_p += d_arr[i];
+            if ((i & 1) == 0) on_p += d_arr[i];
+        }
+        if (total_p > 0.0) {
+            double det_abs = fabs(ctm.a * ctm.d - ctm.b * ctm.c);
+            pgb_mat inv_tmp;
+            bool ctm_inv_ok = (det_abs > 1e-18 && pgb_mat_invert(ctm, &inv_tmp));
+            if (line_cap == 0 && ctm_inv_ok) return NULL; /* moment-dash path handled directly */
+            if (total_p * scale < 0.002) {
+                double eff_on = on_p;
+                if (line_cap == 1 || line_cap == 2) {
+                    eff_on += (double)(d_cnt / 2) * line_width;
+                    if (eff_on > total_p) eff_on = total_p;
+                }
+                eff_alpha *= (float)(eff_on / total_p);
+            } else {
+                has_dash = true;
+            }
+        }
+    }
+    if (eff_alpha <= 1e-6f) {
+        pgb_stroke_plan *sp = (pgb_stroke_plan *)plan_room_take(room, sizeof(*sp));
+        if (sp) memset(sp, 0, sizeof(*sp));
+        return sp;
+    }
+
+    double l1_2 = ctm.a * ctm.a + ctm.b * ctm.b;
+    double l2_2 = ctm.c * ctm.c + ctm.d * ctm.d;
+    double dot12 = ctm.a * ctm.c + ctm.b * ctm.d;
+    bool isotropic = (fabs(dot12) <= 1e-6 * (l1_2 + l2_2 + 1e-18) &&
+                      fabs(l1_2 - l2_2) <= 1e-5 * (l1_2 + l2_2 + 1e-18));
+    size_t n_seg = 0;
+    for (size_t i = 0; i < path->subs_len && n_seg < 2; i++) {
+        n_seg += path->subs[i].count > 1 ? path->subs[i].count - (path->subs[i].closed ? 0u : 1u) : 0;
+    }
+    bool use_outline = !isotropic || n_seg > 1 || (has_dash && wpx >= 0.75);
+    double thin = 0.0;
+    if (use_outline && path->pts_len > MAX_STROKE_PTS) {
+        if (!has_dash) {
+            size_t left = 0;
+            thin = 0.05;
+            for (size_t i = 0; i < path->subs_len; i++) left += stroke_vertices_left(path, &path->subs[i], ctm, thin);
+            if (left > MAX_STROKE_PTS * 8u) use_outline = false;
+        } else {
+            use_outline = false;
+        }
+    }
+    if (has_dash) return NULL; /* keep dashed strokes on direct path for bit-exact parity */
+    const double same = fmin(1e-9, 1e-9 / scale);
+    double half_w = 0.5 * line_width;
+    double tol_u = 0.01 / scale;
+
+    if (!use_outline) {
+        /* Single isotropic segment: plan directly as analytic row-clipped segment */
+        if (path->subs_len != 1) return NULL;
+        const pgb_subpath *sub = &path->subs[0];
+        if (sub->count < 2 || sub->closed) return NULL;
+        const pgb_pt *pts = path->pts + sub->start;
+        double vx_s[16], vy_s[16];
+        if (sub->count > 16) return NULL;
+        size_t nv = 0;
+        for (size_t i = 0; i < sub->count; i++) {
+            double px = pts[i].x, py = pts[i].y;
+            if (!isfinite(px) || !isfinite(py)) continue;
+            if (nv == 0 || hypot(px - vx_s[nv - 1], py - vy_s[nv - 1]) > same) {
+                vx_s[nv] = px; vy_s[nv] = py; nv++;
+            }
+        }
+        if (nv != 2) return NULL;
+        double x0, y0, x1, y1;
+        pgb_mat_apply(ctm, vx_s[0], vy_s[0], &x0, &y0);
+        pgb_mat_apply(ctm, vx_s[1], vy_s[1], &x1, &y1);
+        if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) return NULL;
+        double hw_px = 0.5 * fmin(wpx, (double)(surf->w + surf->h) * 2.0);
+        double pad = (line_cap == 2 ? hw_px * M_SQRT2 : hw_px) + 1.5;
+        double fy0 = fmin(y0, y1) - pad, fy1 = fmax(y0, y1) + pad;
+        int iy0 = fy0 > 0.0 ? pgb_ifloor(fy0) : 0;
+        int iy1 = fy1 < (double)surf->h ? pgb_iceil(fy1) : surf->h;
+        if (clip.clip && clip.bounded) {
+            if (clip.y0 > iy0) iy0 = clip.y0;
+            if (clip.y0 + clip.h < iy1) iy1 = clip.y0 + clip.h;
+        }
+        pgb_stroke_plan *sp = (pgb_stroke_plan *)plan_room_take(room, sizeof(*sp));
+        if (!sp) return NULL;
+        memset(sp, 0, sizeof(*sp));
+        if (iy0 < iy1) {
+            sp->kind = STROKE_PLAN_SEG;
+            sp->surf = surf; sp->clip = clip;
+            sp->x0 = x0; sp->y0 = y0; sp->x1 = x1; sp->y1 = y1;
+            sp->wpx = wpx; sp->line_cap = line_cap;
+            sp->y_min = iy0; sp->y_max = iy1;
+            sp->r = r; sp->g = g; sp->b = b; sp->alpha = eff_alpha;
+            sp->bm = bm; sp->smask = smask;
+        }
+        return sp;
+    }
+
+    /* Outline stroke: emit exact same polyline/round-dot outline as pgb_raster_stroke and build a fill plan! */
+    pgb_path outline;
+    pgb_path_init(&outline);
+    for (size_t si = 0; si < path->subs_len; si++) {
+        const pgb_subpath *sub = &path->subs[si];
+        if (sub->count == 0) continue;
+        const pgb_pt *pts = path->pts + sub->start;
+        double vx_stk[64], vy_stk[64];
+        double *vx = sub->count <= 64 ? vx_stk : (double *)malloc(sub->count * sizeof(double));
+        double *vy = sub->count <= 64 ? vy_stk : (double *)malloc(sub->count * sizeof(double));
+        if (!vx || !vy) {
+            if (vx != vx_stk) free(vx);
+            if (vy != vy_stk) free(vy);
+            pgb_path_free(&outline);
+            return NULL;
+        }
+        size_t nv = 0;
+        for (size_t i = 0; i < sub->count; i++) {
+            double px = pts[i].x, py = pts[i].y;
+            if (!isfinite(px) || !isfinite(py)) continue;
+            if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > same) {
+                if (nv > 0 && thin > 0.0 && stroke_too_near(ctm, px - vx[nv - 1], py - vy[nv - 1], thin)) {
+                    if (i + 1 < sub->count) continue;
+                    if (nv > 1) nv--;
+                }
+                vx[nv] = px; vy[nv] = py; nv++;
+            }
+        }
+        if (sub->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= same) nv--;
+        if (nv == 1) {
+            if ((sub->count >= 2 || sub->closed) && line_cap == 1) {
+                stroke_emit_round_dot_path(&outline, vx[0], vy[0], half_w, tol_u);
+            }
+        } else if (nv >= 2) {
+            stroke_emit_polyline_outline(&outline, path, vx, vy, nv, sub->closed,
+                                         half_w, line_cap, line_join, miter_limit, tol_u);
+        }
+        if (vx != vx_stk) free(vx);
+        if (vy != vy_stk) free(vy);
+    }
+
+    if (outline.subs_len == 0) {
+        pgb_path_free(&outline);
+        pgb_stroke_plan *sp = (pgb_stroke_plan *)plan_room_take(room, sizeof(*sp));
+        if (sp) memset(sp, 0, sizeof(*sp));
+        return sp;
+    }
+
+    pgb_fill_plan *fp = pgb_raster_fill_plan(surf, clip, &outline, ctm, false, r, g, b, eff_alpha, bm, smask, room);
+    pgb_path_free(&outline);
+    if (!fp) return NULL;
+    pgb_stroke_plan *sp = (pgb_stroke_plan *)plan_room_take(room, sizeof(*sp));
+    if (!sp) { pgb_raster_fill_plan_free(fp); return NULL; }
+    memset(sp, 0, sizeof(*sp));
+    sp->kind = STROKE_PLAN_FILL;
+    sp->fp = fp;
+    pgb_raster_fill_span(fp, &sp->y_min, &sp->y_max);
+    return sp;
+}
+
+void pgb_raster_stroke_rows(const pgb_stroke_plan *s, int y0, int y1) {
+    if (!s || s->kind == STROKE_PLAN_EMPTY) return;
+    if (s->kind == STROKE_PLAN_FILL) {
+        pgb_raster_fill_rows(s->fp, y0, y1);
+        return;
+    }
+    if (s->kind == STROKE_PLAN_SEG) {
+        int ry0 = PGB_MAX(y0, s->y_min), ry1 = PGB_MIN(y1, s->y_max);
+        if (ry0 >= ry1) return;
+        pgb_surface s_local = *s->surf;
+        pgb_surf_restore_clip(&s_local, s->clip);
+        s_local.track_dirty = false;
+        draw_segment_analytic_rows(&s_local, s->x0, s->y0, s->x1, s->y1, s->wpx, s->line_cap,
+                                   s->r, s->g, s->b, s->alpha, s->bm, s->smask, ry0, ry1);
+    }
+}
+
+void pgb_raster_stroke_span(const pgb_stroke_plan *s, int *y0, int *y1) {
+    if (!s) { *y0 = 0; *y1 = 0; return; }
+    *y0 = s->y_min;
+    *y1 = s->y_max;
+}
+
+void pgb_raster_stroke_plan_free(pgb_stroke_plan *s) {
+    if (s && s->kind == STROKE_PLAN_FILL) pgb_raster_fill_plan_free(s->fp);
 }
 
 /* ============================================================================
