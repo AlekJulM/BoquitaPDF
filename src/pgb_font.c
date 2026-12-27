@@ -6506,7 +6506,8 @@ static bool render_truetype_text(pgb_doc *doc, const pgb_obj *font, const pgb_ob
                     has_warr = (warr && warr->type == PGB_OBJ_ARRAY);
                 }
                 if (cslot) {
-                    cslot->last_fdict = font;
+                    /* a freed dictionary's address comes back as another's: only a kept one is remembered */
+                    cslot->last_fdict = kept ? font : NULL;
                     cslot->first_char = (int)fc;
                     memset(cslot->pdf_w_ok, 0, sizeof(cslot->pdf_w_ok));
                     if (has_warr) {
