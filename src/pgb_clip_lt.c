@@ -1,4 +1,5 @@
 #include "pgb_internal.h"
+#include <sys/mman.h>
 
 /* ============================================================================
  * Streaming Lifetime-Telescoping Clip-Paint Engine (ISO 32000-1 §8.5.4 & §11.3)
@@ -76,6 +77,7 @@ typedef struct lt_plane {
     uint32_t *diff;
     uint64_t *seen; /* a bit for each block */
     int w, h, shift;
+    size_t mapped; /* bytes, or 0 if it comes from calloc */
 } lt_plane;
 
 /* A clip that waits: its arcs, up to those of the next one, and the colour there was when it came */
@@ -813,6 +815,26 @@ static void lt_band_worker(int task_idx, int wid, void *v) {
     }
 }
 
+/* Zeros that are only there once they are touched. When calloc gives memory that has served before, as it does from the third
+ * page on, it clears it all */
+static uint32_t *lt_plane_new(lt_plane *pl, size_t bytes) {
+    pl->mapped = 0;
+#ifndef __SANITIZE_ADDRESS__
+    if (bytes >= ((size_t)1 << 20)) {
+        void *const p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p != MAP_FAILED) { pl->mapped = bytes; return (uint32_t *)p; }
+    }
+#endif
+    return (uint32_t *)calloc(1, bytes);
+}
+
+static void lt_plane_free(lt_plane *pl) {
+    if (pl->mapped) munmap(pl->diff, pl->mapped); else free(pl->diff);
+    free(pl->seen);
+    pl->diff = NULL;
+    pl->seen = NULL;
+}
+
 static bool lt_ensure_diff(pgb_clip_lt *lt) {
     if (lt->diff_ready) return true;
     lt_plane *pl = &lt->plane;
@@ -820,9 +842,9 @@ static bool lt_ensure_diff(pgb_clip_lt *lt) {
     pl->h = lt->h;
     for (pl->shift = 4; (lt->w - 1) >> pl->shift >= 64;) pl->shift++;
     const size_t n = ((((size_t)lt->w - 1u) >> pl->shift) + 1u) * ((size_t)lt->h << pl->shift) * 4u;
-    pl->diff = (uint32_t *)calloc(n, sizeof(uint32_t));
+    pl->diff = lt_plane_new(pl, n * sizeof(uint32_t));
     pl->seen = pl->diff ? (uint64_t *)calloc((size_t)lt->h, sizeof(uint64_t)) : NULL;
-    if (!pl->seen) { free(pl->diff); pl->diff = NULL; return false; }
+    if (!pl->seen) { lt_plane_free(pl); return false; }
     lt->diff_ready = true;
     return true;
 }
@@ -1688,8 +1710,7 @@ void pgb_clip_lt_free(pgb_clip_lt *lt) {
     free(lt->scratch);
     free(lt->dead);
     free(lt->disks);
-    free(lt->plane.diff);
-    free(lt->plane.seen);
+    lt_plane_free(&lt->plane);
     free(lt);
 }
 
