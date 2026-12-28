@@ -68,7 +68,8 @@ typedef struct jx_tcomp {
 
 typedef struct jx_dec {
     int x0, y0, x1, y1, tx0, ty0, tw, th, ntx, nty, nc, nthreads;
-    int reduce;             /* finest resolution levels left out, for images far larger than any page */
+    int reduce;             /* finest resolution levels left out, for pictures larger than they are seen */
+    int want_w, want_h;     /* pixels it is seen in, or 0 */
     struct { int prec, dx, dy; bool sgn; int x0, y0, w, h; int32_t *px; } c[JPX_MAX_COMPS];
     jx_params main;
     jx_tile *tiles;
@@ -507,6 +508,16 @@ static void dwt_task(int idx, int wid, void *v) {
     free(buf);
 }
 
+/* The same step of every component of a tile */
+typedef struct jx_dwt_set { jx_dwt j[JPX_MAX_COMPS]; int first[JPX_MAX_COMPS], n, tasks; } jx_dwt_set;
+
+static void dwt_set_task(int idx, int wid, void *v) {
+    jx_dwt_set *s = (jx_dwt_set *)v;
+    int k = s->n - 1;
+    while (s->first[k] > idx) k--;
+    dwt_task(idx - s->first[k], wid, &s->j[k]);
+}
+
 /* ---- Tiles ------------------------------------------------------------------------------------- */
 typedef struct jx_job { jx_tcomp *tc; const jx_block *b; int res, band, orient, roi; } jx_job;
 typedef struct jx_t1_ctx { jx_job *jobs; int n; } jx_t1_ctx;
@@ -819,6 +830,57 @@ static bool run_progression(jx_iter *it, int order, int r0, int r1, int c0, int 
     return true;
 }
 
+/* The last steps of a tile, 32 rows at a time: the component transform, then to whole numbers within their range */
+typedef struct jx_end { jx_dec *d; jx_tcomp *tc; bool mct; int rows; } jx_end;
+
+static void tile_end_task(int idx, int wid, void *v) {
+    (void)wid;
+    const jx_end *e = (const jx_end *)v;
+    const jx_dec *d = e->d;
+    jx_tcomp *tc = e->tc;
+    const int from = idx * 32, to = PGB_MIN(from + 32, e->rows);
+    if (e->mct) {
+        const size_t w = (size_t)(tc[0].ox1 - tc[0].ox0), n = w * (size_t)(PGB_MIN(to, tc[0].oy1 - tc[0].oy0) - from), o = w * (size_t)from;
+        if (tc[0].i) {
+            int32_t *restrict p0 = tc[0].i + o, *restrict p1 = tc[1].i + o, *restrict p2 = tc[2].i + o;
+            for (size_t i = 0; i < n; i++) {
+                const int32_t y = p0[i], u = p1[i], w3 = p2[i], g = y - ((u + w3) >> 2);
+                p0[i] = w3 + g;
+                p1[i] = g;
+                p2[i] = u + g;
+            }
+        } else {
+            float *restrict p0 = tc[0].f + o, *restrict p1 = tc[1].f + o, *restrict p2 = tc[2].f + o;
+            for (size_t i = 0; i < n; i++) {
+                const float y = p0[i], u = p1[i], w3 = p2[i];
+                p0[i] = y + 1.402f * w3;
+                p1[i] = y - 0.344136f * u - 0.714136f * w3;
+                p2[i] = y + 1.772f * u;
+            }
+        }
+    }
+    for (int c = 0; c < d->nc; c++) {
+        const int w = tc[c].ox1 - tc[c].ox0, prec = d->c[c].prec, last = PGB_MIN(to, tc[c].oy1 - tc[c].oy0);
+        const int32_t shift = d->c[c].sgn ? 0 : (int32_t)1 << (prec - 1);
+        const int32_t lo = d->c[c].sgn ? -((int32_t)1 << (prec - 1)) : 0, hi = lo + (int32_t)(((int64_t)1 << prec) - 1);
+        for (int y = from; y < last; y++) {
+            int32_t *restrict o = d->c[c].px + (size_t)(tc[c].oy0 + y - d->c[c].y0) * (size_t)d->c[c].w + (tc[c].ox0 - d->c[c].x0);
+            const size_t s = (size_t)y * (size_t)w;
+            if (tc[c].f && prec <= 16) {
+                const float *restrict f = tc[c].f + s;
+                const float flo = (float)(lo - shift), fhi = (float)(hi - shift);
+                for (int x = 0; x < w; x++) o[x] = (int32_t)lrintf(pgb_clampf(f[x], flo, fhi)) + shift;
+                continue;
+            }
+            for (int x = 0; x < w; x++) {
+                int64_t q = tc[c].i ? tc[c].i[s + (size_t)x] : (int64_t)lrintf(pgb_clampf(tc[c].f[s + (size_t)x], -1e9f, 1e9f));
+                q += shift;
+                o[x] = (int32_t)(q < lo ? lo : q > hi ? hi : q);
+            }
+        }
+    }
+}
+
 static void decode_tile(jx_dec *d, int ti) {
     jx_tile *t = &d->tiles[ti];
     jx_params *p = t->p;
@@ -872,15 +934,22 @@ static void decode_tile(jx_dec *d, int ti) {
     }
     pgb_parallel_for((cx.n + 15) / 16, d->nthreads, t1_task, &cx);
     free(cx.jobs);
-    for (int c = 0; c < d->nc; c++) {
-        for (int r = 1; r <= tc[c].cod->levels - d->reduce; r++) {
-            jx_res *R = &tc[c].res[r];
-            int w = R->x1 - R->x0, h = R->y1 - R->y0;
-            if (w <= 0 || h <= 0) continue;
-            jx_dwt j = { &tc[c], tc[c].ox1 - tc[c].ox0, r, false };
-            pgb_parallel_for((h + 63) / 64, d->nthreads, dwt_task, &j);
-            j.vert = true;
-            pgb_parallel_for((w + 63) / 64, d->nthreads, dwt_task, &j);
+    for (int r = 1; r < JPX_MAX_RES; r++) {
+        jx_dwt_set s = { .n = 0 };
+        for (int vert = 0; vert < 2; vert++) {
+            uint64_t work = 0;
+            s.n = s.tasks = 0;
+            for (int c = 0; c < d->nc; c++) {
+                if (r > tc[c].cod->levels - d->reduce) continue;
+                const jx_res *R = &tc[c].res[r];
+                const int w = R->x1 - R->x0, h = R->y1 - R->y0;
+                if (w <= 0 || h <= 0) continue;
+                s.first[s.n] = s.tasks;
+                s.j[s.n++] = (jx_dwt){ &tc[c], tc[c].ox1 - tc[c].ox0, r, vert != 0 };
+                s.tasks += ((vert ? w : h) + 63) / 64;
+                work += (uint64_t)w * (uint64_t)h * 4u;
+            }
+            if (s.tasks) pgb_parallel_for_work(s.tasks, d->nthreads, work, dwt_set_task, &s);
         }
     }
     /* Multiple component transform (Annex G) */
@@ -889,38 +958,20 @@ static void decode_tile(jx_dec *d, int ti) {
     for (int c = 1; same && c < 3; c++) {
         same = tc[c].ox1 - tc[c].ox0 == tc[0].ox1 - tc[0].ox0 && tc[c].oy1 - tc[c].oy0 == tc[0].oy1 - tc[0].oy0 && !tc[c].i == !tc[0].i;
     }
-    if (same && tc[0].i) {
-        for (size_t i = 0; i < n0; i++) {
-            int32_t y = tc[0].i[i], u = tc[1].i[i], v = tc[2].i[i], g = y - ((u + v) >> 2);
-            tc[0].i[i] = v + g;
-            tc[1].i[i] = g;
-            tc[2].i[i] = u + g;
-        }
-    } else if (same) {
-        for (size_t i = 0; i < n0; i++) {
-            float y = tc[0].f[i], u = tc[1].f[i], v = tc[2].f[i];
-            tc[0].f[i] = y + 1.402f * v;
-            tc[1].f[i] = y - 0.344136f * u - 0.714136f * v;
-            tc[2].f[i] = y + 1.772f * u;
-        }
-    }
-    for (int c = 0; c < d->nc; c++) {
-        int w = tc[c].ox1 - tc[c].ox0, prec = d->c[c].prec;
-        int32_t shift = d->c[c].sgn ? 0 : (int32_t)1 << (prec - 1);
-        int32_t lo = d->c[c].sgn ? -((int32_t)1 << (prec - 1)) : 0, hi = lo + (int32_t)(((int64_t)1 << prec) - 1);
-        for (int y = tc[c].oy0; y < tc[c].oy1; y++) {
-            int32_t *o = d->c[c].px + (size_t)(y - d->c[c].y0) * (size_t)d->c[c].w + (tc[c].ox0 - d->c[c].x0);
-            size_t s = (size_t)(y - tc[c].oy0) * (size_t)w;
-            for (int x = 0; x < w; x++) {
-                int64_t v = tc[c].i ? tc[c].i[s + (size_t)x] : (int64_t)lrintf(pgb_clampf(tc[c].f[s + (size_t)x], -1e9f, 1e9f));
-                v += shift;
-                o[x] = (int32_t)(v < lo ? lo : v > hi ? hi : v);
-            }
-        }
-    }
+    jx_end end = { d, tc, same, 0 };
+    for (int c = 0; c < d->nc; c++) end.rows = PGB_MAX(end.rows, tc[c].oy1 - tc[c].oy0);
+    pgb_parallel_for_work((end.rows + 31) / 32, d->nthreads, (uint64_t)n0 * (uint64_t)d->nc * 2u, tile_end_task, &end);
 done:
     for (int c = 0; c < d->nc; c++) tcomp_free(&tc[c]);
     free(tc);
+}
+
+/* A tile by itself, when there are enough of them for every thread to have its own */
+static void tile_task(int idx, int wid, void *v) {
+    (void)wid;
+    jx_dec one = *(const jx_dec *)v; /* the picture is shared; what is counted while decoding is not */
+    one.nthreads = 1;
+    if (one.tiles[idx].p) decode_tile(&one, idx);
 }
 
 /* Sizes the output, once the main header has told how many resolutions there are */
@@ -932,7 +983,15 @@ static bool alloc_components(jx_dec *d) {
         for (int c = 0; c < d->nc; c++) {
             total += (uint64_t)ceil_sh(d->c[c].w, d->reduce) * (uint64_t)ceil_sh(d->c[c].h, d->reduce);
         }
-        if (total <= JPX_MAX_SAMPLES / 4) break;
+        if (total <= JPX_MAX_SAMPLES / 4) {
+            /* A level less while what is left has twice the pixels it is seen in, both ways: the coarse picture of a wavelet
+             * is not the mean of the fine one, and it is not told apart only once that is averaged again */
+            const int next = d->reduce + 1;
+            if (d->want_w > 0 && d->want_h > 0 && next <= most &&
+                ((d->x1 - d->x0) >> next) >= 2 * (int64_t)d->want_w && ((d->y1 - d->y0) >> next) >= 2 * (int64_t)d->want_h &&
+                ((d->x1 - d->x0) >> next) >= 32 && ((d->y1 - d->y0) >> next) >= 32) continue;
+            break;
+        }
         if (d->reduce >= most) {
             if (total > JPX_MAX_SAMPLES) return false;
             break;
@@ -1052,6 +1111,16 @@ static int32_t comp_at(const jx_dec *d, int c, int x, int y) {
     return d->c[c].px[(size_t)cy * (size_t)d->c[c].w + (size_t)cx];
 }
 
+typedef struct jx_bytes { const int32_t *px; uint8_t *dst; size_t inc, w; int h; } jx_bytes;
+
+static void bytes_task(int idx, int wid, void *v) {
+    (void)wid;
+    const jx_bytes *b = (const jx_bytes *)v;
+    const size_t from = (size_t)idx * 32u * b->w, to = PGB_MIN((size_t)idx * 32u + 32u, (size_t)b->h) * b->w;
+    uint8_t *dst = b->dst + from * b->inc;
+    for (size_t i = from; i < to; i++, dst += b->inc) *dst = (uint8_t)b->px[i];
+}
+
 int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads, pgb_image_info *info,
                    uint8_t **out_data, size_t *out_len) {
     pthread_once(&g_t1_once, t1_build);
@@ -1088,10 +1157,13 @@ int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads,
     jx_dec *d = (jx_dec *)calloc(1, sizeof(jx_dec));
     if (!d) return -1;
     d->nthreads = nthreads;
+    if (info && !raw_index) { d->want_w = info->want_w; d->want_h = info->want_h; }
     int rc = -1;
     uint8_t *out = NULL, *alpha = NULL;
     if (!read_codestream(d, cs, cs_len)) goto done;
-    for (int i = 0; i < d->ntx * d->nty; i++) if (d->tiles[i].p) decode_tile(d, i);
+    const int n_tiles = d->ntx * d->nty;
+    if (n_tiles >= nthreads && nthreads > 1) pgb_parallel_for(n_tiles, nthreads, tile_task, d);
+    else for (int i = 0; i < n_tiles; i++) if (d->tiles[i].p) decode_tile(d, i);
     d->x0 = ceil_sh(d->x0, d->reduce); d->x1 = ceil_sh(d->x1, d->reduce);
     d->y0 = ceil_sh(d->y0, d->reduce); d->y1 = ceil_sh(d->y1, d->reduce);
 
@@ -1157,6 +1229,13 @@ int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads,
                 if (i == ch[k].col) { tab = pal + off + (size_t)trow; tb = bytes; }
                 trow += bytes;
             }
+        }
+        const int kc = ch[k].comp;
+        if (!tab && !ch[k].sgn && prec == 8 && d->c[kc].dx == 1 && d->c[kc].dy == 1 && d->c[kc].w == w && d->c[kc].h == h &&
+            d->c[kc].x0 == d->x0 && d->c[kc].y0 == d->y0) {
+            jx_bytes by = { d->c[kc].px, dst, inc, (size_t)w, h };
+            pgb_parallel_for_work((h + 31) / 32, nthreads, (uint64_t)npx, bytes_task, &by);
+            continue;
         }
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++, dst += inc) {
