@@ -3450,6 +3450,10 @@ static int32_t *columns_from(int64_t n, int64_t m) {
     return t;
 }
 
+static inline bool ctm_is_upright(pgb_mat m) {
+    return (fabs(m.b) < 1e-4 && fabs(m.c) < 1e-4) || (fabs(m.a) < 1e-4 && fabs(m.d) < 1e-4);
+}
+
 static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int64_t iw = 0, ih = 0, bpc = 8;
     pgb_obj_as_int(pgb_dict_val(rc->doc, img_obj, "Width"), &iw);
@@ -3490,7 +3494,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
 
     /* JPEG and JPEG 2000 data carry their own geometry, which wins over the dictionary's */
     uint8_t *dec = NULL; size_t dlen = 0;
-    pgb_image_info info = { false, 0, 0, 0, 0, 0, NULL };
+    pgb_image_info info = { 0 };
     int ncomp = 1;
     pgb_cs *cs = is_image_mask ? NULL : rc_load_cs(rc, pgb_dict_get(img_obj, "ColorSpace"));
     if (cs && pgb_cs_is_none(cs)) { pgb_cs_free(rc->doc, cs); return 0; }
@@ -3505,6 +3509,9 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             info.want_w = (int)ceil(seen_w);
             info.want_h = (int)ceil(seen_h);
         }
+        const pgb_cs_kind kind = cs ? pgb_cs_get_kind(cs) : PGB_CS_RGB;
+        info.want_rgba = (kind == PGB_CS_GRAY || kind == PGB_CS_RGB) && !(cs && pgb_cs_profile(cs)) && !has_ck &&
+                         !pgb_dict_get(img_obj, "Decode") && ctm_is_upright(ctm);
         if (pgb_decode_image(rc->doc, img_obj, rc->nthreads, &info, &dec, &dlen) != 0 || info.w <= 0) {
             pgb_cs_free(rc->doc, cs);
             return -1;
@@ -3578,7 +3585,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     pgb_mat_apply(ctm, 1.0, 1.0, &x1, &y1);
     bool aa_norm = (fabs(ctm.b) < 1e-4 && fabs(ctm.c) < 1e-4);
     bool aa_swap = (!aa_norm && fabs(ctm.a) < 1e-4 && fabs(ctm.d) < 1e-4);
-    bool axis_aligned = (aa_norm || aa_swap);
+    bool axis_aligned = ctm_is_upright(ctm);
     uint64_t total_px = (uint64_t)iw * (uint64_t)ih;
     double rx0 = fmin(x0, x1), rx1 = fmax(x0, x1);
     double ry0 = fmin(y0, y1), ry1 = fmax(y0, y1);
@@ -3730,7 +3737,12 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
 
     image_finish_ctx fin = { .ncomp = ncomp };
     pgb_surface src = { 0 };
-    if (!shrinks && !is_image_mask && bpc == 8 && cs_simple && decode_identity && !has_ck_mask && !info.alpha &&
+    if (info.rgba) {
+        src.w = (int)iw;
+        src.h = (int)ih;
+        src.rgba = dec;
+        dec = NULL;
+    } else if (!shrinks && !is_image_mask && bpc == 8 && cs_simple && decode_identity && !has_ck_mask && !info.alpha &&
         (ncomp == 1 || ncomp == 3) && !(cs && pgb_cs_profile(cs))) {
         fin.raw = dec;
         fin.raw_len = dlen;
@@ -3746,7 +3758,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         }
     }
 
-    if (fin.raw) {
+    if (fin.raw || info.rgba) {
         /* All of it in the last step */
     } else if (shrinks) {
         image_shrink_ctx c = { cs, dec, dlen, packed_row, iw, ih, few_w, few_h, ncomp, (int)bpc, dec_bounds,
@@ -3855,7 +3867,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             const bool has_matte = image_matte(rc->doc, img_sm, cs, ncomp, matte);
 
             uint8_t *sdata = NULL; size_t slen = 0;
-            pgb_image_info si = { false, 0, 0, 0, 0, 0, NULL };
+            pgb_image_info si = { 0 };
             if (!has_matte && seen_w >= 1.0 && seen_h >= 1.0 && seen_w < 1e6 && seen_h < 1e6) {
                 si.want_w = (int)ceil(seen_w);
                 si.want_h = (int)ceil(seen_h);

@@ -629,6 +629,8 @@ pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos);
 typedef struct pgb_image_info {
     bool raw_index;         /* in: keep sample values unscaled, for Indexed colour spaces */
     int want_w, want_h;     /* in: target device extent (0 = decode full native resolution) */
+    bool want_rgba;         /* in: gray and RGB samples are colours as they are, better as opaque RGBA */
+    bool rgba;              /* out: they came so. ncomp still counts those of the image */
     int w, h, ncomp;        /* out: 0 when the last filter does not describe the image */
     uint8_t *alpha;         /* out: opacity channel of the codestream, owned by the caller */
 } pgb_image_info;
