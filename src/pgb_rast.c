@@ -1551,6 +1551,21 @@ static void comp_surf_bilerp_edge_span(uint8_t *drow, const uint8_t *srgba, int 
     }
 }
 
+/* The first stretch of a row of clip that lets everything through, from the first pixel that does: [*from, *to) */
+static void clip_whole_run(const uint8_t *row, int x0, int x1, int *from, int *to) {
+    int a = x0;
+    while (a < x1 && row[a] != 255u) a++;
+    int b = a;
+    for (; b + 8 <= x1; b += 8) {
+        uint64_t q;
+        memcpy(&q, row + b, 8);
+        if (q != UINT64_MAX) break;
+    }
+    while (b < x1 && row[b] == 255u) b++;
+    *from = a;
+    *to = b;
+}
+
 static void comp_surf_task(int tile_idx, int wid, void *v) {
     (void)wid;
     comp_surf_ctx *c = (comp_surf_ctx *)v;
@@ -1615,10 +1630,21 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
     for (int y = ty0; y < ty1; y++) {
         uint8_t *drow = drgba + (size_t)y * (size_t)dw * 4u;
         int rcx0 = 0, rcx1 = dw;
-        const uint8_t *crow = pgb_surf_clip_row(c->dst, y, &rcx0, &rcx1);
-        if (dclip && !crow) continue;
-        const int row_x0 = crow ? PGB_MAX(c->x0, rcx0) : c->x0;
-        const int row_x1 = crow ? PGB_MIN(c->x1, rcx1) : c->x1;
+        const uint8_t *const clip_row = pgb_surf_clip_row(c->dst, y, &rcx0, &rcx1);
+        if (dclip && !clip_row) continue;
+        int cut[4] = { clip_row ? PGB_MAX(c->x0, rcx0) : c->x0, 0, 0, clip_row ? PGB_MIN(c->x1, rcx1) : c->x1 };
+        if (cut[0] >= cut[3]) continue;
+        /* What the clip leaves whole is drawn as if there were none, between its two edges */
+        if (clip_row) {
+            clip_whole_run(clip_row, cut[0] - rcx0, cut[3] - rcx0, &cut[1], &cut[2]);
+            cut[1] += rcx0;
+            cut[2] += rcx0;
+        }
+        else cut[1] = cut[0], cut[2] = cut[3];
+        if (clip_row && cut[2] - cut[1] < 32) cut[1] = cut[2] = cut[3];
+        for (int part_of_row = 0; part_of_row < 3; part_of_row++) {
+        const int row_x0 = cut[part_of_row], row_x1 = cut[part_of_row + 1];
+        const uint8_t *const crow = part_of_row == 1 ? NULL : clip_row;
         if (row_x0 >= row_x1) continue;
         const uint8_t *mrow = smask ? (smask + (size_t)y * (size_t)dw) : NULL;
         const bool no_masks = (!crow && !mrow && alpha_u8 == 255u);
@@ -2123,6 +2149,7 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
             if (px[3] == 0u) continue;
             uint32_t u = px[0] | (px[1] << 8) | (px[2] << 16) | (px[3] << 24);
             comp_surf_put_u32(drow + (size_t)x * 4u, u, no_masks, alpha_u8, crow, x - rcx0, mrow, x, bm);
+        }
         }
     }
     free(vbuf_heap);
