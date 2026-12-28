@@ -4818,7 +4818,7 @@ static void extgstate_dash_and_font(render_ctx *rc, const pgb_obj *gs) {
     bool o = false, lo = false;
     pgb_obj *a = pgb_resolve(rc->doc, pgb_dict_get(gs, "D"), &o);
     if (a && a->type == PGB_OBJ_ARRAY && a->u.arr.len >= 2) {
-        pgb_obj *len = pgb_resolve(rc->doc, a->u.arr.items[0], &lo);
+        pgb_obj *len = pgb_resolve_kept(rc->doc, a->u.arr.items[0], &lo);
         if (len && len->type == PGB_OBJ_ARRAY) {
             const size_t max = len->u.arr.len < (1u << 24) ? len->u.arr.len : (1u << 24);
             double *v = (double *)malloc((max + 1) * sizeof(double)), phase = 0.0;
@@ -5275,7 +5275,7 @@ static bool form_nests_groups(pgb_doc *doc, const pgb_obj *form_obj) {
 /* A form or pattern without /Resources uses those of its page (§7.8.3) */
 static pgb_obj *form_resources(pgb_doc *doc, const pgb_obj *obj, bool *owned) {
     *owned = false;
-    pgb_obj *res = pgb_resolve(doc, pgb_dict_get(obj, "Resources"), owned);
+    pgb_obj *res = pgb_resolve_kept(doc, pgb_dict_get(obj, "Resources"), owned);
     if (res && res->type == PGB_OBJ_DICT) return res;
     if (*owned) pgb_obj_free(res);
     *owned = false;
@@ -5462,7 +5462,16 @@ static bool form_may_use_backdrop_rec(pgb_doc *doc, const pgb_obj *form_obj,
 static bool form_may_use_backdrop(pgb_doc *doc, const pgb_obj *form_obj) {
     int visited[64];
     int n_vis = 0;
-    return form_may_use_backdrop_rec(doc, form_obj, visited, &n_vis, 0, false);
+    const int num = form_obj->type == PGB_OBJ_STREAM ? form_obj->u.stm.obj_num : 0;
+    const unsigned slot = (unsigned)num % (sizeof(doc->backdrop_memo) / sizeof(doc->backdrop_memo[0]));
+    if (num > 0 && doc->backdrop_memo[slot].num == num && doc->backdrop_memo[slot].page_seq == doc->page_seq) return doc->backdrop_memo[slot].uses;
+    const bool uses = form_may_use_backdrop_rec(doc, form_obj, visited, &n_vis, 0, false);
+    if (num > 0) {
+        doc->backdrop_memo[slot].num = num;
+        doc->backdrop_memo[slot].page_seq = doc->page_seq;
+        doc->backdrop_memo[slot].uses = uses;
+    }
+    return uses;
 }
 
 static inline void clear_cached_font(render_ctx *rc) {
@@ -8610,7 +8619,8 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
     rc->depth = saved_depth + 1;
 
     bool r_owned = false;
-    pgb_obj *fres = pgb_resolve(rc->doc, pgb_dict_get(form_obj, "Resources"), &r_owned);
+    pgb_obj *const res_entry = pgb_dict_get(form_obj, "Resources");
+    pgb_obj *fres = pgb_resolve_kept(rc->doc, res_entry, &r_owned);
     if (fres) { def_drop(rc); rc->resources = fres; }
 
     /* Clip to Form /BBox unless it already provably covers the entire destination */
@@ -8682,8 +8692,10 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
     memcpy(rc->font_name, saved_font, sizeof(saved_font));
     rc->font_size = saved_size;
     /* They may go away now, or with the form they are written in, and others take their address */
-    if (fres && rc->cached_fdict_res == fres) clear_cached_font(rc);
-    if (fres && rc->neutral_gs_res == fres) rc->neutral_gs_res = NULL;
+    if (fres && (r_owned || fres == res_entry)) {
+        if (rc->cached_fdict_res == fres) clear_cached_font(rc);
+        if (rc->neutral_gs_res == fres) rc->neutral_gs_res = NULL;
+    }
     if (r_owned) pgb_obj_free(fres);
 
     free(rc->tail);

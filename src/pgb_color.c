@@ -98,7 +98,7 @@ void pgb_color_cache_clear(pgb_doc *doc) {
 
 static int read_nums(pgb_doc *doc, const pgb_obj *dict, const char *key, double *out, int cap) {
     bool own = false;
-    pgb_obj *a = pgb_resolve(doc, pgb_dict_get(dict, key), &own);
+    pgb_obj *a = pgb_resolve_kept(doc, pgb_dict_get(dict, key), &own);
     int n = 0;
     if (a && a->type == PGB_OBJ_ARRAY) {
         for (size_t i = 0; i < a->u.arr.len && n < cap; i++, n++) {
@@ -208,7 +208,7 @@ static bool fn_load_body(pgb_doc *doc, const pgb_obj *o, pgb_fn *f, int depth) {
     }
     if (type == 3) {
         bool own = false;
-        pgb_obj *fa = pgb_resolve(doc, pgb_dict_get(o, "Functions"), &own);
+        pgb_obj *fa = pgb_resolve_kept(doc, pgb_dict_get(o, "Functions"), &own);
         int k = (fa && fa->type == PGB_OBJ_ARRAY && fa->u.arr.len <= 65536u) ? (int)fa->u.arr.len : 0;
         bool ok = k > 0;
         if (ok) {

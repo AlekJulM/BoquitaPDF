@@ -8254,6 +8254,8 @@ static void draw_capsule_rows(pgb_surface *surf, int by0, int by1, double x0, do
     if (cov != cov_stk) free(cov);
 }
 
+static inline double sq_proj_cdf(double t, double a, double b, double h);
+
 static void draw_segment_analytic_rows(pgb_surface *surf,
                                        double x0, double y0, double x1, double y1,
                                        double wpx, int line_cap,
@@ -8380,7 +8382,8 @@ static void draw_segment_analytic_rows(pgb_surface *surf,
     }
     double ux = dx / len, uy = dy / len;
     double nx = -uy, ny = ux;
-    double cap_ext = (line_cap == 2) ? half_w : 0.0; 
+    double cap_ext = (line_cap == 2) ? half_w : 0.0;
+    const double a_n = fmax(fabs(ux), fabs(uy)), b_n = fmin(fabs(ux), fabs(uy)), r_half = 0.5 * (a_n + b_n);
     bool fast_norm = (bm == PGB_BM_NORMAL && !surf->clip && !smask);
     uint32_t cr_u8 = (uint32_t)(r * 255.0f + 0.5f);
     uint32_t cg_u8 = (uint32_t)(g * 255.0f + 0.5f);
@@ -8414,7 +8417,7 @@ static void draw_segment_analytic_rows(pgb_surface *surf,
             double px0 = (double)rx0 + 0.5 - x0;
             double along = px0 * ux + py * uy;
             double perp_s = px0 * nx + py * ny;
-            const double r_half = 0.5 * (fabs(ux) + fabs(uy)), hw_in = half_w - r_half, hw_out = half_w + r_half;
+            const double hw_in = half_w - r_half, hw_out = half_w + r_half;
             for (int x = rx0; x < rx1; x++, along += ux, perp_s += nx) {
                 double ap = fabs(perp_s);
                 if (ap >= hw_out) continue;
@@ -8427,7 +8430,9 @@ static void draw_segment_analytic_rows(pgb_surface *surf,
                     dp[2] = (uint8_t)(base_sb + ((dp[2] * base_inv + 127u) / 255u));
                     dp[3] = (uint8_t)(base_a  + ((dp[3] * base_inv + 127u) / 255u));
                 } else {
-                    double cov = box_end_area(along, perp_s, ux, uy, half_w, len, cap_ext);
+                    double cov = fmin(along + cap_ext, len + cap_ext - along) < r_half
+                                     ? box_end_area(along, perp_s, ux, uy, half_w, len, cap_ext)
+                                     : sq_proj_cdf(half_w - perp_s, a_n, b_n, r_half) - sq_proj_cdf(-half_w - perp_s, a_n, b_n, r_half);
                     uint32_t sa = (uint32_t)(cov * alpha * 255.0 + 0.5);
                     if (sa == 0) continue;
                     uint32_t inv = 255u - sa;
@@ -8453,7 +8458,9 @@ static void draw_segment_analytic_rows(pgb_surface *surf,
             double perp  = px * nx + py * ny;
 
             if (fabs(perp) >= half_w + 0.71 || along <= -cap_ext - 0.71 || along >= len + cap_ext + 0.71) continue;
-            float cov = (float)box_end_area(along, perp, ux, uy, half_w, len, cap_ext);
+            float cov = (float)(fmin(along + cap_ext, len + cap_ext - along) < r_half
+                                    ? box_end_area(along, perp, ux, uy, half_w, len, cap_ext)
+                                    : sq_proj_cdf(half_w - perp, a_n, b_n, r_half) - sq_proj_cdf(-half_w - perp, a_n, b_n, r_half));
             if (cov <= 1e-5f) continue;
             float eff = cov * alpha;
             if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
@@ -9485,11 +9492,11 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
                     sc_arr[x - rx0] = (d0v - d0u) * inv_abs_ds;
                 }
             }
-            uint32_t solid_sa = (uint32_t)(alpha * 255.0f + 0.5f);
-            uint32_t solid_inv = 255u - solid_sa;
-            uint32_t solid_sr = (cr_u * solid_sa + 127u) / 255u;
-            uint32_t solid_sg = (cg_u * solid_sa + 127u) / 255u;
-            uint32_t solid_sb = (cb_u * solid_sa + 127u) / 255u;
+            /* What each channel of a row gets and what it keeps: the same in all the rows that are covered as much */
+            uint8_t *const ink = fast_norm ? (uint8_t *)malloc((size_t)span_x * 8u) : NULL;
+            uint8_t *const keep = ink ? ink + (size_t)span_x * 4u : NULL;
+            const uint32_t solid_sa = (uint32_t)(alpha * 255.0f + 0.5f);
+            double ink_cov = -1.0;
             for (int y = iy0; y < iy1; y++) {
                 double r0 = r_org + (double)y * dr_dy;
                 double r1 = r0 + dr_dy;
@@ -9506,45 +9513,42 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
                 bool full_h = (h_cov >= 0.9999);
                 int sx0 = crow ? PGB_MAX(rx0, rcx0) : rx0;
                 int sx1 = crow ? PGB_MIN(rx1, rcx1) : rx1;
+                if (ink) {
+                    if (h_cov != ink_cov) {
+                        ink_cov = h_cov;
+                        for (int k = 0; k < span_x; k++) {
+                            const double cov = fmin(h_cov * sc_arr[k], 1.0);
+                            const uint32_t sa = sc_arr[k] <= 1e-5 || cov <= 1e-5 ? 0u
+                                              : full_h && cov >= 0.9999         ? solid_sa
+                                                                                : (uint32_t)(cov * (double)alpha * 255.0 + 0.5);
+                            ink[k * 4 + 0] = (uint8_t)((cr_u * sa + 127u) / 255u);
+                            ink[k * 4 + 1] = (uint8_t)((cg_u * sa + 127u) / 255u);
+                            ink[k * 4 + 2] = (uint8_t)((cb_u * sa + 127u) / 255u);
+                            ink[k * 4 + 3] = (uint8_t)sa;
+                            memset(keep + k * 4, (int)(255u - sa), 4);
+                        }
+                    }
+                    uint8_t *restrict dp = drow + (size_t)rx0 * 4u;
+                    const uint8_t *restrict add = ink, *restrict inv = keep;
+                    for (size_t k = 0; k < (size_t)span_x * 4u; k++) {
+                        const uint16_t v = (uint16_t)(dp[k] * inv[k] + 128u);
+                        dp[k] = (uint8_t)(add[k] + ((uint16_t)(v + (v >> 8)) >> 8));
+                    }
+                    continue;
+                }
                 for (int x = sx0; x < sx1; x++) {
                     double s_cov = sc_arr[x - rx0];
                     if (s_cov <= 1e-5) continue;
                     double cov = h_cov * s_cov;
                     if (cov <= 1e-5) continue;
                     if (cov > 1.0) cov = 1.0;
-                    if (fast_norm) {
-                        uint8_t *dp = drow + x * 4;
-                        if (full_h && cov >= 0.9999) {
-                            if (solid_sa == 255u) {
-                                dp[0] = (uint8_t)cr_u; dp[1] = (uint8_t)cg_u;
-                                dp[2] = (uint8_t)cb_u; dp[3] = 255u;
-                            } else if (solid_sa > 0u) {
-                                uint32_t t0 = dp[0] * solid_inv + 128u; dp[0] = (uint8_t)(solid_sr + ((t0 + (t0 >> 8)) >> 8));
-                                uint32_t t1 = dp[1] * solid_inv + 128u; dp[1] = (uint8_t)(solid_sg + ((t1 + (t1 >> 8)) >> 8));
-                                uint32_t t2 = dp[2] * solid_inv + 128u; dp[2] = (uint8_t)(solid_sb + ((t2 + (t2 >> 8)) >> 8));
-                                uint32_t t3 = dp[3] * solid_inv + 128u; dp[3] = (uint8_t)(solid_sa + ((t3 + (t3 >> 8)) >> 8));
-                            }
-                        } else {
-                            uint32_t sa = (uint32_t)(cov * (double)alpha * 255.0 + 0.5);
-                            if (sa > 0u) {
-                                uint32_t inv = 255u - sa;
-                                uint32_t sr = (cr_u * sa + 127u) / 255u;
-                                uint32_t sg = (cg_u * sa + 127u) / 255u;
-                                uint32_t sb = (cb_u * sa + 127u) / 255u;
-                                uint32_t t0 = dp[0] * inv + 128u; dp[0] = (uint8_t)(sr + ((t0 + (t0 >> 8)) >> 8));
-                                uint32_t t1 = dp[1] * inv + 128u; dp[1] = (uint8_t)(sg + ((t1 + (t1 >> 8)) >> 8));
-                                uint32_t t2 = dp[2] * inv + 128u; dp[2] = (uint8_t)(sb + ((t2 + (t2 >> 8)) >> 8));
-                                uint32_t t3 = dp[3] * inv + 128u; dp[3] = (uint8_t)(sa + ((t3 + (t3 >> 8)) >> 8));
-                            }
-                        }
-                    } else {
-                        float eff = (float)cov * alpha;
-                        if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
-                        if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
-                        blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
-                    }
+                    float eff = (float)cov * alpha;
+                    if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
+                    if (mrow) eff *= mrow[x] * (1.0f / 255.0f);
+                    blend_unpremul_cov(drow + x * 4, r, g, b, eff, bm);
                 }
             }
+            free(ink);
             if (sc_arr != sc_stk) free(sc_arr);
             return;
         }
@@ -9597,13 +9601,25 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
             if (duty_exact_ok && sc_val - s_half >= 0.0 && sc_val + s_half <= L) {
                 if (fabs(rc_val) + r_half <= hw) {
                     if (fast_norm) {
-                        if (full_sa > 0) {
-                            uint8_t *dp = drow + x * 4;
-                            uint32_t t0 = dp[0] * full_inv + 128u; dp[0] = (uint8_t)(full_sr + ((t0 + (t0 >> 8)) >> 8));
-                            uint32_t t1 = dp[1] * full_inv + 128u; dp[1] = (uint8_t)(full_sg + ((t1 + (t1 >> 8)) >> 8));
-                            uint32_t t2 = dp[2] * full_inv + 128u; dp[2] = (uint8_t)(full_sb + ((t2 + (t2 >> 8)) >> 8));
-                            uint32_t t3 = dp[3] * full_inv + 128u; dp[3] = (uint8_t)(full_sa + ((t3 + (t3 >> 8)) >> 8));
+                        /* Those like it follow one another: the last is found by halves */
+                        int last = x, beyond = sx1;
+                        while (beyond - last > 1) {
+                            const int mid = last + (beyond - last) / 2;
+                            const double mx = (double)mid + 0.5, mr = r_row + mx * dr_dx, ms = s_row + mx * ds_dx;
+                            if (ms - s_half >= 0.0 && ms + s_half <= L && fabs(mr) + r_half <= hw) last = mid;
+                            else beyond = mid;
                         }
+                        if (full_sa > 0) {
+                            const uint16_t add[4] = { (uint16_t)full_sr, (uint16_t)full_sg, (uint16_t)full_sb, (uint16_t)full_sa };
+                            const uint16_t inv16 = (uint16_t)full_inv;
+                            uint8_t *restrict dp = drow + (size_t)x * 4u;
+                            const size_t bytes = (size_t)(beyond - x) * 4u;
+                            for (size_t i = 0; i < bytes; i++) {
+                                const uint16_t v = (uint16_t)(dp[i] * inv16 + 128u);
+                                dp[i] = (uint8_t)(add[i & 3u] + ((uint16_t)(v + (v >> 8)) >> 8));
+                            }
+                        }
+                        x = beyond - 1;
                     } else {
                         float eff = (float)duty * alpha;
                         if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
