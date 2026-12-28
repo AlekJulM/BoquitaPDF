@@ -1411,6 +1411,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, int nthr
     if (info && !info->raw_index && info->want_w > 0 && info->want_h > 0) {
         if (w >= info->want_w * 5 && h >= info->want_h * 5 && w >= 128 && h >= 128) scale = 4;
         else if (w >= info->want_w * 2 && h >= info->want_h * 2 && w >= 64 && h >= 64) scale = 2;
+        while (info->whole_blocks && scale > 1 && (w % scale || h % scale)) scale /= 2;
     }
     int out_w = (w + scale - 1) / scale;
     int out_h = (h + scale - 1) / scale;

@@ -3533,6 +3533,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         bool has_ck = (pre_mask && pre_mask->type == PGB_OBJ_ARRAY);
         bool has_mt = (pre_smask && pre_smask->type == PGB_OBJ_STREAM && pgb_dict_get(pre_smask, "Matte") != NULL);
         if (!info.raw_index && !has_ck && !has_mt && seen_w >= 1.0 && seen_h >= 1.0 && seen_w < 1e6 && seen_h < 1e6) {
+            info.whole_blocks = rc->doc->placed_nesting > 0;
             info.want_w = (int)ceil(seen_w);
             info.want_h = (int)ceil(seen_h);
         }
@@ -3896,6 +3897,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             uint8_t *sdata = NULL; size_t slen = 0;
             pgb_image_info si = { 0 };
             if (!has_matte && seen_w >= 1.0 && seen_h >= 1.0 && seen_w < 1e6 && seen_h < 1e6) {
+                si.whole_blocks = rc->doc->placed_nesting > 0;
                 si.want_w = (int)ceil(seen_w);
                 si.want_h = (int)ceil(seen_h);
             }
@@ -6067,7 +6069,9 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                 sub.lt_run_need = LT_RUN_NEED;
                 sub.surf_is_uniform = true;
             }
+            const bool placed = window && kept_as != look;
             doc->tex_nesting += !window;
+            doc->placed_nesting += placed;
             exec_form_text(&sub, form_obj, code, clen);
             exec_content_end(&sub);
             materialize_lt_if_active(&sub, false);
@@ -6075,6 +6079,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             later_settle(&sub);
             pgb_later_free(sub.later);
             doc->tex_nesting -= !window;
+            doc->placed_nesting -= placed;
             pgb_clip_lt_free(sub.lt);
             free_ir_pool(&sub);
             free(sub.dot_mask);

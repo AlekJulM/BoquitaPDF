@@ -544,6 +544,7 @@ struct pgb_doc {
     size_t vals_len, vals_cap;
     struct { double *v; int n; } *dashes; /* dash patterns too long for the graphics state */
     size_t dashes_len, dashes_cap;
+    int placed_nesting; /* groups being drawn right on the pixels of the page (group_in_place) */
     int tex_nesting; /* group textures being drawn right now, one inside another */
 
     /* Masks of images, reduced to about the size they are seen at */
@@ -629,6 +630,7 @@ pgb_obj *pgb_parse_obj_at(const uint8_t *buf, size_t len, size_t *pos);
 typedef struct pgb_image_info {
     bool raw_index;         /* in: keep sample values unscaled, for Indexed colour spaces */
     int want_w, want_h;     /* in: target device extent (0 = decode full native resolution) */
+    bool whole_blocks;      /* in: reduce only by what divides both sides, for no sample to be cut */
     bool want_rgba;         /* in: gray and RGB samples are colours as they are, better as opaque RGBA */
     bool rgba;              /* out: they came so. ncomp still counts those of the image */
     int w, h, ncomp;        /* out: 0 when the last filter does not describe the image */
