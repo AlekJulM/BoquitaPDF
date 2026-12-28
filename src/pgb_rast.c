@@ -10215,13 +10215,114 @@ static void pen_to(stroke_pen *pen, double x, double y) {
     pen->started = true;
 }
 
-/* The right side of a stroke where it turns at P from u0 to u1 (ISO 32000-1 §8.4.3.4). l0, l1: how long the segments
- * before and after are.
+/* The polyline being stroked: its n vertices, the direction and length of the segment that leaves each, its joins, and
+ * for each vertex what becomes of the inside of its turn */
+typedef struct stroke_line {
+    const double *x, *y, *ux, *uy, *len;
+    uint8_t *turn;
+    size_t n, open_at; /* open_at: where a closed one is taken to start and end, or n */
+    bool closed;
+    double half_w, miter_limit;
+    int join;
+} stroke_line;
+
+enum { TURN_NONE, TURN_CUT, TURN_WHOLE, TURN_CUT_LONG }; /* cut: at the corner where both sides meet; long: past the end of a segment */
+
+/* Whether the stroke of the vertices from k on, forwards or backwards, covers the corner q of the turn at k, convex, by
+ * itself. Its first segment covers what is not past its end. The rest is covered where it is within reach of the pen
+ * at one of the next vertices, and not past the end of the segment that follows it: the point of the line nearest to
+ * any point of it is then within reach too, and it is neither end */
+static bool corner_covered(const stroke_line *l, size_t k, bool forward, const double q[4][2]) {
+    enum { NEAR = 4 };
+    size_t seg = forward ? k : k ? k - 1 : l->n - 1;
+    double sx = forward ? l->ux[seg] : -l->ux[seg], sy = forward ? l->uy[seg] : -l->uy[seg], past[4], rest[8][2];
+    int n = 0;
+    for (int c = 0; c < 4; c++) past[c] = (q[c][0] - q[0][0]) * sx + (q[c][1] - q[0][1]) * sy - l->len[seg];
+    for (int c = 0; c < 4; c++) {
+        const int e = (c + 1) & 3;
+        if (past[c] > 0.0) { rest[n][0] = q[c][0]; rest[n++][1] = q[c][1]; }
+        if ((past[c] > 0.0) != (past[e] > 0.0)) {
+            const double f = past[c] / (past[c] - past[e]);
+            rest[n][0] = q[c][0] + (q[e][0] - q[c][0]) * f;
+            rest[n++][1] = q[c][1] + (q[e][1] - q[c][1]) * f;
+        }
+    }
+    if (n == 0) return true;
+    const double r2 = l->half_w * l->half_w * (1.0 + 1e-9);
+    size_t j = k;
+    for (int d = 0; d < NEAR; d++) {
+        if (forward) j = j + 1 < l->n ? j + 1 : 0;
+        else         j = j ? j - 1 : l->n - 1;
+        if (j == l->open_at || l->turn[j] == TURN_CUT_LONG || (!l->closed && (j == 0 || j + 1 == l->n))) return false;
+        const size_t p = j ? j - 1 : l->n - 1;
+        const double both = 1.0 + l->ux[p] * l->ux[j] + l->uy[p] * l->uy[j];
+        if (both < 1e-9 || !(l->join == 1 || (l->join == 0 && l->miter_limit * l->miter_limit * both >= 2.0))) return false;
+        seg = forward ? j : p;
+        sx = forward ? l->ux[seg] : -l->ux[seg];
+        sy = forward ? l->uy[seg] : -l->uy[seg];
+        bool in = true;
+        for (int c = 0; c < n && in; c++) {
+            const double dx = rest[c][0] - l->x[j], dy = rest[c][1] - l->y[j];
+            in = dx * dx + dy * dy <= r2 && dx * sx + dy * sy <= l->len[seg];
+        }
+        if (in) return true;
+    }
+    return false;
+}
+
+/* Which turns of a line can have their inside cut at the corner where both sides meet, A V B becoming M. That takes
+ * the corner V A M B away once from how many times the outline goes around it. Between two such turns the line is a
+ * stroke of its own: if the corner is covered by those before and after, no point loses more turns than the strokes it
+ * is in less one, as long as they do not close a ring */
+static void stroke_plan_turns(stroke_line *l) {
+    const size_t n = l->n;
+    double reach = 0.0, bx0 = l->x[0], bx1 = bx0, by0 = l->y[0], by1 = by0;
+    size_t cut = 0;
+    l->open_at = n;
+    for (size_t k = 0; k < n; k++) {
+        l->turn[k] = TURN_NONE;
+        if (l->x[k] < bx0) bx0 = l->x[k]; else if (l->x[k] > bx1) bx1 = l->x[k];
+        if (l->y[k] < by0) by0 = l->y[k]; else if (l->y[k] > by1) by1 = l->y[k];
+        if (!l->closed && (k == 0 || k + 1 == n)) continue;
+        const size_t p = k ? k - 1 : n - 1;
+        const double cross = fabs(l->ux[p] * l->uy[k] - l->uy[p] * l->ux[k]);
+        const double both = 1.0 + l->ux[p] * l->ux[k] + l->uy[p] * l->uy[k];
+        if (cross <= 1e-9) continue;
+        const double need = l->half_w * (both < 1.0 ? cross / PGB_MAX(both, 1e-12) : cross);
+        if (both > 1e-12 && need <= l->len[p] && need <= l->len[k]) {
+            l->turn[k] = TURN_CUT;
+            cut++;
+            reach = PGB_MAX(reach, l->half_w * sqrt(2.0 / both));
+        } else {
+            l->turn[k] = TURN_WHOLE;
+            if (l->closed && l->open_at == n) l->open_at = k;
+        }
+    }
+    if (cut == n && bx1 - bx0 <= 2.0 * reach && by1 - by0 <= 2.0 * reach) { /* a ring with a point in all its corners */
+        l->turn[0] = TURN_WHOLE;
+        return;
+    }
+    for (size_t k = 0; k < n; k++) {
+        if (l->turn[k] != TURN_WHOLE || k == l->open_at) continue;
+        const size_t p = k ? k - 1 : n - 1;
+        const double cross = l->ux[p] * l->uy[k] - l->uy[p] * l->ux[k];
+        const double both = 1.0 + l->ux[p] * l->ux[k] + l->uy[p] * l->uy[k], w = cross > 0.0 ? l->half_w : -l->half_w;
+        if (both <= 1e-9) continue;
+        const double x = l->x[k], y = l->y[k];
+        const double q[4][2] = { { x, y }, { x - w * l->uy[p], y + w * l->ux[p] },
+                                 { x - w * (l->uy[p] + l->uy[k]) / both, y + w * (l->ux[p] + l->ux[k]) / both },
+                                 { x - w * l->uy[k], y + w * l->ux[k] } };
+        if (corner_covered(l, k, true, q) && corner_covered(l, k, false, q)) l->turn[k] = TURN_CUT_LONG;
+    }
+}
+
+/* The right side of a stroke where it turns at P from u0 to u1 (ISO 32000-1 §8.4.3.4). cut: whether
+ * its inside is cut where both sides meet.
  * Going through P on the inside of the turn, the outline winds around every point as many times as the segments, each
  * a rectangle, and the wedge of the join do together. Cutting that corner where both sides meet takes away what the two
  * rectangles have in common there, once: it stays covered, and the outline does not cross itself */
-static void stroke_emit_turn(stroke_pen *pen, double px, double py, double u0x, double u0y, double u1x, double u1y,
-                             double l0, double l1, double half_w, int line_join, double miter_limit, double tol_u) {
+static void stroke_emit_turn(stroke_pen *pen, bool cut, double px, double py, double u0x, double u0y, double u1x, double u1y,
+                             double half_w, int line_join, double miter_limit, double tol_u) {
     const double r0x = u0y, r0y = -u0x, r1x = u1y, r1y = -u1x; /* to the right */
     const double cross = u0x * u1y - u0y * u1x, dot = u0x * u1x + u0y * u1y, both = 1.0 + dot;
     const double ax = px + half_w * r0x, ay = py + half_w * r0y, bx = px + half_w * r1x, by = py + half_w * r1y;
@@ -10233,8 +10334,7 @@ static void stroke_emit_turn(stroke_pen *pen, double px, double py, double u0x, 
     /* Where both sides meet, for either side of the turn */
     const double k = both > 1e-12 ? half_w / both : 0.0, mx = px + (r0x + r1x) * k, my = py + (r0y + r1y) * k;
     if (cross < 0.0 && fabs(cross) > 1e-9) { /* inside */
-        const double back = -cross * k;
-        if (both > 1e-12 && back <= l0 && back <= l1) {
+        if (cut) {
             pen_to(pen, mx, my);
         } else {
             pen_to(pen, ax, ay);
@@ -10268,8 +10368,8 @@ static void stroke_emit_polyline_outline(pgb_path *out, const pgb_path *of, cons
                                          int line_cap, int line_join, double miter_limit,
                                          double tol_u) {
     if (np == 0) return;
-    double stk[5 * 65];
-    double *mem = np <= 64 ? stk : (double *)malloc(5u * (np + 1u) * sizeof(double));
+    double stk[6 * 65];
+    double *mem = np <= 64 ? stk : (double *)malloc(6u * (np + 1u) * sizeof(double));
     if (!mem) return;
     double *vx = mem, *vy = vx + np + 1, *ux = vy + np + 1, *uy = ux + np + 1, *len = uy + np + 1;
     size_t nv = 0;
@@ -10287,18 +10387,21 @@ static void stroke_emit_polyline_outline(pgb_path *out, const pgb_path *of, cons
         if (l <= 1e-12) nv--;
         else { ux[nv - 1] = dx / l; uy[nv - 1] = dy / l; len[nv - 1] = l; }
     }
+    stroke_line line = { vx, vy, ux, uy, len, (uint8_t *)(len + np + 1), nv, nv, closed, half_w, miter_limit, line_join };
+    if (nv > 2) stroke_plan_turns(&line);
+    else memset(line.turn, TURN_NONE, nv);
     if (nv == 1) {
         if (line_cap == 1) stroke_emit_round_dot_path(out, vx[0], vy[0], half_w, tol_u);
     } else if (closed) {
         stroke_pen right = { out, false, of }, left = { out, false, of };
         for (size_t k = 0; k < nv; k++) {
             const size_t p = k ? k - 1 : nv - 1;
-            stroke_emit_turn(&right, vx[k], vy[k], ux[p], uy[p], ux[k], uy[k], len[p], len[k], half_w, line_join, miter_limit, tol_u);
+            stroke_emit_turn(&right, line.turn[k] & 1, vx[k], vy[k], ux[p], uy[p], ux[k], uy[k], half_w, line_join, miter_limit, tol_u);
         }
         pgb_path_close(out);
         for (size_t k = nv; k-- > 0;) {
             const size_t p = k ? k - 1 : nv - 1;
-            stroke_emit_turn(&left, vx[k], vy[k], -ux[k], -uy[k], -ux[p], -uy[p], len[k], len[p], half_w, line_join, miter_limit, tol_u);
+            stroke_emit_turn(&left, line.turn[k] & 1, vx[k], vy[k], -ux[k], -uy[k], -ux[p], -uy[p], half_w, line_join, miter_limit, tol_u);
         }
         pgb_path_close(out);
     } else {
@@ -10306,13 +10409,13 @@ static void stroke_emit_polyline_outline(pgb_path *out, const pgb_path *of, cons
         stroke_pen pen = { out, false, of };
         pen_to(&pen, vx[0] + half_w * uy[0], vy[0] - half_w * ux[0]);
         for (size_t k = 1; k < e; k++) {
-            stroke_emit_turn(&pen, vx[k], vy[k], ux[k - 1], uy[k - 1], ux[k], uy[k], len[k - 1], len[k], half_w, line_join, miter_limit, tol_u);
+            stroke_emit_turn(&pen, line.turn[k] & 1, vx[k], vy[k], ux[k - 1], uy[k - 1], ux[k], uy[k], half_w, line_join, miter_limit, tol_u);
         }
         pen_to(&pen, vx[e] + half_w * uy[z], vy[e] - half_w * ux[z]);
         stroke_emit_cap(out, vx[e], vy[e], ux[z], uy[z], half_w, line_cap, tol_u);
         pen_to(&pen, vx[e] - half_w * uy[z], vy[e] + half_w * ux[z]);
         for (size_t k = e; k-- > 1;) {
-            stroke_emit_turn(&pen, vx[k], vy[k], -ux[k], -uy[k], -ux[k - 1], -uy[k - 1], len[k], len[k - 1], half_w, line_join, miter_limit, tol_u);
+            stroke_emit_turn(&pen, line.turn[k] & 1, vx[k], vy[k], -ux[k], -uy[k], -ux[k - 1], -uy[k - 1], half_w, line_join, miter_limit, tol_u);
         }
         pen_to(&pen, vx[0] - half_w * uy[0], vy[0] + half_w * ux[0]);
         stroke_emit_cap(out, vx[0], vy[0], -ux[0], -uy[0], half_w, line_cap, tol_u);

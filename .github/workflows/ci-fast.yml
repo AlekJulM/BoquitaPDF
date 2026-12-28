@@ -96,6 +96,9 @@ jobs:
       - name: Clips one inside another
         run: /tmp/venv/bin/python3 tests/nested_clips.py /tmp/boquita-bin/boquitapdf
 
+      - name: Lines wider than their segments are long
+        run: /tmp/venv/bin/python3 tests/thick_strokes.py /tmp/boquita-bin/boquitapdf
+
       - name: Verify seamless micro-dash bands across interrupting figures (costuras.py)
         run: /tmp/venv/bin/python3 tests/costuras.py /tmp/boquita-bin/boquitapdf
 
