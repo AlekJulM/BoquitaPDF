@@ -556,11 +556,73 @@ static void aes_cbc_encrypt_nopad(const uint8_t *key, int key_len, const uint8_t
     }
 }
 
+/* The same by the instructions of the processor, eight blocks at a time. Returns how many bytes it did */
+#if defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO)
+#include <arm_neon.h>
+static size_t aes_cbc_decrypt_fast(const uint8_t rk[240], int nr, const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t len) {
+    uint8x16_t k[15], prev = vld1q_u8(iv);
+    for (int r = 0; r <= nr; r++) {
+        k[r] = vld1q_u8(rk + (nr - r) * 16);
+        if (r > 0 && r < nr) k[r] = vaesimcq_u8(k[r]);
+    }
+    size_t off = 0;
+    while (off + 16u <= len) {
+        const int n = len - off >= 128u ? 8 : 1;
+        uint8x16_t c[8], s[8];
+        for (int i = 0; i < n; i++) s[i] = c[i] = vld1q_u8(in + off + (size_t)i * 16u);
+        for (int r = 0; r < nr - 1; r++) for (int i = 0; i < n; i++) s[i] = vaesimcq_u8(vaesdq_u8(s[i], k[r]));
+        for (int i = 0; i < n; i++) {
+            s[i] = veorq_u8(vaesdq_u8(s[i], k[nr - 1]), k[nr]);
+            vst1q_u8(out + off + (size_t)i * 16u, veorq_u8(s[i], prev));
+            prev = c[i];
+        }
+        off += (size_t)n * 16u;
+    }
+    return off;
+}
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+__attribute__((target("aes,sse2")))
+static size_t aes_cbc_decrypt_aesni(const uint8_t rk[240], int nr, const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t len) {
+    __m128i k[15], prev = _mm_loadu_si128((const __m128i *)iv);
+    for (int r = 0; r <= nr; r++) {
+        k[r] = _mm_loadu_si128((const __m128i *)(rk + (nr - r) * 16));
+        if (r > 0 && r < nr) k[r] = _mm_aesimc_si128(k[r]);
+    }
+    size_t off = 0;
+    while (off + 16u <= len) {
+        const int n = len - off >= 128u ? 8 : 1;
+        __m128i c[8], s[8];
+        for (int i = 0; i < n; i++) {
+            c[i] = _mm_loadu_si128((const __m128i *)(in + off + (size_t)i * 16u));
+            s[i] = _mm_xor_si128(c[i], k[0]);
+        }
+        for (int r = 1; r < nr; r++) for (int i = 0; i < n; i++) s[i] = _mm_aesdec_si128(s[i], k[r]);
+        for (int i = 0; i < n; i++) {
+            s[i] = _mm_aesdeclast_si128(s[i], k[nr]);
+            _mm_storeu_si128((__m128i *)(out + off + (size_t)i * 16u), _mm_xor_si128(s[i], prev));
+            prev = c[i];
+        }
+        off += (size_t)n * 16u;
+    }
+    return off;
+}
+static size_t aes_cbc_decrypt_fast(const uint8_t rk[240], int nr, const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t len) {
+    return __builtin_cpu_supports("aes") ? aes_cbc_decrypt_aesni(rk, nr, iv, in, out, len) : 0u;
+}
+#else
+static size_t aes_cbc_decrypt_fast(const uint8_t rk[240], int nr, const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t len) {
+    (void)rk; (void)nr; (void)iv; (void)in; (void)out; (void)len;
+    return 0;
+}
+#endif
+
 static void aes_cbc_decrypt_raw(const uint8_t *key, int key_len, const uint8_t iv[16],
                                 const uint8_t *in, uint8_t *out, size_t len) {
     uint8_t rk[240];
     aes_key_expand(key, key_len, rk);
     int nr = key_len / 4 + 6;
+    if (aes_cbc_decrypt_fast(rk, nr, iv, in, out, len) != 0) return;
     const uint8_t *prev = iv;
     for (size_t off = 0; off + 16u <= len; off += 16u) {
         uint8_t pt[16];
