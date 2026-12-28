@@ -3282,6 +3282,7 @@ typedef struct image_finish_ctx {
     bool plain_tone, matted;
     double d0, d1;
     float matte[3];
+    int32_t unmatte[256][4]; /* for each sample, what its pixels get added, in 16.16 with the rounding */
     atomic_bool failed;
 } image_finish_ctx;
 
@@ -3379,6 +3380,30 @@ static void row_through_mask(uint8_t *px, const uint8_t *a, int n) {
     }
 }
 
+/* The same for colours that were blended with a matte: m + (c - m) / a, times a, is c - m (1 - a), between 0 and a */
+static inline void pixel_through_matte(uint8_t *px, const int32_t add[4], uint8_t a) {
+#if PGB_ARM64
+    const uint16x4_t p = vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vld1_dup_u32((const uint32_t *)(const void *)px))));
+    const int16x4_t v = vshrn_n_s32(vaddq_s32(vreinterpretq_s32_u32(vshll_n_u16(p, 16)), vld1q_s32(add)), 16);
+    vst1_lane_u32((uint32_t *)(void *)px, vreinterpret_u32_u8(vmin_u8(vqmovun_s16(vcombine_s16(v, v)), vdup_n_u8(a))), 0);
+#elif defined(__SSE2__)
+    int32_t four;
+    memcpy(&four, px, 4);
+    const __m128i zero = _mm_setzero_si128();
+    __m128i v = _mm_unpacklo_epi16(zero, _mm_unpacklo_epi8(_mm_cvtsi32_si128(four), zero));
+    v = _mm_srai_epi32(_mm_add_epi32(v, _mm_loadu_si128((const __m128i *)add)), 16);
+    v = _mm_packs_epi32(v, v);
+    v = _mm_min_epu8(_mm_packus_epi16(v, v), _mm_set1_epi8((char)a));
+    four = _mm_cvtsi128_si32(v);
+    memcpy(px, &four, 4);
+#else
+    for (int k = 0; k < 4; k++) {
+        const int32_t v = ((int32_t)px[k] * 65536 + add[k]) >> 16;
+        px[k] = (uint8_t)(v < 0 ? 0 : v > a ? a : v);
+    }
+#endif
+}
+
 enum { IMAGE_ROWS = 16 };
 static void image_finish_task(int band, int wid, void *v) {
     (void)wid;
@@ -3424,10 +3449,13 @@ static void image_finish_task(int band, int wid, void *v) {
         const uint32_t most = (1u << PGB_MIN(c->mbpc, 8)) - 1u;
         for (int x = 0; x < c->w; x++) {
             const size_t bit = (size_t)(c->mask_from ? c->mask_from[x] : x) * (size_t)c->mbpc * (size_t)c->mstep, bi = bit >> 3;
-            if (c->matted) {
-                uint32_t raw = 0;
-                if (bi < left) raw = c->mbpc == 16 ? ((uint32_t)m[bi] << 8) | (bi + 1 < left ? m[bi + 1] : 0u)
-                                                   : ((uint32_t)m[bi] >> (8 - c->mbpc - (int)(bit & 7u))) & most;
+            if (c->matted && c->mbpc <= 8) {
+                const uint32_t raw = bi >= left ? 0u : ((uint32_t)m[bi] >> (8 - c->mbpc - (int)(bit & 7u))) & most;
+                uint8_t *px = d + (size_t)x * 4u;
+                px[3] = 255;
+                pixel_through_matte(px, c->unmatte[raw], c->tone[raw]);
+            } else if (c->matted) {
+                const uint32_t raw = bi >= left ? 0u : ((uint32_t)m[bi] << 8) | (bi + 1 < left ? m[bi + 1] : 0u);
                 const double am = pgb_clampd(c->d0 + (double)raw / (double)((1u << c->mbpc) - 1u) * (c->d1 - c->d0), 0.0, 1.0);
                 uint8_t *px = d + (size_t)x * 4u;
                 if (am <= 1e-6) { memset(px, 0, 4); continue; }
@@ -3922,7 +3950,10 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
                 }
                 srb = ((size_t)smw * (size_t)smbpc * sstep + 7u) / 8u;
                 for (uint32_t k = 0, most = (1u << PGB_MIN(smbpc, 8)) - 1u; k <= most; k++) {
-                    fin.tone[k] = pgb_f2u8(pgb_clampd(sm_d0 + (double)k / most * (sm_d1 - sm_d0), 0.0, 1.0));
+                    const double am = pgb_clampd(sm_d0 + (double)k / most * (sm_d1 - sm_d0), 0.0, 1.0);
+                    fin.tone[k] = pgb_f2u8(am);
+                    for (int i = 0; i < 3; i++) fin.unmatte[k][i] = (int32_t)lrint((0.5 - 255.0 * pgb_clampd(matte[i], 0.0, 1.0) * (1.0 - am)) * 65536.0);
+                    fin.unmatte[k][3] = 0;
                 }
                 fin.plain_tone = smbpc == 8 && sm_d0 == 0.0 && sm_d1 == 1.0;
                 fin.matted = has_matte;

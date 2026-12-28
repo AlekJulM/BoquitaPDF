@@ -755,16 +755,17 @@ static void raster_tri_fwd(const sh_vtx *a, const sh_vtx *b, const sh_vtx *c,
     float ax = a->x, ay = a->y;
     float bx = b->x, by = b->y;
     float cx = c->x, cy = c->y;
-    float minx = fminf(ax, fminf(bx, cx));
-    float maxx = fmaxf(ax, fmaxf(bx, cx));
-    float miny = fminf(ay, fminf(by, cy));
-    float maxy = fmaxf(ay, fmaxf(by, cy));
+    float minx = PGB_MIN(ax, PGB_MIN(bx, cx));
+    float maxx = PGB_MAX(ax, PGB_MAX(bx, cx));
+    float miny = PGB_MIN(ay, PGB_MIN(by, cy));
+    float maxy = PGB_MAX(ay, PGB_MAX(by, cy));
     if (maxx < 0.0f || minx >= (float)W || maxy < 0.0f || miny >= (float)H) return;
 
-    int ix0 = (minx > 0.0f) ? pgb_ifloorf(minx) : 0;
-    int ix1 = (maxx < (float)W) ? pgb_ifloorf(maxx) : (W - 1);
-    int iy0 = (miny > 0.0f) ? pgb_ifloorf(miny) : 0;
-    int iy1 = (maxy < (float)H) ? pgb_ifloorf(maxy) : (H - 1);
+    /* Only pixels whose centre can be in it: many triangles are smaller than a pixel and have none */
+    int ix0 = (minx > 0.0f) ? pgb_ifloorf(minx + 0.49f) : 0;
+    int ix1 = (maxx < (float)W) ? pgb_ifloorf(maxx - 0.49f) : (W - 1);
+    int iy0 = (miny > 0.0f) ? pgb_ifloorf(miny + 0.49f) : 0;
+    int iy1 = (maxy < (float)H) ? pgb_ifloorf(maxy - 0.49f) : (H - 1);
     if (ix0 > ix1 || iy0 > iy1) return;
 
     float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
