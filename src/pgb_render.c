@@ -3264,6 +3264,192 @@ static void image_shrink_task(int y, int wid, void *v) {
 }
 
 
+/* Last step of an image: its rows, repeated to the size of a finer mask, through that mask. All of it row by row */
+typedef struct image_finish_ctx {
+    const uint8_t *raw;     /* 8-bit gray or RGB, or NULL: then what is in rgba */
+    size_t raw_len;
+    int ncomp;
+    const uint8_t *rgba;
+    int iw, ih;
+    uint8_t *out;
+    int w, h;
+    const int32_t *from;    /* for each column, that of the image, or NULL if it is the same one */
+    const uint8_t *mask;    /* or NULL */
+    size_t mask_len, mask_row;
+    int mw, mh, mbpc, mstep;
+    const int32_t *mask_from;
+    uint8_t tone[256];      /* opacity for each sample */
+    bool plain_tone, matted;
+    double d0, d1;
+    float matte[3];
+    atomic_bool failed;
+} image_finish_ctx;
+
+static void gray_or_rgb_to_rgba(uint8_t *dst, const uint8_t *src, int ncomp, int n) {
+    int i = 0;
+    if (ncomp == 1) {
+#if PGB_ARM64
+        for (; i + 16 <= n; i += 16) {
+            const uint8x16_t v = vld1q_u8(src + i);
+            vst4q_u8(dst + (size_t)i * 4u, ((uint8x16x4_t){{ v, v, v, vdupq_n_u8(255) }}));
+        }
+#elif defined(__SSE2__)
+        for (; i + 16 <= n; i += 16) {
+            const __m128i v = _mm_loadu_si128((const __m128i *)(src + i)), all = _mm_set1_epi8(-1);
+            const __m128i a0 = _mm_unpacklo_epi8(v, v), a1 = _mm_unpackhi_epi8(v, v), b0 = _mm_unpacklo_epi8(v, all), b1 = _mm_unpackhi_epi8(v, all);
+            _mm_storeu_si128((__m128i *)(dst + (size_t)i * 4u), _mm_unpacklo_epi16(a0, b0));
+            _mm_storeu_si128((__m128i *)(dst + (size_t)i * 4u + 16), _mm_unpackhi_epi16(a0, b0));
+            _mm_storeu_si128((__m128i *)(dst + (size_t)i * 4u + 32), _mm_unpacklo_epi16(a1, b1));
+            _mm_storeu_si128((__m128i *)(dst + (size_t)i * 4u + 48), _mm_unpackhi_epi16(a1, b1));
+        }
+#endif
+        for (; i < n; i++) {
+            uint8_t *d = dst + (size_t)i * 4u;
+            d[0] = d[1] = d[2] = src[i];
+            d[3] = 255;
+        }
+        return;
+    }
+#if PGB_ARM64
+    for (; i + 16 <= n; i += 16) {
+        const uint8x16x3_t v = vld3q_u8(src + (size_t)i * 3u);
+        vst4q_u8(dst + (size_t)i * 4u, ((uint8x16x4_t){{ v.val[0], v.val[1], v.val[2], vdupq_n_u8(255) }}));
+    }
+#endif
+    static const uint8_t opaque[4] = { 0, 0, 0, 255 };
+    uint32_t a;
+    memcpy(&a, opaque, 4);
+    for (; i + 1 < n; i++) {
+        uint32_t v;
+        memcpy(&v, src + (size_t)i * 3u, 4);
+        v |= a;
+        memcpy(dst + (size_t)i * 4u, &v, 4);
+    }
+    for (; i < n; i++) {
+        memcpy(dst + (size_t)i * 4u, src + (size_t)i * 3u, 3);
+        dst[(size_t)i * 4u + 3u] = 255;
+    }
+}
+
+/* Gives n pixels these opacities, whatever they had, and leaves them multiplied by them */
+static void row_through_mask(uint8_t *px, const uint8_t *a, int n) {
+    int i = 0;
+#if PGB_ARM64
+    for (; i + 8 <= n; i += 8) {
+        uint8x8x4_t s = vld4_u8(px + (size_t)i * 4u);
+        const uint8x8_t m = vld1_u8(a + i);
+        for (int k = 0; k < 3; k++) {
+            const uint16x8_t t = vaddq_u16(vmull_u8(s.val[k], m), vdupq_n_u16(128));
+            s.val[k] = vshrn_n_u16(vsraq_n_u16(t, t, 8), 8);
+        }
+        s.val[3] = m;
+        vst4_u8(px + (size_t)i * 4u, s);
+    }
+#elif defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128(), half = _mm_set1_epi16(128), opaque = _mm_set1_epi32((int)0xff000000u);
+    for (; i + 4 <= n; i += 4) {
+        int32_t four;
+        memcpy(&four, a + i, 4);
+        if (four == -1) {
+            _mm_storeu_si128((__m128i *)(px + (size_t)i * 4u), _mm_or_si128(_mm_loadu_si128((const __m128i *)(px + (size_t)i * 4u)), opaque));
+            continue;
+        }
+        if (four == 0) {
+            _mm_storeu_si128((__m128i *)(px + (size_t)i * 4u), zero);
+            continue;
+        }
+        __m128i m = _mm_cvtsi32_si128(four);
+        m = _mm_unpacklo_epi8(m, m);
+        m = _mm_unpacklo_epi16(m, m);
+        const __m128i s = _mm_or_si128(_mm_loadu_si128((const __m128i *)(px + (size_t)i * 4u)), opaque);
+        __m128i lo = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(s, zero), _mm_unpacklo_epi8(m, zero)), half);
+        __m128i hi = _mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(s, zero), _mm_unpackhi_epi8(m, zero)), half);
+        lo = _mm_srli_epi16(_mm_add_epi16(lo, _mm_srli_epi16(lo, 8)), 8);
+        hi = _mm_srli_epi16(_mm_add_epi16(hi, _mm_srli_epi16(hi, 8)), 8);
+        _mm_storeu_si128((__m128i *)(px + (size_t)i * 4u), _mm_packus_epi16(lo, hi));
+    }
+#endif
+    for (; i < n; i++) {
+        uint8_t *p = px + (size_t)i * 4u;
+        for (int k = 0; k < 3; k++) {
+            const uint32_t t = (uint32_t)p[k] * a[i] + 128u;
+            p[k] = (uint8_t)((t + (t >> 8)) >> 8);
+        }
+        p[3] = a[i];
+    }
+}
+
+enum { IMAGE_ROWS = 16 };
+static void image_finish_task(int band, int wid, void *v) {
+    (void)wid;
+    image_finish_ctx *c = (image_finish_ctx *)v;
+    uint8_t *line = c->raw && c->from ? (uint8_t *)malloc((size_t)c->iw * 4u) : NULL;
+    uint8_t *alpha = c->mask && !c->matted ? (uint8_t *)malloc((size_t)c->w) : NULL;
+    if ((c->raw && c->from && !line) || (c->mask && !c->matted && !alpha)) {
+        atomic_store(&c->failed, true);
+        free(line);
+        free(alpha);
+        return;
+    }
+    int64_t line_y = -1;
+    for (int64_t y = (int64_t)band * IMAGE_ROWS; y < c->h && y < ((int64_t)band + 1) * IMAGE_ROWS; y++) {
+        const int64_t sy = c->h == c->ih ? y : y * c->ih / c->h;
+        uint8_t *d = c->out + (size_t)y * (size_t)c->w * 4u;
+        const uint8_t *s = c->rgba ? c->rgba + (size_t)sy * (size_t)c->iw * 4u : line;
+        if (c->raw && !(c->from && sy == line_y)) {
+            uint8_t *const to = c->from ? line : d;
+            const size_t px = (size_t)c->ncomp, at = (size_t)sy * (size_t)c->iw * px, has = at < c->raw_len ? (c->raw_len - at) / px : 0;
+            const int n = has < (size_t)c->iw ? (int)has : c->iw;
+            gray_or_rgb_to_rgba(to, c->raw + at, c->ncomp, n);
+            if (n < c->iw) memset(to + (size_t)n * 4u, 0, (size_t)(c->iw - n) * 4u);
+            line_y = sy;
+        }
+        if (c->from) {
+            for (int x = 0; x < c->w; x++) memcpy(d + (size_t)x * 4u, s + (size_t)c->from[x] * 4u, 4);
+        } else if (c->rgba && s != d) {
+            memcpy(d, s, (size_t)c->w * 4u);
+        }
+        if (!c->mask) continue;
+
+        const size_t at = (size_t)(c->mh == c->h ? y : y * c->mh / c->h) * c->mask_row, left = at < c->mask_len ? c->mask_len - at : 0;
+        const uint8_t *m = c->mask + (left ? at : 0);
+        if (c->mbpc == 8 && c->mstep == 1 && !c->mask_from && !c->matted && left >= (size_t)c->w) {
+            if (!c->plain_tone) {
+                for (int x = 0; x < c->w; x++) alpha[x] = c->tone[m[x]];
+                m = alpha;
+            }
+            row_through_mask(d, m, c->w);
+            continue;
+        }
+        const uint32_t most = (1u << PGB_MIN(c->mbpc, 8)) - 1u;
+        for (int x = 0; x < c->w; x++) {
+            const size_t bit = (size_t)(c->mask_from ? c->mask_from[x] : x) * (size_t)c->mbpc * (size_t)c->mstep, bi = bit >> 3;
+            if (c->matted) {
+                uint32_t raw = 0;
+                if (bi < left) raw = c->mbpc == 16 ? ((uint32_t)m[bi] << 8) | (bi + 1 < left ? m[bi + 1] : 0u)
+                                                   : ((uint32_t)m[bi] >> (8 - c->mbpc - (int)(bit & 7u))) & most;
+                const double am = pgb_clampd(c->d0 + (double)raw / (double)((1u << c->mbpc) - 1u) * (c->d1 - c->d0), 0.0, 1.0);
+                uint8_t *px = d + (size_t)x * 4u;
+                if (am <= 1e-6) { memset(px, 0, 4); continue; }
+                for (int k = 0; k < 3; k++) px[k] = pgb_f2u8(pgb_clampd(c->matte[k] + ((double)px[k] / 255.0 - c->matte[k]) / am, 0.0, 1.0) * am);
+                px[3] = pgb_f2u8(am);
+            } else {
+                alpha[x] = c->tone[bi >= left ? 0u : c->mbpc >= 8 ? m[bi] : ((uint32_t)m[bi] >> (8 - c->mbpc - (int)(bit & 7u))) & most];
+            }
+        }
+        if (!c->matted) row_through_mask(d, alpha, c->w);
+    }
+    free(line);
+    free(alpha);
+}
+
+/* For each of n columns, the one of m that falls there */
+static int32_t *columns_from(int64_t n, int64_t m) {
+    int32_t *t = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    for (int64_t x = 0; t && x < n; x++) t[x] = (int32_t)(x * m / n);
+    return t;
+}
+
 static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int64_t iw = 0, ih = 0, bpc = 8;
     pgb_obj_as_int(pgb_dict_val(rc->doc, img_obj, "Width"), &iw);
@@ -3520,8 +3706,6 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         pgb_cs_free(rc->doc, cs);
         return -1;
     }
-    pgb_surface src = shrinks ? pgb_surface_create((int)few_w, (int)few_h, 0) : pgb_surface_create((int)iw, (int)ih, 0);
-    if (!src.rgba) { free(dec); free(info.alpha); pgb_cs_free(rc->doc, cs); return -1; }
 
     /* Resolve /SMask (ISO §11.6.5.1 overrides /Mask) and /Mask (ISO §8.9.6.3-4) */
     bool sm_owned = false;
@@ -3544,7 +3728,27 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         }
     }
 
-    if (shrinks) {
+    image_finish_ctx fin = { .ncomp = ncomp };
+    pgb_surface src = { 0 };
+    if (!shrinks && !is_image_mask && bpc == 8 && cs_simple && decode_identity && !has_ck_mask && !info.alpha &&
+        (ncomp == 1 || ncomp == 3) && !(cs && pgb_cs_profile(cs))) {
+        fin.raw = dec;
+        fin.raw_len = dlen;
+    } else {
+        src = shrinks ? pgb_surface_create((int)few_w, (int)few_h, 0) : pgb_surface_create((int)iw, (int)ih, 0);
+        if (!src.rgba) {
+            free(dec);
+            free(info.alpha);
+            if (sm_owned) pgb_obj_free(img_sm);
+            if (mk_owned) pgb_obj_free(img_mk);
+            pgb_cs_free(rc->doc, cs);
+            return -1;
+        }
+    }
+
+    if (fin.raw) {
+        /* All of it in the last step */
+    } else if (shrinks) {
         image_shrink_ctx c = { cs, dec, dlen, packed_row, iw, ih, few_w, few_h, ncomp, (int)bpc, dec_bounds,
                                has_ck_mask ? ck_min : NULL, ck_max, is_image_mask || ncomp * bpc == 1, {{0}}, src.rgba, false };
         if (is_image_mask) {
@@ -3583,31 +3787,14 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
                 }
             }
         }
-    } else if (bpc == 8 && cs_simple && decode_identity && (ncomp == 1 || ncomp == 3) && !(cs && pgb_cs_profile(cs))) {
-        size_t npx = (size_t)iw * (size_t)ih;
-        for (size_t i = 0; i < npx && i * (size_t)ncomp + (size_t)ncomp <= dlen; i++) {
-            if (has_ck_mask) {
-                bool match = true;
-                for (int c = 0; c < ncomp; c++) {
-                    int64_t rv = dec[i * (size_t)ncomp + (size_t)c];
-                    if (rv < ck_min[c] || rv > ck_max[c]) { match = false; break; }
-                }
-                if (match) continue; /* alpha remains 0 */
-            }
-            if (ncomp == 3) {
-                src.rgba[i * 4 + 0] = dec[i * 3 + 0];
-                src.rgba[i * 4 + 1] = dec[i * 3 + 1];
-                src.rgba[i * 4 + 2] = dec[i * 3 + 2];
-            } else {
-                src.rgba[i * 4 + 0] = src.rgba[i * 4 + 1] = src.rgba[i * 4 + 2] = dec[i];
-            }
-            src.rgba[i * 4 + 3] = 255;
-        }
     } else {
         image_samples_to_rgba_mt(cs, dec, dlen, (int)iw, (int)ih, ncomp, (int)bpc, dec_bounds,
                                  has_ck_mask ? ck_min : NULL, ck_max, src.rgba, rc->nthreads);
     }
-    free(dec);
+    if (!fin.raw) {
+        free(dec);
+        dec = NULL;
+    }
 
     if (info.alpha) {
         int64_t in_data = 0;
@@ -3626,6 +3813,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     }
 
     /* A mask finer than its image keeps its own resolution: repeat image pixels to match it */
+    int64_t to_w = iw, to_h = ih;
     pgb_obj *fine = has_img_smask ? img_sm : ((img_mk && img_mk->type == PGB_OBJ_STREAM) ? img_mk : NULL);
     if (fine) {
         int64_t fw = 0, fh = 0;
@@ -3640,21 +3828,12 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         if (fw < iw) fw = iw;
         if (fh < ih) fh = ih;
         if ((fw > iw || fh > ih) && fw <= 100000 && fh <= 100000 && fw * fh <= 16777216) {
-            pgb_surface up = pgb_surface_create((int)fw, (int)fh, 0);
-            if (up.rgba) {
-                for (int64_t y = 0; y < fh; y++) {
-                    const uint32_t *sr = (const uint32_t *)src.rgba + (y * ih / fh) * iw;
-                    uint32_t *dr = (uint32_t *)up.rgba + y * fw;
-                    for (int64_t x = 0; x < fw; x++) dr[x] = sr[x * iw / fw];
-                }
-                pgb_surface_free(&src);
-                src = up;
-                iw = fw;
-                ih = fh;
-            }
+            to_w = fw;
+            to_h = fh;
         }
     }
 
+    uint8_t *mask_data = NULL;
     /* Apply Image /SMask stream (ISO 32000-1 §11.6.5.1-3: 1/2/4/8 bpc + /Decode + /Matte) */
     if (has_img_smask) {
         int64_t smw = 0, smh = 0, smbpc = 8;
@@ -3674,7 +3853,6 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
 
             float matte[3] = { 0.0f, 0.0f, 0.0f };
             const bool has_matte = image_matte(rc->doc, img_sm, cs, ncomp, matte);
-            const float mr = matte[0], mg = matte[1], mb = matte[2];
 
             uint8_t *sdata = NULL; size_t slen = 0;
             pgb_image_info si = { false, 0, 0, 0, 0, 0, NULL };
@@ -3684,22 +3862,22 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             }
             const pgb_obj *sm_ref = pgb_dict_get(img_obj, "SMask");
             const int sm_num = sm_ref && sm_ref->type == PGB_OBJ_REF ? sm_ref->u.ref.num : 0;
-            int64_t to_w = smw, to_h = smh;
-            mask_size_for(&to_w, &to_h, seen_w, seen_h, has_matte);
-            const bool less = to_w != smw || to_h != smh;
+            int64_t less_w = smw, less_h = smh;
+            mask_size_for(&less_w, &less_h, seen_w, seen_h, has_matte);
+            const bool less = less_w != smw || less_h != smh;
             bool kept = false;
             if (less && sm_num > 0) {
                 /* The same one is often drawn again, and at the same size */
                 pthread_mutex_lock(&rc->doc->cache_mu);
                 for (int i = 0; i < rc->doc->small_masks_len && !kept; i++) {
-                    if (rc->doc->small_masks[i].num != sm_num || rc->doc->small_masks[i].w != to_w || rc->doc->small_masks[i].h != to_h) continue;
-                    slen = (size_t)(to_w * to_h);
+                    if (rc->doc->small_masks[i].num != sm_num || rc->doc->small_masks[i].w != less_w || rc->doc->small_masks[i].h != less_h) continue;
+                    slen = (size_t)(less_w * less_h);
                     sdata = (uint8_t *)malloc(slen);
                     if (sdata) memcpy(sdata, rc->doc->small_masks[i].data, slen);
                     kept = sdata != NULL;
                 }
                 pthread_mutex_unlock(&rc->doc->cache_mu);
-                if (kept) { smw = to_w; smh = to_h; smbpc = 8; }
+                if (kept) { smw = less_w; smh = less_h; smbpc = 8; }
             }
             if (kept || pgb_decode_image(rc->doc, img_sm, rc->nthreads, &si, &sdata, &slen) == 0) {
                 free(si.alpha);
@@ -3714,7 +3892,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
                         smh = sh;
                         smbpc = 8;
                         sstep = 1;
-                        if (sm_num > 0 && sw == to_w && sh == to_h && slen <= 4194304u) {
+                        if (sm_num > 0 && sw == less_w && sh == less_h && slen <= 4194304u) {
                             uint8_t *copy = (uint8_t *)malloc(slen);
                             if (copy) memcpy(copy, sdata, slen);
                             pthread_mutex_lock(&rc->doc->cache_mu);
@@ -3731,45 +3909,21 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
                     }
                 }
                 srb = ((size_t)smw * (size_t)smbpc * sstep + 7u) / 8u;
-                uint32_t smask_bits = (1u << smbpc) - 1u;
-                double sinv = 1.0 / (double)smask_bits;
-                for (int64_t y = 0; y < ih; y++) {
-                    int64_t sy = (y * smh) / ih;
-                    size_t sroff = (size_t)sy * srb;
-                    for (int64_t x = 0; x < iw; x++) {
-                        int64_t sx = (x * smw) / iw;
-                        size_t bit_idx = (size_t)sx * (size_t)smbpc * sstep;
-                        size_t bi = sroff + (bit_idx >> 3);
-                        uint32_t raw = 0;
-                        if (bi < slen) {
-                            if (smbpc == 16) {
-                                raw = ((uint32_t)sdata[bi] << 8) | (bi + 1 < slen ? sdata[bi + 1] : 0u);
-                            } else {
-                                int sh = 8 - (int)smbpc - (int)(bit_idx & 7u);
-                                raw = (sdata[bi] >> sh) & smask_bits;
-                            }
-                        }
-                        double am = pgb_clampd(sm_d0 + ((double)raw * sinv) * (sm_d1 - sm_d0), 0.0, 1.0);
-                        size_t pi = ((size_t)y * (size_t)iw + (size_t)x) * 4u;
-                        if (am <= 1e-6) {
-                            src.rgba[pi + 0] = src.rgba[pi + 1] = src.rgba[pi + 2] = src.rgba[pi + 3] = 0;
-                        } else {
-                            double cr = (double)src.rgba[pi + 0] / 255.0;
-                            double cg = (double)src.rgba[pi + 1] / 255.0;
-                            double cb = (double)src.rgba[pi + 2] / 255.0;
-                            if (has_matte) {
-                                cr = pgb_clampd(mr + (cr - mr) / am, 0.0, 1.0);
-                                cg = pgb_clampd(mg + (cg - mg) / am, 0.0, 1.0);
-                                cb = pgb_clampd(mb + (cb - mb) / am, 0.0, 1.0);
-                            }
-                            src.rgba[pi + 0] = pgb_f2u8(cr * am);
-                            src.rgba[pi + 1] = pgb_f2u8(cg * am);
-                            src.rgba[pi + 2] = pgb_f2u8(cb * am);
-                            src.rgba[pi + 3] = pgb_f2u8(am);
-                        }
-                    }
+                for (uint32_t k = 0, most = (1u << PGB_MIN(smbpc, 8)) - 1u; k <= most; k++) {
+                    fin.tone[k] = pgb_f2u8(pgb_clampd(sm_d0 + (double)k / most * (sm_d1 - sm_d0), 0.0, 1.0));
                 }
-                free(sdata);
+                fin.plain_tone = smbpc == 8 && sm_d0 == 0.0 && sm_d1 == 1.0;
+                fin.matted = has_matte;
+                fin.d0 = sm_d0;
+                fin.d1 = sm_d1;
+                memcpy(fin.matte, matte, sizeof(matte));
+                fin.mask = mask_data = sdata;
+                fin.mask_len = slen;
+                fin.mask_row = srb;
+                fin.mw = (int)smw;
+                fin.mh = (int)smh;
+                fin.mbpc = (int)smbpc;
+                fin.mstep = (int)sstep;
             }
         }
     } else if (img_mk && img_mk->type == PGB_OBJ_STREAM && stream_is_mask(rc->doc, img_mk)) {
@@ -3788,23 +3942,59 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             if (mdo) pgb_obj_free(mdec);
             uint8_t *mdata = NULL; size_t mlen = 0;
             if (pgb_decode_stream(rc->doc, img_mk, 1, &mdata, &mlen) == 0) {
-                size_t mrb = ((size_t)mw + 7u) / 8u;
-                for (int64_t y = 0; y < ih; y++) {
-                    int64_t my = (y * mh) / ih;
-                    size_t mroff = (size_t)my * mrb;
-                    for (int64_t x = 0; x < iw; x++) {
-                        int64_t mx = (x * mw) / iw;
-                        size_t bi = mroff + (size_t)(mx >> 3);
-                        int bit = (bi < mlen) ? ((mdata[bi] >> (7 - (mx & 7))) & 1) : 1;
-                        double val = md0 + (double)bit * (md1 - md0);
-                        if (val >= 0.5) {
-                            size_t pi = ((size_t)y * (size_t)iw + (size_t)x) * 4u;
-                            src.rgba[pi + 0] = src.rgba[pi + 1] = src.rgba[pi + 2] = src.rgba[pi + 3] = 0;
-                        }
+                for (int k = 0; k < 2; k++) fin.tone[k] = md0 + (double)k * (md1 - md0) >= 0.5 ? 0 : 255;
+                const size_t need = (((size_t)mw + 7u) / 8u) * (size_t)mh;
+                if (mlen < need) { /* what is missing reads as ones */
+                    uint8_t *all = (uint8_t *)realloc(mdata, need);
+                    if (all) {
+                        memset(all + mlen, 255, need - mlen);
+                        mdata = all;
+                        mlen = need;
                     }
                 }
-                free(mdata);
+                fin.mask = mask_data = mdata;
+                fin.mask_len = mlen;
+                fin.mask_row = ((size_t)mw + 7u) / 8u;
+                fin.mw = (int)mw;
+                fin.mh = (int)mh;
+                fin.mbpc = fin.mstep = 1;
             }
+        }
+    }
+
+    if (fin.raw || fin.mask || to_w != iw || to_h != ih) {
+        fin.iw = (int)iw;
+        fin.ih = (int)ih;
+        fin.w = (int)to_w;
+        fin.h = (int)to_h;
+        fin.rgba = src.rgba;
+        int32_t *const from = to_w != iw ? columns_from(to_w, iw) : NULL;
+        int32_t *const mask_from = fin.mask && fin.mw != to_w ? columns_from(to_w, fin.mw) : NULL;
+        const bool in_place = src.rgba && to_w == iw && to_h == ih;
+        pgb_surface done = in_place ? src : pgb_surface_create((int)to_w, (int)to_h, 0);
+        fin.out = done.rgba;
+        fin.from = from;
+        fin.mask_from = mask_from;
+        bool ok = done.rgba && (from || to_w == iw) && (mask_from || !fin.mask || fin.mw == to_w);
+        if (ok) {
+            pgb_parallel_for_work((int)((to_h + IMAGE_ROWS - 1) / IMAGE_ROWS), rc->nthreads, (uint64_t)to_w * (uint64_t)to_h * 2u,
+                                  image_finish_task, &fin);
+            ok = !atomic_load(&fin.failed);
+        }
+        if (!in_place) pgb_surface_free(&src);
+        src = done;
+        iw = to_w;
+        ih = to_h;
+        free(from);
+        free(mask_from);
+        free(mask_data);
+        free(dec);
+        if (!ok) {
+            pgb_surface_free(&src);
+            if (sm_owned) pgb_obj_free(img_sm);
+            if (mk_owned) pgb_obj_free(img_mk);
+            pgb_cs_free(rc->doc, cs);
+            return -1;
         }
     }
 
