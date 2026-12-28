@@ -1074,6 +1074,15 @@ int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type,
 
         sh_align(&br);
 
+        float lo_x = px[0], hi_x = px[0], lo_y = py[0], hi_y = py[0];
+        for (int i = 1; i < (is_tensor ? 16 : 12); i++) {
+            lo_x = PGB_MIN(lo_x, px[i]); hi_x = PGB_MAX(hi_x, px[i]);
+            lo_y = PGB_MIN(lo_y, py[i]); hi_y = PGB_MAX(hi_y, py[i]);
+        }
+        /* It can leave the box of its points, by less than twice their size */
+        const float size = PGB_MAX(hi_x - lo_x, hi_y - lo_y), out = 2.0f * size + 1.0f;
+        if (hi_x < -out || lo_x > (float)dst->w + out || hi_y < -out || lo_y > (float)dst->h + out) continue;
+
         /* Evaluate patch on (GRID_N+1) x (GRID_N+1) parametric grid */
         float Bx[4][4], By[4][4];
         if (is_tensor) {

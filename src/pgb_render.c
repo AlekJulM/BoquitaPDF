@@ -3452,7 +3452,6 @@ static void image_finish_task(int band, int wid, void *v) {
             if (c->matted && c->mbpc <= 8) {
                 const uint32_t raw = bi >= left ? 0u : ((uint32_t)m[bi] >> (8 - c->mbpc - (int)(bit & 7u))) & most;
                 uint8_t *px = d + (size_t)x * 4u;
-                px[3] = 255;
                 pixel_through_matte(px, c->unmatte[raw], c->tone[raw]);
             } else if (c->matted) {
                 const uint32_t raw = bi >= left ? 0u : ((uint32_t)m[bi] << 8) | (bi + 1 < left ? m[bi + 1] : 0u);
@@ -3953,7 +3952,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
                     const double am = pgb_clampd(sm_d0 + (double)k / most * (sm_d1 - sm_d0), 0.0, 1.0);
                     fin.tone[k] = pgb_f2u8(am);
                     for (int i = 0; i < 3; i++) fin.unmatte[k][i] = (int32_t)lrint((0.5 - 255.0 * pgb_clampd(matte[i], 0.0, 1.0) * (1.0 - am)) * 65536.0);
-                    fin.unmatte[k][3] = 0;
+                    fin.unmatte[k][3] = 255 * 65536; /* past any opacity: that of the mask is left */
                 }
                 fin.plain_tone = smbpc == 8 && sm_d0 == 0.0 && sm_d1 == 1.0;
                 fin.matted = has_matte;
