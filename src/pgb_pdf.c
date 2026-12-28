@@ -1918,21 +1918,36 @@ pgb_obj *pgb_resolve(pgb_doc *doc, pgb_obj *o, bool *owned) {
     return o;
 }
 
+/* The place of an object in the tables of kept ones, or the free one it would take */
+static size_t kept_slot(const pgb_doc *doc, int num) {
+    size_t i = (uint32_t)num % PGB_KEPT;
+    while (doc->kept[i].num != 0 && doc->kept[i].num != num) i = (i + 1u) % PGB_KEPT;
+    return i;
+}
+
+static size_t kept_at_slot(const pgb_doc *doc, const pgb_obj *o) {
+    size_t i = (size_t)(((uint64_t)(uintptr_t)o >> 4) * 0x9E3779B97F4A7C15ull >> 40) % PGB_KEPT;
+    while (doc->kept_at[i] && doc->kept_at[i] != o) i = (i + 1u) % PGB_KEPT;
+    return i;
+}
+
 pgb_obj *pgb_resolve_kept(pgb_doc *doc, pgb_obj *o, bool *owned) {
     if (!o || o->type != PGB_OBJ_REF || o->u.ref.num <= 0) return pgb_resolve(doc, o, owned);
-    const int cap = (int)(sizeof(doc->kept) / sizeof(doc->kept[0]));
-    int num = o->u.ref.num, i = num % cap;
+    const int num = o->u.ref.num;
     pthread_mutex_lock(&doc->cache_mu);
-    pgb_obj *r = doc->kept[i].num == num ? doc->kept[i].obj : NULL;
+    pgb_obj *r = doc->kept[kept_slot(doc, num)].obj;
     pthread_mutex_unlock(&doc->cache_mu);
     *owned = false;
     if (r) return r;
     r = pgb_resolve(doc, o, owned);
     if (!r || !*owned) return r;
     pthread_mutex_lock(&doc->cache_mu);
-    if (doc->kept[i].num == 0) { /* else another object, or another thread with this same one, came first */
+    const size_t i = kept_slot(doc, num);
+    if (doc->kept[i].num == 0 && doc->kept_len < PGB_KEPT / 2) { /* else another thread with this same one came first */
         doc->kept[i].num = num;
         doc->kept[i].obj = r;
+        doc->kept_at[kept_at_slot(doc, r)] = r;
+        doc->kept_len++;
         *owned = false;
     }
     pthread_mutex_unlock(&doc->cache_mu);
@@ -1940,9 +1955,9 @@ pgb_obj *pgb_resolve_kept(pgb_doc *doc, pgb_obj *o, bool *owned) {
 }
 
 bool pgb_obj_is_kept(pgb_doc *doc, const pgb_obj *o) {
-    bool yes = false;
+    if (!o) return false;
     pthread_mutex_lock(&doc->cache_mu);
-    for (size_t i = 0; o && !yes && i < sizeof(doc->kept) / sizeof(doc->kept[0]); i++) yes = doc->kept[i].obj == o;
+    const bool yes = doc->kept_at[kept_at_slot(doc, o)] == o;
     pthread_mutex_unlock(&doc->cache_mu);
     return yes;
 }
@@ -1954,8 +1969,12 @@ static void doc_new_uid(pgb_doc *doc) {
 
 static void kept_clear(pgb_doc *doc) {
     doc_new_uid(doc);
-    for (size_t i = 0; i < sizeof(doc->kept) / sizeof(doc->kept[0]); i++) pgb_obj_free(doc->kept[i].obj);
-    memset(doc->kept, 0, sizeof(doc->kept));
+    if (doc->kept_len) {
+        for (size_t i = 0; i < PGB_KEPT; i++) pgb_obj_free(doc->kept[i].obj);
+        memset(doc->kept, 0, sizeof(doc->kept));
+        memset(doc->kept_at, 0, sizeof(doc->kept_at));
+        doc->kept_len = 0;
+    }
     memset(doc->num_cache, 0, sizeof(doc->num_cache));
     for (size_t i = 0; i < doc->vals_len; i++) pgb_obj_free(doc->vals[i].obj);
     free(doc->vals);

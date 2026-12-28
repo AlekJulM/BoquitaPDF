@@ -466,6 +466,7 @@ typedef struct pgb_crypt {
 #define PGB_TEX_CACHE_MAX 256
 #define PGB_SMASK_CACHE_MAX 32
 
+#define PGB_KEPT 4096
 struct pgb_doc {
     /* Tiling patterns already known to need the full interpreter, and nested cells run so far: a chain of
      * patterns that use each other several times would otherwise cost exponential time */
@@ -539,7 +540,9 @@ struct pgb_doc {
     pgb_tex_cache_entry tex_cache[PGB_TEX_CACHE_MAX];
     int tex_cache_len;
     uint64_t uid; /* never repeated: tells documents apart in what outlives them, where an address would come back as another */
-    struct { int num; struct pgb_obj *obj; } kept[64]; /* font objects read once and used by every string */
+    struct { int num; struct pgb_obj *obj; } kept[PGB_KEPT]; /* font objects read once and used by every string: by number, */
+    const struct pgb_obj *kept_at[PGB_KEPT];                 /* and by address, each in the first free place from its own */
+    int kept_len;                                            /* they stay as long as the document: half full is full */
     struct { int num; int count; double v[8]; } num_cache[128]; /* leading numbers of indirect arrays (BBox, Matrix, etc.) */
     struct { int num; struct pgb_obj *obj; } *vals; /* values behind references, see pgb_val */
     size_t vals_len, vals_cap;
