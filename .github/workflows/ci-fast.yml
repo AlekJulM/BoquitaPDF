@@ -125,7 +125,7 @@ jobs:
           cmake --build /tmp/boquita-asan-build --parallel
           /tmp/venv/bin/python3 /tmp/pdf-arena/hostil.py todos
           rm -f /tmp/pdf-arena/medir/estabilidad.jsonl
-          ASAN_OPTIONS=detect_leaks=0 /tmp/venv/bin/python3 /tmp/pdf-arena/medir/estabilidad.py medir --lectores boquitapdf --asan --limite 15
+          ASAN_OPTIONS=detect_leaks=0 /tmp/venv/bin/python3 /tmp/pdf-arena/medir/estabilidad.py medir --lectores boquitapdf --asan --limite 45
           /tmp/venv/bin/python3 - <<'PY'
           import json
           rows = [json.loads(l) for l in open("/tmp/pdf-arena/medir/estabilidad.jsonl") if l.strip()]
