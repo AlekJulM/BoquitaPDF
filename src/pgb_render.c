@@ -5447,6 +5447,67 @@ static uint64_t form_look(const pgb_doc *doc, const render_ctx *from, bool *own)
     return h ? h : 1;
 }
 
+/* A group drawn few times on a page is drawn on a surface that matches its pixels one to one, only where it is seen:
+ * what it holds is never resampled. Groups that reach each other many times go back to shared textures.
+ * `place` identifies the form with its look, matrix and window. *again: it was the last place of this form too */
+static bool group_in_place(pgb_doc *doc, int num, uint64_t place, double seen, size_t data_len, bool *again) {
+    enum { USES = 8, ROOM = 256 * 1024 * 1024 };
+    const uint64_t work = (uint64_t)seen + 64u * (uint64_t)data_len + 20000u;
+    *again = false;
+    if (doc->dissolved_work + work > ROOM) return false;
+    const unsigned slot = (unsigned)num % (sizeof(doc->window_memo) / sizeof(doc->window_memo[0]));
+    if (num > 0) {
+        if (doc->window_memo[slot].num != num) {
+            doc->window_memo[slot].num = num;
+            doc->window_memo[slot].place = 0;
+            doc->window_memo[slot].uses = 0;
+        }
+        if (doc->window_memo[slot].page_seq != doc->page_seq) {
+            doc->window_memo[slot].page_seq = doc->page_seq;
+            doc->window_memo[slot].uses = 0;
+        }
+        if (doc->window_memo[slot].uses >= USES) return false;
+        doc->window_memo[slot].uses++;
+        *again = doc->window_memo[slot].place == place;
+        doc->window_memo[slot].place = place;
+    }
+    doc->dissolved_work += work;
+    return true;
+}
+
+static void scale_px(uint8_t *px, uint32_t f) {
+    for (int k = 0; k < 4; k++) {
+        const uint32_t t = px[k] * f + 128u;
+        px[k] = (uint8_t)((t + (t >> 8)) >> 8);
+    }
+}
+
+/* Cuts t along one side of a box that ends at `at`, across x or y, with what is kept after it (`low`) or before it.
+ * The pixels it splits take the part inside only as far as what was drawn goes on past them: what ends right at the
+ * box has its own edge already, and would lose it twice. The line of pixels next to those has to be in the surface */
+static void cut_side(pgb_surface *t, bool across_x, bool low, double at) {
+    const int n = across_x ? t->w : t->h, m = across_x ? t->h : t->w;
+    const int e = low ? pgb_ifloor(at + 1.0 / 512.0) : pgb_iceil(at - 1.0 / 512.0) - 1; /* the last pixel with something inside */
+    const ptrdiff_t step = across_x ? 4 : (ptrdiff_t)t->w * 4, next = across_x ? (ptrdiff_t)t->w * 4 : 4;
+    if (low ? e <= 0 : e >= n - 1) return;
+    const int past = low ? e - 1 : e + 1;
+    const double in = low ? e + 1.0 - at : at - e;
+    if (e >= 0 && e < n && in < 1.0 - 1.0 / 512.0) {
+        const float out = (float)(1.0 - in);
+        uint8_t *p = t->rgba + e * step;
+        for (int i = 0; i < m; i++, p += next) {
+            const uint32_t a = p[3], o = p[3 + (past - e) * step];
+            if (a && o) scale_px(p, (uint32_t)(255.0f * (1.0f - out * (o >= a ? 1.0f : (float)o / (float)a)) + 0.5f));
+        }
+    }
+    const int from = low ? 0 : PGB_MAX(past, 0), to = low ? PGB_MIN(past + 1, n) : n;
+    if (!across_x) {
+        if (to > from) memset(t->rgba + (size_t)from * (size_t)t->w * 4u, 0, (size_t)(to - from) * (size_t)t->w * 4u);
+    } else {
+        for (int y = 0; y < m && to > from; y++) memset(t->rgba + ((size_t)y * (size_t)n + (size_t)from) * 4u, 0, (size_t)(to - from) * 4u);
+    }
+}
+
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
                                   pgb_mat ctm, pgb_surface *dst, pgb_group_plane *parent_grp,
                                   double alpha, pgb_blend_mode bm, const uint8_t *smask,
@@ -5578,8 +5639,25 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     int wx1 = pgb_iceil(fmin(bmaxx, (double)dcx1)), wy1 = pgb_iceil(fmin(bmaxy, (double)dcy1));
     if (wx1 <= wx0 || wy1 <= wy0) return 0;
     bool window = (proj_w > 1.05 * max_dim || proj_h > 1.05 * max_dim) && doc->window_groups < 1000;
+    bool keep_window = false, cut_sides = false;
+    uint64_t kept_as = look;
     if (window) {
         doc->window_groups++;
+    } else if (is_group || force_isolated) {
+        const double at[] = { full_ctm.a, full_ctm.b, full_ctm.c, full_ctm.d, full_ctm.e, full_ctm.f, wx0, wy0 };
+        uint64_t place = (look ^ 14695981039346656037ull) * 1099511628211ull;
+        for (size_t i = 0; i < sizeof(at); i++) place = (place ^ ((const uint8_t *)at)[i]) * 1099511628211ull;
+        window = group_in_place(doc, form_obj_num, place, (double)(wx1 - wx0) * (wy1 - wy0), form_obj->u.stm.data_len, &keep_window);
+        if (window) {
+            kept_as = place ? place : 1;
+            cut_sides = !mat_turns(full_ctm) && bmaxx - bminx > 2.0 && bmaxy - bminy > 2.0;
+            if (cut_sides) {
+                wx0 -= bminx >= dcx0; wy0 -= bminy >= dcy0;
+                wx1 += bmaxx <= dcx1; wy1 += bmaxy <= dcy1;
+            }
+        }
+    }
+    if (window) {
         cw = wx1 - wx0;
         ch = wy1 - wy0;
     } else if (fabs(full_ctm.b) < 1e-6 && fabs(full_ctm.c) < 1e-6 &&
@@ -5594,14 +5672,15 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
 
     bool bbox_covers_dst = (bminx <= 0.5 && bminy <= 0.5 &&
                             bmaxx >= (double)dst->w - 0.5 && bmaxy >= (double)dst->h - 0.5);
-    if (!window && own_look) evict_old_tex_cache(doc, cw, ch, false);
-    bool too_big_for_cache = window || !own_look || !group_texture_fits(doc, cw, ch);
+    const bool can_keep = own_look && (!window || keep_window);
+    if (can_keep) evict_old_tex_cache(doc, cw, ch, false);
+    bool too_big_for_cache = !can_keep || !group_texture_fits(doc, cw, ch);
 
     /* Check Form XObject texture cache with Theorem 9 minimax reuse threshold:
      *  - depth == 0 (top-level page Form, e.g. envolver / pergamino): B = 2 (render direct on 1st use, cache on 2nd!)
      *  - depth >= 1 (nested Form DAG, e.g. fractal): B = 1 (cache on 1st use to keep O(d) DAG complexity!)
      * Non-group forms only reuse tex_cache within the same page so solo vs multi-page draws never switch paths. */
-    pgb_tex_cache_entry *ce = window || !own_look ? NULL : find_tex_cache_entry(doc, form_obj_num, cw, ch, look, !is_group);
+    pgb_tex_cache_entry *ce = !can_keep ? NULL : find_tex_cache_entry(doc, form_obj_num, cw, ch, kept_as, !is_group);
     bool has_cached = (ce && (ce->rgba || ce->rgba16));
     if (ce) {
         ce->use_count++;
@@ -5733,7 +5812,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             pgb_path box;
             pgb_path_init(&box);
             pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
-            if (!rect_covers_all(&box, form_to_tex, cw, ch)) (void)surf_cut_box(&tex, &box, form_to_tex, 0, 0, cw, ch, nthreads);
+            if (!cut_sides && !rect_covers_all(&box, form_to_tex, cw, ch)) (void)surf_cut_box(&tex, &box, form_to_tex, 0, 0, cw, ch, nthreads);
             pgb_path_free(&box);
         }
         uint8_t *box_clip = tex.clip;
@@ -5756,14 +5835,14 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                 sub.lt_run_need = LT_RUN_NEED;
                 sub.surf_is_uniform = true;
             }
-            doc->tex_nesting++;
+            doc->tex_nesting += !window;
             exec_form_text(&sub, form_obj, code, clen);
             exec_content_end(&sub);
             materialize_lt_if_active(&sub, false);
             flush_stroke_batch(&sub);
             later_settle(&sub);
             pgb_later_free(sub.later);
-            doc->tex_nesting--;
+            doc->tex_nesting -= !window;
             pgb_clip_lt_free(sub.lt);
             free_ir_pool(&sub);
             free(sub.dot_mask);
@@ -5783,6 +5862,12 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         pgb_surf_clear_clip(&tex);
         free(box_clip);
         if (r_owned) pgb_obj_free(res);
+        if (cut_sides && tex.rgba) {
+            cut_side(&tex, true, true, bminx - wx0);
+            cut_side(&tex, true, false, bmaxx - wx0);
+            cut_side(&tex, false, true, bminy - wy0);
+            cut_side(&tex, false, false, bmaxy - wy0);
+        }
         if (grp_gray && (tex.rgba || tex.rgba16)) {
             if (tex.rgba16 && tex.hi_state == 1) {
                 uint16_t *px16 = tex.rgba16;
@@ -5827,7 +5912,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                     ne->is_mesh = false;
                     ne->is_group = is_group;
                     ne->page_seq = doc->page_seq;
-                    ne->look = look;
+                    ne->look = kept_as;
                     ne->use_count = 1;
                     ne->rgba = tex.rgba;
                     ne->rgba16 = tex.rgba16;

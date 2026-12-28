@@ -480,6 +480,7 @@ struct pgb_doc {
     uint64_t inline_work;         /* what forms drawn in place have cost, on this page */
     uint64_t dissolved_work;      /* what transparency groups drawn in place have cost, on this page */
     struct { int num; uint32_t page_seq; uint16_t uses; bool plain; } group_memo[128]; /* see dissolve_group */
+    struct { int num; uint32_t page_seq; uint16_t uses; uint64_t place; } window_memo[128]; /* see group_in_place */
     const pgb_obj *page_res;      /* resources of the page being drawn */
     int page_obj_num;
     uint32_t page_seq;            /* incremented once per page render */
