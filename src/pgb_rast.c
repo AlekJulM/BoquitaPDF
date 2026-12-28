@@ -10333,6 +10333,45 @@ static size_t stroke_vertices_left(const pgb_path *path, const pgb_subpath *sp, 
     return n;
 }
 
+/* Leaves out the vertices of a polyline that a chord passes by: no edge of its stroke, half_w wide on each side, moves
+ * more than FLAT_PX, neither for where they are nor for how much the line turns there. Curves come in chords made
+ * for filling, several times finer than that. The ends stay, and with them the corners */
+#define FLAT_PX 0.01
+static size_t stroke_drop_flat(double *vx, double *vy, size_t n, pgb_mat m, double half_w) {
+    enum { MOST = 16 }; /* vertices that a chord may pass by */
+    const double half_px = half_w * pgb_mat_scale(m);
+    if (n < 3 || !(half_px >= 0.0)) return n;
+    const double turn2 = fmin(2.0 * FLAT_PX / (half_px + 1e-9), 0.12); /* of the sine of the angle, squared */
+    double qx[MOST + 1], qy[MOST + 1]; /* from the last kept vertex, in pixels */
+    size_t kept = 1, at = 0;
+    while (at + 1 < n) {
+        const double ox = vx[at], oy = vy[at];
+        size_t k = 0, good = 1;
+        for (; k < MOST && at + k + 1 < n; k++) {
+            const double ux = vx[at + k + 1] - ox, uy = vy[at + k + 1] - oy;
+            const double x = m.a * ux + m.c * uy, y = m.b * ux + m.d * uy, len2 = x * x + y * y;
+            qx[k] = x; qy[k] = y;
+            if (k == 0) continue;
+            bool flat = len2 > 0.0;
+            double px = 0.0, py = 0.0;
+            for (size_t i = 0; i <= k && flat; i++) {
+                const double off = qx[i] * y - qy[i] * x, sx = qx[i] - px, sy = qy[i] - py;
+                const double cross = sx * y - sy * x;
+                flat = off * off <= FLAT_PX * FLAT_PX * len2 && sx * x + sy * y > 0.0 &&
+                       cross * cross <= turn2 * len2 * (sx * sx + sy * sy);
+                px = qx[i]; py = qy[i];
+            }
+            if (!flat) break;
+            good = k + 1;
+        }
+        at += good;
+        vx[kept] = vx[at];
+        vy[kept] = vy[at];
+        kept++;
+    }
+    return kept;
+}
+
 typedef struct stroke_outline_ctx {
     const pgb_path *path;
     pgb_path *parts;
@@ -10380,6 +10419,7 @@ static void stroke_outline_chunk_task(int bi, int wid, void *v) {
         if (sp->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= c->same) {
             nv--;
         }
+        nv = stroke_drop_flat(vx, vy, nv, c->ctm, c->half_w);
         if (nv == 1) {
             if ((sp->count >= 2 || sp->closed) && c->line_cap == 1) {
                 stroke_emit_round_dot_path(out, vx[0], vy[0], c->half_w, c->tol_u);
@@ -10643,6 +10683,8 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         if (sp->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= same) {
             nv--;
         }
+
+        if (!has_dash) nv = stroke_drop_flat(vx, vy, nv, ctm, half_w);
 
         /* Degenerate zero-length subpath (count==1 closed, count==2 coincident, or count>=3 all coincident!) */
         if (nv == 1) {
@@ -11128,6 +11170,7 @@ pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, 
             }
         }
         if (sub->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= same) nv--;
+        nv = stroke_drop_flat(vx, vy, nv, ctm, half_w);
         if (nv == 1) {
             if ((sub->count >= 2 || sub->closed) && line_cap == 1) {
                 stroke_emit_round_dot_path(&outline, vx[0], vy[0], half_w, tol_u);
