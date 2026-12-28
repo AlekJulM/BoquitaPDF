@@ -820,7 +820,93 @@ static void sh_color_free(pgb_doc *doc, sh_color *col) {
     memset(col, 0, sizeof(*col));
 }
 
-static bool sh_parse_common(pgb_doc *doc, const pgb_obj *sh_obj,
+typedef struct {
+    sh_color *col;
+    int n;
+    double cut[64];
+} mb_table;
+
+/* Each component must be monotone WITHIN a piece. We can then fill
+ * an interval whose rounded endpoint RGB triples coincide. */
+static bool mb_power(pgb_doc *doc, const pgb_obj *f) {
+    int64_t k;
+    double e, d[2], c[3];
+    if (!f || f->type != PGB_OBJ_DICT || !pgb_obj_as_int(pgb_dict_val(doc, f, "FunctionType"), &k) ||
+        k != 2 || !pgb_obj_as_num(pgb_dict_val(doc, f, "N"), &e) || (e != 1 && e != 2) ||
+        pgb_dict_nums(doc, f, "Domain", d, 2) != 2 || d[0] != 0 || d[1] != 1)
+        return false;
+    for (int j = 0; j < 2; j++) {
+        if (pgb_dict_nums(doc, f, j ? "C1" : "C0", c, 3) != 3) return false;
+        for (int i = 0; i < 3; i++)
+            if (!(fabs(c[i]) <= 1)) return false;
+    }
+    return true;
+}
+static int mb_pieces(pgb_doc *doc, const pgb_obj *f, mb_table *r) {
+    sh_color *col = r->col;
+    if (col->t0 != 0 || col->t1 != 1 || pgb_cs_get_kind(col->cs) != PGB_CS_RGB || pgb_cs_profile(col->cs))
+        return 0;
+    if (mb_power(doc, f)) return 1;
+    int64_t k;
+    double d[2], e[128];
+    if (!f || f->type != PGB_OBJ_DICT || !pgb_obj_as_int(pgb_dict_val(doc, f, "FunctionType"), &k) ||
+        k != 3 || pgb_dict_nums(doc, f, "Domain", d, 2) != 2 || d[0] != 0 || d[1] != 1)
+        return 0;
+    const pgb_obj *a = pgb_dict_get(f, "Functions");
+    if (!a || a->type != PGB_OBJ_ARRAY || !a->u.arr.len || a->u.arr.len > 64) return 0;
+    int n = (int)a->u.arr.len;
+    if (pgb_dict_nums(doc, f, "Bounds", r->cut, 64) != n - 1 ||
+        pgb_dict_nums(doc, f, "Encode", e, 128) != 2 * n)
+        return 0;
+    for (int j = 0; j < n; j++) {
+        if (!mb_power(doc, a->u.arr.items[j]) || !(fabs(e[2 * j]) <= 1 && fabs(e[2 * j + 1]) <= 1)) return 0;
+        if (j && !(r->cut[j - 1] > (j > 1 ? r->cut[j - 2] : 0) && r->cut[j - 1] < 1)) return 0;
+    }
+    return n;
+}
+static uint32_t mb_sample(sh_color *col, int i) {
+    double t = col->t0 + ((double)i / SH_RAMP_N) * (col->t1 - col->t0);
+    double out[PGB_FN_MAX_OUT] = {0};
+    float rgb[3];
+    pgb_fn_eval(col->fn, &t, 1, out);
+    pgb_cs_to_rgb(col->cs, out, rgb);
+    return sh_pack(rgb);
+}
+static void mb_monotone(sh_color *c, int a, int b, uint32_t ca, uint32_t cb) {
+    if (ca == cb) {
+        for (int i = a; i <= b; i++) c->ramp[i] = ca;
+    } else if (b == a + 1) {
+        c->ramp[a] = ca;
+        c->ramp[b] = cb;
+    } else {
+        int m = (a + b) / 2;
+        uint32_t cm = mb_sample(c, m);
+        mb_monotone(c, a, m, ca, cm);
+        mb_monotone(c, m, b, cm, cb);
+    }
+}
+static void mb_make_ramp(int k, int thread, void *ctx) {
+    mb_table *t = ctx;
+    sh_color *col = t->col;
+    int a = k * 1024, b = a + 1023;
+    if (!t->n) {
+        for (int i = a; i <= b; i++) col->ramp[i] = mb_sample(col, i);
+        return;
+    }
+    for (int j = 0; j < t->n && a <= b; j++) {
+        int h = b;
+        if (j + 1 < t->n) {
+            double cut = t->cut[j];
+            int m = (int)(SH_RAMP_N * cut);
+            h = PGB_MIN(h, m - ((double)m / SH_RAMP_N >= cut));
+        }
+        if (h < a) continue;
+        mb_monotone(col, a, h, mb_sample(col, a), mb_sample(col, h));
+        a = h + 1;
+    }
+}
+
+static bool sh_parse_common(int threads, pgb_doc *doc, const pgb_obj *sh_obj,
                             int *bpf, int *bpc_coord, int *bpc_comp,
                             sh_color *col, double dec[SH_DEC_LEN]) {
     int64_t f = 8, cc = 16, cp = 8;
@@ -855,13 +941,12 @@ static bool sh_parse_common(pgb_doc *doc, const pgb_obj *sh_obj,
         col->ncomp = 1;
         col->t0 = dec[4];
         col->t1 = dec[5];
-        for (int i = 0; i <= SH_RAMP_N; i++) {
-            double t = col->t0 + ((double)i / SH_RAMP_N) * (col->t1 - col->t0), out[PGB_FN_MAX_OUT] = {0};
-            float rgb[3];
-            pgb_fn_eval(col->fn, &t, 1, out);
-            pgb_cs_to_rgb(col->cs, out, rgb);
-            col->ramp[i] = sh_pack(rgb);
-        }
+        mb_table t = {.col = col};
+        bool owner = false;
+        pgb_obj *func = pgb_resolve(doc, pgb_dict_get(sh_obj, "Function"), &owner);
+        if (threads > 0) t.n = mb_pieces(doc, func, &t);
+        if (owner) pgb_obj_free(func);
+        pgb_parallel_for(64, threads > 0 ? threads : 1, mb_make_ramp, &t);
     }
     return true;
 }
@@ -889,7 +974,7 @@ int pgb_render_shading_type4(pgb_doc *doc, const pgb_obj *sh_obj,
     int bpf, bpc_coord, bpc_comp;
     double dec[SH_DEC_LEN];
     sh_color col;
-    if (!sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &col, dec)) return -1;
+    if (!sh_parse_common(0, doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &col, dec)) return -1;
 
     uint8_t *data = NULL;
     size_t dlen = 0;
@@ -949,7 +1034,7 @@ static int render_lattice_general(pgb_doc *doc, const pgb_obj *sh_obj, pgb_mat c
     sh_color col;
     int64_t vpr = 0;
     pgb_obj_as_int(pgb_dict_val(doc, sh_obj, "VerticesPerRow"), &vpr);
-    if (vpr < 2 || vpr > 1000000 || !sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &col, dec)) return -1;
+    if (vpr < 2 || vpr > 1000000 || !sh_parse_common(0, doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &col, dec)) return -1;
     uint8_t *data = NULL;
     size_t dlen = 0;
     uint8_t *mesh_rgba = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h * 4u, 1);
@@ -982,185 +1067,868 @@ static int render_lattice_general(pgb_doc *doc, const pgb_obj *sh_obj, pgb_mat c
     return rc;
 }
 
-static inline void eval_cubic_pt(float x0, float y0, float x1, float y1,
-                                 float x2, float y2, float x3, float y3,
-                                 float t, float *ox, float *oy) {
-    float it = 1.0f - t;
-    float b0 = it * it * it;
-    float b1 = 3.0f * it * it * t;
-    float b2 = 3.0f * it * t * t;
-    float b3 = t * t * t;
-    *ox = b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3;
-    *oy = b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3;
+/* Tensor and Coons patches. The first four stream points run in v.
+ * Keep the parameter pair until visibility has been decided. */
+typedef struct {
+    double x, y;
+} mb_pt;
+typedef struct {
+    float r, g, b;
+} mb_rgb;
+typedef struct {
+    mb_pt p[16];
+    mb_rgb col[4];
+} mb_patch;
+typedef struct {
+    mb_pt p;
+    double u, v;
+} mb_vert;
+typedef struct {
+    int lo, hi, prev;
+    double u, v, du, dv;
+} mb_span;
+typedef struct {
+    int lo, hi, last, tag;
+} mb_row;
+enum { MB_LIMIT = 256, MB_ROWS = 84, MB_BATCH = 8192, MB_HISTORY = 524288 };
+#define MB_WORK 20000000000LL /* pixels looked at, over the whole page */
+/* Pixels. What is below, and three times that for the controls of a Coons patch, is exact in the lattice */
+#define MB_FAR 5.e7
+typedef struct {
+    int width, start, end;
+    uint32_t *image;
+    const uint32_t *ramp;
+    mb_span *hist;
+    int used, cap, tag, first;
+    double seam;
+    mb_row row[MB_ROWS];
+    int64_t left;
+    mb_rgb c[4];
+    int simple;
+} mb_draw;
+
+static inline mb_pt mb_add(mb_pt a, mb_pt b) {
+    return (mb_pt){a.x + b.x, a.y + b.y};
 }
-
-int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type,
-                              pgb_mat ctm, pgb_surface *dst,
-                              double alpha, pgb_blend_mode bm, const uint8_t *smask,
-                              int nthreads) {
-    int bpf, bpc_coord, bpc_comp;
-    double dec[SH_DEC_LEN];
-    sh_color col;
-    if (!sh_parse_common(doc, sh_obj, &bpf, &bpc_coord, &bpc_comp, &col, dec)) return -1;
-
-    uint8_t *data = NULL;
-    size_t dlen = 0;
-    if (pgb_decode_stream(doc, sh_obj, nthreads, &data, &dlen) != 0) { sh_color_free(doc, &col); return -1; }
-
-    uint8_t *mesh_rgba = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h * 4u, 1);
-    if (!mesh_rgba) { free(data); sh_color_free(doc, &col); return -1; }
-    uint32_t *px_buf = (uint32_t *)mesh_rgba;
-
-    sh_bitr br = { data, dlen, 0, 0, 0 };
-    float px[16] = {0}, py[16] = {0};
-    sh_vtx cc[4];
-    memset(cc, 0, sizeof(cc));
-    bool has_prev = false;
-    bool is_tensor = (sh_type == 7);
-
-    enum { GRID_N = 16 };
-    sh_vtx grid[(GRID_N + 1) * (GRID_N + 1)];
-
-    for (int iter = 0; iter < 100000; iter++) {
-        uint32_t flag = 0;
-        if (!sh_read_bits(&br, bpf, &flag)) break;
-        if (flag == 0) {
-            int npts = is_tensor ? 16 : 12;
-            bool ok = true;
-            for (int i = 0; i < npts; i++) {
-                if (!sh_read_xy(&br, bpc_coord, dec, ctm, &px[i], &py[i])) { ok = false; break; }
-            }
-            if (!ok) break;
-            for (int i = 0; i < 4; i++) {
-                if (!sh_read_rgb(&br, bpc_comp, &col, dec, &cc[i])) { ok = false; break; }
-            }
-            if (!ok) break;
-            has_prev = true;
-        } else if (flag <= 3 && has_prev) {
-            float npx[16] = {0}, npy[16] = {0};
-            sh_vtx nc[4];
-            memset(nc, 0, sizeof(nc));
-            if (flag == 1) {
-                for (int k = 0; k < 4; k++) { npx[k] = px[3 + k]; npy[k] = py[3 + k]; }
-                nc[0] = cc[1];
-                nc[1] = cc[2];
-            } else if (flag == 2) {
-                for (int k = 0; k < 4; k++) { npx[k] = px[6 + k]; npy[k] = py[6 + k]; }
-                nc[0] = cc[2];
-                nc[1] = cc[3];
-            } else {
-                npx[0] = px[9]; npy[0] = py[9];
-                npx[1] = px[10]; npy[1] = py[10];
-                npx[2] = px[11]; npy[2] = py[11];
-                npx[3] = px[0]; npy[3] = py[0];
-                nc[0] = cc[3];
-                nc[1] = cc[0];
-            }
-            int npts = is_tensor ? 16 : 12;
-            bool ok = true;
-            for (int i = 4; i < npts; i++) {
-                if (!sh_read_xy(&br, bpc_coord, dec, ctm, &npx[i], &npy[i])) { ok = false; break; }
-            }
-            if (!ok) break;
-            for (int i = 2; i < 4; i++) {
-                if (!sh_read_rgb(&br, bpc_comp, &col, dec, &nc[i])) { ok = false; break; }
-            }
-            if (!ok) break;
-            memcpy(px, npx, sizeof(px)); memcpy(py, npy, sizeof(py));
-            memcpy(cc, nc, sizeof(cc));
-        } else {
-            break;
+static inline mb_pt mb_sub(mb_pt a, mb_pt b) {
+    return (mb_pt){a.x - b.x, a.y - b.y};
+}
+static inline mb_pt mb_scale(mb_pt a, double f) {
+    return (mb_pt){a.x * f, a.y * f};
+}
+static inline mb_pt mb_lerp(mb_pt a, mb_pt b, double t) {
+    return mb_add(a, mb_scale(mb_sub(b, a), t));
+}
+static inline double mb_det(mb_pt a, mb_pt b) {
+    return a.x * b.y - a.y * b.x;
+}
+static inline double mb_max(double a, double b) {
+    return a > b ? a : b;
+}
+static inline double mb_min(double a, double b) {
+    return a < b ? a : b;
+}
+static inline double mb_norm(mb_pt a) {
+    return mb_max(fabs(a.x), fabs(a.y));
+}
+static inline mb_pt mb_diff(mb_pt a, mb_pt b, mb_pt c) {
+    return mb_add(mb_sub(a, b), mb_sub(c, b));
+}
+static inline mb_pt mb_curve(const mb_pt *q, int step, double t) {
+    double s = 1 - t;
+    mb_pt a = mb_add(mb_scale(q[0], s * s * s), mb_scale(q[3 * step], t * t * t));
+    mb_pt b = mb_add(mb_scale(q[step], s), mb_scale(q[2 * step], t));
+    return mb_add(a, mb_scale(b, 3 * (s * t)));
+}
+static inline mb_pt mb_surface(const mb_pt *p, double u, double v) {
+    mb_pt r[4];
+    for (int i = 0; i < 4; i++) r[i] = mb_curve(p + i, 4, v);
+    return mb_curve(r, 1, u);
+}
+/* The decoded control hull and the Coons completion are within
+ * 3 MB_FAR. Truncation to int here, or to int64_t on the lattice, is safe. */
+static inline int mb_ceil(double x) {
+    int n = (int)x;
+    return n + (n < x);
+}
+static inline int mb_floor(double x) {
+    int n = (int)x;
+    return n - (n > x);
+}
+static inline double mb_nearest(double x) {
+    return (double)(int64_t)(x + (x < 0 ? -.5 : .5));
+}
+static inline mb_pt mb_snap(mb_pt p) {
+    return (mb_pt){mb_nearest(p.x * 65536.) / 65536., mb_nearest(p.y * 65536.) / 65536.};
+}
+static inline mb_pt mb_knot(const mb_pt *p, int step, int i, int n) {
+    if (!i) return mb_snap(*p);
+    if (i == n) return mb_snap(p[3 * step]);
+    /* Canonical order also handles a closed loop and reversed controls. */
+    if (p[0].x == p[3 * step].x && p[0].y == p[3 * step].y && p[step].x == p[2 * step].x &&
+        p[step].y == p[2 * step].y)
+        i = PGB_MIN(i, n - i);
+    for (int j = 0; j < 2; j++) {
+        mb_pt a = p[step * j], b = p[step * (3 - j)];
+        if (a.x == b.x && a.y == b.y) continue;
+        if (a.x > b.x || (a.x == b.x && a.y > b.y)) {
+            p += 3 * step;
+            step = -step;
+            i = n - i;
         }
+        break;
+    }
+    return mb_snap(mb_curve(p, step, (double)i / n));
+}
+static inline mb_pt mb_edge(const mb_pt *p, int step, int i, int n, int m) {
+    if (!i) return mb_snap(*p);
+    if (i == n) return mb_snap(p[3 * step]);
+    if (n <= m) return mb_knot(p, step, i, n);
+    int l = i * m / n;
+    return mb_lerp(mb_knot(p, step, l, m), mb_knot(p, step, l + 1, m), (double)(i * m - l * n) / n);
+}
+typedef struct {
+    int nu, nv, e[4], simple;
+    double pad;
+} mb_plan;
 
-        sh_align(&br);
-
-        float lo_x = px[0], hi_x = px[0], lo_y = py[0], hi_y = py[0];
-        for (int i = 1; i < (is_tensor ? 16 : 12); i++) {
-            lo_x = PGB_MIN(lo_x, px[i]); hi_x = PGB_MAX(hi_x, px[i]);
-            lo_y = PGB_MIN(lo_y, py[i]); hi_y = PGB_MAX(hi_y, py[i]);
+/* Sup norms of the second partials from the derivative control nets.
+ * e[] depends on one geometric curve only, even for independently encoded neighbours. */
+static inline int mb_edge_n(double a, double len) {
+    /* The chord budget depends only on the edge, never on its incident
+     * patches. A long shallow curve needs special care at a silhouette. */
+    double eps = a <= .064 ? .016 : mb_min(.08, mb_max(.0035, a / 144.));
+    if (len > 10 && a < .5) eps = .001;
+    int n = 1;
+    while (n < MB_LIMIT && a > eps * n * n) n *= 2;
+    return n;
+}
+static mb_plan mb_choose(const mb_pt *p, double color) {
+    double a = 0, b = 0, c = 0, du[4] = {0}, dv[4] = {0};
+    for (int j = 0; j < 4; j++) {
+        const mb_pt *r = p + 4 * j;
+        du[j] = mb_max(mb_norm(mb_diff(r[0], r[1], r[2])), mb_norm(mb_diff(r[1], r[2], r[3])));
+        dv[j] = mb_max(mb_norm(mb_diff(p[j], p[j + 4], p[j + 8])),
+                       mb_norm(mb_diff(p[j + 4], p[j + 8], p[j + 12])));
+        a = mb_max(a, du[j]);
+        b = mb_max(b, dv[j]);
+    }
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 3; i++) {
+            const mb_pt *r = p + i + 4 * j;
+            c = mb_max(c, mb_norm(mb_sub(mb_sub(r[5], r[4]), mb_sub(r[1], r[0]))));
         }
-        /* It can leave the box of its points, by less than twice their size */
-        const float size = PGB_MAX(hi_x - lo_x, hi_y - lo_y), out = 2.0f * size + 1.0f;
-        if (hi_x < -out || lo_x > (float)dst->w + out || hi_y < -out || lo_y > (float)dst->h + out) continue;
-
-        /* Evaluate patch on (GRID_N+1) x (GRID_N+1) parametric grid */
-        float Bx[4][4], By[4][4];
-        if (is_tensor) {
-            Bx[0][0] = px[0];  By[0][0] = py[0];
-            Bx[0][1] = px[1];  By[0][1] = py[1];
-            Bx[0][2] = px[2];  By[0][2] = py[2];
-            Bx[0][3] = px[3];  By[0][3] = py[3];
-            Bx[1][3] = px[4];  By[1][3] = py[4];
-            Bx[2][3] = px[5];  By[2][3] = py[5];
-            Bx[3][3] = px[6];  By[3][3] = py[6];
-            Bx[3][2] = px[7];  By[3][2] = py[7];
-            Bx[3][1] = px[8];  By[3][1] = py[8];
-            Bx[3][0] = px[9];  By[3][0] = py[9];
-            Bx[2][0] = px[10]; By[2][0] = py[10];
-            Bx[1][0] = px[11]; By[1][0] = py[11];
-            Bx[1][1] = px[12]; By[1][1] = py[12];
-            Bx[1][2] = px[13]; By[1][2] = py[13];
-            Bx[2][2] = px[14]; By[2][2] = py[14];
-            Bx[2][1] = px[15]; By[2][1] = py[15];
+    /* If the horizontal and vertical derivative cones are transverse,
+     * every edge increment lies in its cone. Use a conservative perturbation
+     * test around the two full chords. */
+    mb_pt x = mb_sub(p[3], p[0]), y = mb_sub(p[12], p[0]);
+    double ex = 12 * a + 18 * c + .001, ey = 12 * b + 18 * c + .001;
+    int simple = fabs(mb_det(x, y)) > 2 * (ex * mb_norm(y) + ey * mb_norm(x) + ex * ey);
+    mb_plan f = {1,
+                 1,
+                 {mb_edge_n(du[0] * .75, mb_norm(mb_sub(p[0], p[3]))),
+                  mb_edge_n(dv[3] * .75, mb_norm(mb_sub(p[3], p[15]))),
+                  mb_edge_n(du[3] * .75, mb_norm(mb_sub(p[12], p[15]))),
+                  mb_edge_n(dv[0] * .75, mb_norm(mb_sub(p[0], p[12])))},
+                 simple,
+                 0};
+    a *= .75;
+    b *= .75;
+    c *= 2.25;
+    double size = mb_max(mb_norm(x), mb_norm(y));
+    /* Policy in device pixels (sup norm). The certificate for the core is
+     * A/u^2+B/v^2+C/(uv). A simultaneous doubling would waste cells:
+     * each single doubling quarters one pure term and halves the mixed
+     * one. Beyond the hard cap the estimate still bounds the error. */
+    double target = (a + b + c < 1.0) ? .027
+                                      : mb_max(1.2, mb_min(3.0, size * .024)) +
+                                            mb_max(0., mb_min(9., (size - 550.) * .009));
+    int u = 1, v = 1;
+    while (a / (u * u) + b / (v * v) + c / (u * v) > target || color > 4.0 * u * v) {
+        if (u == MB_LIMIT && v == MB_LIMIT) break;
+        if (v == MB_LIMIT || (u < MB_LIMIT && (a / (u * u) > b / (v * v) || (a == 0 && b == 0 && u <= v))))
+            u *= 2;
+        else
+            v *= 2;
+    }
+    if (u > 4 || v > 4 || f.e[0] != u || f.e[1] != v || f.e[2] != u || f.e[3] != v) f.simple = 0;
+    f.nu = u;
+    f.nv = v;
+    f.pad = a / (u * u) + b / (v * v) + mb_max(.08, mb_max(a, b) / (MB_LIMIT * MB_LIMIT)) + .001;
+    return f;
+}
+static inline mb_rgb mb_minus(mb_rgb a, mb_rgb b) {
+    return (mb_rgb){a.r - b.r, a.g - b.g, a.b - b.b};
+}
+static inline void mb_coeff(mb_draw *d, const mb_rgb *c) {
+    d->c[0] = c[0];
+    d->c[1] = mb_minus(c[3], c[0]);
+    d->c[2] = mb_minus(c[1], c[0]);
+    d->c[3] = mb_minus(mb_minus(c[2], c[1]), d->c[1]);
+}
+static inline uint32_t mb_color(const mb_rgb *c, float u, float v) {
+    float r = (c[0].r + u * c[1].r) + v * (c[2].r + u * c[3].r);
+    float g = (c[0].g + u * c[1].g) + v * (c[2].g + u * c[3].g);
+    float b = (c[0].b + u * c[1].b) + v * (c[2].b + u * c[3].b);
+    return (uint32_t)(int)(r + .5f) | ((uint32_t)(int)(g + .5f) << 8) | ((uint32_t)(int)(b + .5f) << 16) |
+           0xff000000u;
+}
+static inline uint32_t mb_shade(mb_draw *d, double u, double v) {
+    if (!d->ramp) return mb_color(d->c, (float)u, (float)v);
+    double t = d->c[0].r + u * d->c[1].r + v * d->c[2].r + u * v * d->c[3].r;
+    return d->ramp[(int)(pgb_clampd(t, 0, 1) * SH_RAMP_N + .5)];
+}
+/* Per scanline in a run of parameter strips. A new affine span is visible
+ * wherever it beats every earlier span covering the same sample. */
+static PGB_ALWAYS_INLINE void mb_rgb_run(uint32_t *restrict out, int w, const mb_rgb *restrict f, float u,
+                                         float v, float du, float dv) {
+    if (w <= 12) {
+        for (int i = 0; i < w; i++) out[i] = mb_color(f, u + du * i, v + dv * i);
+        return;
+    }
+    /* u and v are affine on a span, so RGB is a quadratic. Evaluate
+     * directly at each offset. There is no recurrence to drift. */
+    float uv = u * v, dt = u * dv + v * du, d2 = du * dv;
+    float r = f[0].r + .5f + u * f[1].r + v * f[2].r + uv * f[3].r;
+    float g = f[0].g + .5f + u * f[1].g + v * f[2].g + uv * f[3].g;
+    float b = f[0].b + .5f + u * f[1].b + v * f[2].b + uv * f[3].b;
+    float dr = du * f[1].r + dv * f[2].r + dt * f[3].r;
+    float dg = du * f[1].g + dv * f[2].g + dt * f[3].g;
+    float db = du * f[1].b + dv * f[2].b + dt * f[3].b;
+    float rr = d2 * f[3].r, gg = d2 * f[3].g, bb = d2 * f[3].b;
+    for (int i = 0; i < w; i++) {
+        float x = (float)i;
+        int R = (int)(r + x * (dr + x * rr)), G = (int)(g + x * (dg + x * gg)),
+            B = (int)(b + x * (db + x * bb));
+        out[i] = (uint32_t)R | ((uint32_t)G << 8) | ((uint32_t)B << 16) | 0xff000000u;
+    }
+}
+static PGB_ALWAYS_INLINE void mb_run(mb_draw *d, int y, int xx, int w, double u, double v, double du,
+                                     double dv) {
+    uint32_t *out = d->image + (size_t)y * d->width + xx;
+    float a = (float)u, b = (float)v, x = (float)du, z = (float)dv;
+    if (!d->ramp) {
+        if (w <= 4) {
+            out[0] = mb_color(d->c, a, b);
+            if (w > 1) out[1] = mb_color(d->c, a + x, b + z);
+            if (w > 2) out[2] = mb_color(d->c, a + 2 * x, b + 2 * z);
+            if (w > 3) out[3] = mb_color(d->c, a + 3 * x, b + 3 * z);
+        } else
+            mb_rgb_run(out, w, d->c, a, b, x, z);
+    } else {
+        float A = d->c[0].r, B = d->c[1].r, C = d->c[2].r, D = d->c[3].r;
+        for (int i = 0; i < w; i++) {
+            float h = a + x * i, k = b + z * i;
+            float t = (A + h * B) + k * (C + h * D);
+            int j = (int)(t * SH_RAMP_N + .5f);
+            out[i] = d->ramp[j < 0 ? 0 : j > SH_RAMP_N ? SH_RAMP_N : j];
         }
-
-        for (int iv = 0; iv <= GRID_N; iv++) {
-            float v = (float)iv / (float)GRID_N;
-            float iv1 = 1.0f - v;
-            float bv[4] = { iv1*iv1*iv1, 3.0f*iv1*iv1*v, 3.0f*iv1*v*v, v*v*v };
-            float d1x = 0, d1y = 0, d2x = 0, d2y = 0;
-            if (!is_tensor) {
-                eval_cubic_pt(px[0], py[0], px[1], py[1], px[2], py[2], px[3], py[3], v, &d1x, &d1y);
-                eval_cubic_pt(px[9], py[9], px[8], py[8], px[7], py[7], px[6], py[6], v, &d2x, &d2y);
-            }
-            for (int iu = 0; iu <= GRID_N; iu++) {
-                float u = (float)iu / (float)GRID_N;
-                float iu1 = 1.0f - u;
-                float sx = 0, sy = 0;
-                if (!is_tensor) {
-                    float c1x, c1y, c2x, c2y;
-                    eval_cubic_pt(px[0], py[0], px[11], py[11], px[10], py[10], px[9], py[9], u, &c1x, &c1y);
-                    eval_cubic_pt(px[3], py[3], px[4], py[4], px[5], py[5], px[6], py[6], u, &c2x, &c2y);
-                    float sbx = iu1*iv1*px[0] + iu1*v*px[3] + u*v*px[6] + u*iv1*px[9];
-                    float sby = iu1*iv1*py[0] + iu1*v*py[3] + u*v*py[6] + u*iv1*py[9];
-                    sx = iv1 * c1x + v * c2x + iu1 * d1x + u * d2x - sbx;
-                    sy = iv1 * c1y + v * c2y + iu1 * d1y + u * d2y - sby;
-                } else {
-                    float bu[4] = { iu1*iu1*iu1, 3.0f*iu1*iu1*u, 3.0f*iu1*u*u, u*u*u };
-                    for (int i = 0; i < 4; i++) {
-                        for (int j = 0; j < 4; j++) {
-                            float w = bu[i] * bv[j];
-                            sx += w * Bx[i][j];
-                            sy += w * By[i][j];
-                        }
-                    }
+    }
+}
+static inline int mb_win(const mb_span *s, int x, double u, double v) {
+    double old = s->v + s->dv * (x - s->lo);
+    return v > old || (v == old && u >= s->u + s->du * (x - s->lo));
+}
+static void mb_overlap(mb_draw *d, mb_span t, int y) {
+    for (int j = t.prev; j >= 0; j = d->hist[j].prev) {
+        if (j < d->first && t.v > d->seam && t.v + t.dv * (t.hi - t.lo) > d->seam) break;
+        mb_span *s = d->hist + j;
+        if (--d->left < 0) return;
+        if (t.hi < s->lo || t.lo > s->hi) continue;
+        int lo = PGB_MAX(t.lo, s->lo), hi = PGB_MIN(t.hi, s->hi);
+        /* The v-difference is affine. Leave ties, including u ties, to
+         * the sample-by-sample comparison. */
+        if (t.v + t.dv * (lo - t.lo) > s->v + s->dv * (lo - s->lo) + 1.e-12 &&
+            t.v + t.dv * (hi - t.lo) > s->v + s->dv * (hi - s->lo) + 1.e-12)
+            continue;
+        for (int i = t.lo; i <= t.hi; i++) {
+            double u = t.u + t.du * (i - t.lo), v = t.v + t.dv * (i - t.lo);
+            int ok = 1;
+            for (int k = j; k >= 0; k = d->hist[k].prev) {
+                mb_span *p = d->hist + k;
+                if (--d->left < 0) return;
+                if (i >= p->lo && i <= p->hi && !mb_win(p, i, u, v)) {
+                    ok = 0;
+                    break;
                 }
-                float rr = iu1*iv1*cc[0].r + iu1*v*cc[1].r + u*v*cc[2].r + u*iv1*cc[3].r;
-                float gg = iu1*iv1*cc[0].g + iu1*v*cc[1].g + u*v*cc[2].g + u*iv1*cc[3].g;
-                float bb = iu1*iv1*cc[0].b + iu1*v*cc[1].b + u*v*cc[2].b + u*iv1*cc[3].b;
-                float tt = iu1*iv1*cc[0].t + iu1*v*cc[1].t + u*v*cc[2].t + u*iv1*cc[3].t;
-                grid[iv * (GRID_N + 1) + iu] = (sh_vtx){
-                    sx, sy,
-                    (uint8_t)(rr + 0.5f), (uint8_t)(gg + 0.5f), (uint8_t)(bb + 0.5f), 0, tt
-                };
+            }
+            if (ok) d->image[(size_t)y * d->width + i] = mb_shade(d, u, v);
+        }
+        return;
+    }
+    mb_run(d, y, t.lo, t.hi - t.lo + 1, t.u, t.v, t.du, t.dv);
+}
+static PGB_ALWAYS_INLINE void mb_span_out(mb_draw *d, int y, int l, int h, double u, double v, double du,
+                                          double dv) {
+    int w = h - l;
+    if ((d->left -= w + 1) < 0) return;
+    if (!w) du = dv = 0;
+    if (!(fabs(u - .5) <= .50001 && fabs(v - .5) <= .50001 && fabs((u - .5) + du * w) <= .50001 &&
+          fabs((v - .5) + dv * w) <= .50001)) {
+        double ue = pgb_clampd(u + du * w, 0, 1), ve = pgb_clampd(v + dv * w, 0, 1);
+        u = pgb_clampd(u, 0, 1);
+        v = pgb_clampd(v, 0, 1);
+        du = w ? (ue - u) / w : 0;
+        dv = w ? (ve - v) / w : 0;
+    }
+    if (!d->simple) {
+        if (d->used >= d->cap) {
+            int n = PGB_MIN(MB_HISTORY, d->cap * 2 + 512);
+            mb_span *q = d->cap < n ? realloc(d->hist, (size_t)n * sizeof(mb_span)) : NULL;
+            if (q) {
+                d->cap = n;
+                d->hist = q;
+            } else if (d->cap) { /* what follows is drawn over it */
+                d->used = d->first = 0;
+                d->tag++;
+            } else {
+                mb_run(d, y, l, w + 1, u, v, du, dv);
+                return;
             }
         }
-
-        for (int iv = 0; iv < GRID_N; iv++) {
-            for (int iu = 0; iu < GRID_N; iu++) {
-                const sh_vtx *v00 = &grid[iv * (GRID_N + 1) + iu];
-                const sh_vtx *v10 = &grid[iv * (GRID_N + 1) + iu + 1];
-                const sh_vtx *v01 = &grid[(iv + 1) * (GRID_N + 1) + iu];
-                const sh_vtx *v11 = &grid[(iv + 1) * (GRID_N + 1) + iu + 1];
-                raster_tri_fwd(v00, v10, v11, dst->w, dst->h, px_buf, col.ramp);
-                raster_tri_fwd(v00, v11, v01, dst->w, dst->h, px_buf, col.ramp);
+        mb_row *r = d->row + (y - d->start);
+        if (r->tag != d->tag) {
+            r->lo = INT_MAX;
+            r->hi = -1;
+            r->last = -1;
+            r->tag = d->tag;
+        }
+        int conflict =
+            l <= r->hi && r->lo <= h && (r->last >= d->first || v <= d->seam || v + dv * w <= d->seam);
+        mb_span t = {l, h, r->last, u, v, du, dv};
+        d->hist[d->used] = t;
+        r->last = d->used++;
+        r->lo = PGB_MIN(r->lo, l);
+        r->hi = PGB_MAX(r->hi, h);
+        if (conflict) {
+            mb_overlap(d, t, y);
+            return;
+        }
+    }
+    mb_run(d, y, l, w + 1, u, v, du, dv);
+}
+/* Closed scan intervals. A band intersection never changes the starting x
+ * or the y used for interpolation. */
+static void mb_tri(mb_draw *d, mb_vert a, mb_vert b, mb_vert c) {
+    if (a.p.y > b.p.y) {
+        mb_vert t = a;
+        a = b;
+        b = t;
+    }
+    if (b.p.y > c.p.y) {
+        mb_vert t = b;
+        b = c;
+        c = t;
+    }
+    if (a.p.y > b.p.y) {
+        mb_vert t = a;
+        a = b;
+        b = t;
+    }
+    int lo = PGB_MAX(d->start, mb_ceil(a.p.y - .5));
+    int hi = PGB_MIN(d->end - 1, mb_floor(c.p.y - .5));
+    if (lo > hi || (d->left -= hi - lo + 1) < 0) return;
+    mb_pt ab = mb_sub(b.p, a.p), ac = mb_sub(c.p, a.p), bc = mb_sub(c.p, b.p);
+    double area = mb_det(ab, ac);
+    if (area == 0) return;
+    double k = 1. / area;
+    double ux = ((b.u - a.u) * ac.y - (c.u - a.u) * ab.y) * k;
+    double uy = ((c.u - a.u) * ab.x - (b.u - a.u) * ac.x) * k;
+    double vx = ((b.v - a.v) * ac.y - (c.v - a.v) * ab.y) * k;
+    double vy = ((c.v - a.v) * ab.x - (b.v - a.v) * ac.x) * k;
+    double longdx = ac.x / ac.y;
+    double first = ab.y ? ab.x / ab.y : 0, last = bc.y ? bc.x / bc.y : 0;
+    double margin = 2.e-8;
+    for (int y = lo; y <= hi; y++) {
+        double dy = (y + .5) - a.p.y;
+        double p = a.p.x + dy * longdx;
+        double q = y + .5 < b.p.y || bc.y == 0 ? a.p.x + dy * first : b.p.x + (y + .5 - b.p.y) * last;
+        int l = PGB_MAX(0, mb_ceil(mb_min(p, q) - .5 - margin));
+        int h = PGB_MIN(d->width - 1, mb_floor(mb_max(p, q) - .5 + margin));
+        if (h < l) continue;
+        double u = a.u + uy * dy + ux * (l + .5 - a.p.x), v = a.v + vy * dy + vx * (l + .5 - a.p.x);
+        mb_span_out(d, y, l, h, u, v, ux, vx);
+    }
+}
+/* Horizontal ruling of a convex cell. Each end of a chord lies on a
+ * cell edge. Both the position and its (u,v) are convex combinations
+ * of the four corners with identical coefficients. */
+typedef struct {
+    double x, u, v, dx, du, dv, y;
+    int end;
+} mb_side;
+static inline mb_side mb_side_at(const mb_vert *a, const mb_vert *b) {
+    double sy = 1. / (b->p.y - a->p.y);
+    double dx = (b->p.x - a->p.x) * sy, du = (b->u - a->u) * sy, dv = (b->v - a->v) * sy;
+    return (mb_side){a->p.x, a->u, a->v, dx, du, dv, a->p.y, mb_floor(b->p.y - .5)};
+}
+static inline int mb_next(int i, int step, int n) {
+    int v = i + step;
+    return v < n ? v : v - n;
+}
+static PGB_ALWAYS_INLINE void mb_fill(mb_draw *d, const mb_vert *v, int count, double p) {
+    int bot = 0, top = 0;
+    for (int i = 1; i < count; i++) {
+        if (v[i].p.y < v[bot].p.y) bot = i;
+        if (v[i].p.y > v[top].p.y) top = i;
+    }
+    int y = PGB_MAX(d->start, mb_ceil(v[bot].p.y - .5));
+    int end = PGB_MIN(d->end - 1, mb_floor(v[top].p.y - .5));
+    if (y > end || (d->left -= end - y + 1) < 0) return;
+    int li = bot, ri = bot, lstep = p > 0 ? count - 1 : 1, rstep = count - lstep;
+    mb_side le = {.end = -1}, re = {.end = -1};
+    while (y <= end) {
+        if (le.end < y) {
+            int n = mb_next(li, lstep, count);
+            for (int k = 0; v[n].p.y < y + .5 || v[li].p.y == v[n].p.y; k++) {
+                if (k == count - 1) return;
+                li = n;
+                n = mb_next(n, lstep, count);
+            }
+            le = mb_side_at(v + li, v + n);
+            li = n;
+        }
+        if (re.end < y) {
+            int n = mb_next(ri, rstep, count);
+            for (int k = 0; v[n].p.y < y + .5 || v[ri].p.y == v[n].p.y; k++) {
+                if (k == count - 1) return;
+                ri = n;
+                n = mb_next(n, rstep, count);
+            }
+            re = mb_side_at(v + ri, v + n);
+            ri = n;
+        }
+        int last = PGB_MIN(end, PGB_MIN(le.end, re.end));
+        if (last < y) return;
+        for (; y <= last; y++) {
+            double dl = y + .5 - le.y, dr = y + .5 - re.y;
+            double xl = le.x + dl * le.dx, xr = re.x + dr * re.dx;
+            int l = PGB_MAX(0, mb_ceil(xl - .50000002));
+            int j = PGB_MIN(d->width - 1, mb_floor(xr - .49999998));
+            if (l <= j) {
+                double f = xr - xl, inv = f > 1e-8 ? 1. / f : 0;
+                double ul = le.u + dl * le.du, vl = le.v + dl * le.dv;
+                double du = (re.u + dr * re.du - ul) * inv, dv = (re.v + dr * re.dv - vl) * inv;
+                double off = l + .5 - xl;
+                mb_span_out(d, y, l, j, ul + off * du, vl + off * dv, du, dv);
             }
         }
     }
+}
 
-    free(data);
-    sh_blit_rgba(dst, mesh_rgba, alpha, bm, smask, nthreads);
-    free(mesh_rgba);
+static void mb_quad(mb_draw *d, mb_vert a, mb_vert b, mb_vert c, mb_vert h) {
+    mb_pt e = mb_sub(b.p, a.p), f = mb_sub(c.p, b.p), g = mb_sub(c.p, h.p), z = mb_sub(h.p, a.p);
+    double p = mb_det(e, z), q = mb_det(e, f), r = mb_det(g, f), s = mb_det(g, z);
+    if (!((p > 0 && q > 0 && r > 0 && s > 0) || (p < 0 && q < 0 && r < 0 && s < 0))) {
+        mb_tri(d, a, c, h);
+        mb_tri(d, a, b, c);
+        return;
+    }
+    mb_vert v[4] = {a, b, c, h};
+    mb_fill(d, v, 4, p);
+}
+
+/* One refined side. Its interior knots remain strictly inside the other
+ * three support lines and advance in y, hence the region is simple and
+ * y-monotone. Rasterise one chord per row instead of a fan of slivers. */
+static int mb_curved(mb_draw *d, const mb_pt *p, int step, int m, int i, int n, mb_vert a, mb_vert b,
+                     mb_vert c, mb_vert h) {
+    mb_pt e = mb_sub(b.p, a.p), f = mb_sub(c.p, b.p), g = mb_sub(c.p, h.p), z = mb_sub(h.p, a.p);
+    double u = mb_det(e, z), v = mb_det(e, f), r = mb_det(g, f), s = mb_det(g, z);
+    if (!((u > 0 && v > 0 && r > 0 && s > 0) || (u < 0 && v < 0 && r < 0 && s < 0))) return 0;
+    int parts = m / n;
+    if (parts > 16) return 0;
+    mb_vert poly[19];
+    poly[0] = a;
+    poly[parts] = b;
+    poly[parts + 1] = c;
+    poly[parts + 2] = h;
+    double last = a.p.y;
+    for (int k = 1; k < parts; k++) {
+        double t = (double)k / parts;
+        mb_pt q = mb_edge(p, step, i * parts + k, m, m);
+        if ((q.y - last) * e.y <= 0 || (b.p.y - q.y) * e.y <= 0) return 0;
+        if (mb_det(f, mb_sub(q, b.p)) * u <= 0 || mb_det(mb_sub(q, h.p), g) * u <= 0 ||
+            mb_det(mb_sub(q, a.p), z) * u <= 0)
+            return 0;
+        poly[k] = (mb_vert){q, a.u + (b.u - a.u) * t, a.v + (b.v - a.v) * t};
+        last = q.y;
+    }
+    mb_fill(d, poly, parts + 3, u);
+    return 1;
+}
+static void mb_fan(mb_draw *d, const mb_pt *p, int step, int m, int i, int n, mb_vert a, mb_vert b,
+                   mb_vert mid) {
+    int parts = m > n ? m / n : 1;
+    mb_vert last = a;
+    for (int k = 1; k < parts; k++) {
+        double t = (double)k / parts;
+        mb_vert z = {mb_edge(p, step, i * parts + k, m, m), a.u + (b.u - a.u) * t, a.v + (b.v - a.v) * t};
+        mb_tri(d, last, z, mid);
+        last = z;
+    }
+    mb_tri(d, last, b, mid);
+}
+/* For every i, the connector at i has all earlier vertices to one
+ * side and all subsequent vertices to the other. Thus cell interiors
+ * are disjoint. A fan at a patch edge must instead take the general path. */
+static int mb_injective(mb_vert *a, mb_vert *b, int m) {
+    double pos = 1;
+    for (int i = 0; i <= m; i++) {
+        mb_pt dir = mb_sub(b[i].p, a[i].p);
+        if (!i) pos = mb_det(dir, mb_sub(a[1].p, a[0].p)) >= 0 ? 1 : -1;
+        dir = mb_scale(dir, pos);
+        for (int k = 0; k < i; k++)
+            if (mb_det(dir, mb_sub(a[k].p, a[i].p)) >= 0 || mb_det(dir, mb_sub(b[k].p, a[i].p)) >= 0)
+                return 0;
+        for (int k = i + 1; k <= m; k++)
+            if (mb_det(dir, mb_sub(a[k].p, a[i].p)) <= 0 || mb_det(dir, mb_sub(b[k].p, a[i].p)) <= 0)
+                return 0;
+    }
+    return 1;
+}
+/* A constant-v polygonal line with a strictly monotone coordinate
+ * cannot supply two different keys at the same pixel centre. */
+static int mb_unique(const mb_vert *r, int m) {
+    int sx = r[m].p.x > r[0].p.x ? 1 : -1, sy = r[m].p.y > r[0].p.y ? 1 : -1;
+    int x = 1, y = 1;
+    for (int i = 1; i <= m; i++) {
+        x &= (r[i].p.x - r[i - 1].p.x) * sx > 0;
+        y &= (r[i].p.y - r[i - 1].p.y) * sy > 0;
+        if (!(x | y)) return 0;
+    }
+    return 1;
+}
+/* Bound a whole strip using the y controls of its two cubic end curves.
+ * f.pad includes the linear interpolation residual in v and chord error. */
+static void mb_strips(const mb_pt *p, int n, double pad, int start, int end, uint8_t *keep) {
+    mb_pt bounds[4];
+    for (int j = 0; j < 4; j++) {
+        const mb_pt *a = p + j * 4;
+        double l = a[0].y, h = l;
+        for (int i = 1; i < 4; i++) {
+            l = mb_min(l, a[i].y);
+            h = mb_max(h, a[i].y);
+        }
+        bounds[j] = (mb_pt){l, h};
+    }
+    mb_pt a = bounds[0];
+    for (int j = 1; j <= n; j++) {
+        mb_pt b = mb_curve(bounds, 1, (double)j / n);
+        keep[j] = mb_max(a.y, b.y) >= start - pad && mb_min(a.x, b.x) <= end + pad;
+        a = b;
+    }
+    keep[0] = keep[n + 1] = 0;
+}
+static int mb_render(mb_draw *d, mb_patch *patch) {
+    mb_pt *p = patch->p;
+    mb_coeff(d, patch->col);
+    mb_rgb z = d->c[3];
+    mb_plan f = mb_choose(p, d->ramp ? 0 : mb_max(fabs(z.r), mb_max(fabs(z.g), fabs(z.b))));
+    int m = f.nu, n = f.nv;
+    /* Budget is per fixed band, independent of scheduling. Further
+     * charges are made for rows, pixel spans and visibility comparisons. */
+    int64_t charge = (int64_t)m * n * 2;
+    for (int i = 0; i < 4; i++) charge += f.e[i];
+    if ((d->left -= charge * 12) < 0) return 0;
+    mb_vert rows[2][MB_LIMIT + 1];
+    uint8_t keep[MB_LIMIT + 2];
+    int cull = m * n >= 128;
+    if (cull) mb_strips(p, n, f.pad, d->start, d->end, keep);
+    int chain = 0;
+    for (int j = 0; j <= n; j++) {
+        if (cull && !keep[j] && !keep[j + 1]) {
+            chain = 0;
+            continue;
+        }
+        double v = (double)j / n;
+        mb_vert *r = rows[j & 1], *s = rows[1 - (j & 1)];
+        if (j == 0 || j == n) {
+            for (int i = 0; i <= m; i++)
+                r[i] = (mb_vert){mb_edge(p + (j ? 12 : 0), 1, i, m, f.e[j ? 2 : 0]), (double)i / m, v};
+        } else {
+            mb_pt t[4];
+            for (int i = 0; i < 4; i++) t[i] = mb_curve(p + i, 4, v);
+            r[0] = (mb_vert){mb_edge(p, 4, j, n, f.e[3]), 0, v};
+            r[m] = (mb_vert){mb_edge(p + 3, 4, j, n, f.e[1]), 1, v};
+            for (int i = 1; i < m; i++) {
+                double u = (double)i / m;
+                r[i] = (mb_vert){mb_snap(mb_curve(t, 1, u)), u, v};
+            }
+        }
+        if (!j || (cull && !keep[j])) {
+            chain = 0;
+            continue;
+        }
+        d->simple = f.simple;
+        if (!d->simple && m <= 10 && f.e[1] <= n && f.e[3] <= n && (j != 1 || f.e[0] <= m) &&
+            (j != n || f.e[2] <= m))
+            d->simple = mb_injective(s, r, m);
+        /* Successive strips meet only at v=(j-1)/n. If that row might
+         * double back, retain the previous keys for the u tie-break. */
+        if (!d->simple) {
+            if (!chain || mb_unique(s, m)) {
+                d->used = 0;
+                d->tag++;
+            }
+            d->seam = (double)(j - 1) / n + 1.e-12;
+            d->first = d->used;
+        }
+        chain = !d->simple;
+        for (int i = 0; i < m; i++) {
+            if (d->left < 0) return 0;
+            mb_vert a = s[i], b = s[i + 1], c = r[i + 1], h = r[i];
+            int t = j == 1 && f.e[0] > m, bt = j == n && f.e[2] > m;
+            int l = i == 0 && f.e[3] > n, rt = i + 1 == m && f.e[1] > n;
+            double yl = mb_min(mb_min(a.p.y, b.p.y), mb_min(c.p.y, h.p.y));
+            double yh = mb_max(mb_max(a.p.y, b.p.y), mb_max(c.p.y, h.p.y));
+            double extra = (t || bt || l || rt) ? f.pad : .00001;
+            if (yl > d->end + extra || yh < d->start - extra) continue;
+            if (!(t || bt || l || rt)) {
+                mb_quad(d, a, b, c, h);
+            } else {
+                if (t + bt + l + rt == 1) {
+                    if (t && mb_curved(d, p, 1, f.e[0], i, m, a, b, c, h)) continue;
+                    if (bt && mb_curved(d, p + 12, 1, f.e[2], i, m, h, c, b, a)) continue;
+                    if (l && mb_curved(d, p, 4, f.e[3], j - 1, n, a, h, c, b)) continue;
+                    if (rt && mb_curved(d, p + 3, 4, f.e[1], j - 1, n, b, c, h, a)) continue;
+                }
+                double u = (i + .5) / m, w = (j - .5) / n;
+                mb_vert mid = {mb_snap(mb_surface(p, u, w)), u, w};
+                mb_fan(d, p, 4, l ? f.e[3] : 1, j - 1, n, a, h, mid);
+                mb_fan(d, p, 1, t ? f.e[0] : 1, i, m, a, b, mid);
+                mb_fan(d, p + 12, 1, bt ? f.e[2] : 1, i, m, h, c, mid);
+                mb_fan(d, p + 3, 4, rt ? f.e[1] : 1, j - 1, n, b, c, mid);
+            }
+        }
+    }
+    return d->left >= 0;
+}
+
+typedef struct {
+    int lo, hi;
+} mb_range;
+typedef struct {
+    const uint8_t *raw;
+    mb_patch *list;
+    mb_range *bounds;
+    int count, height, threads, block;
+    double sx, sy, tx, ty;
+    mb_draw draw;
+    int64_t *budget;
+} mb_job;
+static const int mb_index[16] = {0, 4, 8, 12, 13, 14, 15, 11, 7, 3, 2, 1, 5, 9, 10, 6};
+static inline uint32_t mb_word(const uint8_t *b) {
+    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+}
+static inline mb_range mb_bounds(double lo, double hi) {
+    return (mb_range){mb_ceil((float)lo - .501), mb_floor((float)hi - .499)};
+}
+/* An aligned array of independent tensor records needs no staging copy. */
+static void mb_bounds_task(int part, int worker, void *arg) {
+    mb_job *s = arg;
+    int end = PGB_MIN(s->count, (part + 1) * 256);
+    for (int i = part * 256; i < end; i++) {
+        const uint8_t *p = s->raw + (size_t)i * 141 + 5;
+        uint32_t low = UINT32_MAX, high = 0;
+        for (int k = 0; k < 16; k++) {
+            uint32_t y = mb_word(p + 8 * k);
+            low = PGB_MIN(low, y);
+            high = PGB_MAX(high, y);
+        }
+        double a = s->ty + s->sy * low, b = s->ty + s->sy * high;
+        s->bounds[i] = mb_bounds(mb_min(a, b), mb_max(a, b));
+    }
+}
+static inline void mb_load(mb_patch *z, mb_job *s, int i) {
+    const uint8_t *p = s->raw + (size_t)i * 141 + 1;
+    for (int j = 0; j < 16; j++) {
+        double x = s->tx + s->sx * mb_word(p + 8 * j);
+        double y = s->ty + s->sy * mb_word(p + 8 * j + 4);
+        z->p[mb_index[j]] = (mb_pt){(float)x, (float)y};
+    }
+    for (int j = 0; j < 4; j++) {
+        const uint8_t *c = p + 128 + j * 3;
+        z->col[j] = (mb_rgb){c[0], c[1], c[2]};
+    }
+}
+static void mb_band(int index, int worker, void *arg) {
+    mb_job *s = arg;
+    mb_draw d = s->draw;
+    d.start = index * s->block;
+    d.end = PGB_MIN(d.start + s->block, s->height);
+    d.left = s->budget[index];
+    for (int i = 0; i < s->count; i++) {
+        if (d.left < 0) break;
+        if (s->bounds[i].hi < d.start || s->bounds[i].lo >= d.end) continue;
+        mb_patch local, *p;
+        if (s->raw) {
+            mb_load(&local, s, i);
+            p = &local;
+        } else
+            p = s->list + i;
+        if (!mb_render(&d, p)) {
+            d.left = -1;
+            break;
+        }
+    }
+    s->budget[index] = d.left;
+    free(d.hist);
+}
+static int mb_dispatch(mb_job *s) {
+    int bands = (s->height - 1) / s->block + 1;
+    if (!s->budget) {
+        s->budget = malloc((size_t)bands * sizeof(*s->budget));
+        if (!s->budget) return 0;
+        for (int i = 0; i < bands; i++)
+            s->budget[i] =
+                MB_WORK / bands + 32LL * s->draw.width * PGB_MIN(s->block, s->height - i * s->block);
+    }
+    pgb_parallel_for(bands, s->threads, mb_band, s);
+    return 1;
+}
+/* Complete a Coons patch by degree-elevating its two linear blends
+ * and subtracting the elevated bilinear interpolant. */
+static void mb_coons(mb_pt *p) {
+    for (int j = 1; j < 3; j++)
+        for (int i = 1; i < 3; i++) {
+            double u = i / 3., v = j / 3.;
+            mb_pt t = mb_lerp(p[i], p[i + 12], v);
+            mb_pt s = mb_lerp(p[4 * j], p[4 * j + 3], u);
+            mb_pt b = mb_lerp(mb_lerp(p[0], p[3], u), mb_lerp(p[12], p[15], u), v);
+            p[4 * j + i] = mb_sub(mb_add(t, s), b);
+        }
+}
+static int mb_records(mb_job *s, sh_bitr *br, int type, int flagbits, int coord, int comp, sh_color *col,
+                      const double *dec, pgb_mat ctm) {
+    mb_pt a[16] = {0};
+    sh_vtx c[4] = {0};
+    int np = type == 7 ? 16 : 12;
+    for (int i = 0; i < 100000; i++) {
+        uint32_t f;
+        if (!sh_read_bits(br, flagbits, &f)) break;
+        if (f > 3 || (!i && f)) break;
+        if (f) {
+            mb_pt q[4];
+            for (int j = 0; j < 4; j++) q[j] = a[(3 * f + j) % 12];
+            sh_vtx end = c[(f + 1) % 4];
+            memcpy(a, q, sizeof q);
+            c[0] = c[f];
+            c[1] = end;
+        }
+        for (int j = f ? 4 : 0; j < np; j++) {
+            float x, y;
+            if (!sh_read_xy(br, coord, dec, ctm, &x, &y)) goto finish;
+            a[j] = (mb_pt){x, y};
+        }
+        for (int j = f ? 2 : 0; j < 4; j++) {
+            if (!sh_read_rgb(br, comp, col, dec, &c[j])) goto finish;
+            if (col->ramp && !isfinite(c[j].t)) c[j].t = 0;
+        }
+        sh_align(br);
+        mb_patch *p = s->list + s->count;
+        for (int j = 0; j < np; j++) p->p[mb_index[j]] = a[j];
+        if (np == 12) mb_coons(p->p);
+        /* It is inside the box of its controls: most of those far away are not in the page at all */
+        double lo = a[0].y, hi = lo, left = a[0].x, right = left;
+        bool sane = true;
+        for (int j = 0; j < 16; j++) {
+            const mb_pt q = p->p[j];
+            sane &= fabs(q.x) <= 3 * MB_FAR && fabs(q.y) <= 3 * MB_FAR;
+            lo = mb_min(lo, q.y);
+            hi = mb_max(hi, q.y);
+            left = mb_min(left, q.x);
+            right = mb_max(right, q.x);
+        }
+        if (!sane || right < -1 || left > s->draw.width + 1 || hi < -1 || lo > s->height + 1) continue;
+        for (int j = 0; j < 4; j++)
+            p->col[j] = col->ramp ? (mb_rgb){c[j].t, 0, 0} : (mb_rgb){c[j].r, c[j].g, c[j].b};
+        s->bounds[s->count++] = mb_bounds(lo, hi);
+        if (s->count == MB_BATCH) {
+            if (!mb_dispatch(s)) return 0;
+            s->count = 0;
+        }
+    }
+finish:
+    return !s->count || mb_dispatch(s);
+}
+
+int pgb_render_shading_type67(pgb_doc *doc, const pgb_obj *sh_obj, int sh_type, pgb_mat ctm, pgb_surface *dst,
+                              double alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    if (!sh_obj || sh_obj->type != PGB_OBJ_STREAM || (sh_type != 6 && sh_type != 7) || dst->w <= 0 ||
+        dst->h <= 0 || dst->w > 65536 || dst->h > 65536 || (size_t)dst->w > SIZE_MAX / 4 / dst->h)
+        return -1;
+    int bpf, bpc, bcc;
+    double dec[SH_DEC_LEN];
+    sh_color col;
+    if (!sh_parse_common(nthreads, doc, sh_obj, &bpf, &bpc, &bcc, &col, dec)) return -1;
+    const uint8_t *data = NULL;
+    uint8_t *owned = NULL;
+    size_t len = 0;
+    int ok = 0;
+    bool direct = bm == PGB_BM_NORMAL && alpha >= .999 && !smask && !dst->clip;
+    mb_job s = {0};
+    if (col.ncomp > PGB_FN_MAX_OUT) goto done;
+    if (!doc->crypt && !pgb_dict_get(sh_obj, "Filter")) {
+        size_t off = sh_obj->u.stm.data_off;
+        len = sh_obj->u.stm.data_len;
+        if (sh_obj->u.stm.mem)
+            data = sh_obj->u.stm.mem;
+        else if (off <= doc->file_size && len <= doc->file_size - off)
+            data = doc->map + off;
+        else
+            goto done;
+    } else {
+        if (pgb_decode_stream(doc, sh_obj, nthreads, &owned, &len)) goto done;
+        data = owned;
+    }
+    s.threads = nthreads;
+    s.height = dst->h;
+    s.block = MB_ROWS;
+    s.draw.width = dst->w;
+    s.draw.ramp = col.ramp;
+    s.draw.image = direct ? (uint32_t *)dst->rgba : calloc((size_t)dst->w * dst->h, 4);
+    if (!s.draw.image) goto done;
+    if (direct) pgb_surface_mark_dirty_full(dst);
+    /* Byte-aligned full-range DeviceRGB tensor layout. Validate every
+     * flag before adopting a constant stride. All other encodings use
+     * the ordinary bitstream reader, including all edge reuse cases. */
+    bool plain = sh_type == 7 && bpf == 8 && bpc == 32 && bcc == 8 && !col.ramp &&
+                 pgb_cs_get_kind(col.cs) == PGB_CS_RGB && !pgb_cs_profile(col.cs) && col.ncomp == 3 &&
+                 ctm.b == 0 && ctm.c == 0 && len >= 141 && len % 141 == 0 && len / 141 <= 100000;
+    if (plain) {
+        for (int j = 4; j < 10; j++)
+            if (dec[j] != (j & 1)) plain = false;
+        s.tx = dec[0] * ctm.a + ctm.e;
+        s.ty = dec[2] * ctm.d + ctm.f;
+        s.sx = (dec[1] - dec[0]) * ctm.a / 4294967295.;
+        s.sy = (dec[3] - dec[2]) * ctm.d / 4294967295.;
+        if (!(fabs(s.tx) + fabs(s.sx) * 4294967295. <= 1.e6 && fabs(s.ty) + fabs(s.sy) * 4294967295. <= 1.e6))
+            plain = false;
+        for (size_t i = 0; plain && i < len; i += 141)
+            if (data[i]) plain = false;
+    }
+    if (plain) {
+        s.count = (int)(len / 141);
+        s.raw = data;
+        s.bounds = malloc(s.count * sizeof(mb_range));
+        if (!s.bounds) goto done;
+        pgb_parallel_for((s.count + 255) / 256, nthreads, mb_bounds_task, &s);
+        ok = mb_dispatch(&s);
+    } else {
+        sh_bitr br = {data, len, 0, 0, 0};
+        s.bounds = malloc(MB_BATCH * sizeof(mb_range));
+        s.list = malloc(MB_BATCH * sizeof(mb_patch));
+        if (!s.bounds || !s.list) goto done;
+        ok = mb_records(&s, &br, sh_type, bpf, bpc, bcc, &col, dec, ctm);
+    }
+    if (ok && !direct) sh_blit_rgba(dst, (uint8_t *)s.draw.image, alpha, bm, smask, nthreads);
+done:
+    if (!direct) free(s.draw.image);
+    free(s.budget);
+    free(s.bounds);
+    free(s.list);
+    free(owned);
     sh_color_free(doc, &col);
-    return 0;
+    return ok ? 0 : -1;
 }
