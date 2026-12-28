@@ -12802,7 +12802,7 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                     if (PGB_UNLIKELY(rc->stroke_len > 0 || rc->dot_active)) flush_stroke_batch(rc);
                     if (PGB_UNLIKELY(rc->bg_pending)) ensure_bg_cleared(rc);
                     if (owed.n_runs == (int)(sizeof(owed.runs) / sizeof(owed.runs[0]))) ir_dots_pay(rc, &owed);
-                    owed.runs[owed.n_runs].d = sl->dots + op->u.run.start;
+                    owed.runs[owed.n_runs].d = sl->dots ? sl->dots + op->u.run.start : NULL;
                     owed.runs[owed.n_runs++].n = op->u.run.cnt;
                     owed.dots += op->u.run.cnt;
                     rc->surf_is_uniform = false;
