@@ -1293,7 +1293,7 @@ static bool ttf_init(ttf_font *tf, const uint8_t *data, size_t len) {
                 uint16_t pid = rd_u16be(cm + 4u + i * 8u);
                 uint16_t eid = rd_u16be(cm + 6u + i * 8u);
                 uint32_t soff = rd_u32be(cm + 8u + i * 8u);
-                if (soff < 4u || soff + 4u > clen) continue;
+                if (soff < 4u || soff > clen - 4u) continue;
                 if (!tf->cmap_any_off) tf->cmap_any_off = soff;
                 int ur = -1;
                 if (pid == 3 && eid == 10) ur = 4;
@@ -1377,7 +1377,7 @@ static uint16_t ttf_cmap_lookup_sub(const uint8_t *sub, size_t slen, uint32_t cp
 }
 
 static uint16_t ttf_cmap_at(const ttf_font *tf, uint32_t soff, uint32_t cp) {
-    if (!soff || soff + 4u > tf->cmap_len) return 0;
+    if (!soff || tf->cmap_len < 4u || soff > tf->cmap_len - 4u) return 0;
     return ttf_cmap_lookup_sub(tf->data + tf->cmap_off + soff, tf->cmap_len - soff, cp);
 }
 
