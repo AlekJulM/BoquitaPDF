@@ -8453,6 +8453,7 @@ typedef struct stroke_batch_ctx {
     int y_min, y_max;
     int n_bands;
     const uint8_t *flushed;
+    uint16_t *fine;
 } stroke_batch_ctx;
 
 /* Exact projected unit-square CDF for R = a*U + b*V (U,V ~ Uniform[-0.5,0.5], a >= b >= 0).
@@ -8767,6 +8768,45 @@ static void stroke_batch_band_task(int bidx, int wid, void *v) {
     }
 }
 
+/* `a` of the color src, in 1/256, over a pixel. `f`: the pixel in 1/256, if it still rounds to what the page has */
+static PGB_ALWAYS_INLINE void ink_over_px(uint8_t *px, uint16_t *f, const float src[4], float a) {
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128(), half = _mm_set1_epi32(128);
+    int32_t u;
+    memcpy(&u, px, 4);
+    const __m128i d = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(u), zero), zero);
+    const __m128i q = _mm_unpacklo_epi16(_mm_loadl_epi64((const __m128i *)f), zero);
+    const __m128i same = _mm_cmpeq_epi32(_mm_srli_epi32(_mm_add_epi32(q, half), 8), d);
+    const __m128i was = _mm_or_si128(_mm_and_si128(same, q), _mm_andnot_si128(same, _mm_slli_epi32(d, 8)));
+    const __m128 sum = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(src), _mm_set1_ps(a)), _mm_mul_ps(_mm_cvtepi32_ps(was), _mm_set1_ps(1.0f - a)));
+    const __m128i r = _mm_cvttps_epi32(_mm_add_ps(sum, _mm_set1_ps(0.5f)));
+    /* The low halves: they go past what a signed pack takes */
+    _mm_storel_epi64((__m128i *)f, _mm_shuffle_epi32(_mm_shufflehi_epi16(_mm_shufflelo_epi16(r, 0x08), 0x08), 0x08));
+    const __m128i p = _mm_packs_epi32(_mm_srli_epi32(_mm_add_epi32(r, half), 8), zero);
+    u = _mm_cvtsi128_si32(_mm_packus_epi16(p, zero));
+    memcpy(px, &u, 4);
+#elif PGB_ARM64
+    uint32_t u;
+    memcpy(&u, px, 4);
+    const uint32x4_t d = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(u))));
+    const uint32x4_t q = vmovl_u16(vld1_u16(f));
+    const uint32x4_t was = vbslq_u32(vceqq_u32(vrshrq_n_u32(q, 8), d), q, vshlq_n_u32(d, 8));
+    const float32x4_t sum = vaddq_f32(vmulq_n_f32(vld1q_f32(src), a), vmulq_n_f32(vcvtq_f32_u32(was), 1.0f - a));
+    const uint32x4_t r = vcvtq_u32_f32(vaddq_f32(sum, vdupq_n_f32(0.5f)));
+    vst1_u16(f, vmovn_u32(r));
+    const uint16x4_t p = vmovn_u32(vrshrq_n_u32(r, 8));
+    u = vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(p, p))), 0);
+    memcpy(px, &u, 4);
+#else
+    for (int k = 0; k < 4; k++) {
+        const uint32_t was = (f[k] + 128u) >> 8 == px[k] ? f[k] : (uint32_t)px[k] << 8;
+        const uint32_t r = (uint32_t)(src[k] * a + (float)was * (1.0f - a) + 0.5f);
+        f[k] = (uint16_t)r;
+        px[k] = (uint8_t)((r + 128u) >> 8);
+    }
+#endif
+}
+
 /* Conflation-free band accumulator for same-color abutting/overlapping micro-dashed thick strokes
  * (eliminates seam alpha-holes between adjacent strips while preserving exact src_over on overlaps!). */
 static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
@@ -8959,7 +8999,8 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
         }
     }
 
-    float fr = segs[0].fr, fg = segs[0].fg, fb = segs[0].fb;
+    const float src[4] = { segs[0].fr * 256.0f, segs[0].fg * 256.0f, segs[0].fb * 256.0f, 255.0f * 256.0f };
+    uint16_t *fine = c->fine, none[4] = { 0 };
     uint8_t *rgba = c->surf->rgba;
     const uint8_t *clip = c->surf->clip;
     for (int y = by0; y < by1; y++) {
@@ -8970,6 +9011,7 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
         if (clip && !crow) continue;
         int sx0 = crow ? PGB_MAX(rx_min, rcx0) : rx_min;
         int sx1 = crow ? PGB_MIN(rx_max, rcx1) : rx_max;
+        if (fine && sx0 < sx1) pgb_own_pages(fine + ((size_t)y * (size_t)W + (size_t)sx0) * 4u, (size_t)(sx1 - sx0) * 4u * sizeof(uint16_t));
         for (int x = sx0; x < sx1; x++) {
             float a = irow[x];
             if (a <= 1e-6f) continue;
@@ -8979,12 +9021,7 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
                 if (cv == 0u) continue;
                 if (cv != 255u) a *= (float)cv * (1.0f / 255.0f);
             }
-            float inv = 1.0f - a;
-            uint8_t *dp = drow + x * 4;
-            dp[0] = (uint8_t)(fr * a + (float)dp[0] * inv + 0.5f);
-            dp[1] = (uint8_t)(fg * a + (float)dp[1] * inv + 0.5f);
-            dp[2] = (uint8_t)(fb * a + (float)dp[2] * inv + 0.5f);
-            dp[3] = (uint8_t)(255.0f * a + (float)dp[3] * inv + 0.5f);
+            ink_over_px(drow + x * 4, fine ? fine + ((size_t)y * (size_t)W + (size_t)x) * 4u : none, src, a);
         }
     }
     free(geo);
@@ -8992,7 +9029,8 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
 }
 
 void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs,
-                                int bx0, int by0, int bx1, int by1, const uint8_t *flushed, int nthreads) {
+                                int bx0, int by0, int bx1, int by1, const uint8_t *flushed,
+                                uint16_t **fine, int nthreads) {
     if (n_segs == 0) return;
     int W = surf->w, H = surf->h;
     if (bx0 < 0) bx0 = 0;
@@ -9022,7 +9060,8 @@ void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, s
     int nbands = nthreads > 1 ? nthreads : 1;
     if (nbands > 16) nbands = 16;
     if (nbands > span) nbands = span;
-    stroke_batch_ctx ctx = { surf, segs, n_segs, bx0, bx1, y_min, y_max, nbands, flushed };
+    if (all_same_microdash && fine && !*fine) *fine = (uint16_t *)calloc((size_t)W * (size_t)H, 4u * sizeof(uint16_t));
+    stroke_batch_ctx ctx = { surf, segs, n_segs, bx0, bx1, y_min, y_max, nbands, flushed, all_same_microdash && fine ? *fine : NULL };
     pgb_parallel_fn fn = all_same_microdash ? stroke_batch_microdash_band_task : stroke_batch_band_task;
     const uint64_t sb_work = (uint64_t)n_segs * 200u + (uint64_t)span * (uint64_t)(bx1 - bx0);
     if (nbands <= 1 || n_segs < 8 || !pgb_parallel_worth(sb_work, nthreads)) {
@@ -9047,7 +9086,7 @@ void pgb_raster_stroke_segs_rows(const pgb_surface *surf, pgb_clip_state clip, c
 }
 
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads) {
-    pgb_raster_stroke_batch_ex(surf, segs, n_segs, 0, 0, surf->w, surf->h, NULL, nthreads);
+    pgb_raster_stroke_batch_ex(surf, segs, n_segs, 0, 0, surf->w, surf->h, NULL, NULL, nthreads);
 }
 
 /* Hairlines by the thousand (the outlines of a whole map in one path). A stroke that thin covers, in each pixel, its length

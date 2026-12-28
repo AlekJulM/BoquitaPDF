@@ -919,6 +919,7 @@ typedef struct render_ctx {
     /* Deferred stroke batch for parallel band rasterization (guiones + abismo!) */
     pgb_stroke_seg *stroke_batch;
     size_t stroke_len, stroke_cap;
+    uint16_t *ink_fine; /* what micro-dash batches left on the surface, in 1/256: see pgb_raster_stroke_batch_ex */
     uint8_t *md_flushed; /* lazy per-pixel flush watermark when small figures interrupt a micro-dash batch */
     uint8_t md_seq;
 
@@ -1460,7 +1461,7 @@ static inline void flush_stroke_batch(render_ctx *rc) {
         ensure_bg_cleared(rc);
         pgb_surface_begin_u8_write(rc->surf);
         pgb_raster_stroke_batch_ex(rc->surf, rc->stroke_batch, rc->stroke_len,
-                                   0, 0, rc->surf->w, rc->surf->h, rc->md_flushed, rc->nthreads);
+                                   0, 0, rc->surf->w, rc->surf->h, rc->md_flushed, &rc->ink_fine, rc->nthreads);
         rc->stroke_len = 0;
         rc->md_seq = 0;
         if (rc->md_flushed) { free(rc->md_flushed); rc->md_flushed = NULL; }
@@ -1508,7 +1509,7 @@ static void flush_stroke_batch_box(render_ctx *rc, int bx0, int by0, int bx1, in
     ensure_bg_cleared(rc);
     pgb_surface_begin_u8_write(rc->surf);
     pgb_raster_stroke_batch_ex(rc->surf, rc->stroke_batch, rc->stroke_len,
-                               bx0, by0, bx1, by1, rc->md_flushed, rc->nthreads);
+                               bx0, by0, bx1, by1, rc->md_flushed, &rc->ink_fine, rc->nthreads);
     rc->md_seq++;
     for (int y = by0; y < by1; y++) {
         memset(rc->md_flushed + (size_t)y * (size_t)W + (size_t)bx0, rc->md_seq, (size_t)(bx1 - bx0));
@@ -5839,6 +5840,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             free(sub.speck_tab);
             free(sub.stroke_batch);
             free(sub.md_flushed);
+            free(sub.ink_fine);
             gs_stack_free(&sub);
             mask_ref_release(sub.clip_ref);
             clear_cached_font(&sub);
@@ -5984,6 +5986,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         free(sub.speck_tab);
         free(sub.stroke_batch);
         free(sub.md_flushed);
+        free(sub.ink_fine);
         gs_stack_free(&sub);
         mask_ref_release(sub.clip_ref);
         clear_cached_font(&sub);
@@ -6088,6 +6091,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             free(sub.speck_tab);
             free(sub.stroke_batch);
             free(sub.md_flushed);
+            free(sub.ink_fine);
             gs_stack_free(&sub);
             mask_ref_release(sub.clip_ref);
             clear_cached_font(&sub);
@@ -6249,6 +6253,7 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     free(sub.speck_tab);
     free(sub.stroke_batch);
     free(sub.md_flushed);
+    free(sub.ink_fine);
     gs_stack_free(&sub);
     mask_ref_release(sub.clip_ref);
     clear_cached_font(&sub);
@@ -8490,6 +8495,7 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     free(sub.speck_tab);
     free(sub.stroke_batch);
     free(sub.md_flushed);
+    free(sub.ink_fine);
     gs_stack_free(&sub);
     mask_ref_release(sub.clip_ref);
     clear_cached_font(&sub);
@@ -14387,6 +14393,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     free(rc.speck_tab);
     free(rc.stroke_batch);
     free(rc.md_flushed);
+    free(rc.ink_fine);
     pgb_surface_free(&rc.t3_obj);
     gs_stack_free(&rc);
     mask_ref_release(rc.clip_ref);

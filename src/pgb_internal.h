@@ -1206,8 +1206,12 @@ typedef struct pgb_stroke_seg {
 } pgb_stroke_seg;
 
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads);
+/* `fine`, or NULL: a plane as large as the surface, made here when it is first of use and freed by the caller. Families of
+ * strips that lie on one another round the page once for each one; this keeps what was rounded off, and it counts only
+ * where the page still has what was left there */
 void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs,
-                                int bx0, int by0, int bx1, int by1, const uint8_t *flushed, int nthreads);
+                                int bx0, int by0, int bx1, int by1, const uint8_t *flushed,
+                                uint16_t **fine, int nthreads);
 /* Whether lines [0, n) may be painted a few rows at a time, any part of them after another, and the rows [y0, y1) of it */
 bool pgb_stroke_segs_apart(const pgb_stroke_seg *segs, size_t n);
 void pgb_raster_stroke_segs_rows(const pgb_surface *surf, pgb_clip_state clip, const pgb_stroke_seg *segs, size_t n, int y0, int y1);
