@@ -5683,14 +5683,14 @@ static uint64_t form_look(const pgb_doc *doc, const render_ctx *from, bool *own)
 }
 
 /* A group drawn few times on a page is drawn on a surface that matches its pixels one to one, only where it is seen:
- * what it holds is never resampled. Groups that reach each other many times, or lie deep, go back to shared textures:
- * drawn in place at each level, their cost would multiply.
+ * what it holds is never resampled. Groups that reach each other many times go back to shared textures, and
+ * those that lie deep as soon as they come twice: drawn in place at each level, their cost would multiply.
  * `place` identifies the form with its look, matrix and window. *again: it was the last place of this form too */
 static bool group_in_place(pgb_doc *doc, int num, uint64_t place, double seen, size_t data_len, bool *again) {
     enum { USES = 8, DEEP = 2, ROOM = 256 * 1024 * 1024 };
     const uint64_t work = (uint64_t)seen + 64u * (uint64_t)data_len + 20000u;
     *again = false;
-    if (doc->window_nesting >= DEEP || doc->tex_nesting > 0 || doc->dissolved_work + work > ROOM) return false;
+    if (doc->tex_nesting > 0 || doc->dissolved_work + work > ROOM) return false;
     const unsigned slot = (unsigned)num % (sizeof(doc->window_memo) / sizeof(doc->window_memo[0]));
     if (num > 0) {
         if (doc->window_memo[slot].num != num) {
@@ -5702,7 +5702,7 @@ static bool group_in_place(pgb_doc *doc, int num, uint64_t place, double seen, s
             doc->window_memo[slot].page_seq = doc->page_seq;
             doc->window_memo[slot].uses = 0;
         }
-        if (doc->window_memo[slot].uses >= USES) return false;
+        if (doc->window_memo[slot].uses >= (doc->window_nesting < DEEP ? USES : 1)) return false;
         doc->window_memo[slot].uses++;
         *again = doc->window_memo[slot].place == place;
         doc->window_memo[slot].place = place;
@@ -5718,6 +5718,10 @@ static void scale_px(uint8_t *px, uint32_t f) {
     }
 }
 
+static void scale_px16(uint16_t *px, uint32_t f) {
+    for (int k = 0; k < 4; k++) px[k] = (uint16_t)((px[k] * f + 127u) / 255u);
+}
+
 /* Cuts t along one side of a box that ends at `at`, across x or y, with what is kept after it (`low`) or before it.
  * The pixels it splits take the part inside only as far as what was drawn goes on past them: what ends right at the
  * box has its own edge already, and would lose it twice. The line of pixels next to those has to be in the surface */
@@ -5725,22 +5729,29 @@ static void cut_side(pgb_surface *t, bool across_x, bool low, double at) {
     const int n = across_x ? t->w : t->h, m = across_x ? t->h : t->w;
     const int e = low ? pgb_ifloor(at + 1.0 / 512.0) : pgb_iceil(at - 1.0 / 512.0) - 1; /* the last pixel with something inside */
     const ptrdiff_t step = across_x ? 4 : (ptrdiff_t)t->w * 4, next = across_x ? (ptrdiff_t)t->w * 4 : 4;
+    const bool hi = t->rgba16 && t->hi_state == 1;
+    uint8_t *const bytes = hi ? (uint8_t *)t->rgba16 : t->rgba;
+    const size_t each = hi ? 8u : 4u;
     if (low ? e <= 0 : e >= n - 1) return;
     const int past = low ? e - 1 : e + 1;
     const double in = low ? e + 1.0 - at : at - e;
     if (e >= 0 && e < n && in < 1.0 - 1.0 / 512.0) {
         const float out = (float)(1.0 - in);
-        uint8_t *p = t->rgba + e * step;
-        for (int i = 0; i < m; i++, p += next) {
-            const uint32_t a = p[3], o = p[3 + (past - e) * step];
-            if (a && o) scale_px(p, (uint32_t)(255.0f * (1.0f - out * (o >= a ? 1.0f : (float)o / (float)a)) + 0.5f));
+        for (int i = 0; i < m; i++) {
+            const ptrdiff_t k = e * step + i * next;
+            const uint32_t a = hi ? t->rgba16[k + 3] : t->rgba[k + 3];
+            const uint32_t o = hi ? t->rgba16[k + 3 + (past - e) * step] : t->rgba[k + 3 + (past - e) * step];
+            if (!a || !o) continue;
+            const uint32_t f = (uint32_t)(255.0f * (1.0f - out * (o >= a ? 1.0f : (float)o / (float)a)) + 0.5f);
+            if (hi) scale_px16(t->rgba16 + k, f);
+            else scale_px(t->rgba + k, f);
         }
     }
     const int from = low ? 0 : PGB_MAX(past, 0), to = low ? PGB_MIN(past + 1, n) : n;
     if (!across_x) {
-        if (to > from) memset(t->rgba + (size_t)from * (size_t)t->w * 4u, 0, (size_t)(to - from) * (size_t)t->w * 4u);
+        if (to > from) memset(bytes + (size_t)from * (size_t)t->w * each, 0, (size_t)(to - from) * (size_t)t->w * each);
     } else {
-        for (int y = 0; y < m && to > from; y++) memset(t->rgba + ((size_t)y * (size_t)n + (size_t)from) * 4u, 0, (size_t)(to - from) * 4u);
+        for (int y = 0; y < m && to > from; y++) memset(bytes + ((size_t)y * (size_t)n + (size_t)from) * each, 0, (size_t)(to - from) * each);
     }
 }
 
@@ -6016,9 +6027,10 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
 
         const bool reduces = ((double)cw > proj_w * 1.05 || (double)ch > proj_h * 1.05);
         const bool partial_comp = (alpha < 0.999 || bm != PGB_BM_NORMAL || smask != NULL);
-        const bool nested_levels = (depth >= 1 || (dst->rgba16 != NULL && dst->hi_state == 1) || form_nests_groups(doc, form_obj));
+        const bool nests = form_nests_groups(doc, form_obj); /* 8 bits would round at each level of a chain of them */
+        const bool nested_levels = (depth >= 1 || (dst->rgba16 != NULL && dst->hi_state == 1) || nests);
         const bool want_hi = (is_group || (dst->rgba16 != NULL && dst->hi_state == 1))
-                          && !window
+                          && (!window || (kept_as != look && nests))
                           && (uint64_t)cw * (uint64_t)ch <= 4194304ULL
                           && (nested_levels || partial_comp || reduces || extgstate_dict_has_transparency(doc, res));
 
@@ -6106,7 +6118,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         pgb_surf_clear_clip(&tex);
         free(box_clip);
         if (r_owned) pgb_obj_free(res);
-        if (cut_sides && tex.rgba) {
+        if (cut_sides && (tex.rgba || tex.rgba16)) {
             cut_side(&tex, true, true, bminx - wx0);
             cut_side(&tex, true, false, bmaxx - wx0);
             cut_side(&tex, false, true, bminy - wy0);
