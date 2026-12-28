@@ -8553,6 +8553,7 @@ static bool show_kept_form(render_ctx *rc, int num, const pgb_obj *form_obj, con
         memcpy(&kf->look, &look, sizeof(look));
     }
     const bool cached_hit = (!kf->never && kf->rgba != NULL);
+    if (!kf->never) later_settle(rc);
     if (!kf->never && !kf->rgba) kf->never = !keep_form(rc, form_obj, bbox, kf);
     if (kf->never) return false;
     if (cached_hit && !kf->drawn) kf->drawn = pgb_surface_drawn_map(kf->rgba, look.w, look.h);
@@ -8614,7 +8615,7 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
 
     /* Clip to Form /BBox unless it already provably covers the entire destination */
     if (!bbox_covers_dst) {
-        if (rc->dot_active || rc->stroke_len > 0) flush_stroke_batch(rc);
+        if (rc->dot_active || rc->stroke_len > 0) flush_stroke_batch_later(rc);
         pgb_path bpath;
         pgb_path_init(&bpath);
         pgb_path_rect(&bpath, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
@@ -8634,7 +8635,8 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
 
     run_content_stream_obj(rc, form_obj);
     exec_content_end(rc);
-    flush_stroke_batch(rc);
+    flush_stroke_batch_later(rc);
+    if (r_owned) later_settle(rc);
 
     /* A path or a text it leaves open ends with it */
     pgb_path_reset(&rc->path);
@@ -9082,6 +9084,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                 } else if (strcmp(st->u.name, "Form") == 0) {
                                     /* A group is painted in place if it needs no surface, else by render_form_xobject_ex */
                                     bool has_group_key = (pgb_dict_get(xo, "Group") != NULL);
+                                    if (has_group_key || rc->grp) later_settle(rc);
                                     bool did_inline = has_group_key && dissolve_group(rc, xnum, xo);
                                     if (!has_group_key) {
                                         double bbox[4];
@@ -9145,6 +9148,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                         }
                                     }
                                     if (!did_inline) {
+                                        later_settle(rc);
                                         materialize_lt_if_active(rc, true);
                                         if (!rc->grp) ensure_bg_cleared(rc);
                                         flush_stroke_batch(rc);
@@ -9154,6 +9158,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                                                rc->depth + 1, false, rc);
                                     }
                                 } else if (strcmp(st->u.name, "Image") == 0) {
+                                    later_settle(rc);
                                     materialize_lt_if_active(rc, true);
                                     if (!rc->grp) ensure_bg_cleared(rc);
                                     flush_stroke_batch(rc);
@@ -9164,7 +9169,10 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                             }
                         }
                     }
-                    if (x_o) pgb_obj_free(xo);
+                    if (x_o) {
+                        later_settle(rc);
+                        pgb_obj_free(xo);
+                    }
                 }
                 if (xd_o) pgb_obj_free(xod);
             }
@@ -10109,7 +10117,7 @@ static void exec_content_bytes(render_ctx *rc, const uint8_t *chunk, size_t chun
  * and the clip and the soft mask stay as they were (Q, gs, and clip commits look) */
 static bool op_lets_wait(const uint8_t *op, size_t len) {
     static const char one[] = "mlcvyhSsfFBbqQgGkKwdiJjM'\"Wn";
-    static const char two[] = "BTETTfTmTdTDT*TjTJTcTwTzTLTsTrcmrgRGref*B*b*csCSscSCW*gsriMPDPBXEX";
+    static const char two[] = "BTETTfTmTdTDT*TjTJTcTwTzTLTsTrcmrgRGref*B*b*csCSscSCW*gsriMPDPBXEXDo";
     if (len == 1) return memchr(one, *op, sizeof(one) - 1) != NULL;
     if (len == 2) for (size_t i = 0; i + 1 < sizeof(two); i += 2) if (op[0] == (uint8_t)two[i] && op[1] == (uint8_t)two[i + 1]) return true;
     if (len == 3) {
@@ -10117,6 +10125,31 @@ static bool op_lets_wait(const uint8_t *op, size_t len) {
                memcmp(op, "BMC", 3) == 0 || memcmp(op, "BDC", 3) == 0 || memcmp(op, "EMC", 3) == 0;
     }
     return false;
+}
+
+/* Past the dictionary that starts at p, whose strings may hold anything; NULL if it does not end before `most` */
+static const uint8_t *skip_inline_dict(const uint8_t *p, const uint8_t *most) {
+    for (int depth = 0; p < most;) {
+        const uint8_t c = *p++;
+        if (c == '(') {
+            for (int parens = 1; parens > 0; p++) {
+                if (p >= most) return NULL;
+                if (*p == '\\') p++;
+                else if (*p == '(') parens++;
+                else if (*p == ')') parens--;
+            }
+        } else if (c == '<' && p < most && *p == '<') {
+            depth++;
+            p++;
+        } else if (c == '<') {
+            while (p < most && *p != '>') p++;
+            p++;
+        } else if (c == '>' && p < most && *p == '>') {
+            p++;
+            if (--depth == 0) return p;
+        }
+    }
+    return NULL;
 }
 
 static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t stop_at, bool is_final) {
@@ -10240,13 +10273,9 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
             if (p + 1 == end && !is_final) return (size_t)(from - buf);
             if (p + 1 < end && p[1] == '<') {
                 /* Inline dictionary in content stream (e.g. BMC/BDC properties) -> skip */
-                int d = 1; p += 2;
-                while (p + 1 < most && d > 0) {
-                    if (p[0] == '<' && p[1] == '<') { d++; p += 2; }
-                    else if (p[0] == '>' && p[1] == '>') { d--; p += 2; }
-                    else p++;
-                }
-                if (d > 0 && !cut && !is_final) return (size_t)(from - buf);
+                const uint8_t *const past = skip_inline_dict(p, most);
+                if (!past && !cut && !is_final) return (size_t)(from - buf);
+                p = past ? past : p + 2;
                 continue;
             }
             p++;

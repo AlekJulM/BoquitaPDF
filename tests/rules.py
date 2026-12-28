@@ -52,6 +52,7 @@ t('mesh_cs',[(250,250,(255,0,0)),(20,250,W3)],b'/S sh',b'/ColorSpace<</C1 8 0 R>
 t('sh_bg',[(20,20,(0,255,0))],b'/Pattern cs /P scn '+F,b'/Pattern<</P<</PatternType 2/Shading<</ShadingType 2/ColorSpace/DeviceRGB/Background[0 1 0]/Coords[200 0 300 0]/Function<</FunctionType 2/Domain[0 1]/N 1/C0[1 0 0]/C1[1 0 0]>>>>>>>>')
 # pattern with a string in marked content, uncoloured with two colours
 t('pat_str',[(250,250,(255,0,0))],b'/Pattern cs /P scn '+F,b'/Pattern<</P 5 0 R>>',{5:S(b'1 0 0 rg (q) pop /A <</B (0 1 0 rg)>> BDC 0 0 50 50 re f EMC',b'/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Resources<<>>')})
+t('dict_str',[(100,250,(255,255,255)),(300,250,(0,0,255)),(450,250,(0,255,0))],b'/A <</B (>> 1 0 0 rg 0 0 200 500 re f )/C<FEFF00A0>>> BDC 0 0 1 rg 200 0 200 500 re f EMC /A <</B<3E3E>/D<</E(\\)>>)>>>> BDC 0 1 0 rg 400 0 100 500 re f EMC')
 t('pat_unc',[(100,250,(255,0,0)),(400,250,(0,0,255))],b'/PC cs 1 0 0 /P scn 0 0 250 500 re f 0 0 1 /P scn 250 0 250 500 re f',b'/ColorSpace<</PC[/Pattern/DeviceRGB]>>/Pattern<</P 5 0 R>>',{5:S(b'0 0 50 50 re f',b'/PatternType 1/PaintType 2/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Resources<<>>')})
 # CCITT
 def g4(name,align,eob,rows=64):
