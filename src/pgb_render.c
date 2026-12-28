@@ -5683,13 +5683,14 @@ static uint64_t form_look(const pgb_doc *doc, const render_ctx *from, bool *own)
 }
 
 /* A group drawn few times on a page is drawn on a surface that matches its pixels one to one, only where it is seen:
- * what it holds is never resampled. Groups that reach each other many times go back to shared textures.
+ * what it holds is never resampled. Groups that reach each other many times, or lie deep, go back to shared textures:
+ * drawn in place at each level, their cost would multiply.
  * `place` identifies the form with its look, matrix and window. *again: it was the last place of this form too */
 static bool group_in_place(pgb_doc *doc, int num, uint64_t place, double seen, size_t data_len, bool *again) {
-    enum { USES = 8, ROOM = 256 * 1024 * 1024 };
+    enum { USES = 8, DEEP = 2, ROOM = 256 * 1024 * 1024 };
     const uint64_t work = (uint64_t)seen + 64u * (uint64_t)data_len + 20000u;
     *again = false;
-    if (doc->dissolved_work + work > ROOM) return false;
+    if (doc->window_nesting >= DEEP || doc->tex_nesting > 0 || doc->dissolved_work + work > ROOM) return false;
     const unsigned slot = (unsigned)num % (sizeof(doc->window_memo) / sizeof(doc->window_memo[0]));
     if (num > 0) {
         if (doc->window_memo[slot].num != num) {
@@ -6074,6 +6075,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             }
             const bool placed = window && kept_as != look;
             doc->tex_nesting += !window;
+            doc->window_nesting += window;
             doc->placed_nesting += placed;
             exec_form_text(&sub, form_obj, code, clen);
             exec_content_end(&sub);
@@ -6082,6 +6084,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             later_settle(&sub);
             pgb_later_free(sub.later);
             doc->tex_nesting -= !window;
+            doc->window_nesting -= window;
             doc->placed_nesting -= placed;
             pgb_clip_lt_free(sub.lt);
             free_ir_pool(&sub);
