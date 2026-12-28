@@ -5101,6 +5101,13 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                                     memset(mbuf, bg_mv, npx);
                                 }
                             }
+                            /* The masks inside this one may have taken the last places */
+                            if (can_cache && rc->doc->smask_cache_len >= PGB_SMASK_CACHE_MAX) {
+                                can_cache = false;
+                                mref = mask_ref_alloc(npx);
+                                if (mref) memcpy(mref->data, mbuf, npx);
+                                free(mbuf);
+                            }
                             if (can_cache) {
                                 pgb_smask_cache_entry *se = &rc->doc->smask_cache[rc->doc->smask_cache_len++];
                                 memset(se, 0, sizeof(*se));
@@ -5118,7 +5125,7 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                                 st->smask_ref = NULL;
                             } else {
                                 st->smask_ref = mref;
-                                st->smask = mref->data;
+                                st->smask = mref ? mref->data : NULL;
                             }
                         }
                     }
