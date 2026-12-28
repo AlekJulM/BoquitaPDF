@@ -866,6 +866,7 @@ typedef struct render_ctx {
     /* Deferred first-write background clear (eliminates redundant 45 MB memset on 4000px zoom!) */
     bool bg_pending;
     uint32_t bg_rgba;
+    pgb_paper *paper; /* or being done meanwhile */
 
     /* Text state & text clipping path (ISO 32000-1 §9.3.6 Tr 4..7) */
     bool in_text;
@@ -985,6 +986,7 @@ static void bg_clear_band_task(int bidx, int wid, void *v) {
 static void ensure_bg_cleared(render_ctx *rc) {
     if (PGB_LIKELY(!rc->bg_pending)) return;
     rc->bg_pending = false;
+    if (rc->paper) { pgb_paper_ready_all(rc->paper); return; }
     int w = rc->surf->w, h = rc->surf->h;
     uint8_t br = (uint8_t)(rc->bg_rgba >> 24);
     uint8_t bg = (uint8_t)(rc->bg_rgba >> 16);
@@ -1009,10 +1011,16 @@ static void ensure_bg_cleared(render_ctx *rc) {
     }
 }
 
+/* What comes covers all of the page */
+static inline void bg_not_needed(render_ctx *rc) {
+    if (rc->bg_pending && rc->paper) pgb_paper_give_up(rc->paper);
+    rc->bg_pending = false;
+}
+
 static inline void ensure_bg_for_later(render_ctx *rc) {
     if (PGB_UNLIKELY(rc->bg_pending)) {
         if (rc->later && !rc->grp && !rc->surf->rgba16) {
-            pgb_later_set_clear(rc->later, rc->bg_rgba);
+            pgb_later_set_clear(rc->later, rc->bg_rgba, rc->paper);
             rc->bg_pending = false;
             rc->later_waits = true;
         } else {
@@ -8237,7 +8245,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
                 if (!g->fill_is_pat && g->bm == PGB_BM_NORMAL && g->ca >= 0.999f &&
                     !rc->surf->clip && !g->smask &&
                     path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
-                    rc->bg_pending = false;
+                    bg_not_needed(rc);
                 } else {
                     ensure_bg_for_later(rc);
                 }
@@ -9248,7 +9256,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 if (rc->oc_hidden_depth > 0) trm = trm < 4 ? 3 : 7;
                 else if (trm < 4 && text_is_tiny(rc)) trm = 3;
                 {
-                    bool paints = (trm != 3 && trm != 7);
+                    const bool paints = trm != 3 && trm != 7 && rc->str_len > 0;
                     if (paints) {
                         materialize_lt_if_active(rc, true);
                         if (!rc->grp) ensure_bg_for_later(rc);
@@ -10426,7 +10434,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                         if (rc->bg_pending) {
                             if (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip && !g->smask &&
                                 path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
-                                rc->bg_pending = false;
+                                bg_not_needed(rc);
                             } else {
                                 ensure_bg_for_later(rc);
                             }
@@ -12888,7 +12896,7 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                         rc->surf_is_uniform = false;
                     } else {
                         if (rc->stroke_len > 0 || rc->dot_active) flush_stroke_batch(rc);
-                        rc->bg_pending = false;
+                        bg_not_needed(rc);
                         pgb_surface_begin_u8_write(rc->surf);
                         uint8_t px[4] = { pgb_f2u8(g->fr), pgb_f2u8(g->fg), pgb_f2u8(g->fb), 255 };
                         uint32_t v; memcpy(&v, px, 4);
@@ -13009,7 +13017,7 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                     }
                     if (rc->bg_pending) {
                         if (!rc->surf->clip && path_covers_full_surface_opaque_rect(&rc->path, g->ctm, rc->surf->w, rc->surf->h)) {
-                            rc->bg_pending = false;
+                            bg_not_needed(rc);
                         } else {
                             ensure_bg_for_later(rc);
                         }
@@ -14284,6 +14292,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     rc.lt_run_need = LT_RUN_NEED;
     rc.surf_is_uniform = true;
     if (rc.nthreads > 1) rc.later = pgb_later_new(&surf, rc.nthreads);
+    if (defer_bg) rc.paper = pgb_paper_begin(out_rgba, w, h, bg_rgba, rc.nthreads);
 
     pgb_obj *contents = pgb_dict_get(pr.page_dict, "Contents");
     bool c_owned = false;
@@ -14448,6 +14457,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     }
 
     pgb_later_free(rc.later);
+    pgb_paper_free(rc.paper);
     free_ir_pool(&rc);
     pgb_clip_lt_free(rc.lt);
     free(rc.dot_mask);

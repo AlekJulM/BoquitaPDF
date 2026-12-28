@@ -1297,7 +1297,14 @@ typedef struct pgb_later pgb_later;
 pgb_later *pgb_later_new(pgb_surface *surf, int nthreads);
 void pgb_later_settle(pgb_later *l);
 void pgb_later_free(pgb_later *l);
-void pgb_later_set_clear(pgb_later *l, uint32_t bg_rgba);
+/* `paper`, if there is one, is already painting the background */
+typedef struct pgb_paper pgb_paper;
+void pgb_later_set_clear(pgb_later *l, uint32_t bg_rgba, pgb_paper *paper);
+/* The background of a large page, painted by the idle cores while its content is read. NULL if it is not worth it */
+pgb_paper *pgb_paper_begin(uint8_t *rgba, int w, int h, uint32_t bg_rgba, int nthreads);
+void pgb_paper_ready_all(pgb_paper *p); /* waits, and paints what is left */
+void pgb_paper_give_up(pgb_paper *p); /* all of it is about to be drawn over */
+void pgb_paper_free(pgb_paper *p);
 void pgb_font_set_later(pgb_later *l);
 void pgb_font_set_later_refs(pgb_later *l, pgb_mask_ref *clip_ref, pgb_mask_ref *smask_ref);
 bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat m, bool even_odd,

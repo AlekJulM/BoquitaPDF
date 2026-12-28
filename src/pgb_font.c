@@ -1,5 +1,6 @@
 #include "pgb_internal.h"
 #include "pgb_font_tables.h"
+#include <sched.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -2175,6 +2176,7 @@ struct pgb_later {
     size_t mask_bytes;
     bool clear_bg;
     uint32_t bg_rgba;
+    pgb_paper *paper;                     /* has painted part of the background, or will */
     pgb_mask_ref *cur_clip_ref;
     pgb_mask_ref *cur_smask_ref;
     struct later_room { pgb_plan_room plans; pgb_path text; atomic_bool taken; } *rooms; /* one per concurrent worker */
@@ -2210,8 +2212,9 @@ void pgb_font_set_later_refs(pgb_later *l, pgb_mask_ref *clip_ref, pgb_mask_ref 
     l->cur_smask_ref = smask_ref;
 }
 
-void pgb_later_set_clear(pgb_later *l, uint32_t bg_rgba) {
+void pgb_later_set_clear(pgb_later *l, uint32_t bg_rgba, pgb_paper *paper) {
     if (!l) return;
+    l->paper = paper;
     l->clear_bg = true;
     l->bg_rgba = bg_rgba;
 }
@@ -2346,9 +2349,58 @@ static void later_clear_params(uint32_t bg_rgba, uint32_t *out_px_u32, uint8_t *
     *out_is_mono = (br == bg && bg == bb && bb == ba);
 }
 
+enum { PAPER_BLANK, PAPER_TAKEN, PAPER_READY };
+
+struct pgb_paper {
+    uint8_t *rgba;
+    int w, h;
+    uint32_t px_u32;
+    uint8_t mono_byte;
+    bool is_mono;
+    pgb_async work;
+    atomic_int strip[]; /* of LATER_ROWS rows */
+};
+
+static void paper_strip_task(int s, int wid, void *v) {
+    (void)wid;
+    pgb_paper *const p = (pgb_paper *)v;
+    int was = PAPER_BLANK;
+    if (!atomic_compare_exchange_strong_explicit(&p->strip[s], &was, PAPER_TAKEN, memory_order_acquire, memory_order_acquire)) return;
+    later_clear_rows(p->rgba, p->w, s * LATER_ROWS, PGB_MIN((s + 1) * LATER_ROWS, p->h), p->px_u32, p->mono_byte, p->is_mono);
+    atomic_store_explicit(&p->strip[s], PAPER_READY, memory_order_release);
+}
+
+/* The strip has its background when this returns, whoever painted it */
+static void paper_strip_ready(pgb_paper *p, int s) {
+    paper_strip_task(s, 0, p);
+    while (atomic_load_explicit(&p->strip[s], memory_order_acquire) != PAPER_READY) sched_yield();
+}
+
+pgb_paper *pgb_paper_begin(uint8_t *rgba, int w, int h, uint32_t bg_rgba, int nthreads) {
+    enum { WORTH = 4000000 }; /* pixels */
+    if (nthreads <= 1 || (uint64_t)w * (uint64_t)h < WORTH || pgb_in_parallel()) return NULL;
+    const int n = (h + LATER_ROWS - 1) / LATER_ROWS;
+    pgb_paper *p = (pgb_paper *)calloc(1, sizeof(*p) + (size_t)n * sizeof(p->strip[0]));
+    if (!p) return NULL;
+    p->rgba = rgba; p->w = w; p->h = h;
+    later_clear_params(bg_rgba, &p->px_u32, &p->mono_byte, &p->is_mono);
+    p->work = (pgb_async){ .fn = paper_strip_task, .ctx = p, .count = n, .max_threads = nthreads };
+    pgb_async_go(&p->work);
+    return p;
+}
+
+void pgb_paper_ready_all(pgb_paper *p) { pgb_async_wait(&p->work); }
+void pgb_paper_give_up(pgb_paper *p) { pgb_async_drop(&p->work); }
+
+void pgb_paper_free(pgb_paper *p) {
+    if (p) pgb_async_drop(&p->work);
+    free(p);
+}
+
 static void later_clear_surf(pgb_later *l) {
     if (!l->clear_bg) return;
     l->clear_bg = false;
+    if (l->paper) { pgb_paper_ready_all(l->paper); return; }
     uint32_t px_u32;
     uint8_t mono;
     bool is_mono;
@@ -2432,7 +2484,9 @@ static void later_rows_task(int idx, int wid, void *v) {
     const int s = r->active_strips[idx];
     const int y0 = s * LATER_ROWS;
     const int y1 = PGB_MIN(y0 + LATER_ROWS, l->surf->h);
-    if (r->clear_bg) {
+    if (r->clear_bg && l->paper) {
+        paper_strip_ready(l->paper, s);
+    } else if (r->clear_bg) {
         later_clear_rows(l->surf->rgba, l->surf->w, y0, y1, r->px_u32, r->mono_byte, r->is_mono);
     }
     const uint32_t a = r->strip_off[s], b = r->strip_off[s + 1];
@@ -2605,6 +2659,7 @@ static bool later_hand_out(pgb_later *l) {
     LATER_SWAP(size_t, mask_bytes);
 #undef LATER_SWAP
     b->bg_rgba = l->bg_rgba;
+    b->paper = l->paper;
     b->as_was = *l->surf;
     b->surf = &b->as_was;
     b->piece = PGB_MIN(b->n / ((size_t)b->nthreads * 8u) + 1u, 16u);
@@ -3614,7 +3669,6 @@ typedef struct cff_fd_cached {
 
 typedef struct cff_glyph_ent {
     uint16_t gid;
-    uint8_t used;
     int8_t sign;
     pgb_mat mat;
     pgb_path path;
@@ -3633,7 +3687,7 @@ typedef struct cff_cache_slot {
     cff_face face;
     cff_fd_cached *fds;
     int n_fd;
-    cff_glyph_ent *gtab;
+    cff_glyph_ent **gtab;
     size_t gcap, glen;
     cff_cid_ent *ctab;
     size_t ccap, clen;
@@ -3656,7 +3710,9 @@ static pthread_once_t g_cff_tls_once = PTHREAD_ONCE_INIT;
 static void cff_cache_slot_clear(cff_cache_slot *s) {
     if (s->gtab) {
         for (size_t i = 0; i < s->gcap; i++) {
-            if (s->gtab[i].used) pgb_path_free(&s->gtab[i].path);
+            if (!s->gtab[i]) continue;
+            pgb_path_free(&s->gtab[i]->path);
+            free(s->gtab[i]);
         }
         free(s->gtab);
     }
@@ -3841,21 +3897,21 @@ static const pgb_path *cff_cache_get_glyph(cff_cache_slot *slot, uint16_t gid,
         size_t mask = slot->gcap - 1u;
         size_t h = ((size_t)gid * 2654435761u) & mask;
         for (size_t step = 0; step < slot->gcap; step++) {
-            cff_glyph_ent *e = &slot->gtab[(h + step) & mask];
-            if (!e->used) break;
+            cff_glyph_ent *e = slot->gtab[(h + step) & mask];
+            if (!e) break;
             if (e->gid == gid) { *out_mat = e->mat; *out_sign = (int)e->sign; return &e->path; }
         }
     }
     if (slot->glen < 4096u) {
         if (!slot->gtab || (slot->glen + 1u) * 2u >= slot->gcap) {
             size_t ncap = slot->gcap ? slot->gcap * 2u : 128u;
-            cff_glyph_ent *nt = (cff_glyph_ent *)calloc(ncap, sizeof(cff_glyph_ent));
+            cff_glyph_ent **nt = (cff_glyph_ent **)calloc(ncap, sizeof(*nt));
             if (nt) {
                 size_t nmask = ncap - 1u;
                 for (size_t i = 0; i < slot->gcap; i++) {
-                    if (!slot->gtab[i].used) continue;
-                    size_t nh = ((size_t)slot->gtab[i].gid * 2654435761u) & nmask;
-                    while (nt[nh].used) nh = (nh + 1u) & nmask;
+                    if (!slot->gtab[i]) continue;
+                    size_t nh = ((size_t)slot->gtab[i]->gid * 2654435761u) & nmask;
+                    while (nt[nh]) nh = (nh + 1u) & nmask;
                     nt[nh] = slot->gtab[i];
                 }
                 free(slot->gtab);
@@ -3863,13 +3919,13 @@ static const pgb_path *cff_cache_get_glyph(cff_cache_slot *slot, uint16_t gid,
                 slot->gcap = ncap;
             }
         }
-        if (slot->gtab) {
+        cff_glyph_ent *e = slot->gtab ? (cff_glyph_ent *)malloc(sizeof(*e)) : NULL;
+        if (e) {
             size_t mask = slot->gcap - 1u;
             size_t h = ((size_t)gid * 2654435761u) & mask;
-            while (slot->gtab[h].used) h = (h + 1u) & mask;
-            cff_glyph_ent *e = &slot->gtab[h];
+            while (slot->gtab[h]) h = (h + 1u) & mask;
+            slot->gtab[h] = e;
             e->gid = gid;
-            e->used = 1;
             pgb_path_init(&e->path);
             e->path.raw_overflow = e->path.keep_curves = true;
             cff_face_glyph_fast(&slot->face, slot->fds, slot->n_fd, gid, &e->path, &e->mat);
