@@ -194,23 +194,6 @@ pgb_mask_ref *pgb_mask_ref_retain(pgb_mask_ref *m) { return mask_ref_retain(m); 
 void pgb_mask_ref_release(pgb_mask_ref *m) { mask_ref_release(m); }
 size_t pgb_mask_ref_bytes(const pgb_mask_ref *m) { return m ? m->size : 0; }
 
-static inline bool mask_ref_ensure_unique_box(pgb_mask_ref **mp) {
-    if (!*mp) return false;
-    if ((*mp)->refs > 1) {
-        pgb_mask_ref *src = *mp;
-        pgb_mask_ref *copy = src->flat ? mask_ref_alloc_flat(src->x0, src->y0, src->bw, src->bh) : mask_ref_alloc_box(src->x0, src->y0, src->bw, src->bh);
-        if (!copy) return false;
-        memcpy(copy->data, src->data, src->size);
-        memcpy(copy->cut, src->cut, sizeof(copy->cut));
-        copy->n_cut = src->n_cut;
-        copy->has_box = src->has_box;
-        memcpy(copy->box, src->box, sizeof(copy->box));
-        src->refs--;
-        *mp = copy;
-    }
-    return true;
-}
-
 /* Copy surface's active clip (full or bounded) into a dense full W*H destination buffer. */
 static inline void surf_copy_clip_to_full(const pgb_surface *s, uint8_t *dst_full) {
     size_t npx = (size_t)s->w * (size_t)s->h;
@@ -1203,12 +1186,6 @@ static inline bool path_is_axis_aligned_rect(const pgb_path *path, pgb_mat ctm,
     *ox0 = (float)minx; *oy0 = (float)miny;
     *ox1 = (float)maxx; *oy1 = (float)maxy;
     return true;
-}
-
-/* An upright rectangle that leaves nothing of a w x h surface out: as a clip it does nothing */
-static bool rect_covers_all(const pgb_path *path, pgb_mat ctm, int w, int h) {
-    float x0, y0, x1, y1;
-    return path_is_axis_aligned_rect(path, ctm, &x0, &y0, &x1, &y1) && x0 <= 0.0f && y0 <= 0.0f && x1 >= (float)w && y1 >= (float)h;
 }
 
 static inline void dot_4x4_clip_bounds(int W, int H, bool has_rect_clip,
@@ -8386,6 +8363,15 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
     }
 }
 
+/* `path` in the user space of the CTM, into `user` if it was not there. NULL if there is none */
+static const pgb_path *path_in_user(const pgb_path *path, pgb_mat path_mat, pgb_mat ctm, pgb_path *user) {
+    pgb_mat inv;
+    if (memcmp(&path_mat, &ctm, sizeof(pgb_mat)) == 0) return path;
+    if (!pgb_mat_invert(ctm, &inv)) return NULL;
+    pgb_path_through(path, pgb_mat_mul(path_mat, inv), user);
+    return user;
+}
+
 /* `path` goes through `path_mat`; line width and dashes are always in the user space of the CTM */
 static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat) {
     gs_state *g = &rc->stk[rc->sp];
@@ -8393,23 +8379,8 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
     if (!rc->grp && !keep_hi) pgb_surface_begin_u8_write(rc->surf);
     pgb_path user;
     pgb_path_init(&user);
-    pgb_mat inv;
-    if (memcmp(&path_mat, &g->ctm, sizeof(pgb_mat)) != 0) {
-        if (!pgb_mat_invert(g->ctm, &inv)) return;
-        inv = pgb_mat_mul(path_mat, inv);
-        for (size_t i = 0; i < path->subs_len; i++) {
-            const pgb_subpath *sp = &path->subs[i];
-            for (uint32_t k = 0; k < sp->count; k++) {
-                double x, y;
-                pgb_mat_apply(inv, path->pts[sp->start + k].x, path->pts[sp->start + k].y, &x, &y);
-                if (k == 0) pgb_path_moveto(&user, x, y);
-                else pgb_path_lineto(&user, x, y);
-            }
-            if (sp->closed) pgb_path_close(&user);
-        }
-        pgb_path_ensure_flat(&user);
-        path = &user;
-    }
+    path = path_in_user(path, path_mat, g->ctm, &user);
+    if (!path) return;
     field_close(rc);
     if (rc->later && !rc->grp && !keep_hi && !g->stroke_is_pat && !rc->clip_pending && path->subs_len < 4096 && /* those may be hairlines */
         pgb_later_stroke(rc->later, rc->surf, rc->clip_ref, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit, gs_dash(g), g->dash_len,
@@ -8507,7 +8478,35 @@ static void copy_box(uint8_t *to, size_t to_row, const uint8_t *from, size_t fro
 static void paint_both(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, bool eo) {
     gs_state *g = &rc->stk[rc->sp];
     int box[4];
-    if ((g->CA >= 0.999f && g->bm == PGB_BM_NORMAL && !g->smask) || !stroke_box(rc, path, path_mat, box)) {
+    const bool over_all = g->CA >= 0.999f && g->bm == PGB_BM_NORMAL && !g->smask;
+    /* With one colour for both they are one shape */
+    if (!g->fill_is_pat && !g->stroke_is_pat && g->dash_len == 0 && g->lw > 0.0 && g->ca == g->CA &&
+        g->fr == g->sr && g->fg == g->sg && g->fb == g->sb) {
+        pgb_path user, grown;
+        pgb_path_init(&user);
+        pgb_path_init(&grown);
+        const pgb_path *const in_user = path_in_user(path, path_mat, g->ctm, &user);
+        bool done = false;
+        if (in_user && g->ca >= 0.999f && over_all && !rc->grp && !(rc->surf->rgba16 && rc->surf->hi_state == 1)) {
+            pgb_surface_begin_u8_write(rc->surf);
+            field_close(rc);
+            if (rc->later && !rc->clip_pending &&
+                pgb_later_both(rc->later, rc->surf, rc->clip_ref, in_user, g->ctm, eo, g->lw, g->line_cap, g->line_join, g->miter_limit, g->fr, g->fg, g->fb)) {
+                rc->later_waits = true;
+            } else {
+                later_settle(rc);
+                pgb_raster_both(rc->surf, in_user, g->ctm, eo, g->lw, g->line_cap, g->line_join, g->miter_limit, g->fr, g->fg, g->fb, rc->nthreads);
+            }
+            done = true;
+        } else if (in_user && pgb_path_grow(in_user, g->ctm, eo, g->lw, g->line_cap, g->line_join, g->miter_limit, &grown, rc->nthreads)) {
+            if (grown.subs_len > 0) paint_fill(rc, &grown, g->ctm, eo && !grown.piled);
+            done = true;
+        }
+        pgb_path_free(&grown);
+        pgb_path_free(&user);
+        if (done) return;
+    }
+    if (over_all || !stroke_box(rc, path, path_mat, box)) {
         paint_fill(rc, path, path_mat, eo);
         paint_stroke(rc, path, path_mat);
         return;
@@ -11113,7 +11112,7 @@ typedef struct ir_op {
     uint16_t pad;
     union {
         struct { uint32_t start, cnt; } run;
-        struct { uint32_t pt_start, pt_cnt, sub_start, sub_cnt; } path;
+        struct { uint32_t pt_start, pt_cnt, sub_start, sub_cnt, bends; } path;
         struct { float a, b, c; } f3;
         struct { float cx, cy, r, slack; } disk;
         struct { uint32_t off, len; } text;
@@ -11498,7 +11497,7 @@ static inline bool ir_push_pt(ir_slice *sl, float x, float y) {
 
 static bool ir_flush_lpath(ir_slice *sl, pgb_path *lp) {
     if (lp->subs_len == 0) return true;
-    const size_t n_pts = lp->pts_len + (size_t)lp->n_bends; /* the bends after the points */
+    const size_t bend = sizeof(pgb_bend) / sizeof(pgb_pt), n_pts = lp->pts_len + lp->n_bends * bend; /* the bends after the points */
     if (sl->pts_len + n_pts > sl->pts_cap) {
         size_t nc = sl->pts_cap ? sl->pts_cap * 2u : 1024u;
         while (nc < sl->pts_len + n_pts) nc *= 2u;
@@ -11517,7 +11516,7 @@ static bool ir_flush_lpath(ir_slice *sl, pgb_path *lp) {
     uint32_t sub_base = (uint32_t)sl->subs_len;
     memcpy(sl->pts + pt_base, lp->pts, lp->pts_len * sizeof(pgb_pt));
     memcpy(sl->subs + sub_base, lp->subs, lp->subs_len * sizeof(pgb_subpath));
-    memcpy(sl->pts + pt_base + lp->pts_len, lp->bends, (size_t)lp->n_bends * sizeof(pgb_pt));
+    if (lp->n_bends > 0) memcpy(sl->pts + pt_base + lp->pts_len, lp->bends, lp->n_bends * sizeof(pgb_bend));
     sl->pts_len += n_pts;
     sl->subs_len += lp->subs_len;
     sl->end_cur_x = lp->cur_x; sl->end_cur_y = lp->cur_y;
@@ -11526,7 +11525,7 @@ static bool ir_flush_lpath(ir_slice *sl, pgb_path *lp) {
     ir_op op;
     memset(&op, 0, sizeof(op));
     op.kind = IR_PATH_APPEND;
-    op.flags = (uint8_t)lp->n_bends;
+    op.u.path.bends = (uint32_t)lp->n_bends;
     op.u.path.pt_start = pt_base;
     op.u.path.pt_cnt = (uint32_t)lp->pts_len;
     op.u.path.sub_start = sub_base;
@@ -13089,7 +13088,7 @@ static bool slice_fits(const render_ctx *rc, const ir_wave_ctx *w, const ir_slic
                   (!sl->read_inherited_frgb ||
                    (g->fr == w->init_fr && g->fg == w->init_fg && g->fb == w->init_fb)) &&
                   (!sl->needs_empty_path_at_entry || rc->path.subs_len == 0) &&
-                  (!sl->has_cont || (rc->path.has_cur && rc->path.subs_len > 0));
+                  (!sl->has_cont || (rc->path.has_cur && !rc->path.ended && rc->path.subs_len > 0));
 }
 
 /* A slice that is not going to be used leaves its dots clean for the next one */
@@ -13466,7 +13465,7 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                     }
                     uint32_t dst_pbase = (uint32_t)rc->path.pts_len;
                     const pgb_pt *src_p = sl->pts + op->u.path.pt_start;
-                    for (int b = 0; b < op->flags && rc->path.n_bends < PGB_MAX_BENDS; b++) rc->path.bends[rc->path.n_bends++] = src_p[pcnt + (uint32_t)b];
+                    if (op->u.path.bends > 0) pgb_path_add_bends(&rc->path, (const pgb_bend *)(const void *)(src_p + pcnt), op->u.path.bends, dst_pbase);
                     if (owed.n == (int)(sizeof(owed.c) / sizeof(owed.c[0]))) ir_owed_pay(rc, &owed);
                     owed.c[owed.n].src = src_p;
                     owed.c[owed.n].dst = dst_pbase;
@@ -13486,6 +13485,7 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                         rc->path.cur_x = ls.closed ? sp0.x : sp1.x;
                         rc->path.cur_y = ls.closed ? sp0.y : sp1.y;
                         rc->path.has_cur = true;
+                        rc->path.ended = ls.closed;
                     }
                     break;
                 }

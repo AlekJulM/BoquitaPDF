@@ -54,6 +54,12 @@ t('sh_bg',[(20,20,(0,255,0))],b'/Pattern cs /P scn '+F,b'/Pattern<</P<</PatternT
 t('pat_str',[(250,250,(255,0,0))],b'/Pattern cs /P scn '+F,b'/Pattern<</P 5 0 R>>',{5:S(b'1 0 0 rg (q) pop /A <</B (0 1 0 rg)>> BDC 0 0 50 50 re f EMC',b'/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Resources<<>>')})
 t('dict_str',[(100,250,(255,255,255)),(300,250,(0,0,255)),(450,250,(0,255,0))],b'/A <</B (>> 1 0 0 rg 0 0 200 500 re f )/C<FEFF00A0>>> BDC 0 0 1 rg 200 0 200 500 re f EMC /A <</B<3E3E>/D<</E(\\)>>)>>>> BDC 0 1 0 rg 400 0 100 500 re f EMC')
 t('pat_unc',[(100,250,(255,0,0)),(400,250,(0,0,255))],b'/PC cs 1 0 0 /P scn 0 0 250 500 re f 0 0 1 /P scn 250 0 250 500 re f',b'/ColorSpace<</PC[/Pattern/DeviceRGB]>>/Pattern<</P 5 0 R>>',{5:S(b'0 0 50 50 re f',b'/PatternType 1/PaintType 2/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Resources<<>>')})
+# What follows h starts another subpath, at the point where the closed one did
+B0=(0,0,0)
+t('after_h',[(250,150,W3),(100,200,B0),(250,250,B0)],b'20 w 100 100 m 400 100 l 400 400 l h 100 450 l S')
+t('after_h_c',[(100,200,B0),(250,150,W3),(250,250,B0)],b'20 w 100 100 m 400 100 l 400 400 l h 100 200 100 300 100 450 c S')
+t('after_h_f',[(350,300,B0),(200,150,W3),(60,200,B0)],b'100 100 m 400 100 l 400 400 l h 100 450 l 20 300 l f')
+t('after_re',[(100,300,B0),(60,125,B0),(60,300,W3)],b'20 w 100 100 300 200 re 100 450 l 20 300 l S')
 # CCITT
 def g4(name,align,eob,rows=64):
     H='001'+'00011011'+'000001101010';bits='';out=b''

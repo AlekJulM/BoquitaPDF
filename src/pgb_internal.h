@@ -991,7 +991,10 @@ typedef struct pgb_raw_seg {
     double x0, y0, x1, y1, x2, y2, x3, y3;
 } pgb_raw_seg;
 
-#define PGB_MAX_BENDS 64
+/* What is lost of a curve when it becomes chords. BEND_TURN: at this point it turns, and there is no corner: a stroke is round there.
+ * BEND_START, BEND_END: at this point it starts or ends, going (x, y), which is not the way of its chord */
+enum { BEND_TURN, BEND_START, BEND_END };
+typedef struct pgb_bend { uint32_t at, kind; float x, y; } pgb_bend;
 /* Farther than this from the origin, in pixels, there is no page */
 #define PGB_FAR 4194304.0
 
@@ -1003,6 +1006,7 @@ typedef struct pgb_path {
     double cur_x, cur_y;
     double start_x, start_y;
     bool has_cur;
+    bool ended; /* the last subpath is closed: what comes next starts another one, at the current point */
     pgb_raw_seg raw[64];
     int raw_len;
     bool raw_overflow;
@@ -1010,9 +1014,11 @@ typedef struct pgb_path {
     double straight_tol; /* in units of the points: see pgb_cubic_is_straight. 0: all curves are split alike */
     double px_tol; /* set when the points are already pixels: curves are not split finer than this */
     bool has_deferred_cubics;
-    pgb_pt bends[PGB_MAX_BENDS]; /* points within a curve where it turns sharply: no corners, a stroke is round there */
-    int n_bends;
+    pgb_bend *bends; /* in the order of the points */
+    size_t n_bends, cap_bends;
     bool simple; /* known to go in and out only once anywhere: no outline meets itself or another */
+    bool piled;  /* known to go around no point clockwise: see pgb_piled.inc */
+    size_t ring_from; /* or 0. The outlines from this one on are of a stroke: what any goes around is covered too, whatever the others say */
     bool keep_curves; /* curves are kept as they are: pts has their control points too, that start where ctl says */
     uint32_t *ctl;    /* index << 1, and 1 more if it is only one */
     size_t n_ctl, cap_ctl;
@@ -1052,12 +1058,14 @@ static inline bool pgb_cubic_is_straight(double x0, double y0, double x1, double
 
 void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3);
 void pgb_path_ensure_flat(pgb_path *p);
+void pgb_path_through(const pgb_path *path, pgb_mat m, pgb_path *out);
+bool pgb_path_add_bends(pgb_path *p, const pgb_bend *b, size_t n, uint32_t from); /* their points are counted from `from` */
 int pgb_path_simple_sign(const pgb_path *p);
 bool pgb_path_piece_apart(const pgb_path *p, size_t prev, size_t mid, float ux, float uy, float *hi_prev, float *hi);
 
 static inline void pgb_path_reset(pgb_path *p) {
-    p->pts_len = 0; p->subs_len = 0; p->has_cur = false;
-    p->raw_len = 0; p->raw_overflow = false; p->has_deferred_cubics = false; p->simple = false;
+    p->pts_len = 0; p->subs_len = 0; p->has_cur = p->ended = false;
+    p->raw_len = 0; p->raw_overflow = false; p->has_deferred_cubics = false; p->simple = p->piled = false; p->ring_from = 0;
     p->n_bends = 0; p->n_ctl = 0;
 }
 
@@ -1080,10 +1088,12 @@ static inline void pgb_path_moveto(pgb_path *p, double x, double y) {
     p->cur_x = p->start_x = x;
     p->cur_y = p->start_y = y;
     p->has_cur = true;
+    p->ended = false;
 }
 
 static inline void pgb_path_lineto(pgb_path *p, double x, double y) {
     if (PGB_UNLIKELY(!p->has_cur)) { pgb_path_moveto(p, x, y); return; }
+    if (PGB_UNLIKELY(p->ended)) pgb_path_moveto(p, p->cur_x, p->cur_y);
     if (PGB_UNLIKELY(!p->raw_overflow)) {
         if (p->raw_len < 64) p->raw[p->raw_len++] = (pgb_raw_seg){ 1, x, y, 0, 0, 0, 0, 0, 0 };
         else {
@@ -1115,6 +1125,7 @@ static inline void pgb_path_close(pgb_path *p) {
     }
     p->cur_x = p->start_x;
     p->cur_y = p->start_y;
+    p->ended = true;
 }
 
 static inline void pgb_path_rect(pgb_path *p, double x, double y, double w, double h) {
@@ -1146,7 +1157,7 @@ static inline void pgb_path_rect(pgb_path *p, double x, double y, double w, doub
     }
     p->cur_x = p->start_x = x;
     p->cur_y = p->start_y = y;
-    p->has_cur = true;
+    p->has_cur = p->ended = true;
 }
 
 /* A curve of a path that keeps them: pts[i] is its only control point, or the first of two */
@@ -1275,6 +1286,12 @@ void pgb_over_apply(const pgb_over_map *t, pgb_surface *s, int y0, int y1);
 void pgb_raster_fill_span(const pgb_fill_plan *f, int *y0, int *y1); /* the rows it has, none if y0 >= y1 */
 
 typedef struct pgb_stroke_plan pgb_stroke_plan;
+bool pgb_path_grow(const pgb_path *path, pgb_mat ctm, bool even_odd, double width, int cap, int join, double miter, pgb_path *out, int nthreads);
+void pgb_raster_both(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, bool even_odd, double width, int cap, int join, double miter,
+                     float r, float g, float b, int nthreads);
+pgb_stroke_plan *pgb_raster_both_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm, bool even_odd,
+                                      double width, int cap, int join, double miter, float r, float g, float b,
+                                      pgb_fill_plan **under, pgb_plan_room *room);
 pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm,
                                         double line_width, int line_cap, int line_join, double miter_limit,
                                         const double *dash, int dash_len, double dash_phase,
@@ -1413,6 +1430,9 @@ void pgb_field_rows(const pgb_field_plan *q, pgb_surface *s, const field_rect *r
 bool pgb_field_draw(pgb_surface *s, const field_rect *r, int n, int nthreads);
 bool pgb_later_field(pgb_later *l, const pgb_surface *surf, const field_rect *r, int n);
 bool pgb_later_segs(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_stroke_seg *segs, size_t n);
+/* Filled and stroked with the same colour, opaque */
+bool pgb_later_both(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat ctm, bool even_odd,
+                    double width, int cap, int join, double miter, float r, float g, float b);
 bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat ctm,
                       double width, int cap, int join, double miter,
                       const double *dash, int n_dash, double phase,

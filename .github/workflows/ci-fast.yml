@@ -108,6 +108,9 @@ jobs:
       - name: What is painted inside clips
         run: /tmp/venv/bin/python3 tests/inside.py /tmp/boquita-bin/boquitapdf
 
+      - name: Paths filled and stroked at once
+        run: /tmp/venv/bin/python3 tests/both.py /tmp/boquita-bin/boquitapdf
+
       - name: Lines wider than their segments are long
         run: /tmp/venv/bin/python3 tests/thick_strokes.py /tmp/boquita-bin/boquitapdf
 

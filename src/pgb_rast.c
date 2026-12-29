@@ -4685,7 +4685,7 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src, pgb_mat m, 
  * Path Building (hot ops inlined in pgb_internal.h; cold growth & cubic here)
  * ============================================================================ */
 void pgb_path_init(pgb_path *p) { memset(p, 0, sizeof(*p)); }
-void pgb_path_free(pgb_path *p) { free(p->pts); free(p->subs); free(p->ctl); pgb_shape_free(p->shape); memset(p, 0, sizeof(*p)); }
+void pgb_path_free(pgb_path *p) { free(p->pts); free(p->subs); free(p->ctl); free(p->bends); pgb_shape_free(p->shape); memset(p, 0, sizeof(*p)); }
 
 void pgb_path_grow_pts(pgb_path *p, size_t need) {
     size_t nc = p->pts_cap ? (p->pts_cap + (p->pts_cap >> 1) + 64) : 256;
@@ -4746,24 +4746,80 @@ static void flatten_cubic(pgb_path *p,
     flatten_cubic(p, xm, ym, x123, y123, x23, y23, x3, y3, tol2, depth + 1);
 }
 
-/* A curve, in chords. If its direction may change by a right angle or more it may do so all at once, near a cusp */
+bool pgb_path_add_bends(pgb_path *p, const pgb_bend *b, size_t n, uint32_t from) {
+    if (p->n_bends + n > p->cap_bends) {
+        const size_t cap = (p->n_bends + n) * 2u + 16u;
+        pgb_bend *const v = (pgb_bend *)realloc(p->bends, cap * sizeof(*v));
+        if (!v) return false;
+        p->bends = v;
+        p->cap_bends = cap;
+    }
+    for (size_t i = 0; i < n; i++) {
+        p->bends[p->n_bends] = b[i];
+        p->bends[p->n_bends++].at += from;
+    }
+    return true;
+}
+
+static inline void path_bend(pgb_path *p, size_t at, uint32_t kind, double x, double y) {
+    const pgb_bend b = { (uint32_t)at, kind, (float)x, (float)y };
+    pgb_path_add_bends(p, &b, 1, 0);
+}
+
+/* Adds to `out` what `path` is after `m` */
+void pgb_path_through(const pgb_path *path, pgb_mat m, pgb_path *out) {
+    size_t b = 0;
+    for (size_t i = 0; i < path->subs_len; i++) {
+        const pgb_subpath *const sp = &path->subs[i];
+        for (uint32_t k = 0; k < sp->count; k++) {
+            const uint32_t at = sp->start + k;
+            double x, y;
+            pgb_mat_apply(m, path->pts[at].x, path->pts[at].y, &x, &y);
+            if (k == 0) pgb_path_moveto(out, x, y);
+            else        pgb_path_lineto(out, x, y);
+            while (b < path->n_bends && path->bends[b].at < at) b++;
+            for (; b < path->n_bends && path->bends[b].at == at && out->pts_len > 0; b++) {
+                const pgb_bend v = path->bends[b];
+                path_bend(out, out->pts_len - 1, v.kind, m.a * v.x + m.c * v.y, m.b * v.x + m.d * v.y);
+            }
+        }
+        if (sp->closed) pgb_path_close(out);
+    }
+    pgb_path_ensure_flat(out);
+}
+
+/* Whether the tangent of the angle from u to v is more than 1 / cot, or it is no acute angle */
+static inline bool turns(double cot, double ux, double uy, double vx, double vy) {
+    return !(ux * vx + uy * vy >= cot * fabs(ux * vy - uy * vx));
+}
+
+/* A curve, in chords, and its bends. A pen that goes past its ends the way of a chord instead of its own would leave a wedge there */
 static void flatten_curve(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3, double tol) {
+    const double CORNER = 5.0, END = 50.0;
     const double x0 = p->cur_x, y0 = p->cur_y;
     const double ax = x1 - x0, ay = y1 - y0, bx = x2 - x1, by = y2 - y1, cx = x3 - x2, cy = y3 - y2;
     const size_t from = p->pts_len;
     flatten_cubic(p, x0, y0, x1, y1, x2, y2, x3, y3, tol * tol, 0);
-    if (ax * bx + ay * by >= 0.0 && bx * cx + by * cy >= 0.0 && ax * cx + ay * cy >= 0.0) return;
-    for (size_t i = from; i > 0 && i + 1 < p->pts_len && p->n_bends < PGB_MAX_BENDS; i++) {
-        const pgb_pt *q = p->pts + i;
-        const double ux = (double)q[0].x - q[-1].x, uy = (double)q[0].y - q[-1].y;
-        const double vx = (double)q[1].x - q[0].x, vy = (double)q[1].y - q[0].y;
-        const double dot = ux * vx + uy * vy, cross = ux * vy - uy * vx;
-        if (dot < 10.0 * fabs(cross)) p->bends[p->n_bends++] = *q;
+    if (p->px_tol != 0.0 || from == 0 || p->pts_len <= from) return;
+    double sx = ax, sy = ay, ex = cx, ey = cy;
+    if (sx == 0.0 && sy == 0.0) { sx = x2 - x0; sy = y2 - y0; }
+    if (sx == 0.0 && sy == 0.0) { sx = x3 - x0; sy = y3 - y0; }
+    if (ex == 0.0 && ey == 0.0) { ex = x3 - x1; ey = y3 - y1; }
+    if (ex == 0.0 && ey == 0.0) { ex = x3 - x0; ey = y3 - y0; }
+    const pgb_pt *const q = p->pts;
+    const size_t e = p->pts_len - 1;
+#define WAY(a, b) (double)(a).x - (b).x, (double)(a).y - (b).y /* from b to a */
+    if (turns(END, sx, sy, WAY(q[from], q[from - 1]))) path_bend(p, from - 1, BEND_START, sx, sy);
+    if (turns(CORNER, ax, ay, bx, by) || turns(CORNER, bx, by, cx, cy) || turns(CORNER, ax, ay, cx, cy)) {
+        for (size_t i = from; i < e; i++) if (turns(CORNER, WAY(q[i], q[i - 1]), WAY(q[i + 1], q[i]))) path_bend(p, i, BEND_TURN, 0.0, 0.0);
     }
+    if (turns(END, WAY(q[e], q[e - 1]), ex, ey)) path_bend(p, e, BEND_END, ex, ey);
+#undef WAY
 }
 
 void pgb_path_curveto(pgb_path *p, double x1, double y1, double x2, double y2, double x3, double y3) {
     if (!p->has_cur) pgb_path_moveto(p, x1, y1);
+    else if (p->ended) pgb_path_moveto(p, p->cur_x, p->cur_y);
     if (p->keep_curves) {
         pgb_path_mark_curve(p, p->pts_len, false);
         pgb_path_lineto(p, x1, y1);
@@ -4813,7 +4869,7 @@ void pgb_path_ensure_flat(pgb_path *p) {
     p->pts_len = 0;
     p->subs_len = 0;
     p->n_bends = 0;
-    p->has_cur = false;
+    p->has_cur = p->ended = false;
     for (int i = 0; i < rlen; i++) {
         const pgb_raw_seg *rs = &p->raw[i];
         if (rs->kind == 0) pgb_path_moveto(p, rs->x0, rs->y0);
@@ -4970,6 +5026,8 @@ typedef struct band_scan_ctx {
     const rast_edge *band_edges;
     const uint32_t *band_off;
     line_pair *pairs; /* or NULL. The exact scan leaves here what it sees, W by H, and paints nothing */
+    bool piled; /* the outlines that may overlap only pile up */
+    bool ring;  /* the last of them are of a stroke, and their edges count RING */
 } band_scan_ctx;
 
 static const overlap_box k_everywhere = { -1e30f, 1e30f, -1e30f, 1e30f };
@@ -5281,8 +5339,17 @@ typedef struct row_scratch {
     size_t cap;
 } row_scratch;
 
-/* What the resolved edges are added to. `sign`: that of the signed areas already there */
-typedef struct row_out { int32_t *row; int x0, x1; int32_t sign; bool even_odd; } row_out;
+/* The winding that a turn around a stroke adds, when that goes with an outline that is filled. The turns of the latter are less than
+ * half of it */
+enum { RING = 1 << 14 };
+
+/* What the resolved edges are added to. `sign`: that of the signed areas already there; `most`: turns that the outline may have, and
+ * those beyond are of a stroke */
+typedef struct row_out { int32_t *row; int x0, x1; int32_t sign; bool even_odd; int32_t most; } row_out;
+
+static PGB_ALWAYS_INLINE bool winds_in(const row_out *o, int32_t w) {
+    return o->even_odd ? (w & 1) || w > o->most || w < -o->most : w != 0;
+}
 
 static int cmp_float(const void *a, const void *b) {
     float x = *(const float *)a, y = *(const float *)b;
@@ -5532,13 +5599,13 @@ static inline void row_resolve_pair_span(const row_edge *r0, const row_edge *r1,
                     int32_t td = da_p; da_p = db_p; db_p = td;
                 }
                 int32_t w = w0;
-                bool in0 = o->even_odd ? (w & 1) : (w != 0);
+                bool in0 = winds_in(o, w);
                 w += da_p;
-                bool in1 = o->even_odd ? (w & 1) : (w != 0);
+                bool in1 = winds_in(o, w);
                 if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, PGB_MIN(a0, b0), PGB_MAX(a0, b0), in1 == (o->sign > 0) ? dy : -dy);
                 in0 = in1;
                 w += db_p;
-                in1 = o->even_odd ? (w & 1) : (w != 0);
+                in1 = winds_in(o, w);
                 if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, PGB_MIN(a1, b1), PGB_MAX(a1, b1), in1 == (o->sign > 0) ? dy : -dy);
             }
             (void)ytop;
@@ -5546,13 +5613,13 @@ static inline void row_resolve_pair_span(const row_edge *r0, const row_edge *r1,
         }
     }
     int32_t w = w0;
-    bool in0 = o->even_odd ? (w & 1) : (w != 0);
+    bool in0 = winds_in(o, w);
     w += d0;
-    bool in1 = o->even_odd ? (w & 1) : (w != 0);
+    bool in1 = winds_in(o, w);
     if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, PGB_MIN(xa0, xb0), PGB_MAX(xa0, xb0), in1 == (o->sign > 0) ? WHOLE : -WHOLE);
     in0 = in1;
     w += d1;
-    in1 = o->even_odd ? (w & 1) : (w != 0);
+    in1 = winds_in(o, w);
     if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, PGB_MIN(xa1, xb1), PGB_MAX(xa1, xb1), in1 == (o->sign > 0) ? WHOLE : -WHOLE);
 }
 
@@ -5626,9 +5693,9 @@ static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_
             const int32_t dy = in_parts(yb - ytop) - in_parts(ya - ytop);
             int32_t w = w0;
             for (size_t i = 0; i < m; i++) {
-                bool in0 = o->even_odd ? (w & 1) : (w != 0);
+                bool in0 = winds_in(o, w);
                 w += se[i].dir;
-                bool in1 = o->even_odd ? (w & 1) : (w != 0);
+                bool in1 = winds_in(o, w);
                 if (in0 == in1) continue;
                 float xl = PGB_MIN(se[i].xa, se[i].xb), xr = PGB_MAX(se[i].xa, se[i].xb);
                 row_add_edge(o->row, o->x0, o->x1, xl, xr, in1 == (o->sign > 0) ? dy : -dy);
@@ -5730,7 +5797,7 @@ static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, con
             if (all_span) {
                 net = sum_dir;
                 if (cnt == 1u) {
-                    bool in0 = o->even_odd ? (w & 1) : (w != 0), in1 = o->even_odd ? ((w + net) & 1) : (w + net != 0);
+                    bool in0 = winds_in(o, w), in1 = winds_in(o, w + net);
                     if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, re[a].xl, re[a].xr, in1 == (o->sign > 0) ? WHOLE : -WHOLE);
                 } else if (cnt == 2u) {
                     row_resolve_pair_span(&re[a], &re[a + 1u], ytop, w, o);
@@ -5746,7 +5813,7 @@ static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, con
             }
             if (is_chain(re + a, cnt, ytop, ybot)) {
                 net = re[a].e->dir;
-                bool in0 = o->even_odd ? (w & 1) : (w != 0), in1 = o->even_odd ? ((w + net) & 1) : (w + net != 0);
+                bool in0 = winds_in(o, w), in1 = winds_in(o, w + net);
                 for (size_t i = a; i < b && in0 != in1; i++) {
                     const int32_t dy = row_edge_dy(re[i].e, ytop);
                     row_add_edge(o->row, o->x0, o->x1, re[i].xl, re[i].xr, in1 == (o->sign > 0) ? dy : -dy);
@@ -5766,7 +5833,7 @@ static void row_resolve(row_edge *re, size_t n, float ytop, row_scratch *rs, con
 }
 
 /* The rows of a band marked in doubt: where one of the boxes given reaches, by their true outline */
-static void band_resolve_overlaps(const rast_edge *edges, size_t ne, int by0, int by1, int H, int32_t sign, bool even_odd,
+static void band_resolve_overlaps(const rast_edge *edges, size_t ne, int by0, int by1, int H, int32_t sign, bool even_odd, int32_t turns,
                                   int32_t *add, size_t stride, int x0_b, int x1_b, const uint8_t *doubt,
                                   const overlap_box *box, size_t n_box) {
     enum { SMALL = 64 };
@@ -5834,7 +5901,7 @@ static void band_resolve_overlaps(const rast_edge *edges, size_t ne, int by0, in
                 rs.re[i] = v;
             }
             sort_row_edges(rs.re, n);
-            const row_out o = { add + (size_t)r * stride, x0_b, x1_b, sign, even_odd };
+            const row_out o = { add + (size_t)r * stride, x0_b, x1_b, sign, even_odd, turns };
             row_resolve(rs.re, n, ytop, &rs, &o, box, n_box);
         }
     }
@@ -5874,6 +5941,8 @@ static inline int32_t cover_of(int32_t v, bool even_odd) {
     v = v < 0 ? (int32_t)(0u - (uint32_t)v) : v;
     return v < 0 || v > WHOLE ? WHOLE : v;
 }
+
+#include "pgb_piled.inc"
 
 /* Reusable per-thread scratch for wide band_scan_rows (avoids per-band calloc/mmap/page-faults at high DPI). */
 typedef struct band_tls_scratch {
@@ -6105,7 +6174,7 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
         }
     }
     if (n_near > 0) {
-        band_resolve_overlaps(edges, n_doubt, by0, by1, c->H, c->sign < 0 ? -1 : 1, c->even_odd, add, stride,
+        band_resolve_overlaps(edges, n_doubt, by0, by1, c->H, c->sign < 0 ? -1 : 1, c->even_odd, c->ring ? RING / 2 : INT32_MAX, add, stride,
                               x0_b, x1_b, doubt, near, n_near);
     }
     if (near != near_stk) free(near);
@@ -6113,6 +6182,7 @@ static void band_scan_rows(const band_scan_ctx *c, int band_idx, int r_first, in
     band_rows rows = { add, stride, x0_b, x1_b, by0, by1, n_near > 0 ? doubt : NULL };
     band_add_edges(&rows, edges, n_doubt);
     rows.skip = NULL;
+    if (c->piled && n_doubt > 0) piled_rows(edges, n_doubt, c->H, c->sign, &rows);
     band_add_edges(&rows, edges + n_doubt, ne - n_doubt);
 
     for (int y = by0; y < by1; y++) {
@@ -6144,7 +6214,7 @@ struct pgb_fill_plan {
     pgb_mat ctm;
     pgb_pt pts[32];
     pgb_subpath sub;
-    bool simple;
+    bool simple, piled;
 };
 
 /* Exact continuous-X per-pixel winding scanline rasterizer (SUB_Y = 2) for dense self-overlapping
@@ -6623,7 +6693,7 @@ static bool runs_apart(const mono_run *m, const mono_run *q, const pgb_pt *a, co
 }
 
 /* Most that is looked at of outlines that touch each other */
-enum { NO_AREA = 2, MIXED = 3, MAX_RUNS = 4096, MAX_OUTLINE_PTS = 65536, MAX_OUTLINE_TESTS = 1 << 20 };
+enum { NO_AREA = 2, MIXED = 3, KNOTTED = 9 /* MIXED, and it meets itself */, MAX_RUNS = 4096, MAX_OUTLINE_PTS = 65536, MAX_OUTLINE_TESTS = 1 << 20 };
 
 typedef struct outline_work {
     void *mem;
@@ -6940,7 +7010,7 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
         signs[sub_of[si]] = (int8_t)(out ? d : w > 0 ? 1 : -1);
     }
     for (size_t c = 0; c < ns; c++) if (bad[c]) bad[find_root(up, (uint32_t)c)] = true;
-    for (size_t c = 0; c < ns; c++) if (bad[find_root(up, (uint32_t)c)]) signs[sub_of[c]] = (int8_t)(signs[sub_of[c]] * MIXED);
+    for (size_t c = 0; c < ns; c++) if (bad[find_root(up, (uint32_t)c)]) signs[sub_of[c]] = (int8_t)(signs[sub_of[c]] * (own[c] ? KNOTTED : MIXED));
 #undef COMMON_BOX
     /* Without area: whatever it is added with */
     for (size_t i = 0, c = 0; i < n_subs; i++) {
@@ -7111,8 +7181,10 @@ static void groups_look_task(int idx, int wid, void *v) {
 
 /* Tells apart the outlines that may overlap: those are marked in `mark`, one value each, with SUB_MAY_OVERLAP. For the
  * others adding signed areas is right, all with the sign of *sign, and for those marked too, out of the boxes in
- * `over`. False if it was not looked at */
-static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign, overlap_list *over, int nthreads) {
+ * `over`. False if it was not looked at.
+ * *piles: whether no point has a winding against *sign. So it is if no outline meets itself, and those that turn the other
+ * way are, all along, where the others go around once, and meet none: inside of one there is no other without its own around */
+static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign, overlap_list *over, bool *piles, int nthreads) {
     const size_t n = p->subs_len;
     if (n > 1000000u || p->pts_len >= SUB_MAY_OVERLAP) return false;
     enum { SUB_STK = 64 };
@@ -7183,9 +7255,11 @@ static bool path_find_overlaps(const pgb_path *p, uint32_t *mark, int32_t *sign,
             if (signs[k] != NO_AREA && (pass || signs[k] * signs[k] == 1)) first = signs[k] > 0 ? 1 : -1;
         }
     }
+    *piles = !over->all;
     for (size_t k = 0; k < n; k++) {
         if (signs[k] == NO_AREA || signs[k] == first) continue;
         mark[list[k]] |= SUB_MAY_OVERLAP;
+        *piles = *piles && signs[k] == first * MIXED;
         if (signs[k] * first > 0) continue;
         const pgb_subpath *sp = &p->subs[list[k]]; /* the other way round: all of it */
         overlap_box v = { 1e30f, -1e30f, 1e30f, -1e30f };
@@ -7762,6 +7836,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             plan->sub = path->subs[0];
             plan->sub.start = 0;
             plan->simple = simple;
+            plan->piled = path->piled;
             return;
         }
 
@@ -7960,7 +8035,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         if (cy1_b < y_max) y_max = cy1_b;
     }
     if (sub_ne) sub_ne[path->subs_len - 1] = (uint32_t)ne;
-    enum { FEW_EDGES = 4096, MANY_EDGES = 32768 };
+    const bool ring = path->ring_from > 0 && sub_ne;
+    for (size_t i = ring ? sub_ne[path->ring_from - 1] : ne; i < ne; i++) edges[i].dir *= RING;
+    enum { FEW_EDGES = 4096, MANY_EDGES = 32768, LONG_EDGE = 2 };
     const bool many = ne >= MANY_EDGES;
     if (many) ne = cancel_opposite_edges(edges, ne, sub_ne, path->subs_len);
 
@@ -7986,7 +8063,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     /* Adaptive sub-pixel Y sampling (SUB_Y=4 ONLY when sub-pixel-height horizontal features exist,
      * else SUB_Y=2) and tight band partitioning to minimize AET seeding overhead! */
     int bw = x_max - x_min;
-    bool use_exact = ((ne >= MANY_EDGES || pairs) && bw <= 65535);
+    bool use_exact = ((ne >= MANY_EDGES || pairs) && bw <= 65535 && !ring);
     uint64_t rows = 0, cols = 0; /* that the edges go through, all together */
     if (use_exact) { /* sampled scanlines, only where so many edges share each row that walking them would not pay */
         for (size_t ei = 0; ei < ne; ei++) {
@@ -8080,7 +8157,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     band_scan_ctx bctx = {
         edges, ne, g_row_off, g_row_idx, g_row_max_y1,
         W, H, x_min, x_max, y_min, y_max, band_h, sub_y_cnt, even_odd,
-        surf, out_mask, mask_intersect, r, g, b, alpha, bm, smask, path->simple ? 0 : ne, 0, NULL, 0, NULL, NULL, pairs
+        surf, out_mask, mask_intersect, r, g, b, alpha, bm, smask, path->simple ? 0 : ne, 0, NULL, 0, NULL, NULL, pairs, false, false
     };
     if (pairs && !use_exact) { /* out of memory */
         pairs[0].seen = -1.0f;
@@ -8106,10 +8183,16 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         }
     }
     overlap_list over = { NULL, 0, 0, false };
-    if (!use_exact && !path->simple) {
+    const bool known = path->piled && !even_odd;
+    if (!use_exact && !path->simple && known && dy_sum < LONG_EDGE * (double)ne) { /* to look for overlaps would not pay */
+        bctx.piled = true;
+        bctx.sign = ctm.a * ctm.d - ctm.b * ctm.c > 0.0 ? -1 : 1;
+    } else if (!use_exact && !path->simple) {
         bctx.box = &k_everywhere;
         bctx.n_box = 1;
-        if (sub_ne && path_find_overlaps(path, sub_ne, &bctx.sign, &over, nt)) {
+        bctx.ring = ring;
+        bool piles = false;
+        if (sub_ne && !ring && path_find_overlaps(path, sub_ne, &bctx.sign, &over, &piles, nt)) {
             double det = ctm.a * ctm.d - ctm.b * ctm.c;
             if (det > 0.0) bctx.sign = -bctx.sign; /* the side on the left of an anticlockwise outline goes down */
             bctx.n_doubt = edges_split(edges, ne, path->subs_len, sub_ne);
@@ -8124,7 +8207,12 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                 *q = d;
             }
             if (!over.all) { bctx.box = over.v; bctx.n_box = over.n; }
+            piles = piles || known;
+        } else {
+            piles = known;
         }
+        if (known) bctx.sign = ctm.a * ctm.d - ctm.b * ctm.c > 0.0 ? -1 : 1;
+        if (piles && !even_odd) { bctx.piled = true; bctx.n_box = 0; }
         /* Only outlines that overlap have edges to cancel: the signed areas of the others do it by themselves */
         const bool few = ne < FEW_EDGES || many;
         size_t left = few ? bctx.n_doubt : cancel_opposite_edges(edges, bctx.n_doubt, NULL, 0);
@@ -8248,6 +8336,7 @@ void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
         path.pts_len = path.pts_cap = f->sub.count;
         path.subs_len = path.subs_cap = 1;
         path.simple = f->simple;
+        path.piled = f->piled;
         raster_fill_impl(&s_local, NULL, false, c->W, c->H, &path, f->ctm, c->even_odd, c->r, c->g, c->b, c->alpha, c->bm, c->smask, 1, y0, y1, NULL, NULL);
     } else {
         band_scan_ctx c_local = *c;
@@ -10401,7 +10490,23 @@ static void stroke_emit_cap(pgb_path *out, double px, double py, double dx, doub
     }
 }
 
-typedef struct stroke_pen { pgb_path *out; bool started; const pgb_path *of; } stroke_pen; /* of: the path it follows */
+/* The vertices a stroke gets come from floats, so the last bits of x are free. VERTEX_SOFT: the line has no corner there;
+ * VERTEX_STAYS: without it the line would go another way */
+enum { VERTEX_SOFT = 1, VERTEX_STAYS = 2 };
+static inline double vertex_mark(double x, uint64_t marks) {
+    uint64_t b;
+    memcpy(&b, &x, 8);
+    b |= marks;
+    memcpy(&x, &b, 8);
+    return x;
+}
+static inline bool vertex_is(double x, uint64_t mark) {
+    uint64_t b;
+    memcpy(&b, &x, 8);
+    return (b & mark) != 0;
+}
+
+typedef struct stroke_pen { pgb_path *out; bool started; } stroke_pen;
 
 static void pen_to(stroke_pen *pen, double x, double y) {
     if (pen->started) pgb_path_lineto(pen->out, x, y);
@@ -10538,10 +10643,7 @@ static void stroke_emit_turn(stroke_pen *pen, bool cut, double px, double py, do
         return;
     }
     /* A turn too slight for any join to be told from another, or a miter within its limit: L^2 (1 - cos) >= 2 */
-    const bool sharp = dot < 10.0 * fabs(cross); /* as those that flatten_curve writes down */
-    for (int i = 0; sharp && i < pen->of->n_bends && line_join != 1; i++) {
-        if (pen->of->bends[i].x == (float)px && pen->of->bends[i].y == (float)py) line_join = 1;
-    }
+    if (vertex_is(px, VERTEX_SOFT)) line_join = 1;
     const bool slight = dot > 0.0 && half_w * cross * cross < tol_u;
     if (slight || (line_join == 0 && fabs(cross) > 1e-9 && both > 1e-12 && miter_limit * miter_limit * both >= 2.0)) {
         pen_to(pen, mx, my);
@@ -10555,10 +10657,26 @@ static void stroke_emit_turn(stroke_pen *pen, bool cut, double px, double py, do
     pen_to(pen, bx, by);
 }
 
+/* The wedge that joins the right side of a stroke where it turns to the left, by itself, if it reaches further than the pen */
+static void stroke_emit_wedge(pgb_path *out, double px, double py, double u0x, double u0y, double u1x, double u1y,
+                              double half_w, int line_join, double miter_limit) {
+    const double cross = u0x * u1y - u0y * u1x, both = 1.0 + u0x * u1x + u0y * u1y;
+    if (cross <= 1e-9 || line_join != 0 || both > 1.9 || both <= 1e-12 || miter_limit * miter_limit * both < 2.0 || vertex_is(px, VERTEX_SOFT)) return;
+    const double k = half_w / both;
+    pgb_path_moveto(out, px, py);
+    pgb_path_lineto(out, px + half_w * u0y, py - half_w * u0x);
+    pgb_path_lineto(out, px + (u0y + u1y) * k, py - (u0x + u1x) * k);
+    pgb_path_lineto(out, px + half_w * u1y, py - half_w * u1x);
+    pgb_path_close(out);
+}
+
 /* The outline of a stroked polyline, anticlockwise, into `out` (in user space): all around it if it is open; if it is
- * closed, its right side and, the other way, its left one */
-static void stroke_emit_polyline_outline(pgb_path *out, const pgb_path *of, const double *px, const double *py,
-                                         size_t np, bool closed, double half_w,
+ * closed, its right side and, the other way, its left one.
+ * side: 0, or 1 or -1 for a closed one that is filled too, and has its inside on the left or on the right: then the other side
+ * is what it grows to. What the stroke covers inside is filled, or is within reach of the pen past where the inside ends; all
+ * but the wedges of its joins there, that go with it */
+static void stroke_emit_polyline_outline(pgb_path *out, const double *px, const double *py,
+                                         size_t np, bool closed, int side, double half_w,
                                          int line_cap, int line_join, double miter_limit,
                                          double tol_u) {
     if (np == 0) return;
@@ -10587,20 +10705,27 @@ static void stroke_emit_polyline_outline(pgb_path *out, const pgb_path *of, cons
     if (nv == 1) {
         if (line_cap == 1) stroke_emit_round_dot_path(out, vx[0], vy[0], half_w, tol_u);
     } else if (closed) {
-        stroke_pen right = { out, false, of }, left = { out, false, of };
-        for (size_t k = 0; k < nv; k++) {
+        stroke_pen right = { out, false }, left = { out, false };
+        /* On one side alone there is less to cover the inside of a turn */
+        for (size_t k = 0; k < nv && side != 0; k++) if (line.turn[k] == TURN_CUT_LONG) line.turn[k] = TURN_WHOLE;
+        for (size_t k = 0; k < nv && side >= 0; k++) {
             const size_t p = k ? k - 1 : nv - 1;
             stroke_emit_turn(&right, line.turn[k] & 1, vx[k], vy[k], ux[p], uy[p], ux[k], uy[k], half_w, line_join, miter_limit, tol_u);
         }
-        pgb_path_close(out);
-        for (size_t k = nv; k-- > 0;) {
+        if (side >= 0) pgb_path_close(out);
+        for (size_t k = nv; k-- > 0 && side <= 0;) {
             const size_t p = k ? k - 1 : nv - 1;
             stroke_emit_turn(&left, line.turn[k] & 1, vx[k], vy[k], -ux[k], -uy[k], -ux[p], -uy[p], half_w, line_join, miter_limit, tol_u);
         }
-        pgb_path_close(out);
+        if (side <= 0) pgb_path_close(out);
+        for (size_t k = 0; k < nv && side != 0; k++) {
+            const size_t p = k ? k - 1 : nv - 1;
+            if (side < 0) stroke_emit_wedge(out, vx[k], vy[k], ux[p], uy[p], ux[k], uy[k], half_w, line_join, miter_limit);
+            else          stroke_emit_wedge(out, vx[k], vy[k], -ux[k], -uy[k], -ux[p], -uy[p], half_w, line_join, miter_limit);
+        }
     } else {
         const size_t e = nv - 1, z = nv - 2; /* last vertex, last segment */
-        stroke_pen pen = { out, false, of };
+        stroke_pen pen = { out, false };
         pen_to(&pen, vx[0] + half_w * uy[0], vy[0] - half_w * ux[0]);
         for (size_t k = 1; k < e; k++) {
             stroke_emit_turn(&pen, line.turn[k] & 1, vx[k], vy[k], ux[k - 1], uy[k - 1], ux[k], uy[k], half_w, line_join, miter_limit, tol_u);
@@ -10671,7 +10796,7 @@ static size_t stroke_drop_flat(double *vx, double *vy, size_t n, pgb_mat m, doub
     while (at + 1 < n) {
         const double ox = vx[at], oy = vy[at];
         size_t k = 0, good = 1;
-        for (; k < MOST && at + k + 1 < n; k++) {
+        for (; k < MOST && at + k + 1 < n && !(k > 0 && vertex_is(vx[at + k], VERTEX_STAYS)); k++) {
             const double ux = vx[at + k + 1] - ox, uy = vy[at + k + 1] - oy;
             const double x = m.a * ux + m.c * uy, y = m.b * ux + m.d * uy, len2 = x * x + y * y;
             qx[k] = x; qy[k] = y;
@@ -10696,6 +10821,62 @@ static size_t stroke_drop_flat(double *vx, double *vy, size_t n, pgb_mat m, doub
     return kept;
 }
 
+/* The bends of an outline: from the first of its points on */
+static size_t first_bend(const pgb_path *path, uint32_t at) {
+    size_t lo = 0, hi = path->n_bends;
+    while (lo < hi) { const size_t m = (lo + hi) / 2u; if (path->bends[m].at < at) lo = m + 1u; else hi = m; }
+    return lo;
+}
+
+/* No more than these many vertices */
+static size_t stroke_vertices_most(const pgb_path *path, const pgb_subpath *sp) {
+    return path->n_bends ? sp->count + first_bend(path, sp->start + sp->count) - first_bend(path, sp->start) : sp->count;
+}
+
+/* The vertices of an outline that is stroked, without those that are the same as the one before, or nearer than `thin` pixels.
+ * Next to where a curve starts or ends there is one more, so that it does the way it should */
+static size_t stroke_vertices(const pgb_path *path, const pgb_subpath *sp, pgb_mat ctm, double same, double thin, double *vx, double *vy) {
+    const double PART = 0.1; /* of the chord */
+    const pgb_pt *const pts = path->pts + sp->start;
+    size_t nv = 0, b = path->n_bends ? first_bend(path, sp->start) : 0;
+    const pgb_bend *start = NULL;
+    for (size_t i = 0; i < sp->count; i++) {
+        const double px = pts[i].x, py = pts[i].y;
+        const pgb_bend *turn = NULL, *next = NULL, *end = NULL;
+        for (; b < path->n_bends && path->bends[b].at <= sp->start + i; b++) {
+            const pgb_bend *const v = &path->bends[b];
+            if (v->at < sp->start + i) continue;
+            if (v->kind == BEND_TURN) turn = v; else if (v->kind == BEND_START) next = v; else end = v;
+        }
+        if (!isfinite(px) || !isfinite(py)) continue;
+        const double chord = nv ? hypot(px - vx[nv - 1], py - vy[nv - 1]) : 0.0;
+        if (nv == 0 || chord > same) {
+            if (thin > 0.0) {
+                if (nv > 0 && stroke_too_near(ctm, px - vx[nv - 1], py - vy[nv - 1], thin)) {
+                    if (i + 1 < sp->count) continue;
+                    if (nv > 1) nv--; /* the end is where it is */
+                }
+                start = end = NULL;
+            }
+            const double ox = nv ? vx[nv - 1] : px, oy = nv ? vy[nv - 1] : py;
+            const pgb_bend *const way[2] = { nv ? start : NULL, nv ? end : NULL };
+            for (int k = 0; k < 2; k++) {
+                if (!way[k]) continue;
+                const double l = hypot(way[k]->x, way[k]->y), t = PART * chord / l;
+                if (!(l > 0.0 && l < INFINITY) || !isfinite(t)) continue;
+                vx[nv] = vertex_mark(k ? px - way[k]->x * t : ox + way[k]->x * t, VERTEX_SOFT | VERTEX_STAYS);
+                vy[nv++] = k ? py - way[k]->y * t : oy + way[k]->y * t;
+            }
+            vx[nv] = px; vy[nv] = py; nv++;
+            start = NULL;
+        }
+        if (turn) vx[nv - 1] = vertex_mark(vx[nv - 1], VERTEX_SOFT);
+        if (next) start = next;
+    }
+    if (sp->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= same) nv--;
+    return nv;
+}
+
 typedef struct stroke_outline_ctx {
     const pgb_path *path;
     pgb_path *parts;
@@ -10717,8 +10898,7 @@ static void stroke_outline_chunk_task(int bi, int wid, void *v) {
     for (size_t si = lo; si < hi; si++) {
         const pgb_subpath *sp = &path->subs[si];
         if (sp->count == 0) continue;
-        const pgb_pt *pts = path->pts + sp->start;
-        size_t cap_v = sp->count;
+        size_t cap_v = stroke_vertices_most(path, sp);
         double *vx = (cap_v <= 64) ? vx_stk : (double *)malloc(cap_v * sizeof(double));
         double *vy = (cap_v <= 64) ? vy_stk : (double *)malloc(cap_v * sizeof(double));
         if (!vx || !vy) {
@@ -10726,30 +10906,14 @@ static void stroke_outline_chunk_task(int bi, int wid, void *v) {
             if (vy != vy_stk) free(vy);
             continue;
         }
-        size_t nv = 0;
-        for (size_t i = 0; i < sp->count; i++) {
-            double px = pts[i].x, py = pts[i].y;
-            if (!isfinite(px) || !isfinite(py)) continue;
-            if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > c->same) {
-                if (nv > 0 && c->thin > 0.0 && stroke_too_near(c->ctm, px - vx[nv - 1], py - vy[nv - 1], c->thin)) {
-                    if (i + 1 < sp->count) continue;
-                    if (nv > 1) nv--;
-                }
-                vx[nv] = px;
-                vy[nv] = py;
-                nv++;
-            }
-        }
-        if (sp->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= c->same) {
-            nv--;
-        }
+        size_t nv = stroke_vertices(path, sp, c->ctm, c->same, c->thin, vx, vy);
         nv = stroke_drop_flat(vx, vy, nv, c->ctm, c->half_w);
         if (nv == 1) {
             if ((sp->count >= 2 || sp->closed) && c->line_cap == 1) {
                 stroke_emit_round_dot_path(out, vx[0], vy[0], c->half_w, c->tol_u);
             }
         } else if (nv >= 2) {
-            stroke_emit_polyline_outline(out, path, vx, vy, nv, sp->closed,
+            stroke_emit_polyline_outline(out, vx, vy, nv, sp->closed, 0,
                                          c->half_w, c->line_cap, c->line_join, c->miter_limit, c->tol_u);
         }
         if (vx != vx_stk) free(vx);
@@ -10800,17 +10964,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         if (dash_len <= 0) { /* that pixel is the same in every direction, also when the CTM stretches */
             pgb_path page;
             pgb_path_init(&page);
-            for (size_t i = 0; i < path->subs_len; i++) {
-                const pgb_subpath *sp = &path->subs[i];
-                for (uint32_t k = 0; k < sp->count; k++) {
-                    double x, y;
-                    pgb_mat_apply(ctm, path->pts[sp->start + k].x, path->pts[sp->start + k].y, &x, &y);
-                    if (k == 0) pgb_path_moveto(&page, x, y);
-                    else pgb_path_lineto(&page, x, y);
-                }
-                if (sp->closed) pgb_path_close(&page);
-            }
-            pgb_path_ensure_flat(&page);
+            pgb_path_through(path, ctm, &page);
             pgb_raster_stroke(surf, &page, pgb_mat_ident(), PGB_THINNEST_PX, line_cap, line_join, miter_limit,
                               NULL, 0, 0.0, r, g, b, alpha, bm, smask, nthreads);
             pgb_path_free(&page);
@@ -10884,7 +11038,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     /* All that a stroke covers, in one outline; not needed for a single segment, that is a box or a capsule */
     size_t n_seg = 0;
     for (size_t i = 0; i < path->subs_len && n_seg < 2; i++) n_seg += path->subs[i].count > 1 ? path->subs[i].count - (path->subs[i].closed ? 0u : 1u) : 0;
-    bool use_outline = !isotropic || n_seg > 1 || (has_dash && wpx >= 0.75);
+    bool use_outline = !isotropic || n_seg > 1 || path->n_bends > 0 || (has_dash && wpx >= 0.75);
     /* Guard huge path counts (e.g. hairline maps) from building massive outline paths */
     double thin = 0.0; /* vertices this near the one before, in pixels, add nothing */
     if (use_outline && path->pts_len > MAX_STROKE_PTS) {
@@ -10967,6 +11121,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         for (int b = 0; b < n_parts; b++) pgb_path_free(&parts[b]);
         if (outline_inited) {
             if (outline.subs_len > 0) {
+                outline.piled = true;
                 pgb_raster_fill(surf, &outline, ctm, false, r, g, b, eff_alpha, bm, smask, nthreads);
             }
             pgb_path_free(&outline);
@@ -10978,11 +11133,10 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     for (size_t si = 0; si < path->subs_len; si++) {
         const pgb_subpath *sp = &path->subs[si];
         if (sp->count == 0) continue;
-        const pgb_pt *pts = path->pts + sp->start;
 
         /* Clean consecutive duplicate vertices in user space to detect degenerate zero-length subpaths */
         double vx_stk[64], vy_stk[64];
-        size_t cap_v = sp->count;
+        size_t cap_v = stroke_vertices_most(path, sp);
         double *vx = (cap_v <= 64) ? vx_stk : (double *)malloc(cap_v * sizeof(double));
         double *vy = (cap_v <= 64) ? vy_stk : (double *)malloc(cap_v * sizeof(double));
         if (!vx || !vy) {
@@ -10990,23 +11144,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
             if (vy != vy_stk) free(vy);
             continue;
         }
-        size_t nv = 0;
-        for (size_t i = 0; i < sp->count; i++) {
-            double px = pts[i].x, py = pts[i].y;
-            if (!isfinite(px) || !isfinite(py)) continue;
-            if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > same) {
-                if (nv > 0 && thin > 0.0 && stroke_too_near(ctm, px - vx[nv - 1], py - vy[nv - 1], thin)) {
-                    if (i + 1 < sp->count) continue;
-                    if (nv > 1) nv--; /* the end is where it is */
-                }
-                vx[nv] = px;
-                vy[nv] = py;
-                nv++;
-            }
-        }
-        if (sp->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= same) {
-            nv--;
-        }
+        size_t nv = stroke_vertices(path, sp, ctm, same, thin, vx, vy);
 
         if (!has_dash) nv = stroke_drop_flat(vx, vy, nv, ctm, half_w);
 
@@ -11046,7 +11184,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         if (!has_dash) {
             if (use_outline) {
                 if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
-                stroke_emit_polyline_outline(&outline, path, vx, vy, nv, sp->closed,
+                stroke_emit_polyline_outline(&outline, vx, vy, nv, sp->closed, 0,
                                              half_w, line_cap, line_join, miter_limit, tol_u);
             } else {
                 for (size_t i = 0; i < nseg; i++) {
@@ -11144,8 +11282,9 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                 if (use_outline) {
                     pgb_path whole;
                     pgb_path_init(&whole);
-                    stroke_emit_polyline_outline(&whole, path, vx, vy, nv, sp->closed,
+                    stroke_emit_polyline_outline(&whole, vx, vy, nv, sp->closed, 0,
                                                  half_w, line_cap, line_join, miter_limit, tol_u);
+                    whole.piled = true;
                     pgb_raster_fill(surf, &whole, ctm, false, r, g, b, d_alpha, bm, smask, nthreads);
                     pgb_path_free(&whole);
                 }
@@ -11221,6 +11360,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                             double f0 = t / slen, f1 = (t + step) / slen;
                             double ax = ux0 + (ux1 - ux0) * f0, ay = uy0 + (uy1 - uy0) * f0;
                             double bx = ux0 + (ux1 - ux0) * f1, by = uy0 + (uy1 - uy0) * f1;
+                            if (step == slen - t) { bx = ux1; by = uy1; } /* the vertex itself */
                             if (use_outline) {
                                 if (cur_n == 0) {
                                     cur_dx[0] = ax; cur_dy[0] = ay; cur_n = 1;
@@ -11229,7 +11369,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                                     cur_dx[cur_n] = bx; cur_dy[cur_n] = by; cur_n++;
                                 } else {
                                     if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
-                                    stroke_emit_polyline_outline(&outline, path, cur_dx, cur_dy, cur_n, false,
+                                    stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false, 0,
                                                                  half_w, line_cap, line_join, miter_limit, tol_u);
                                     cur_dx[0] = cur_dx[cur_n - 1]; cur_dy[0] = cur_dy[cur_n - 1];
                                     cur_dx[1] = bx; cur_dy[1] = by; cur_n = 2;
@@ -11246,7 +11386,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                         if (rem <= tiny) {
                             if (on && use_outline && cur_n >= 2) {
                                 if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
-                                stroke_emit_polyline_outline(&outline, path, cur_dx, cur_dy, cur_n, false,
+                                stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false, 0,
                                                              half_w, line_cap, line_join, miter_limit, tol_u);
                                 cur_n = 0;
                             }
@@ -11258,7 +11398,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                 }
                 if (use_outline && cur_n >= 2) {
                     if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
-                    stroke_emit_polyline_outline(&outline, path, cur_dx, cur_dy, cur_n, false,
+                    stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false, 0,
                                                  half_w, line_cap, line_join, miter_limit, tol_u);
                 }
             }
@@ -11277,6 +11417,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
 
     if (outline_inited) {
         if (outline.subs_len > 0) {
+            outline.piled = true;
             pgb_raster_fill(surf, &outline, ctm, false, r, g, b, eff_alpha, bm, smask, nthreads);
         }
         pgb_path_free(&outline);
@@ -11345,17 +11486,7 @@ pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, 
         /* Hairline 0-width solid stroke: transform to device space at PGB_THINNEST_PX just like pgb_raster_stroke */
         pgb_path page;
         pgb_path_init(&page);
-        for (size_t i = 0; i < path->subs_len; i++) {
-            const pgb_subpath *sub = &path->subs[i];
-            for (uint32_t k = 0; k < sub->count; k++) {
-                double x, y;
-                pgb_mat_apply(ctm, path->pts[sub->start + k].x, path->pts[sub->start + k].y, &x, &y);
-                if (k == 0) pgb_path_moveto(&page, x, y);
-                else pgb_path_lineto(&page, x, y);
-            }
-            if (sub->closed) pgb_path_close(&page);
-        }
-        pgb_path_ensure_flat(&page);
+        pgb_path_through(path, ctm, &page);
         pgb_stroke_plan *res = pgb_raster_stroke_plan(surf, clip, &page, pgb_mat_ident(), PGB_THINNEST_PX,
                                                       line_cap, line_join, miter_limit, NULL, 0, 0.0,
                                                       r, g, b, alpha, bm, smask, room);
@@ -11420,7 +11551,7 @@ pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, 
     for (size_t i = 0; i < path->subs_len && n_seg < 2; i++) {
         n_seg += path->subs[i].count > 1 ? path->subs[i].count - (path->subs[i].closed ? 0u : 1u) : 0;
     }
-    bool use_outline = !isotropic || n_seg > 1 || (has_dash && wpx >= 0.75);
+    bool use_outline = !isotropic || n_seg > 1 || path->n_bends > 0 || (has_dash && wpx >= 0.75);
     double thin = 0.0;
     if (use_outline && path->pts_len > MAX_STROKE_PTS) {
         if (!has_dash) {
@@ -11488,36 +11619,24 @@ pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, 
     for (size_t si = 0; si < path->subs_len; si++) {
         const pgb_subpath *sub = &path->subs[si];
         if (sub->count == 0) continue;
-        const pgb_pt *pts = path->pts + sub->start;
         double vx_stk[64], vy_stk[64];
-        double *vx = sub->count <= 64 ? vx_stk : (double *)malloc(sub->count * sizeof(double));
-        double *vy = sub->count <= 64 ? vy_stk : (double *)malloc(sub->count * sizeof(double));
+        const size_t cap_v = stroke_vertices_most(path, sub);
+        double *vx = cap_v <= 64 ? vx_stk : (double *)malloc(cap_v * sizeof(double));
+        double *vy = cap_v <= 64 ? vy_stk : (double *)malloc(cap_v * sizeof(double));
         if (!vx || !vy) {
             if (vx != vx_stk) free(vx);
             if (vy != vy_stk) free(vy);
             pgb_path_free(&outline);
             return NULL;
         }
-        size_t nv = 0;
-        for (size_t i = 0; i < sub->count; i++) {
-            double px = pts[i].x, py = pts[i].y;
-            if (!isfinite(px) || !isfinite(py)) continue;
-            if (nv == 0 || hypot(px - vx[nv - 1], py - vy[nv - 1]) > same) {
-                if (nv > 0 && thin > 0.0 && stroke_too_near(ctm, px - vx[nv - 1], py - vy[nv - 1], thin)) {
-                    if (i + 1 < sub->count) continue;
-                    if (nv > 1) nv--;
-                }
-                vx[nv] = px; vy[nv] = py; nv++;
-            }
-        }
-        if (sub->closed && nv > 1 && hypot(vx[nv - 1] - vx[0], vy[nv - 1] - vy[0]) <= same) nv--;
+        size_t nv = stroke_vertices(path, sub, ctm, same, thin, vx, vy);
         nv = stroke_drop_flat(vx, vy, nv, ctm, half_w);
         if (nv == 1) {
             if ((sub->count >= 2 || sub->closed) && line_cap == 1) {
                 stroke_emit_round_dot_path(&outline, vx[0], vy[0], half_w, tol_u);
             }
         } else if (nv >= 2) {
-            stroke_emit_polyline_outline(&outline, path, vx, vy, nv, sub->closed,
+            stroke_emit_polyline_outline(&outline, vx, vy, nv, sub->closed, 0,
                                          half_w, line_cap, line_join, miter_limit, tol_u);
         }
         if (vx != vx_stk) free(vx);
@@ -11531,6 +11650,7 @@ pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, 
         return sp;
     }
 
+    outline.piled = true;
     pgb_fill_plan *fp = pgb_raster_fill_plan(surf, clip, &outline, ctm, false, r, g, b, eff_alpha, bm, smask, room);
     pgb_path_free(&outline);
     if (!fp) return NULL;
@@ -11540,6 +11660,126 @@ pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, 
     sp->kind = STROKE_PLAN_FILL;
     sp->fp = fp;
     pgb_raster_fill_span(fp, &sp->y_min, &sp->y_max);
+    return sp;
+}
+
+/* What is covered by filling a path and stroking it, in one: fill it with the same rule unless it is `piled`: then with the nonzero
+ * one. It is the outline grown by half the width, or, where the stroke does not go all around or cuts the corners, the path and the
+ * whole stroke together: they only pile up, if no point of the path has a winding against the others'. If that is not known, the
+ * path and its stroke, the edges of which count for more. False if it cannot be done */
+bool pgb_path_grow(const pgb_path *path, pgb_mat ctm, bool even_odd, double width, int cap, int join, double miter, pgb_path *out, int nthreads) {
+    const double scale = pgb_mat_scale(ctm), half_w = 0.5 * width;
+    if (path->has_deferred_cubics || path->subs_len == 0 || path->pts_len > MAX_STROKE_PTS || !isfinite(scale) || scale <= 1e-18 ||
+        !isfinite(width) || width * scale <= 0.0) return false;
+    if (!isfinite(miter) || miter <= 0.0) miter = 10.0;
+    else if (miter < 1.0) miter = 1.0;
+    int32_t sign = 0;
+    bool piles = path->simple;
+    if (path->simple) {
+        double area = 0.0;
+        for (size_t i = 0; i < path->subs_len; i++) {
+            const pgb_subpath *const sp = &path->subs[i];
+            const pgb_pt *const q = path->pts + sp->start;
+            for (uint32_t k = 2; k < sp->count; k++) {
+                area += ((double)q[k - 1].x - q[0].x) * ((double)q[k].y - q[0].y) - ((double)q[k].x - q[0].x) * ((double)q[k - 1].y - q[0].y);
+            }
+        }
+        sign = area > 0.0 ? 1 : -1;
+    } else {
+        overlap_list over = { NULL, 0, 0, false };
+        uint32_t *const mark = (uint32_t *)calloc(path->subs_len, sizeof(*mark));
+        piles = mark && path_find_overlaps(path, mark, &sign, &over, &piles, nthreads) && piles;
+        /* Around no point twice: both rules are one */
+        for (size_t i = 0; i < path->subs_len && piles && even_odd; i++) piles = (mark[i] & SUB_MAY_OVERLAP) == 0;
+        free(mark);
+        free(over.v);
+        if (sign == 0) sign = 1; /* none has an area */
+        if (!piles && path->pts_len > RING) return false;
+    }
+    if (!piles) {
+        for (size_t si = 0; si < path->subs_len; si++) {
+            const pgb_subpath *const sp = &path->subs[si];
+            if (sp->count < 3) continue;
+            for (uint32_t k = 0; k < sp->count; k++) {
+                const pgb_pt *const q = &path->pts[sp->start + k];
+                if (k == 0) pgb_path_moveto(out, q->x, q->y); else pgb_path_lineto(out, q->x, q->y);
+            }
+            pgb_path_close(out);
+        }
+        out->ring_from = out->subs_len;
+    }
+    const double same = fmin(1e-9, 1e-9 / scale), tol_u = 0.01 / scale;
+    double stk[2 * 256], *v = stk;
+    size_t cap_v = 256;
+    for (size_t si = 0; si < path->subs_len; si++) {
+        const pgb_subpath *const sp = &path->subs[si];
+        const size_t most = stroke_vertices_most(path, sp);
+        if (most > cap_v) {
+            if (v != stk) free(v);
+            cap_v = most;
+            v = (double *)malloc(2u * cap_v * sizeof(double));
+            if (!v) return false;
+        }
+        double *const vx = v, *const vy = v + cap_v;
+        size_t nv = stroke_vertices(path, sp, ctm, same, 0.0, vx, vy);
+        const bool whole = !sp->closed || join == 2 || !piles;
+        if (whole && piles && nv > 2) {
+            for (size_t i = 0; i < nv; i++) {
+                const size_t k = sign > 0 ? i : nv - 1u - i;
+                if (i == 0) pgb_path_moveto(out, vx[k], vy[k]); else pgb_path_lineto(out, vx[k], vy[k]);
+            }
+            pgb_path_close(out);
+        }
+        nv = stroke_drop_flat(vx, vy, nv, ctm, half_w);
+        if (nv == 1) {
+            if (cap == 1 && (sp->count >= 2 || sp->closed)) stroke_emit_round_dot_path(out, vx[0], vy[0], half_w, tol_u);
+        } else if (nv >= 2) {
+            stroke_emit_polyline_outline(out, vx, vy, nv, sp->closed, whole ? 0 : sign, half_w, cap, join, miter, tol_u);
+        }
+    }
+    if (v != stk) free(v);
+    if (out->ring_from == out->subs_len) out->ring_from = 0; /* no stroke */
+    else if (out->ring_from == 0) out->piled = true;
+    return true;
+}
+
+/* A path filled and stroked with the same colour, opaque */
+void pgb_raster_both(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, bool even_odd, double width, int cap, int join, double miter,
+                     float r, float g, float b, int nthreads) {
+    pgb_path grown;
+    pgb_path_init(&grown);
+    if (pgb_path_grow(path, ctm, even_odd, width, cap, join, miter, &grown, nthreads)) {
+        if (grown.subs_len > 0) pgb_raster_fill(surf, &grown, ctm, even_odd && !grown.piled, r, g, b, 1.0f, PGB_BM_NORMAL, NULL, nthreads);
+    } else {
+        pgb_raster_fill(surf, path, ctm, even_odd, r, g, b, 1.0f, PGB_BM_NORMAL, NULL, nthreads);
+        pgb_raster_stroke(surf, path, ctm, width, cap, join, miter, NULL, 0, 0.0, r, g, b, 1.0f, PGB_BM_NORMAL, NULL, nthreads);
+    }
+    pgb_path_free(&grown);
+}
+
+/* The same in rows. *under: what has to be drawn before, or NULL */
+pgb_stroke_plan *pgb_raster_both_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm, bool even_odd,
+                                      double width, int cap, int join, double miter, float r, float g, float b,
+                                      pgb_fill_plan **under, pgb_plan_room *room) {
+    *under = NULL;
+    pgb_path grown;
+    pgb_path_init(&grown);
+    pgb_stroke_plan *sp = NULL;
+    if (pgb_path_grow(path, ctm, even_odd, width, cap, join, miter, &grown, 1)) {
+        pgb_fill_plan *const fp = grown.subs_len > 0 ? pgb_raster_fill_plan(surf, clip, &grown, ctm, even_odd && !grown.piled, r, g, b, 1.0f, PGB_BM_NORMAL, NULL, room) : NULL;
+        sp = fp || grown.subs_len == 0 ? (pgb_stroke_plan *)plan_room_take(room, sizeof(*sp)) : NULL;
+        if (sp) memset(sp, 0, sizeof(*sp));
+        if (sp && fp) {
+            sp->kind = STROKE_PLAN_FILL;
+            sp->fp = fp;
+            pgb_raster_fill_span(fp, &sp->y_min, &sp->y_max);
+        }
+    } else {
+        *under = pgb_raster_fill_plan(surf, clip, path, ctm, even_odd, r, g, b, 1.0f, PGB_BM_NORMAL, NULL, room);
+        if (*under) sp = pgb_raster_stroke_plan(surf, clip, path, ctm, width, cap, join, miter, NULL, 0, 0.0, r, g, b, 1.0f, PGB_BM_NORMAL, NULL, room);
+        if (!sp) *under = NULL;
+    }
+    pgb_path_free(&grown);
     return sp;
 }
 
