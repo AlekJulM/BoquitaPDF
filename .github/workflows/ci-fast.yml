@@ -96,6 +96,12 @@ jobs:
       - name: Clips one inside another
         run: /tmp/venv/bin/python3 tests/nested_clips.py /tmp/boquita-bin/boquitapdf
 
+      - name: Layers inside layers, point by point
+        run: /tmp/venv/bin/python3 tests/trees.py /tmp/boquita-bin/boquitapdf
+
+      - name: Rectangles, text and lines drawn by strips
+        run: /tmp/venv/bin/python3 tests/mixed.py /tmp/boquita-bin/boquitapdf
+
       - name: Lines wider than their segments are long
         run: /tmp/venv/bin/python3 tests/thick_strokes.py /tmp/boquita-bin/boquitapdf
 

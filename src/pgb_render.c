@@ -822,7 +822,9 @@ static inline void gs_init_default(gs_state *g, pgb_mat ctm) {
 
 #include "pgb_field.inc"
 #include "pgb_support.inc"
+typedef struct layer_tree layer_tree;
 typedef struct render_ctx {
+    layer_tree *tree; /* or NULL: what is laid is only being found out */
     pgb_field *field;
     bool field_error;
     bool repeat_do, proved_opaque, proved_stamp;
@@ -1027,15 +1029,6 @@ static void ensure_bg_cleared(render_ctx *rc) {
     }
 }
 
-/* What comes covers all of the page */
-static inline void bg_not_needed(render_ctx *rc) {
-    /* The old overwrite test tolerates a tiny uncovered margin and nearly
-     * opaque alpha. Continuous integration must have a defined backdrop. */
-    if (rc->field && rc->bg_pending) { ensure_bg_cleared(rc); return; }
-    if (rc->bg_pending && rc->paper) pgb_paper_give_up(rc->paper);
-    rc->bg_pending = false;
-}
-
 static inline void ensure_bg_for_later(render_ctx *rc) {
     if (PGB_UNLIKELY(rc->bg_pending)) {
         if (rc->later && !rc->grp && !rc->surf->rgba16) {
@@ -1046,6 +1039,15 @@ static inline void ensure_bg_for_later(render_ctx *rc) {
             ensure_bg_cleared(rc);
         }
     }
+}
+
+/* What comes covers all of the page */
+static inline void bg_not_needed(render_ctx *rc) {
+    /* The old overwrite test tolerates a tiny uncovered margin and nearly
+     * opaque alpha. Continuous integration must have a defined backdrop. */
+    if (rc->field && rc->bg_pending) { ensure_bg_for_later(rc); return; }
+    if (rc->bg_pending && rc->paper) pgb_paper_give_up(rc->paper);
+    rc->bg_pending = false;
 }
 
 static inline bool path_covers_full_surface_opaque_rect(const pgb_path *path, pgb_mat ctm,
@@ -1411,6 +1413,15 @@ static void later_settle(render_ctx *rc) {
     }
 }
 
+/* Something else is painted over the rectangles: they wait with it, as one more job, if there is a list */
+static void field_close(render_ctx *rc) {
+    pgb_field *const f=rc->field;
+    if (!f || !f->n) return;
+    if (rc->later && !rc->grp && !rc->surf->rgba16 && f->n<=FIELD_LIMIT && f->surface==rc->surf &&
+        pgb_later_field(rc->later,rc->surf,field_rects(f),f->n)) f->n=0;
+    else later_settle(rc);
+}
+
 static void flush_dot_batch(render_ctx *rc) {
     if (rc->dot_active) later_settle(rc);
     if (rc->dot_active && rc->dot_specks) {
@@ -1501,7 +1512,7 @@ static inline void flush_stroke_batch(render_ctx *rc) {
 
 /* The same, when what comes next may wait too, or paints nothing: they join what waits if they can */
 static void flush_stroke_batch_later(render_ctx *rc) {
-    if (rc->stroke_len && rc->field && rc->field->n) later_settle(rc);
+    if (rc->stroke_len) field_close(rc);
     if (rc->stroke_len > 0 && !rc->dot_active && !rc->md_flushed && !rc->grp && !rc->surf->rgba16 && rc->later) {
         ensure_bg_for_later(rc);
         if (pgb_later_segs(rc->later, rc->surf, rc->clip_ref, rc->stroke_batch, rc->stroke_len)) {
@@ -5898,6 +5909,8 @@ static void cut_side(pgb_surface *t, bool across_x, bool low, double at) {
     }
 }
 
+#include "pgb_tree.inc"
+
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
                                   pgb_mat ctm, pgb_surface *dst, pgb_group_plane *parent_grp,
                                   double alpha, pgb_blend_mode bm, const uint8_t *smask,
@@ -6056,6 +6069,15 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     int wx0 = pgb_ifloor(fmax(bminx, (double)dcx0)), wy0 = pgb_ifloor(fmax(bminy, (double)dcy0));
     int wx1 = pgb_iceil(fmin(bmaxx, (double)dcx1)), wy1 = pgb_iceil(fmin(bmaxy, (double)dcy1));
     if (wx1 <= wx0 || wy1 <= wy0) return 0;
+    if (is_group && !parent_grp && doc->tex_nesting == 0 && !doc->tree_open && form_nests_groups(doc, form_obj) && form_may_use_backdrop(doc, form_obj)) {
+        pgb_surface s = { .w = wx1 - wx0, .h = wy1 - wy0, .hi_state = 1 };
+        s.rgba16 = (uint16_t *)malloc((size_t)s.w * (size_t)s.h * 8u);
+        const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)wx0, -(double)wy0 }, back = { 1.0, 0.0, 0.0, 1.0, (double)wx0, (double)wy0 };
+        const bool drawn = s.rgba16 && draw_as_tree(doc, form_obj_num, form_obj, pgb_mat_mul(full_ctm, shift), s.w, s.h, s.rgba16, nthreads, depth);
+        if (drawn) pgb_composite_surface(dst, &s, back, alpha, bm, smask, nthreads);
+        free(s.rgba16);
+        if (drawn) return 0;
+    }
     bool window = (proj_w > 1.05 * max_dim || proj_h > 1.05 * max_dim) && doc->window_groups < 1000;
     bool keep_window = false, cut_sides = false;
     uint64_t kept_as = look;
@@ -8030,14 +8052,14 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
             return;
         }
         if (rc->field->n>=FIELD_LIMIT) {
-            later_settle(rc);
+            field_close(rc);
             if (field_record(rc->field,path,path_mat,g->fr,g->fg,g->fb,g->ca)) {
                 rc->later_waits=true;
                 return;
             }
         }
     }
-    if (rc->field && rc->field->n) later_settle(rc);
+    field_close(rc);
     if (rc->later && !rc->grp && !keep_hi && !g->fill_is_pat && !rc->clip_pending &&
         pgb_later_fill(rc->later, rc->surf, rc->clip_ref, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, g->smask_ref)) {
         rc->later_waits = true;
@@ -8135,7 +8157,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
         pgb_path_ensure_flat(&user);
         path = &user;
     }
-    if (rc->field && rc->field->n) later_settle(rc);
+    field_close(rc);
     if (rc->later && !rc->grp && !keep_hi && !g->stroke_is_pat && !rc->clip_pending && path->subs_len < 4096 && /* those may be hairlines */
         pgb_later_stroke(rc->later, rc->surf, rc->clip_ref, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit, gs_dash(g), g->dash_len,
                          g->dash_phase, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, g->smask_ref)) {
@@ -9339,6 +9361,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                     rc->doc->forms_open[rc->doc->n_forms_open++] = xnum;
                                 }
                                 if (again) {
+                                } else if (rc->tree) {
+                                    tree_take_layer(rc, xnum, xo);
                                 } else if (strcmp(st->u.name, "Form") == 0 && xo->u.stm.data_len == 0) {
                                     /* Empty Form XObject draws nothing and leaves caller state intact (§8.10.1) */
                                 } else if (strcmp(st->u.name,"Form")==0 && support_draw(rc,xnum,xo,repeated)) {
@@ -9517,7 +9541,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     /* Text that is not seen, or whose outlines are painted as paths, which wait or not by themselves */
                     const bool no_ink = rc->later && !rc->grp && font_obj && !is_type3 &&
                                         (trm == 3 || (trm < 3 && (text_strokes || g->fill_is_pat)));
-                    if ((!can_wait && !no_ink) || (rc->field && rc->field->n)) later_settle(rc);
+                    if (!can_wait && !no_ink) later_settle(rc);
+                    else field_close(rc);
                     if (no_ink) { /* the font of what waits may have to leave its place */
                         pgb_font_set_later(rc->later);
                         pgb_font_set_later_refs(rc->later, rc->clip_ref, g->smask_ref);
@@ -14525,6 +14550,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     doc->n_forms_open = 0;
     doc->inline_work = 0;
     doc->dissolved_work = 0;
+    doc->tree_work = 0;
     doc->shape_work = doc->shape_live = 0;
     doc->lattice_work = 0;
     doc->shape_failed = false;

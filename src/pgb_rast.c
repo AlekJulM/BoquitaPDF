@@ -8092,6 +8092,7 @@ pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, pgb_clip_state clip, cons
 }
 
 #include "pgb_over.inc"
+#include "pgb_points.inc"
 
 void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
     const band_scan_ctx *const c = &f->c;

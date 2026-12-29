@@ -556,6 +556,8 @@ struct pgb_doc {
     size_t dashes_len, dashes_cap;
     int placed_nesting; /* groups being drawn right on the pixels of the page (group_in_place) */
     int tex_nesting; /* group textures being drawn right now, one inside another */
+    bool tree_open;  /* the groups being drawn now are those of a tree of layers */
+    uint64_t tree_work; /* what those trees have cost, on this page */
 
     /* Masks of images, reduced to about the size they are seen at */
     struct { int num, w, h; uint8_t *data; } small_masks[8];
@@ -919,6 +921,27 @@ static inline void pgb_surface_begin_u8_write(pgb_surface *s) {
 
 void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa,
                                 pgb_blend_mode bm);
+/* Groups that only lay other groups, blended at points: see pgb_points.inc. Matrices go between unit squares, y down */
+typedef struct pgb_pt_layer {
+    int node;
+    int alpha;           /* 32767 is all of it */
+    pgb_mat m;           /* from the group to the layer */
+    pgb_blend_mode bm;
+    const uint8_t *mask; /* or NULL: mw x mh over the group */
+} pgb_pt_layer;
+typedef struct pgb_pt_node {
+    pgb_pt_layer *layers;
+    int n;
+    uint32_t *tex;       /* or NULL: its points, w x h, already blended */
+    int w, h;
+} pgb_pt_node;
+typedef struct pgb_pt_tree {
+    pgb_pt_node *nodes;  /* each after those it lays */
+    int n, mw, mh;
+} pgb_pt_tree;
+bool pgb_points_keep(const pgb_pt_tree *t, pgb_pt_node *g, int w, int h, int nthreads);
+void pgb_points_draw(const pgb_pt_tree *t, const pgb_pt_node *g, pgb_mat m, uint16_t *dst, int w, int h, int side, int nthreads);
+
 void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
                            pgb_mat src_to_dst, double alpha,
                            pgb_blend_mode bm, const uint8_t *smask, int nthreads);
@@ -1329,6 +1352,14 @@ void pgb_font_set_later_refs(pgb_later *l, pgb_mask_ref *clip_ref, pgb_mask_ref 
 bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat m, bool even_odd,
                     float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref);
 /* Lines of a batch; false if they cannot wait */
+/* A stack of rectangles that is composed before it is integrated (pgb_field.inc), l <= r and t <= b in pixels */
+typedef struct field_ink { double c[4]; } field_ink; /* premultiplied */
+typedef struct field_rect { double l,t,r,b; field_ink ink; } field_rect;
+typedef struct pgb_field_plan pgb_field_plan;
+pgb_field_plan *pgb_field_prepare(pgb_surface *s, const field_rect *r, int n); /* for free(). Not needed for one */
+void pgb_field_rows(const pgb_field_plan *q, pgb_surface *s, const field_rect *r, int y0, int y1);
+bool pgb_field_draw(pgb_surface *s, const field_rect *r, int n, int nthreads);
+bool pgb_later_field(pgb_later *l, const pgb_surface *surf, const field_rect *r, int n);
 bool pgb_later_segs(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_stroke_seg *segs, size_t n);
 bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat ctm,
                       double width, int cap, int join, double miter,

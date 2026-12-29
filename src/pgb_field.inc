@@ -2,8 +2,6 @@
  * over its footprint. Compose at points BEFORE integrating over that pixel.
  * A field is the action x -> b + (1 - b.a) x, in normalized premultiplied
  * coordinates. No intermediate byte canvas for the individual paints. */
-typedef struct field_ink { double c[4]; } field_ink;
-typedef struct field_rect { double l,t,r,b; field_ink ink; } field_rect;
 enum { FIELD_LIMIT=256, FIELD_BANDS=8, FIELD_LONG=65536 };
 typedef struct pgb_field {
     pgb_surface *surface;
@@ -13,7 +11,9 @@ typedef struct pgb_field {
 } pgb_field;
 typedef struct field_event { double x; int id; bool end; } field_event;
 typedef struct field_plan {
-    pgb_field *f;
+    pgb_surface *s;
+    const field_rect *r;
+    int n;
     field_event *x;
     double *y;
     field_ink *rows;
@@ -112,13 +112,13 @@ static int field_yorder(const void *a,const void *b) {
  * and f more at k+1, in a difference array. Splitting at all horizontal
  * boundaries then summing weighted jumps is exact in real arithmetic. */
 static void field_slab(const field_plan *p,field_ink *d,double top,double dy,int height) {
-    const int n=p->f->n;
+    const int n=p->n;
     int base=1;
     while (base<n) base*=2;
     field_ink small[2*FIELD_LIMIT];
     field_ink *tree=p->large_tree?p->large_tree:small;
     memset(tree,0,(size_t)(2*base)*sizeof(field_ink));
-    const field_rect *r=p->f->many;
+    const field_rect *r=p->r;
     int from=0;
     for (int i=0;i<2*n;) {
         const double x=p->x[i].x;
@@ -138,7 +138,7 @@ static void field_slab(const field_plan *p,field_ink *d,double top,double dy,int
         const int k=(int)x;
         if (p->lattice) {
             if (memcmp(&prev,&tree[1],sizeof(prev))) {
-                pgb_surface *s=p->f->surface;
+                pgb_surface *s=p->s;
                 if (prev.c[3]>0 && k>from)
                     field_span(s->rgba+4u*((size_t)(int)top*s->w+from),4*s->w,k-from,height,prev);
                 from=k;
@@ -153,26 +153,22 @@ static void field_slab(const field_plan *p,field_ink *d,double top,double dy,int
         if (f>0 && k+1<p->w) field_add(&d[k+1],delta,f*dy);
     }
 }
-static void field_task(int id,int wid,void *ctx) {
-    (void)wid;
-    const field_plan *p=(const field_plan *)ctx;
-    pgb_surface *s=p->f->surface;
-    int start=p->first+(int)((int64_t)(p->last-p->first)*id/p->workers);
-    int end=p->first+(int)((int64_t)(p->last-p->first)*(id+1)/p->workers);
-    if (p->f->n==1) { field_one(&p->f->single,s,start,end); return; }
+/* The rows [start,end). d has room for one of them if the plan is not on
+ * the lattice */
+static void field_draw_rows(const field_plan *p,pgb_surface *s,field_ink *d,int start,int end) {
+    if (p->n==1) { field_one(p->r,s,start,end); return; }
     if (p->sparse) {
-        for (int k=0;k<p->f->n;++k) {
-            const field_rect *r=p->f->many+k;
+        for (int k=0;k<p->n;++k) {
+            const field_rect *r=p->r+k;
             if (r->t<end && r->b>start) field_one(r,s,start,end);
         }
         return;
     }
-    field_ink *d=p->rows?p->rows+(size_t)p->w*id:NULL;
     int j=0;
     for (int y=start;y<end;) {
         if (d) memset(d,0,(size_t)p->w*sizeof(field_ink));
-        while (j<2*p->f->n && p->y[j]<=y) ++j;
-        int stop=j<2*p->f->n?PGB_MIN(end,(int)p->y[j]):end;
+        while (j<2*p->n && p->y[j]<=y) ++j;
+        int stop=j<2*p->n?PGB_MIN(end,(int)p->y[j]):end;
         if (stop>y) {
             field_slab(p,d,y,1.,stop-y);
             if (p->lattice) { y=stop; continue; }
@@ -180,8 +176,8 @@ static void field_task(int id,int wid,void *ctx) {
             stop=y+1;
             double t=y;
             while (t<stop) {
-                while (j<2*p->f->n && p->y[j]<=t) ++j;
-                double b=j<2*p->f->n?PGB_MIN((double)stop,p->y[j]):stop;
+                while (j<2*p->n && p->y[j]<=t) ++j;
+                double b=j<2*p->n?PGB_MIN((double)stop,p->y[j]):stop;
                 field_slab(p,d,t,b-t,1);
                 t=b;
             }
@@ -197,20 +193,75 @@ static void field_task(int id,int wid,void *ctx) {
         y=stop;
     }
 }
+static void field_task(int id,int wid,void *ctx) {
+    (void)wid;
+    const field_plan *p=(const field_plan *)ctx;
+    int start=p->first+(int)((int64_t)(p->last-p->first)*id/p->workers);
+    int end=p->first+(int)((int64_t)(p->last-p->first)*(id+1)/p->workers);
+    field_draw_rows(p,p->s,p->rows?p->rows+(size_t)p->w*id:NULL,start,end);
+}
 
-static bool field_render(pgb_field *f,int nt) {
-    if (!f->n) return true;
-    pgb_surface *s=f->surface;
-    field_plan p={.f=f,.w=s->w};
+/* Sorts what the sweep visits, into xs and ys of 2n each. Returns the area */
+static double field_sort(field_plan *p,field_event *xs,double *ys) {
+    const int n=p->n;
+    p->lattice=true;
+    bool opaque=true;
+    double area=0;
+    for (int i=0;i<n;i++) {
+        field_rect a=p->r[i];
+        p->lattice=p->lattice && a.l==(int)a.l && a.t==(int)a.t && a.r==(int)a.r && a.b==(int)a.b;
+        opaque=opaque && a.ink.c[3]==1.;
+        area+=(a.r-a.l)*(a.b-a.t);
+        xs[2*i]=(field_event){a.l,i,false}; xs[2*i+1]=(field_event){a.r,i,true};
+        ys[2*i]=a.t; ys[2*i+1]=a.b;
+    }
+    /* Lattice-aligned opaque marks commute with final quantization.
+     * When there is little overdraw a list costs less than an arrangement. */
+    p->sparse=p->lattice && opaque && area<=(double)p->s->w*p->s->h;
+    if (!p->sparse) {
+        qsort(xs,2*n,sizeof(*xs),field_xorder);
+        qsort(ys,2*n,sizeof(*ys),field_yorder);
+    }
+    p->x=xs; p->y=ys;
+    p->first=p->sparse?0:(int)ys[0]; p->last=p->sparse?p->s->h:(int)ceil(ys[2*n-1]);
+    return area;
+}
+
+/* The same field as one more job of a page drawn by strips: its rows go
+ * between those of the text and the lines around it, and nothing has to be
+ * finished before. Each strip runs its own sweep, whose events are shared */
+struct pgb_field_plan {
+    field_plan p;
+    field_event x[2*FIELD_LIMIT];
+    double y[2*FIELD_LIMIT];
+};
+pgb_field_plan *pgb_field_prepare(pgb_surface *s,const field_rect *r,int n) {
+    pgb_field_plan *q=n<=FIELD_LIMIT?(pgb_field_plan *)malloc(sizeof(*q)):NULL;
+    if (!q) return NULL;
+    q->p=(field_plan){.s=s,.r=r,.n=n,.w=s->w};
+    field_sort(&q->p,q->x,q->y);
+    return q;
+}
+void pgb_field_rows(const pgb_field_plan *q,pgb_surface *s,const field_rect *r,int y0,int y1) {
+    if (!q) { field_one(r,s,y0,y1); return; }
+    const int start=PGB_MAX(y0,q->p.first),end=PGB_MIN(y1,q->p.last);
+    if (start>=end) return;
+    field_ink *d=q->p.lattice?NULL:(field_ink *)malloc((size_t)q->p.w*sizeof(*d));
+    if (d || q->p.lattice) field_draw_rows(&q->p,s,d,start,end);
+    else for (int k=0;k<q->p.n;k++) field_one(r+k,s,start,end);
+    free(d);
+}
+bool pgb_field_draw(pgb_surface *s,const field_rect *r,int n,int nt) {
+    field_plan p={.s=s,.r=r,.n=n,.w=s->w};
     field_event short_x[2*FIELD_LIMIT], *xs=short_x;
     double short_y[2*FIELD_LIMIT], *ys=short_y;
     /* For long histories the slab count is bounded by FIELD_BANDS.
      * Use a single tree, even when parallel workers are available. */
-    if (f->n>FIELD_LIMIT) {
+    if (n>FIELD_LIMIT) {
         int base=1;
-        while (base<f->n) base*=2;
-        xs=(field_event *)malloc(2u*(size_t)f->n*sizeof(*xs));
-        ys=(double *)malloc(2u*(size_t)f->n*sizeof(*ys));
+        while (base<n) base*=2;
+        xs=(field_event *)malloc(2u*(size_t)n*sizeof(*xs));
+        ys=(double *)malloc(2u*(size_t)n*sizeof(*ys));
         p.large_tree=(field_ink *)malloc(2u*(size_t)base*sizeof(field_ink));
         if (!xs || !ys || !p.large_tree) {
             free(xs); free(ys); free(p.large_tree);
@@ -219,37 +270,18 @@ static bool field_render(pgb_field *f,int nt) {
         nt=1;
     }
     uint64_t work;
-    if (f->n==1) {
-        p.first=(int)f->single.t; p.last=(int)ceil(f->single.b);
-        work=(uint64_t)(p.last-p.first)*((int)ceil(f->single.r)-(int)f->single.l);
+    if (n==1) {
+        p.first=(int)r->t; p.last=(int)ceil(r->b);
+        work=(uint64_t)(p.last-p.first)*((int)ceil(r->r)-(int)r->l);
         /* A constant, opaque interior is a write-only clear. Use the same
          * cost as the page clear, retaining full cost on fractional edges. */
-        if (f->single.ink.c[3]==1.) {
-            int w=(int)f->single.r-(int)ceil(f->single.l);
-            int h=(int)f->single.b-(int)ceil(f->single.t);
+        if (r->ink.c[3]==1.) {
+            int w=(int)r->r-(int)ceil(r->l);
+            int h=(int)r->b-(int)ceil(r->t);
             if (w>0 && h>0) work-=3u*(uint64_t)w*h/4u;
         }
     } else {
-        p.lattice=true;
-        bool opaque=true;
-        double area=0;
-        for (int i=0;i<f->n;i++) {
-            field_rect a=f->many[i];
-            p.lattice=p.lattice && a.l==(int)a.l && a.t==(int)a.t && a.r==(int)a.r && a.b==(int)a.b;
-            opaque=opaque && a.ink.c[3]==1.;
-            area+=(a.r-a.l)*(a.b-a.t);
-            xs[2*i]=(field_event){a.l,i,false}; xs[2*i+1]=(field_event){a.r,i,true};
-            ys[2*i]=a.t; ys[2*i+1]=a.b;
-        }
-        /* Lattice-aligned opaque marks commute with final quantization.
-         * When there is little overdraw a list costs less than an arrangement. */
-        p.sparse=p.lattice && opaque && area<=(double)s->w*s->h;
-        if (!p.sparse) {
-            qsort(xs,2*f->n,sizeof(*xs),field_xorder);
-            qsort(ys,2*f->n,sizeof(*ys),field_yorder);
-        }
-        p.x=xs; p.y=ys;
-        p.first=p.sparse?0:(int)ys[0]; p.last=p.sparse?s->h:(int)ceil(ys[2*f->n-1]);
+        const double area=field_sort(&p,xs,ys);
         /* One pass over the union, even for a deep stack. Each extra
          * worker also needs its own row and repeats the event sweep. */
         work=PGB_MIN((uint64_t)ceil(area),(uint64_t)p.w*(p.last-p.first));
@@ -259,13 +291,13 @@ static bool field_render(pgb_field *f,int nt) {
              * tree, visit both events per rectangle and, off the lattice,
              * integrate a row. Count this work before choosing serial. */
             unsigned slabs=0;
-            for (int i=1;i<2*f->n;i++) slabs+=ys[i]!=ys[i-1];
-            work+=(uint64_t)slabs*(4u*f->n+(p.lattice?0u:(unsigned)p.w));
+            for (int i=1;i<2*n;i++) slabs+=ys[i]!=ys[i-1];
+            work+=(uint64_t)slabs*(4u*n+(p.lattice?0u:(unsigned)p.w));
         }
     }
     if (!pgb_parallel_worth(work,nt)) nt=1;
     p.workers=PGB_MAX(1,PGB_MIN(16,PGB_MIN(nt,(p.last-p.first+31)/32)));
-    if (f->n>1 && !p.lattice) {
+    if (n>1 && !p.lattice) {
         while (!(p.rows=(field_ink *)malloc((size_t)p.workers*p.w*sizeof(field_ink)))) {
             if (p.workers==1) {
                 if (p.large_tree) { free(xs); free(ys); free(p.large_tree); }
@@ -278,6 +310,11 @@ static bool field_render(pgb_field *f,int nt) {
     else field_task(0,0,&p);
     free(p.rows);
     if (p.large_tree) { free(xs); free(ys); free(p.large_tree); }
+    return true;
+}
+static const field_rect *field_rects(const pgb_field *f) { return f->n==1?&f->single:f->many; }
+static bool field_render(pgb_field *f,int nt) {
+    if (f->n && !pgb_field_draw(f->surface,field_rects(f),f->n,nt)) return false;
     f->n=0;
     return true;
 }
