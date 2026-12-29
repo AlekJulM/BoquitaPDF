@@ -319,6 +319,38 @@ static bool refine_region(jb_dec *j, pgb_mq *m, pgb_mq_cx *cx, int64_t w, int64_
 }
 
 /* ---- Text region (6.4) ------------------------------------------------------------------------- */
+/* A canonical alphabet is a sequence of consecutive intervals. Stable
+ * counting by prefix length gives the inverse permutation. Large symbol
+ * dictionaries cost O(n+32) to build and O(code length) per instance.
+ * The lengths occupy the tail of the same allocation as the order. */
+typedef struct jb_ids {
+    uint32_t first[33], count[33], base[33];
+    uint32_t *order;
+} jb_ids;
+
+static void jb_ids_build(jb_ids *t, const uint8_t *lengths, uint32_t n) {
+    uint32_t cursor[33] = {0};
+    for (uint32_t i = 0; i < n; ++i)
+        if (lengths[i] && lengths[i] <= 32) ++t->count[lengths[i]];
+    for (int k = 1; k <= 32; ++k) {
+        t->first[k] = (t->first[k-1] + t->count[k-1]) << 1;
+        cursor[k] = t->base[k] = t->base[k-1] + t->count[k-1];
+    }
+    for (uint32_t i = 0; i < n; ++i)
+        if (lengths[i] && lengths[i] <= 32) t->order[cursor[lengths[i]]++] = i;
+}
+
+static uint32_t jb_ids_read(jb_bits *b, const jb_ids *t) {
+    uint32_t code = 0;
+    for (int k = 1; k <= 32; ++k) {
+        code = (code << 1) | jb_get(b, 1);
+        if (b->over) return UINT32_MAX;
+        const uint32_t rank = code - t->first[k];
+        if (rank < t->count[k]) return t->order[t->base[k] + rank];
+    }
+    return UINT32_MAX;
+}
+
 typedef struct jb_text {
     bool huff, refine, transposed;
     int log_strips, corner, op, ds_offset, rtpl;
@@ -327,7 +359,8 @@ typedef struct jb_text {
     const jb_bm *const *syms;
     uint32_t nsyms;
     const jb_table *fs, *ds, *dt, *rdw, *rdh, *rdx, *rdy, *rsize;
-    const jb_table *ids; /* line index = symbol */
+    const jb_ids *ids; /* NULL for fixed-width symbol IDs in aggregates */
+    int fixed_id_bits;
 } jb_text;
 
 static jb_res txt_int(const jb_text *t, jb_bits *b, const jb_table *tab, pgb_mq *m, jb_ints *a, int which, int32_t *v) {
@@ -364,9 +397,8 @@ static bool text_region(jb_dec *j, const jb_text *t, jb_bits *b, pgb_mq *m, jb_i
             int64_t ti = stript + curt;
             uint32_t id;
             if (t->huff) {
-                int li = huff_line(b, t->ids);
-                if (li < 0) return false;
-                id = (uint32_t)li;
+                id = t->ids ? jb_ids_read(b, t->ids) : jb_get(b, t->fixed_id_bits);
+                if (b->over) return false;
             } else {
                 id = mq_iaid(m, a);
             }
@@ -498,7 +530,6 @@ static bool seg_symbols(jb_dec *j, jb_seg *s, const uint8_t *d, size_t len) {
     uint8_t *exf = (uint8_t *)calloc((size_t)nin + nnew + 1u, 1);
     s->gb = (pgb_mq_cx *)calloc(65536, 1);
     s->gr = (pgb_mq_cx *)calloc(8192, 1);
-    jb_table ids = { 0, NULL };
     bool ok = a && fresh && widths && exf && s->gb && s->gr;
     if (ok && (f & 0x100u)) {
         for (uint32_t i = s->nrefs; i-- > 0;) {
@@ -510,11 +541,6 @@ static bool seg_symbols(jb_dec *j, jb_seg *s, const uint8_t *d, size_t len) {
             }
         }
     }
-    if (ok && huff && agg) {
-        ids.l = (jb_line *)calloc((size_t)nin + nnew + 1u, sizeof(jb_line));
-        ok = ids.l != NULL;
-        for (uint32_t i = 0; ok && i < nin + nnew; i++) { ids.l[i].pre = (uint8_t)id_len; ids.l[i].code = i; }
-    }
     pgb_mq m;
     if (!huff) pgb_mq_init(&m, d + jb_at(&b), len - jb_at(&b));
     else memset(&m, 0, sizeof(m));
@@ -522,7 +548,7 @@ static bool seg_symbols(jb_dec *j, jb_seg *s, const uint8_t *d, size_t len) {
     memset(&t, 0, sizeof(t));
     t.huff = huff; t.refine = true; t.corner = 1; t.rtpl = rtpl;
     memcpy(t.rat, rat, 4);
-    t.syms = syms; t.ids = &ids;
+    t.syms = syms; t.fixed_id_bits = id_len;
     t.fs = &g_std[5]; t.ds = &g_std[7]; t.dt = &g_std[10];
     t.rdw = t.rdh = t.rdx = t.rdy = &g_std[14];
     t.rsize = &g_std[0];
@@ -553,7 +579,6 @@ static bool seg_symbols(jb_dec *j, jb_seg *s, const uint8_t *d, size_t len) {
                 int32_t ninst = 0;
                 if (txt_int(&t, &b, tagg, &m, a, IAAI, &ninst) != JB_OK || ninst < 0) { ok = false; break; }
                 t.nsyms = nin + n;
-                ids.n = (int)t.nsyms;
                 if (ninst == 1) {
                     int32_t rx, ry, rs = 0;
                     uint32_t id = huff ? jb_get(&b, id_len) : mq_iaid(&m, a);
@@ -635,7 +660,7 @@ static bool seg_symbols(jb_dec *j, jb_seg *s, const uint8_t *d, size_t len) {
         }
     }
     for (uint32_t k = 0; fresh && k < nnew; k++) free(fresh[k].d);
-    free(fresh); free(widths); free(exf); free(ids.l); free(syms);
+    free(fresh); free(widths); free(exf); free(syms);
     ints_free(a);
     return ok;
 }
@@ -675,7 +700,7 @@ static bool seg_text(jb_dec *j, jb_seg *s, jb_bits *b, const jb_region *rg, jb_b
     int id_len = log2_ceil(nsyms);
     jb_ints *a = ints_new(id_len);
     pgb_mq_cx *gr = (pgb_mq_cx *)calloc(8192, 1);
-    jb_table ids = { 0, NULL };
+    jb_ids ids = {0};
     bool ok = a && gr;
     pgb_mq m;
     memset(&m, 0, sizeof(m));
@@ -696,20 +721,20 @@ static bool seg_text(jb_dec *j, jb_seg *s, jb_bits *b, const jb_region *rg, jb_b
         for (int i = 0; i < 35; i++) rl[i].pre = (uint8_t)jb_get(b, 4);
         jb_table rt = { 35, rl };
         huff_assign(&rt);
-        ids.l = (jb_line *)calloc((size_t)nsyms + 1u, sizeof(jb_line));
-        ids.n = (int)nsyms;
-        ok = ids.l != NULL;
+        ids.order = (uint32_t *)calloc((size_t)nsyms + 1u, sizeof(uint32_t) + sizeof(uint8_t));
+        ok = ids.order != NULL;
+        uint8_t *lengths = ok ? (uint8_t *)(ids.order + nsyms) : NULL;
         for (uint32_t i = 0; ok && i < nsyms;) {
             int c = huff_line(b, &rt), rep = 1;
             uint8_t val = 0;
             if (c < 0) { ok = false; break; }
             if (c < 32) val = (uint8_t)c;
-            else if (c == 32) { rep = (int)jb_get(b, 2) + 3; if (i == 0) { ok = false; break; } val = ids.l[i - 1].pre; }
+            else if (c == 32) { rep = (int)jb_get(b, 2) + 3; if (i == 0) { ok = false; break; } val = lengths[i - 1]; }
             else rep = c == 33 ? (int)jb_get(b, 3) + 3 : (int)jb_get(b, 7) + 11;
-            while (rep-- > 0 && i < nsyms) ids.l[i++].pre = val;
+            while (rep-- > 0 && i < nsyms) lengths[i++] = val;
         }
         jb_align(b);
-        if (ok) huff_assign(&ids);
+        if (ok) jb_ids_build(&ids, lengths, nsyms);
         t.ids = &ids;
     } else if (ok) {
         pgb_mq_init(&m, b->d + jb_at(b), b->len - jb_at(b));
@@ -717,7 +742,7 @@ static bool seg_text(jb_dec *j, jb_seg *s, jb_bits *b, const jb_region *rg, jb_b
     if (ok) ok = bm_new(j, out, rg->w, rg->h, (f >> 9) & 1);
     /* A damaged region still shows the instances decoded before the error */
     if (ok) text_region(j, &t, b, &m, a, gr, out);
-    free(ids.l);
+    free(ids.order);
     free(gr);
     free(syms);
     ints_free(a);

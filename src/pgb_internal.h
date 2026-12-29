@@ -480,6 +480,11 @@ struct pgb_doc {
     int window_groups;            /* groups drawn only in the part that is seen, on this page */
     uint64_t inline_work;         /* what forms drawn in place have cost, on this page */
     uint64_t dissolved_work;      /* what transparency groups drawn in place have cost, on this page */
+    uint64_t shape_work, shape_live; /* additional group evaluations needed by knockout ancestors */
+    uint64_t lattice_work;          /* bounded extra image decodes, in sample bytes */
+    bool shape_failed;
+    struct pgb_reach *reach;
+    bool reach_enabled;
     struct { int num; uint32_t page_seq; uint16_t uses; bool plain; } group_memo[128]; /* see dissolve_group */
     struct { int num; uint32_t page_seq; bool uses; } backdrop_memo[128]; /* see form_may_use_backdrop */
     struct { int num; uint32_t page_seq; uint16_t uses; uint64_t place, look; } window_memo[128]; /* see group_in_place */
@@ -640,6 +645,7 @@ typedef struct pgb_image_info {
     bool rgba;              /* out: they came so. ncomp still counts those of the image */
     int w, h, ncomp;        /* out: 0 when the last filter does not describe the image */
     uint8_t *alpha;         /* out: opacity channel of the codestream, owned by the caller */
+    size_t sample_limit;    /* in: optional hard intermediate limit for raw byte filters */
 } pgb_image_info;
 int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
                       int nthreads, uint8_t **out_data, size_t *out_len);
@@ -1178,6 +1184,19 @@ void pgb_plan_room_free(pgb_plan_room *room);
 pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm, bool even_odd,
                                     float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_plan_room *room);
 void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1);
+/* Contiguous, mask-free RGBA8 inputs to the strip compositor. */
+enum { PGB_OVER_MAX = 128 };
+bool pgb_over_candidate(const pgb_fill_plan *f);
+bool pgb_over_strip(const pgb_fill_plan *const *plans, int n, int y0, int y1, bool independent);
+#include "pgb_rank.h"
+typedef struct pgb_over_map {
+    int x0, y0, x1, y1;
+    pgb_rank_map channels;
+} pgb_over_map;
+pgb_over_map *pgb_over_begin(pgb_surface *surf, const pgb_path *path, pgb_mat m,
+                              float r, float g, float b, float alpha);
+void pgb_over_append(pgb_over_map *t, float r, float g, float b, float alpha);
+void pgb_over_apply(const pgb_over_map *t, pgb_surface *s, int y0, int y1);
 void pgb_raster_fill_span(const pgb_fill_plan *f, int *y0, int *y1); /* the rows it has, none if y0 >= y1 */
 
 typedef struct pgb_stroke_plan pgb_stroke_plan;

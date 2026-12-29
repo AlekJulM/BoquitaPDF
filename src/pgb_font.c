@@ -2104,7 +2104,7 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
 
 /* Unified strip display list for deferred page drawing: collects text, fills, and strokes across
  * clip and soft-mask changes, plans them in parallel, and replays each horizontal strip once in L2. */
-typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE, LATER_SEGS } later_kind;
+typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE, LATER_SEGS, LATER_OVER } later_kind;
 
 enum {
     LATER_JOBS = 32768,
@@ -2144,6 +2144,7 @@ typedef struct later_job {
     float work;                           /* estimated work, one small glyph being 1 */
     pgb_fill_plan *plan;                  /* fill / text plan */
     pgb_stroke_plan *splan;               /* stroke plan */
+    pgb_over_map *map;                    /* owned only by LATER_OVER */
 } later_job;
 
 typedef struct later_rows {
@@ -2174,6 +2175,7 @@ struct pgb_later {
     size_t n_bends, cap_bends;
     double work;
     size_t mask_bytes;
+    size_t maps;
     bool clear_bg;
     uint32_t bg_rgba;
     pgb_paper *paper;                     /* has painted part of the background, or will */
@@ -2235,6 +2237,7 @@ pgb_later *pgb_later_new(pgb_surface *surf, int nthreads) {
 static void later_release_jobs(pgb_later *l) {
     for (size_t i = 0; i < l->n; i++) {
         later_job *const j = &l->jobs[i];
+        if (j->kind == LATER_OVER) free(j->map);
         pgb_mask_ref_release(j->clip_ref);
         pgb_mask_ref_release(j->smask_ref);
         j->plan = NULL;
@@ -2246,6 +2249,7 @@ static void later_release_jobs(pgb_later *l) {
     l->n = l->n_items = l->n_segs = l->n_pts = l->n_subs = l->n_bends = 0;
     l->work = 0.0;
     l->mask_bytes = 0;
+    l->maps = 0;
 }
 
 static void later_wait(pgb_later *l);
@@ -2418,6 +2422,7 @@ static void later_clear_surf(pgb_later *l) {
 }
 
 static void later_draw_direct(const pgb_later *l, const later_job *j, pgb_path *room, int nthreads) {
+    if (j->kind == LATER_OVER) { pgb_over_apply(j->map, l->surf, j->y0, j->y1); return; }
     if (j->kind == LATER_SEGS) { pgb_raster_stroke_segs_rows(l->surf, j->clip, l->segs + j->items, j->n_items, j->y0, j->y1); return; }
     pgb_clip_state saved = pgb_surf_save_clip(l->surf);
     pgb_surf_restore_clip(l->surf, j->clip);
@@ -2448,7 +2453,7 @@ static void later_plan(const pgb_later *l, size_t from, size_t to) {
     pgb_plan_room *const plans = &l->rooms[k].plans;
     for (size_t i = from; i < to; i++) {
         later_job *const j = &l->jobs[i];
-        if (j->kind == LATER_SEGS) continue;
+        if (j->kind == LATER_SEGS || j->kind == LATER_OVER) continue;
         if (j->kind == LATER_STROKE) {
             pgb_path path = later_path(l, j);
             if (path.subs_len == 0) { j->nothing = true; continue; }
@@ -2490,9 +2495,38 @@ static void later_rows_task(int idx, int wid, void *v) {
         later_clear_rows(l->surf->rgba, l->surf->w, y0, y1, r->px_u32, r->mono_byte, r->is_mono);
     }
     const uint32_t a = r->strip_off[s], b = r->strip_off[s + 1];
+    const pgb_fill_plan *run[PGB_OVER_MAX];
+    /* A suffix may erase an arbitrary prefix, including text and strokes.
+     * Only retired plans are skipped: parsing, resource checks, preparation
+     * and mask ownership all happen outside this purely pixel-local loop. */
+    uint32_t first = b;
+    if (b - a >= 4) {
+        while (first > a && b - first < PGB_OVER_MAX &&
+               pgb_over_candidate(l->jobs[r->strip_ops[first - 1]].plan)) --first;
+        if (first > a && first < b) {
+            for (uint32_t i = first; i < b; ++i) run[i - first] = l->jobs[r->strip_ops[i]].plan;
+            if (pgb_over_strip(run, (int)(b - first), y0, y1, true)) return;
+        }
+    }
+    uint32_t tested = a;
     for (uint32_t k = a; k < b; k++) {
         const later_job *const j = &l->jobs[r->strip_ops[k]];
-        if (j->kind == LATER_SEGS)
+        if (k >= tested && b - k >= 4 && pgb_over_candidate(j->plan)) {
+            uint32_t end = k;
+            while (end < b && end - k < PGB_OVER_MAX) {
+                const pgb_fill_plan *f = l->jobs[r->strip_ops[end]].plan;
+                if (!pgb_over_candidate(f)) break;
+                run[end - k] = f;
+                ++end;
+            }
+            tested = end;
+            if (end - k >= 4 && pgb_over_strip(run, (int)(end - k), y0, y1, false)) {
+                k = end - 1;
+                continue;
+            }
+        }
+        if (j->kind == LATER_OVER) pgb_over_apply(j->map, l->surf, y0, y1);
+        else if (j->kind == LATER_SEGS)
             pgb_raster_stroke_segs_rows(l->surf, j->clip, l->segs + j->items, j->n_items, PGB_MAX(y0, j->y0), PGB_MIN(y1, j->y1));
         else if (j->kind == LATER_STROKE) pgb_raster_stroke_rows(j->splan, y0, y1);
         else                              pgb_raster_fill_rows(j->plan, y0, y1);
@@ -2571,7 +2605,7 @@ static bool later_spans(pgb_later *l) {
     for (size_t i = 0; i < l->n; i++) {
         const later_job *const j = &l->jobs[i];
         int y0 = 0, y1 = 0;
-        if (j->kind == LATER_SEGS) { y0 = j->y0; y1 = j->y1; }
+        if (j->kind == LATER_SEGS || j->kind == LATER_OVER) { y0 = j->y0; y1 = j->y1; }
         else if (j->splan) pgb_raster_stroke_span(j->splan, &y0, &y1);
         else if (j->plan) pgb_raster_fill_span(j->plan, &y0, &y1);
         else              all = all && j->nothing;
@@ -2590,7 +2624,7 @@ static void later_draw_planned(pgb_later *l) {
         double work = 0.0;
         for (; l->span && to < l->n; to++) {
             const later_job *const j = &l->jobs[to];
-            if (!(j->nothing || j->plan || j->splan || j->kind == LATER_SEGS)) break;
+            if (!(j->nothing || j->plan || j->splan || j->kind == LATER_SEGS || j->kind == LATER_OVER)) break;
             if (l->span[to][0] < l->span[to][1]) work += (double)j->work;
         }
         if (to > i && later_deal(l, i, to, l->clear_bg)) {
@@ -2657,6 +2691,7 @@ static bool later_hand_out(pgb_later *l) {
     LATER_SWAP(pgb_pt *, bends);         LATER_SWAP(size_t, n_bends); LATER_SWAP(size_t, cap_bends);
     LATER_SWAP(double, work);            LATER_SWAP(bool, clear_bg);
     LATER_SWAP(size_t, mask_bytes);
+    LATER_SWAP(size_t, maps);
 #undef LATER_SWAP
     b->bg_rgba = l->bg_rgba;
     b->paper = l->paper;
@@ -2676,7 +2711,7 @@ static bool later_hand_out(pgb_later *l) {
 static size_t later_mem_used(const pgb_later *l) {
     return l->n * sizeof(later_job) + l->n_items * sizeof(glyph_run_item) + l->n_segs * sizeof(pgb_stroke_seg)
          + l->n_pts * sizeof(pgb_pt) + l->n_subs * sizeof(pgb_subpath)
-         + l->n_bends * sizeof(pgb_pt);
+         + l->n_bends * sizeof(pgb_pt) + l->maps * sizeof(pgb_over_map);
 }
 
 /* Room for one more in the list */
@@ -2790,6 +2825,33 @@ static bool later_add_path(pgb_later *l, later_job *j, const pgb_surface *surf, 
 
 bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat m, bool even_odd,
                     float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref) {
+    /* Only the interpreter's current, unsent tail is mutable. Comparing the
+     * actual representation can lose a hit but can never create a false one.
+     * Four vertices, one contour: both fill rules take the same rectangle. */
+    if (l->n && surf == l->surf && !surf->clip && !smask && bm == PGB_BM_NORMAL &&
+        path->subs_len == 1 && path->pts_len == 4 && path->subs[0].count == 4 && path->subs[0].start == 0 &&
+        !path->has_deferred_cubics && path->px_tol == 0.0 &&
+        r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1 && alpha >= 0 && alpha <= 1) {
+        later_job *tail = &l->jobs[l->n - 1];
+        if ((tail->kind == LATER_OVER || tail->kind == LATER_FILL) && tail->n_pts == 4 && tail->n_subs == 1 &&
+            !tail->clip.clip && !tail->smask && tail->bm == PGB_BM_NORMAL &&
+            l->subs[tail->subs].start == 0 && l->subs[tail->subs].count == 4 &&
+            !memcmp(&tail->m, &m, sizeof(m)) && !memcmp(l->pts + tail->pts, path->pts, 4 * sizeof(pgb_pt))) {
+            if (tail->kind == LATER_FILL && l->maps < 256) {
+                pgb_over_map *map = pgb_over_begin(l->surf, path, m, tail->r, tail->g, tail->b, tail->alpha);
+                if (map) {
+                    tail->map = map;
+                    tail->kind = LATER_OVER;
+                    tail->y0 = map->y0; tail->y1 = map->y1;
+                    l->maps++;
+                }
+            }
+            if (tail->kind == LATER_OVER) {
+                pgb_over_append(tail->map, r, g, b, alpha);
+                return true;
+            }
+        }
+    }
     later_job j;
     memset(&j, 0, sizeof(j));
     j.kind = LATER_FILL; j.m = m; j.even_odd = even_odd;

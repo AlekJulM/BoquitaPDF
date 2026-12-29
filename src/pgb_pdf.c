@@ -2422,11 +2422,34 @@ int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
     return pgb_decode_image(doc, stm_obj, nthreads, NULL, out_data, out_len);
 }
 
+static int inflate_to_limit(const uint8_t *src, size_t n, size_t cap, uint8_t **dst, size_t *len) {
+    uint8_t *p = (uint8_t *)malloc(cap + 16);
+    if (!p) return -1;
+    ptrdiff_t size = pgb_inflate_zlib_into(src, n, p, cap);
+    if (size < 0 || (size_t)size > cap) { free(p); return -1; }
+    *dst = p; *len = (size_t)size;
+    return 0;
+}
+
 int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_image_info *info,
                      uint8_t **out_data, size_t *out_len) {
     if (!stm_obj || stm_obj->type != PGB_OBJ_STREAM) return -1;
     size_t raw_off = stm_obj->u.stm.data_off;
     size_t raw_len = stm_obj->u.stm.data_len;
+    size_t limit = info ? info->sample_limit : 0;
+    if (limit) {
+        if (limit > PGB_FILTER_MAX_OUT || raw_len > limit || pgb_dict_get(stm_obj, "DecodeParms")) return -1;
+        const pgb_obj *f = pgb_dict_get(stm_obj, "Filter");
+        if (f) {
+            const size_t n = f->type == PGB_OBJ_ARRAY ? f->u.arr.len : 1;
+            if (!n || n > 2) return -1;
+            for (size_t i = 0; i < n; ++i) {
+                const pgb_obj *v = f->type == PGB_OBJ_ARRAY ? f->u.arr.items[i] : f;
+                if (!v || v->type != PGB_OBJ_NAME ||
+                    (strcmp(v->u.name, "FlateDecode") && strcmp(v->u.name, "RunLengthDecode"))) return -1;
+            }
+        }
+    }
     uint8_t *raw_tmp = NULL;
     const uint8_t *raw = stm_obj->u.stm.mem ? stm_obj->u.stm.mem : doc->map + raw_off;
     if (raw_len >= 64 * 1024 && doc->fd >= 0 && !stm_obj->u.stm.mem) {
@@ -2464,7 +2487,8 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
     if (pgb_stream_is_flate(doc, stm_obj, &pred, &colors, &bpc, &cols)) {
         uint8_t *dec = NULL;
         size_t dlen = 0;
-        int rc = (nthreads > 1 && raw_len >= 1536 * 1024)
+        int rc = limit ? inflate_to_limit(raw, raw_len, limit, &dec, &dlen) :
+                 (nthreads > 1 && raw_len >= 1536 * 1024)
                  ? pgb_inflate_zlib_parallel(raw, raw_len, nthreads, &dec, &dlen)
                  : pgb_inflate_zlib(raw, raw_len, &dec, &dlen, 0);
         free(raw_tmp);
@@ -2510,7 +2534,8 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
         const pgb_obj *dp = fparms[f];
         if (strcmp(fn, "FlateDecode") == 0 || strcmp(fn, "Fl") == 0) {
             uint8_t *nxt = NULL; size_t nlen = 0;
-            int irc = (nthreads > 1 && cur_len >= 1536 * 1024)
+            int irc = limit ? inflate_to_limit(cur, cur_len, limit, &nxt, &nlen) :
+                      (nthreads > 1 && cur_len >= 1536 * 1024)
                       ? pgb_inflate_zlib_parallel(cur, cur_len, nthreads, &nxt, &nlen)
                       : pgb_inflate_zlib(cur, cur_len, &nxt, &nlen, 0);
             if (irc != 0) {
@@ -2556,7 +2581,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                 if (pr > 1) apply_png_predictor(cur, cur_len, (int)pr, (int)co, (int)bp, (int)cl, &cur, &cur_len);
             }
         } else if (strcmp(fn, "RunLengthDecode") == 0 || strcmp(fn, "RL") == 0) {
-            size_t cap = cur_len * 2 + 64, o = 0;
+            size_t cap = limit ? limit : cur_len * 2 + 64, o = 0;
             uint8_t *nxt = (uint8_t *)malloc(cap);
             if (!nxt) { free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1; }
             size_t i = 0;
@@ -2565,12 +2590,14 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                 if (b == 128) break;
                 if (b < 128) {
                     size_t n = (size_t)b + 1;
+                    if (limit && (o + n > limit || i + n > cur_len)) { free(nxt); free(cur); return -1; }
                     if (o + n > PGB_FILTER_MAX_OUT) break;
                     if (o + n > cap) { cap = (o + n) * 2; uint8_t *nb = (uint8_t *)realloc(nxt, cap); if (!nb) break; nxt = nb; }
                     if (i + n > cur_len) n = cur_len - i;
                     memcpy(nxt + o, cur + i, n); o += n; i += n;
                 } else {
                     size_t n = 257u - b;
+                    if (limit && (i >= cur_len || o + n > limit)) { free(nxt); free(cur); return -1; }
                     if (i >= cur_len || o + n > PGB_FILTER_MAX_OUT) break;
                     if (o + n > cap) { cap = (o + n) * 2; uint8_t *nb = (uint8_t *)realloc(nxt, cap); if (!nb) break; nxt = nb; }
                     memset(nxt + o, cur[i++], n); o += n;
@@ -4213,6 +4240,7 @@ bool pgb_repair_document(pgb_doc *doc) {
 
     /* Pass 1: every `N G obj` and `trailer` outside stream data, in file order (last one wins) */
     size_t pos = 0, again = 0;
+    size_t next_stream = 0;
     while (pos < len) {
         uint8_t ch = buf[pos];
         bool boundary = (pos == 0 || !((buf[pos - 1] >= '0' && buf[pos - 1] <= '9') || buf[pos - 1] == '.' || buf[pos - 1] == '-'));
@@ -4222,6 +4250,20 @@ bool pgb_repair_document(pgb_doc *doc) {
             if (body) {
                 xref_ensure(doc, num + 1);
                 if (num < doc->xref_cap) doc->xref[num] = (pgb_xref_entry){ 1, (uint64_t)pos, (uint32_t)gen };
+                /* After indexing the header, pass 1 only observes the body
+                 * of a stream. Without the literal keyword anywhere ahead,
+                 * an ordinary dictionary cannot contribute. Keep scanning
+                 * headers and trailers. False positives (including strings
+                 * and "endstream") use the normal parser. Each search starts
+                 * past the previous candidate, so total lookahead is linear. */
+                if (next_stream < body) {
+                    const uint8_t *hit = (const uint8_t *)memmem(buf + body, len - body, "stream", 6);
+                    next_stream = hit ? (size_t)(hit - buf) : len;
+                }
+                if (next_stream == len) {
+                    pos = body;
+                    continue;
+                }
                 size_t after = body;
                 pgb_obj *o = repair_dict_at(buf, len, &after, &again);
                 if (o && o->type == PGB_OBJ_DICT) {

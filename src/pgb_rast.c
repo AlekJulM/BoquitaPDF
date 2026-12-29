@@ -6020,6 +6020,9 @@ struct pgb_fill_plan {
     bool need_exact; /* dense self-overlapping path: caller must use direct exact rasterizer */
     /* A small polygon, which is quicker to draw than to make ready: only what it is */
     bool quick;
+    /* Only present on quick plans. Reuse the rasterizer's actual device coordinates. */
+    bool over_box;
+    float left, top, right, bottom;
     pgb_mat ctm;
     pgb_pt pts[32];
     pgb_subpath sub;
@@ -7627,6 +7630,13 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             }
             if (qy0 >= qy1) return;
             plan->quick = true;
+            if (rect && surf->rgba && !surf->rgba16 && !surf->clip && !smask && bm == PGB_BM_NORMAL &&
+                r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1 && alpha >= 0 && alpha <= 1 &&
+                maxx > minx && maxy > miny) {
+                plan->over_box = true;
+                plan->left = PGB_MAX(0.f, minx); plan->top = PGB_MAX(0.f, miny);
+                plan->right = PGB_MIN((float)W, maxx); plan->bottom = PGB_MIN((float)H, maxy);
+            }
             plan->c = (band_scan_ctx){ .surf = surf, .W = W, .H = H, .y_min = qy0, .y_max = qy1, .even_odd = even_odd,
                                        .r = r, .g = g, .b = b, .alpha = alpha, .bm = bm, .smask = smask };
             plan->ctm = ctm;
@@ -8081,11 +8091,23 @@ pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, pgb_clip_state clip, cons
     return (pgb_fill_plan *)at;
 }
 
+#include "pgb_over.inc"
+
 void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
     const band_scan_ctx *const c = &f->c;
     y0 = PGB_MAX(y0, c->y_min);
     y1 = PGB_MIN(y1, c->y_max);
     if (y0 >= y1) return;
+    if (pgb_over_candidate(f)) {
+        const over_cut q = over_geometry(f);
+        if (q.x0 == q.ix0 && q.x1 == q.ix1 && q.y0 == q.iy0 && q.y1 == q.iy1) {
+            for (int y = y0; y < y1; ++y) {
+                uint8_t *d = c->surf->rgba + ((size_t)y * c->W + q.x0) * 4u;
+                over_span(d, q.x1 - q.x0, over_word(q.solid), q.solid.c[3]);
+            }
+            return;
+        }
+    }
     pgb_surface s_local = *c->surf;
     pgb_surf_restore_clip(&s_local, f->clip);
     s_local.track_dirty = false;

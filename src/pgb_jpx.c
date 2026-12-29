@@ -278,7 +278,9 @@ static void t1_build(void) {
 
 typedef struct jx_t1 {
     int w, h, fs;       /* fs: stride of the flags, which keep a one-sample border */
-    uint16_t f[66 * 1026];
+    /* xcb+ycb <= 12, xcb,ycb <= 10. The largest *padded*
+     * block has dimensions (1024+2) by (4+2), or the transpose. */
+    uint16_t f[6 * 1026];
     uint32_t v[4096];   /* magnitude in half units, at the centre of the interval known so far */
     pgb_mq mq;
     pgb_mq_cx cx[19];
@@ -520,14 +522,15 @@ static void dwt_set_task(int idx, int wid, void *v) {
 
 /* ---- Tiles ------------------------------------------------------------------------------------- */
 typedef struct jx_job { jx_tcomp *tc; const jx_block *b; int res, band, orient, roi; } jx_job;
-typedef struct jx_t1_ctx { jx_job *jobs; int n; } jx_t1_ctx;
+typedef struct jx_t1_ctx { jx_job *jobs; int n; atomic_int cursor; } jx_t1_ctx;
 
 static void t1_task(int idx, int wid, void *v) {
-    (void)wid;
+    (void)idx; (void)wid;
     jx_t1_ctx *c = (jx_t1_ctx *)v;
-    jx_t1 *t = (jx_t1 *)malloc(sizeof(jx_t1));
-    if (!t) return;
-    for (int k = idx * 16; k < (idx + 1) * 16 && k < c->n; k++) {
+    jx_t1 scratch, *t = &scratch;
+    for (;;) {
+        int k = atomic_fetch_add_explicit(&c->cursor, 1, memory_order_relaxed);
+        if (k >= c->n) break;
         const jx_job *j = &c->jobs[k];
         const jx_block *b = j->b;
         jx_tcomp *tc = j->tc;
@@ -545,7 +548,6 @@ static void t1_task(int idx, int wid, void *v) {
             }
         }
     }
-    free(t);
 }
 
 static void tcomp_free(jx_tcomp *tc) {
@@ -839,7 +841,7 @@ static void tile_end_task(int idx, int wid, void *v) {
     const jx_dec *d = e->d;
     jx_tcomp *tc = e->tc;
     const int from = idx * 32, to = PGB_MIN(from + 32, e->rows);
-    if (e->mct) {
+    if (e->mct && from < tc[0].oy1 - tc[0].oy0) {
         const size_t w = (size_t)(tc[0].ox1 - tc[0].ox0), n = w * (size_t)(PGB_MIN(to, tc[0].oy1 - tc[0].oy0) - from), o = w * (size_t)from;
         if (tc[0].i) {
             int32_t *restrict p0 = tc[0].i + o, *restrict p1 = tc[1].i + o, *restrict p2 = tc[2].i + o;
@@ -864,8 +866,21 @@ static void tile_end_task(int idx, int wid, void *v) {
         const int32_t shift = d->c[c].sgn ? 0 : (int32_t)1 << (prec - 1);
         const int32_t lo = d->c[c].sgn ? -((int32_t)1 << (prec - 1)) : 0, hi = lo + (int32_t)(((int64_t)1 << prec) - 1);
         for (int y = from; y < last; y++) {
-            int32_t *restrict o = d->c[c].px + (size_t)(tc[c].oy0 + y - d->c[c].y0) * (size_t)d->c[c].w + (tc[c].ox0 - d->c[c].x0);
+            const size_t at = (size_t)(tc[c].oy0 + y - d->c[c].y0) * (size_t)d->c[c].w + (tc[c].ox0 - d->c[c].x0);
             const size_t s = (size_t)y * (size_t)w;
+            /* After the last lift, only the clamped integer is observable. */
+            if (prec == 8 && !d->c[c].sgn) {
+                uint8_t *restrict row = (uint8_t *)d->c[c].px + at;
+                if (tc[c].f) {
+                    const float *restrict f = tc[c].f + s;
+                    for (int x = 0; x < w; ++x) row[x] = (uint8_t)(lrintf(pgb_clampf(f[x], -128.f, 127.f)) + 128);
+                } else {
+                    const int32_t *restrict a = tc[c].i + s;
+                    for (int x = 0; x < w; ++x) row[x] = (uint8_t)(PGB_MAX(-128, PGB_MIN(127, a[x])) + 128);
+                }
+                continue;
+            }
+            int32_t *restrict o = d->c[c].px + at;
             if (tc[c].f && prec <= 16) {
                 const float *restrict f = tc[c].f + s;
                 const float flo = (float)(lo - shift), fhi = (float)(hi - shift);
@@ -915,7 +930,8 @@ static void decode_tile(jx_dec *d, int ti) {
         }
     }
     /* Tier-1 over every block that received data */
-    jx_t1_ctx cx = { NULL, 0 };
+    jx_t1_ctx cx = {0};
+    atomic_init(&cx.cursor, 0);
     for (int round = 0; round < 2; round++) {
         int n = 0;
         for (int c = 0; c < d->nc; c++) for (int r = 0; r <= tc[c].cod->levels - d->reduce; r++) {
@@ -932,7 +948,7 @@ static void decode_tile(jx_dec *d, int ti) {
         if (round == 0 && !(cx.jobs = (jx_job *)malloc(((size_t)n + 1u) * sizeof(jx_job)))) goto done;
         cx.n = n;
     }
-    pgb_parallel_for((cx.n + 15) / 16, d->nthreads, t1_task, &cx);
+    if (cx.n) pgb_parallel_for(PGB_MIN(cx.n, PGB_MAX(1, d->nthreads)), d->nthreads, t1_task, &cx);
     free(cx.jobs);
     for (int r = 1; r < JPX_MAX_RES; r++) {
         jx_dwt_set s = { .n = 0 };
@@ -1004,7 +1020,8 @@ static bool alloc_components(jx_dec *d) {
         d->c[c].w = x1 - d->c[c].x0;
         d->c[c].h = y1 - d->c[c].y0;
         if (d->c[c].w < 1 || d->c[c].h < 1) return false;
-        d->c[c].px = (int32_t *)calloc((size_t)d->c[c].w * (size_t)d->c[c].h, sizeof(int32_t));
+        size_t cell = (d->c[c].prec == 8 && !d->c[c].sgn) ? 1u : sizeof(int32_t);
+        d->c[c].px = (int32_t *)calloc((size_t)d->c[c].w * (size_t)d->c[c].h, cell);
         if (!d->c[c].px) return false;
     }
     return true;
@@ -1108,10 +1125,12 @@ static int32_t comp_at(const jx_dec *d, int c, int x, int y) {
     if (cy < 0) cy = 0;
     if (cx >= d->c[c].w) cx = d->c[c].w - 1;
     if (cy >= d->c[c].h) cy = d->c[c].h - 1;
-    return d->c[c].px[(size_t)cy * (size_t)d->c[c].w + (size_t)cx];
+    size_t at = (size_t)cy * (size_t)d->c[c].w + (size_t)cx;
+    if (d->c[c].prec == 8 && !d->c[c].sgn) return ((const uint8_t *)d->c[c].px)[at];
+    return d->c[c].px[at];
 }
 
-typedef struct jx_bytes { const int32_t *px; uint8_t *dst; size_t inc, w; int h; } jx_bytes;
+typedef struct jx_bytes { const uint8_t *px; uint8_t *dst; size_t inc, w; int h; } jx_bytes;
 
 static void bytes_task(int idx, int wid, void *v) {
     (void)wid;
@@ -1233,7 +1252,7 @@ int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads,
         const int kc = ch[k].comp;
         if (!tab && !ch[k].sgn && prec == 8 && d->c[kc].dx == 1 && d->c[kc].dy == 1 && d->c[kc].w == w && d->c[kc].h == h &&
             d->c[kc].x0 == d->x0 && d->c[kc].y0 == d->y0) {
-            jx_bytes by = { d->c[kc].px, dst, inc, (size_t)w, h };
+            jx_bytes by = { (const uint8_t *)d->c[kc].px, dst, inc, (size_t)w, h };
             pgb_parallel_for_work((h + 31) / 32, nthreads, (uint64_t)npx, bytes_task, &by);
             continue;
         }

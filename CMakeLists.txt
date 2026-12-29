@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 project(boquitapdf VERSION 3.2.1 LANGUAGES C)
 
 option(BOQUITA_BUILD_CLI "Build standalone boquitapdf CLI" ON)
+option(BOQUITA_BUILD_TESTS "Build and register mathematical regression tests" OFF)
 option(BOQUITA_LTO "Enable IPO/LTO in Release builds" OFF)
 
 set(PGB_SOURCES
@@ -90,6 +91,11 @@ if(BOQUITA_BUILD_CLI)
         C_EXTENSIONS ON
     )
     target_link_libraries(boquitapdf_cli PRIVATE boquitapdf::boquitapdf)
+endif()
+
+if(BOQUITA_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
 endif()
 
 if(BOQUITA_LTO)

@@ -13,6 +13,8 @@ La idea detrás del motor es bastante directa: la mayoría de visores rinden bie
 
 ## Arquitectura
 
+La [arquitectura de Bandas](docs/bandas.md) conserva la geometría de los rectángulos hasta integrar su composición sobre cada píxel. La nota explica las transferencias exactas de 8 bits, los límites de memoria, las rutas generales y cómo repetir las pruebas de precisión.
+
 Estos son los módulos principales dentro de `src/`:
 
 - `src/pgb_deflate.c`: descompresor RFC 1951 paralelo sobre un único stream DEFLATE. Localiza fronteras de bloques dinámicos en paralelo mediante filtrado SWAR de 64 bits y validación de Kraft, decodifica en oleadas acotadas L2-residentes (3 a 5 MiB) con `pread()` asíncrono en doble búfer, entrega por oleada completa para reducir barreras de sincronización, tabla Huffman raíz unificada de 12 bits y, en macOS, combina `libz` del sistema con reconstrucción de diccionario por doble sonda (`D0`/`D1`) de 3 pasos, liberación diferida segura de búferes auxiliares y respaldo SIMD sin LUT (`NEON`/`AVX2`).

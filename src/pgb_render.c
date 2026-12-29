@@ -305,14 +305,14 @@ typedef struct pgb_group_plane {
     int x0, y0, w, h; /* origin in pixels of the surface it was opened on: page or enclosing group */
     bool isolated;
     bool knockout;
+    bool shape_observed; /* an enclosing knockout needs F separately from A, even across isolation */
     bool gray;        /* blending space is DeviceGray */
     bool bg_dst_hi;   /* whether bg_dst uses rgba16 while this plane is active */
     const pgb_surface *bg_dst;            /* borrowed immutable parent surface while active */
     const struct pgb_group_plane *bg_grp; /* borrowed immutable enclosing group while active */
-    const struct pgb_group_plane *up;     /* the enclosing group, even if this one is isolated */
     float *R;         /* 3*w*h premultiplied group result RGB */
     float *A;         /* w*h group alpha */
-    float *F;         /* w*h group shape */
+    float *F;         /* w*h group shape, NULL when compositing directly to the page */
     int *row_x0;      /* h entries: first touched x in row (w if clean) */
     int *row_x1;      /* h entries: past-end touched x in row (0 if clean) */
 } pgb_group_plane;
@@ -391,7 +391,7 @@ static pgb_group_plane *group_plane_create(int x0, int y0, int w, int h,
     gp->x0 = x0; gp->y0 = y0; gp->w = w; gp->h = h;
     gp->isolated = isolated;
     gp->knockout = knockout;
-    gp->up = parent_grp;
+    gp->shape_observed = parent_grp && (parent_grp->knockout || parent_grp->shape_observed);
     if (!isolated) {
         gp->bg_grp = parent_grp;
         gp->bg_dst = parent_grp ? NULL : parent_dst;
@@ -399,10 +399,12 @@ static pgb_group_plane *group_plane_create(int x0, int y0, int w, int h,
     }
     gp->R = (float *)calloc(npx * 3u, sizeof(float));
     gp->A = (float *)calloc(npx, sizeof(float));
-    gp->F = (float *)calloc(npx, sizeof(float));
+    /* Exit to a surface observes only A and R. Even for a knockout, the
+     * internal recurrence uses each input's shape, never the accumulated F. */
+    gp->F = parent_grp ? (float *)calloc(npx, sizeof(float)) : NULL;
     gp->row_x0 = (int *)malloc((size_t)h * sizeof(int));
     gp->row_x1 = (int *)calloc((size_t)h, sizeof(int));
-    if (!gp->R || !gp->A || !gp->F || !gp->row_x0 || !gp->row_x1) {
+    if (!gp->R || !gp->A || (parent_grp && !gp->F) || !gp->row_x0 || !gp->row_x1) {
         free(gp->R); free(gp->A); free(gp->F); free(gp->row_x0); free(gp->row_x1);
         free(gp);
         return NULL;
@@ -477,7 +479,6 @@ static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_
             if (smask) q *= (float)smask[i] * (1.0f / 255.0f);
             float a = f * q;
 
-            float cur_F = gp->F[i];
             float cur_A = gp->A[i];
             float cur_Rr = gp->R[i * 3u + 0u];
             float cur_Rg = gp->R[i * 3u + 1u];
@@ -519,7 +520,7 @@ static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_
 
             float inv_f = 1.0f - f;
             float f_m_a = f - a;
-            gp->F[i] = f + inv_f * cur_F;
+            if (gp->F) gp->F[i] = f + inv_f * gp->F[i];
             gp->A[i] = inv_f * cur_A + f_m_a * A_b + a;
             gp->R[i * 3u + 0u] = inv_f * cur_Rr + f_m_a * R_br + a * hr;
             gp->R[i * 3u + 1u] = inv_f * cur_Rg + f_m_a * R_bg + a * hg;
@@ -598,7 +599,7 @@ static void group_exit_row_task(int idx, int wid, void *arg) {
             float sb = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 2u] / ag, 0.0f, 1.0f) : 0.0f;
             if (parent_grp->gray) sr = sg = sb = gray_of(sr, sg, sb);
 
-            float cur_F = parent_grp->F[di], cur_A = parent_grp->A[di];
+            float cur_A = parent_grp->A[di];
             float cur_Rr = parent_grp->R[di * 3u + 0u], cur_Rg = parent_grp->R[di * 3u + 1u], cur_Rb = parent_grp->R[di * 3u + 2u];
             float A_b = ko ? 0.0f : cur_A;
             float R_br = ko ? 0.0f : cur_Rr, R_bg = ko ? 0.0f : cur_Rg, R_bb = ko ? 0.0f : cur_Rb;
@@ -630,7 +631,7 @@ static void group_exit_row_task(int idx, int wid, void *arg) {
                 }
             }
             float inv_f = 1.0f - f, f_m_a = f - a;
-            parent_grp->F[di] = f + inv_f * cur_F;
+            if (parent_grp->F) parent_grp->F[di] = f + inv_f * parent_grp->F[di];
             parent_grp->A[di] = inv_f * cur_A + f_m_a * A_b + a;
             parent_grp->R[di * 3u + 0u] = inv_f * cur_Rr + f_m_a * R_br + a * hr;
             parent_grp->R[di * 3u + 1u] = inv_f * cur_Rg + f_m_a * R_bg + a * hg;
@@ -819,7 +820,20 @@ static inline void gs_init_default(gs_state *g, pgb_mat ctm) {
     g->tz = 100.0;
 }
 
+#include "pgb_field.inc"
+#include "pgb_support.inc"
 typedef struct render_ctx {
+    pgb_field *field;
+    bool field_error;
+    bool repeat_do, proved_opaque, proved_stamp;
+    int proof_num, proof_attempts;
+    size_t proof_off;
+    double stamp[4];
+    /* At most one self-contained coloured pattern period owned by this page.
+     * Sampling phase, clipping and alpha are deliberately outside the cache. */
+    pgb_surface period;
+    int period_num;
+    size_t period_off;
     pgb_doc *doc;
     pgb_surface *surf;
     const pgb_obj *resources;
@@ -1015,6 +1029,9 @@ static void ensure_bg_cleared(render_ctx *rc) {
 
 /* What comes covers all of the page */
 static inline void bg_not_needed(render_ctx *rc) {
+    /* The old overwrite test tolerates a tiny uncovered margin and nearly
+     * opaque alpha. Continuous integration must have a defined backdrop. */
+    if (rc->field && rc->bg_pending) { ensure_bg_cleared(rc); return; }
     if (rc->bg_pending && rc->paper) pgb_paper_give_up(rc->paper);
     rc->bg_pending = false;
 }
@@ -1388,6 +1405,10 @@ static void later_settle(render_ctx *rc) {
     if (!rc->later_waits) return;
     rc->later_waits = false;
     pgb_later_settle(rc->later);
+    if (rc->field && rc->field->n && !field_render(rc->field,rc->nthreads)) {
+        rc->field_error=true;
+        rc->field->n=0;
+    }
 }
 
 static void flush_dot_batch(render_ctx *rc) {
@@ -1480,6 +1501,7 @@ static inline void flush_stroke_batch(render_ctx *rc) {
 
 /* The same, when what comes next may wait too, or paints nothing: they join what waits if they can */
 static void flush_stroke_batch_later(render_ctx *rc) {
+    if (rc->stroke_len && rc->field && rc->field->n) later_settle(rc);
     if (rc->stroke_len > 0 && !rc->dot_active && !rc->md_flushed && !rc->grp && !rc->surf->rgba16 && rc->later) {
         ensure_bg_for_later(rc);
         if (pgb_later_segs(rc->later, rc->surf, rc->clip_ref, rc->stroke_batch, rc->stroke_len)) {
@@ -3492,6 +3514,46 @@ static inline bool ctm_is_upright(pgb_mat m) {
     return (fabs(m.b) < 1e-4 && fabs(m.c) < 1e-4) || (fabs(m.a) < 1e-4 && fabs(m.d) < 1e-4);
 }
 
+static size_t sample_gcd(size_t a, size_t b) {
+    while (b) { size_t r = a % b; a = b; b = r; }
+    return a;
+}
+
+/* A constant-cell image admits a coarser uniform lattice precisely when
+ * every change of sample lies on it. Keep all rows for a wide image, or
+ * all columns for a tall one. Caller already bounded the byte product. */
+static bool quotient_samples(uint8_t *p, size_t nc, int64_t *iw, int64_t *ih, size_t *len) {
+    size_t w = (size_t)*iw, h = (size_t)*ih, row = w * nc;
+    if (!p || *len != row * h) return false;
+    if (w > 100000) {
+        size_t g = w;
+        for (size_t y = 0; y < h; ++y) {
+            const uint8_t *s = p + y * row;
+            for (size_t x = 1; x < w; ++x)
+                if (memcmp(s + x * nc, s + (x - 1) * nc, nc)) {
+                    g = sample_gcd(g, x);
+                    if (w / g > 100000) return false;
+                }
+        }
+        for (size_t y = 0; y < h; ++y)
+            for (size_t x = 0; x < w / g; ++x)
+                memmove(p + (y * (w / g) + x) * nc, p + y * row + x * g * nc, nc);
+        *iw = (int64_t)(w / g); *len /= g;
+    } else {
+        size_t g = h;
+        for (size_t y = 1; y < h; ++y)
+            if (memcmp(p + y * row, p + (y - 1) * row, row)) {
+                g = sample_gcd(g, y);
+                if (h / g > 100000) return false;
+            }
+        for (size_t y = 0; y < h / g; ++y)
+            memmove(p + y * row, p + y * g * row, row);
+        *ih = (int64_t)(h / g); *len /= g;
+    }
+    return true;
+}
+
+#include "pgb_binary.inc"
 static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int64_t iw = 0, ih = 0, bpc = 8;
     pgb_obj_as_int(pgb_dict_val(rc->doc, img_obj, "Width"), &iw);
@@ -3500,8 +3562,18 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     pgb_obj *im_mask = pgb_dict_val(rc->doc, img_obj, "ImageMask");
     bool is_image_mask = (im_mask && im_mask->type == PGB_OBJ_BOOL && im_mask->u.b);
     if (is_image_mask) bpc = 1;
-    if (iw <= 0 || ih <= 0 || iw > 1000000 || ih > 1000000 || /* what it holds is bounded below */
+    if (iw <= 0 || ih <= 0 ||
         (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16)) return -1;
+    /* All images accepted by the general renderer retain that route.
+     * Beyond its axis bound only a proven smaller sample lattice is safe. */
+    const bool long_axis = iw > 1000000 || ih > 1000000;
+    if (long_axis) {
+        if (bpc != 8 || is_image_mask || iw > (1 << 24) / ih ||
+            pgb_dict_get(img_obj, "Mask") || pgb_dict_get(img_obj, "SMask") ||
+            pgb_dict_get(img_obj, "SMaskInData")) return -1;
+        const pgb_obj *ip = pgb_dict_val(rc->doc, img_obj, "Interpolate");
+        if (ip && (ip->type != PGB_OBJ_BOOL || ip->u.b)) return -1;
+    }
 
     /* Skip images whose entire unit square lies strictly outside the surface or active rect clip */
     gs_state *g = &rc->stk[rc->sp];
@@ -3537,7 +3609,22 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     pgb_cs *cs = is_image_mask ? NULL : rc_load_cs(rc, pgb_dict_get(img_obj, "ColorSpace"));
     if (cs && pgb_cs_is_none(cs)) { pgb_cs_free(rc->doc, cs); return 0; }
     if (!is_image_mask) ncomp = cs ? pgb_cs_components(cs) : 3;
-    if (!is_image_mask && pgb_image_self_described(rc->doc, img_obj)) {
+    if (long_axis) {
+        const uint64_t bytes = (uint64_t)(iw * ih) * (unsigned)ncomp;
+        if (!cs || !((ncomp == 1 && pgb_cs_get_kind(cs) == PGB_CS_GRAY) ||
+                     (ncomp == 3 && pgb_cs_get_kind(cs) == PGB_CS_RGB)) ||
+            bytes > (1u << 24) || rc->doc->lattice_work + bytes > PGB_FILTER_MAX_OUT) {
+            pgb_cs_free(rc->doc, cs);
+            return -1;
+        }
+        rc->doc->lattice_work += bytes;
+        info.sample_limit = (size_t)bytes * 2u + 1024u;
+        if (pgb_decode_image(rc->doc, img_obj, rc->nthreads, &info, &dec, &dlen) ||
+            !quotient_samples(dec, (size_t)ncomp, &iw, &ih, &dlen)) {
+            free(dec); pgb_cs_free(rc->doc, cs);
+            return -1;
+        }
+    } else if (!is_image_mask && pgb_image_self_described(rc->doc, img_obj)) {
         info.raw_index = cs && pgb_cs_get_kind(cs) == PGB_CS_INDEXED;
         pgb_obj *pre_mask = pgb_dict_val(rc->doc, img_obj, "Mask");
         pgb_obj *pre_smask = pgb_dict_val(rc->doc, img_obj, "SMask");
@@ -3751,6 +3838,30 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     if (!dec && pgb_decode_stream(rc->doc, img_obj, rc->nthreads, &dec, &dlen) != 0) {
         pgb_cs_free(rc->doc, cs);
         return -1;
+    }
+    /* Reuse the already decoded bytes below the general axis limit.
+     * A failed proof leaves bytes, geometry and length untouched. Keep
+     * giant inputs on their streaming path and honor Interpolate. */
+    if (!long_axis && !shrinks && !has_img_mask && !info.alpha && !info.rgba && bpc == 8 &&
+        (iw > 100000 || ih > 100000) && cs &&
+        ((cs_kind == PGB_CS_GRAY && ncomp == 1) || (cs_kind == PGB_CS_RGB && ncomp == 3)) &&
+        !pgb_dict_get(img_obj, "SMaskInData") && !pgb_image_self_described(rc->doc, img_obj) &&
+        dlen <= (1u << 24) && rc->doc->lattice_work + dlen <= PGB_FILTER_MAX_OUT) {
+        const pgb_obj *ip = pgb_dict_val(rc->doc, img_obj, "Interpolate");
+        if (!ip || (ip->type == PGB_OBJ_BOOL && !ip->u.b)) {
+            rc->doc->lattice_work += dlen;
+            if (quotient_samples(dec, (size_t)ncomp, &iw, &ih, &dlen))
+                total_px = (uint64_t)iw * (uint64_t)ih;
+        }
+    }
+    if (!shrinks && !has_img_mask && !info.alpha && !info.rgba && bpc==1 && ncomp==1 &&
+        cs && cs_kind==PGB_CS_GRAY && !pgb_cs_profile(cs) && total_px>=4096 &&
+        !pgb_dict_get(img_obj,"Interpolate") &&
+        ((dec_bounds[0]==0 && dec_bounds[1]==1) || (dec_bounds[0]==1 && dec_bounds[1]==0)) &&
+        binary_paint(rc,ctm,(int)iw,(int)ih,dec,dlen,dec_bounds[0]==1)) {
+        free(dec);
+        pgb_cs_free(rc->doc,cs);
+        return 0;
     }
 
     /* Resolve /SMask (ISO §11.6.5.1 overrides /Mask) and /Mask (ISO §8.9.6.3-4) */
@@ -5476,13 +5587,15 @@ static bool form_may_use_backdrop_rec(pgb_doc *doc, const pgb_obj *form_obj,
     return uses;
 }
 
+#include "pgb_reach.inc"
 static bool form_may_use_backdrop(pgb_doc *doc, const pgb_obj *form_obj) {
     int visited[64];
     int n_vis = 0;
     const int num = form_obj->type == PGB_OBJ_STREAM ? form_obj->u.stm.obj_num : 0;
     const unsigned slot = (unsigned)num % (sizeof(doc->backdrop_memo) / sizeof(doc->backdrop_memo[0]));
     if (num > 0 && doc->backdrop_memo[slot].num == num && doc->backdrop_memo[slot].page_seq == doc->page_seq) return doc->backdrop_memo[slot].uses;
-    const bool uses = form_may_use_backdrop_rec(doc, form_obj, visited, &n_vis, 0, false);
+    const int query=reach_try(doc,form_obj,num);
+    const bool uses = query<0 ? form_may_use_backdrop_rec(doc, form_obj, visited, &n_vis, 0, false) : query!=0;
     if (num > 0) {
         doc->backdrop_memo[slot].num = num;
         doc->backdrop_memo[slot].page_seq = doc->page_seq;
@@ -5838,11 +5951,15 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
 
     /* Non-isolated (/I false with non-Normal BM or child XObjects) OR Knockout (/K true) Group:
      * Execute exact Theorem 6 parametric (F, A, R) compositing plane! NEVER cache /I false! */
-    /* Inside a knockout, what an object covers and how opaque it is are told apart (§11.4.6): a texture has only the latter */
-    bool in_knockout = false;
-    for (const pgb_group_plane *up = parent_grp; up && !in_knockout; up = up->up) in_knockout = up->knockout;
-    bool needs_far_group = is_group && (grp_knockout || in_knockout || (!grp_isolated && form_may_use_backdrop(doc, form_obj)));
+    /* In a knockout, the previous sibling survives with coefficient 1-F,
+     * not 1-A. An RGBA texture loses that distinction. Propagate the demand
+     * through nested groups, including isolated groups with no backdrop. */
+    const bool needs_shape = parent_grp && (parent_grp->knockout || parent_grp->shape_observed);
+    const bool intrinsic_plane = is_group && (grp_knockout || (!grp_isolated && form_may_use_backdrop(doc, form_obj)));
+    const bool shape_plane = is_group && needs_shape && !intrinsic_plane;
+    const bool needs_far_group = intrinsic_plane || shape_plane;
     if (needs_far_group) {
+        if (doc->shape_failed) return -1;
         int dcx0, dcy0, dcx1, dcy1;
         pgb_surf_clip_bounds(dst, &dcx0, &dcy0, &dcx1, &dcy1);
         int gx0 = pgb_ifloor(bminx); if (gx0 < dcx0) gx0 = dcx0;
@@ -5852,9 +5969,26 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         int gw = gx1 - gx0, gh = gy1 - gy0;
         if (gw <= 0 || gh <= 0) return 0;
 
+        /* The shape path bypasses a texture cache. Bound both simultaneous
+         * storage and fan-out, including tiny repeated groups. A page which
+         * exhausts this allowance must not be reported as rendered. */
+        const uint64_t area = (uint64_t)gw * (uint64_t)gh;
+        if (shape_plane) {
+            const uint64_t work = area + 20000u;
+            if (area + doc->shape_live > (UINT64_C(1) << 27) ||
+                work + doc->shape_work > UINT64_C(2000000000)) {
+                doc->shape_failed = true;
+                return -1;
+            }
+            doc->shape_work += work;
+        }
         pgb_group_plane *gp = group_plane_create(gx0, gy0, gw, gh, grp_isolated, grp_knockout,
                                                  dst, parent_grp);
-        if (!gp) return -1;
+        if (!gp) {
+            if (needs_shape) doc->shape_failed = true;
+            return -1;
+        }
+        if (shape_plane) doc->shape_live += area;
         gp->gray = grp_gray;
 
         pgb_surface sub_surf = { .w = gw, .h = gh };
@@ -5893,11 +6027,14 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             pgb_path_free(&sub.text_clip_path);
             pgb_surface_free(&sub.t3_obj);
             free(code);
+        } else if (shape_plane) {
+            doc->shape_failed = true;
         }
         if (r_owned) pgb_obj_free(res);
 
         group_plane_composite_exit(gp, dst, parent_grp, (float)alpha, bm, smask, nthreads);
         group_plane_free(gp);
+        if (shape_plane) doc->shape_live -= area;
         return 0;
     }
 
@@ -7167,12 +7304,27 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
         /* Many copies: one period of the plane as a texture that wraps around */
         double ss = lx < 256 && ly < 256 ? 4.0 : 2.0;
         int tw = (int)pgb_clampd(ceil(lx * ss), 1.0, 2048.0), th = (int)pgb_clampd(ceil(ly * ss), 1.0, 2048.0);
-        pgb_surface tex = pgb_surface_create(tw, th, 0);
-        uint8_t *clip = (uint8_t *)malloc((size_t)tw * (size_t)th);
-        if (tex.rgba && clip) {
+        bool keep=rc->field && !rc->depth && n_open==1 && !rc->doc->n_forms_open &&
+                  num>0 && !po->u.stm.mem && paint==1 && res && res->type==PGB_OBJ_DICT &&
+                  (size_t)tw*th<=262144u;
+        bool hit=keep && rc->period_num==num && rc->period_off==po->u.stm.data_off &&
+                 rc->period.w==tw && rc->period.h==th && rc->period.rgba;
+        if (!hit && keep) { pgb_surface_free(&rc->period); rc->period_num=0; }
+        pgb_surface tex = hit ? rc->period : pgb_surface_create(tw, th, 0);
+        uint8_t *clip = hit ? NULL : (uint8_t *)malloc((size_t)tw * (size_t)th);
+        if (tex.rgba && (hit || clip)) {
             pgb_mat to_tex = { tw / t.xs, 0, 0, th / t.ys, 0, 0 };
             double kx0 = floor(-t.bbox[2] / t.xs) + 1, kx1 = ceil((t.xs - t.bbox[0]) / t.xs) - 1;
             double ky0 = floor(-t.bbox[3] / t.ys) + 1, ky1 = ceil((t.ys - t.bbox[1]) / t.ys) - 1;
+            double bounds[4];
+            if ((kx1-kx0>=1 || ky1-ky0>=1) && support_bounds(t.code,t.clen,bounds)) {
+                /* The mark, not the declared BBox, determines which translations
+                 * can contribute. Retain both neighbouring periods at a seam. */
+                kx0=fmax(kx0,floor(-bounds[2]/t.xs)-1);
+                kx1=fmin(kx1,ceil((t.xs-bounds[0])/t.xs)+1);
+                ky0=fmax(ky0,floor(-bounds[3]/t.ys)-1);
+                ky1=fmin(ky1,ceil((t.ys-bounds[1])/t.ys)+1);
+            }
             /* A box of many steps reaches the cell from as many places: all of them, as far as the work allows */
             const double most = pgb_clampd((double)(1 << 30) / ((double)tw * th + 64.0 * (double)t.clen), 17.0 * 17.0, 4096.0);
             double kx = pgb_clampd(kx1 - kx0 + 1, 0.0, most), ky = pgb_clampd(ky1 - ky0 + 1, 0.0, most);
@@ -7182,7 +7334,7 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
                 else if (ky <= side) kx = floor(most / ky);
                 else kx = ky = side;
             }
-            for (int j = 0; j < ky; j++) {
+            for (int j = 0; !hit && j < ky; j++) {
                 for (int i = 0; i < kx; i++) {
                     pgb_mat shift = { 1, 0, 0, 1, (kx0 + i) * t.xs, (ky0 + j) * t.ys };
                     tile_cell_draw(&t, &tex, pgb_mat_mul(shift, to_tex), clip);
@@ -7224,7 +7376,11 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
             did_direct = (direct_dst != NULL);
         }
         free(clip);
-        pgb_surface_free(&tex);
+        if (keep && (hit || (tex.rgba && did_direct))) {
+            rc->period=tex;
+            rc->period_num=num;
+            rc->period_off=po->u.stm.data_off;
+        } else pgb_surface_free(&tex);
     }
     n_open--;
     free(t.code);
@@ -7867,6 +8023,21 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
         }
         pgb_path_free(&box);
     }
+    if (rc->field && rc->field->surface==rc->surf && !rc->grp && !rc->surf->rgba16 &&
+        !rc->surf->clip && !rc->clip_pending && !g->fill_is_pat && !g->smask && g->bm==PGB_BM_NORMAL) {
+        if (field_record(rc->field,path,path_mat,g->fr,g->fg,g->fb,g->ca)) {
+            rc->later_waits=true;
+            return;
+        }
+        if (rc->field->n>=FIELD_LIMIT) {
+            later_settle(rc);
+            if (field_record(rc->field,path,path_mat,g->fr,g->fg,g->fb,g->ca)) {
+                rc->later_waits=true;
+                return;
+            }
+        }
+    }
+    if (rc->field && rc->field->n) later_settle(rc);
     if (rc->later && !rc->grp && !keep_hi && !g->fill_is_pat && !rc->clip_pending &&
         pgb_later_fill(rc->later, rc->surf, rc->clip_ref, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, g->smask_ref)) {
         rc->later_waits = true;
@@ -7964,6 +8135,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
         pgb_path_ensure_flat(&user);
         path = &user;
     }
+    if (rc->field && rc->field->n) later_settle(rc);
     if (rc->later && !rc->grp && !keep_hi && !g->stroke_is_pat && !rc->clip_pending && path->subs_len < 4096 && /* those may be hairlines */
         pgb_later_stroke(rc->later, rc->surf, rc->clip_ref, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit, gs_dash(g), g->dash_len,
                          g->dash_phase, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, g->smask_ref)) {
@@ -8093,6 +8265,7 @@ static void paint_both(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
     const bool ready = before && shape.rgba;
     if (ready) copy_box(before, small, at, row, w, h);
     paint_fill(rc, path, path_mat, eo);
+    if (rc->field && rc->field->n) later_settle(rc);
     if (ready) {
         const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)box[0], -(double)box[1] };
         const gs_state saved = *g;
@@ -8922,6 +9095,47 @@ static void set_color(render_ctx *rc, bool stroke) {
 /* ============================================================================
  * Content Stream Operator Dispatch (supports all ISO 32000 + Pluma variants!)
  * ============================================================================ */
+static bool support_draw(render_ctx *rc,int num,const pgb_obj *xo,bool repeated) {
+    const gs_state *g=&rc->stk[rc->sp];
+    if (num<=0 || !rc->field || rc->depth || rc->grp || rc->in_text || rc->uncolored ||
+        rc->surf!=rc->field->surface || rc->surf->clip || rc->clip_pending || rc->path.pts_len ||
+        pgb_clip_lt_is_active(rc->lt) || g->bm!=PGB_BM_NORMAL || g->ca!=1.f || g->CA!=1.f ||
+        g->smask || g->fill_is_pat || g->fill_none || xo->u.stm.mem || pgb_dict_get(xo,"OC")) return false;
+    if (!repeated && (xo->u.stm.data_len>256 || pgb_dict_get(xo,"Group"))) return false;
+    if (rc->proof_num!=num || rc->proof_off!=xo->u.stm.data_off) {
+        if (rc->proof_attempts>=128) return false;
+        rc->proof_attempts++;
+        rc->proof_num=num; rc->proof_off=xo->u.stm.data_off;
+        rc->proved_stamp=false;
+        int fuel=24;
+        rc->proved_opaque=support_form(rc->doc,xo,0,&fuel,rc->stamp,&rc->proved_stamp);
+    }
+    if (!rc->proved_opaque) return false;
+    if (repeated && !def_spaces(rc)[0] && !def_spaces(rc)[1] && !def_spaces(rc)[2]) return true;
+    if (!rc->proved_stamp) return false;
+    double box[4];
+    pgb_mat m;
+    if (pgb_dict_nums(rc->doc,xo,"BBox",box,4)!=4) return false;
+    parse_form_bbox_matrix(rc->doc,xo,box,&m);
+    m=pgb_mat_mul(m,g->ctm);
+    const double *v=rc->stamp;
+    const double x0=fmax(box[0],fmin(v[0],v[0]+v[2])),y0=fmax(box[1],fmin(v[1],v[1]+v[3]));
+    const double x1=fmin(box[2],fmax(v[0],v[0]+v[2])),y1=fmin(box[3],fmax(v[1],v[1]+v[3]));
+    if (!(x0<x1 && y0<y1)) return true;
+    /* A rectangle through a Form is clipped in its own coordinate space.
+     * In particular the caller's ink cannot be lost to a texture quota. */
+    flush_stroke_batch_later(rc);
+    ensure_bg_for_later(rc);
+    pgb_path rect;
+    pgb_path_init(&rect);
+    pgb_path_rect(&rect,x0,y0,x1-x0,y1-y0);
+    pgb_path_ensure_flat(&rect);
+    paint_fill(rc,&rect,m,false);
+    pgb_path_free(&rect);
+    rc->surf_is_uniform=false;
+    return true;
+}
+
 static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
     gs_state *g = &rc->stk[rc->sp];
     double *N = rc->nums;
@@ -9103,6 +9317,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 }
             }
         } else if (memcmp(os, "Do", 2) == 0) {
+            bool repeated=rc->repeat_do;
+            rc->repeat_do=false;
             if (rc->oc_hidden_depth == 0 && rc->resources && rc->last_name[0]) {
                 pgb_obj *xod = pgb_dict_get(rc->resources, "XObject");
                 bool xd_o = false; xod = pgb_resolve(rc->doc, xod, &xd_o);
@@ -9125,6 +9341,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                 if (again) {
                                 } else if (strcmp(st->u.name, "Form") == 0 && xo->u.stm.data_len == 0) {
                                     /* Empty Form XObject draws nothing and leaves caller state intact (§8.10.1) */
+                                } else if (strcmp(st->u.name,"Form")==0 && support_draw(rc,xnum,xo,repeated)) {
+                                    /* Directly drawn or overwritten at every point of its support. */
                                 } else if (strcmp(st->u.name, "Form") == 0) {
                                     /* A group is painted in place if it needs no surface, else by render_form_xobject_ex */
                                     bool has_group_key = (pgb_dict_get(xo, "Group") != NULL);
@@ -9299,7 +9517,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     /* Text that is not seen, or whose outlines are painted as paths, which wait or not by themselves */
                     const bool no_ink = rc->later && !rc->grp && font_obj && !is_type3 &&
                                         (trm == 3 || (trm < 3 && (text_strokes || g->fill_is_pat)));
-                    if (!can_wait && !no_ink) later_settle(rc);
+                    if ((!can_wait && !no_ink) || (rc->field && rc->field->n)) later_settle(rc);
                     if (no_ink) { /* the font of what waits may have to leave its place */
                         pgb_font_set_later(rc->later);
                         pgb_font_set_later_refs(rc->later, rc->clip_ref, g->smask_ref);
@@ -9892,6 +10110,14 @@ static inline bool try_fast_subpixel_fill(render_ctx *rc, const gs_state *g) {
     int W = rc->surf->w, H = rc->surf->h;
     if (maxx <= 0.0f || minx >= (float)W || maxy <= 0.0f || miny >= (float)H) return true;
     if ((maxx - minx) > 1.0f || (maxy - miny) > 1.0f) return false;
+    /* Independent coverage loses the difference between two equal
+     * half-pixels and two complementary ones. Keep rectangle geometry
+     * alive even when both dimensions fit inside one pixel. */
+    if (n==4 && rc->field && rc->field->surface==rc->surf && !rc->surf->rgba16 &&
+        !rc->surf->clip && !rc->clip_pending && !g->fill_is_pat) {
+        double x[4],y[4];
+        if (field_rectangle(&rc->path,g->ctm,x,y)) return false;
+    }
     int pix_x[4], pix_y[4];
     float pix_cov[4];
     int np = subpx_poly_to_pixels(tx, ty, (int)n, minx, miny, maxx, maxy, W, H, pix_x, pix_y, pix_cov);
@@ -10573,7 +10799,10 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
             default:
                 break;
             }
+            if (op2==(('D' << 8) | 'o') && rc->field && !rc->depth && !rc->in_array)
+                rc->repeat_do=support_repeats(p,near<stop?near:stop,rc->last_name);
             dispatch_op(rc, os, 2);
+            rc->repeat_do=false;
         } else if (olen > 0) {
             dispatch_op(rc, os, olen);
         } else {
@@ -10969,6 +11198,10 @@ static inline bool ir_push_no_ink(ir_slice *sl) {
 static PGB_ALWAYS_INLINE int ir_emit_subpx_poly(ir_slice *sl, const float *tx, const float *ty, int n,
                                      float minx, float miny, float maxx, float maxy,
                                      int W, int H, float fr, float fg, float fb) {
+    /* A quad may be a field rectangle. IR_FILL will run the same
+     * device-space test as the serial interpreter with the actual CTM.
+     * Reducing it to IR_DOT_RUN here would lose subpixel correlations. */
+    if (n == 4) return -1;
     int pix_x[4], pix_y[4];
     float pix_cov[4];
     int np = subpx_poly_to_pixels(tx, ty, n, minx, miny, maxx, maxy, W, H, pix_x, pix_y, pix_cov);
@@ -14292,9 +14525,13 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     doc->n_forms_open = 0;
     doc->inline_work = 0;
     doc->dissolved_work = 0;
+    doc->shape_work = doc->shape_live = 0;
+    doc->lattice_work = 0;
+    doc->shape_failed = false;
     doc->page_res = res;
     doc->page_obj_num = pr.page_obj_num;
     doc->page_seq++;
+    doc->reach_enabled=true;
     rc.doc = doc;
     rc.surf = &surf;
     rc.resources = res;
@@ -14308,6 +14545,8 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     rc.lt = pgb_clip_lt_create(w, h, bg_rgba, rc.nthreads);
     rc.lt_run_need = LT_RUN_NEED;
     rc.surf_is_uniform = true;
+    pgb_field field={.surface=&surf};
+    if (w<=16384 && h<=16384) rc.field=&field;
     if (rc.nthreads > 1) rc.later = pgb_later_new(&surf, rc.nthreads);
     if (defer_bg) rc.paper = pgb_paper_begin(out_rgba, w, h, bg_rgba, rc.nthreads);
 
@@ -14368,6 +14607,9 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
         later_settle(&rc);
     }
     ensure_bg_cleared(&rc);
+    rc.field=NULL;
+    free(field.many);
+    pgb_surface_free(&rc.period);
     if (c_owned) pgb_obj_free(contents);
 
     /* Render visible page /Annots Normal Appearance Streams (/AP /N) per ISO 32000-1 §12.5.5 Algorithm 8.1 */
@@ -14490,9 +14732,12 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     clear_cached_font(&rc);
     pgb_path_free(&rc.path);
     pgb_path_free(&rc.text_clip_path);
+    doc->reach_enabled=false;
+    free(doc->reach);
+    doc->reach=NULL;
     doc->page_res = NULL;
     pgb_page_resolved_free(&pr);
-    return 0;
+    return doc->shape_failed || rc.field_error ? -1 : 0;
 }
 
 /* ISO 32000-1 §11.4.7: every page is an isolated transparency group initialized transparent and composited over the
