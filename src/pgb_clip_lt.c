@@ -56,8 +56,9 @@ typedef struct lt_dead_arc {
 /* Certified near-circular disk record for Astra P5 Temporal Block-Envelope Tree */
 typedef struct lt_disk {
     float cx, cy;
-    float r_in, r_out;
-    float r_mid2;
+    float r_in, r_out;   /* the outline is between them */
+    float r;             /* that of its area */
+    bool bezier;
     uint32_t col_before; /* packed RGBA8 of U_{i-1} before clip i */
 } lt_disk;
 
@@ -1727,12 +1728,27 @@ static inline uint32_t lt_pack_q23_rgba8(const int32_t q[4]) {
     return r | (g << 8) | (b << 16) | (a << 24);
 }
 
+bool pgb_clip_lt_color(const pgb_clip_lt *lt, uint8_t color[4]) {
+    if (!lt || !lt->active || !lt->has_ink || lt->is_empty) return false;
+    const uint32_t px = lt_pack_q23_rgba8(lt->q_cur);
+    memcpy(color, &px, 4);
+    return color[3] == 255u;
+}
+
+/* The radius of the usual circle of four cubics, for one whose area is that of a circle of radius 1, less 1. Toward (ux, uy),
+ * from the axis (first) to the diagonal (last) by the lesser of the two over the greater */
+static inline float lt_bezier_radius(float ux, float uy) {
+    static const float table[18] = { -1.400e-4f, -1.065e-4f, -3.549e-5f, 3.899e-5f, 9.626e-5f, 1.271e-4f, 1.310e-4f, 1.125e-4f, 7.875e-5f,
+                                     3.693e-5f, -6.590e-6f, -4.707e-5f, -8.143e-5f, -1.080e-4f, -1.264e-4f, -1.367e-4f, -1.400e-4f, -1.400e-4f };
+    const float a = fabsf(ux), b = fabsf(uy), at = 16.0f * PGB_MIN(a, b) / PGB_MAX(PGB_MAX(a, b), 1e-9f);
+    const int i = PGB_MIN((int)at, 16);
+    return table[i] + (at - (float)i) * (table[i + 1] - table[i]);
+}
+
 /* Certify whether a closed cubic loop in user space (n_cubics * 8 doubles: x0,y0,x1,y1,x2,y2,x3,y3)
  * maps under `ctm` to a certified near-circular disk (cx, cy, r_in, r_out) using exact degree-6
  * Bernstein squared radial bounds and strict angular monotonicity (zero hardcoding!). */
-bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_mat ctm,
-                                     double *out_cx, double *out_cy,
-                                     double *out_r_in, double *out_r_out) {
+bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_mat ctm, pgb_disk *disk) {
     if (!cubics_8d || n_cubics < 4 || n_cubics > 64) return false;
     lt_cubic cs[64];
     double sx = 0.0, sy = 0.0;
@@ -1845,16 +1861,32 @@ bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_
         if (m != sign) return false;
     }
 
-    *out_cx = cx;
-    *out_cy = cy;
-    *out_r_in = r_in;
-    *out_r_out = r_out;
+    /* A hundredth of a pixel off is not a disk: its arcs are resolved one by one */
+    double twice = 0.0;
+    for (int i = 0; i < n_cubics; i++) {
+        const lt_cubic *const c = &cs[i];
+        const double x[4] = { c->x0 - cx, c->x1 - cx, c->x2 - cx, c->x3 - cx }, y[4] = { c->y0 - cy, c->y1 - cy, c->y2 - cy, c->y3 - cy };
+        static const double k[4][4] = { { 0, 6, 3, 1 }, { 0, 0, 3, 3 }, { 0, 0, 0, 6 }, { 0 } };
+        for (int a = 0; a < 3; a++) for (int b = a + 1; b < 4; b++) twice += k[a][b] * 0.1 * (x[a] * y[b] - x[b] * y[a]);
+    }
+    const double r = sqrt(fabs(twice) / LT_TWO_PI);
+    bool round = true, bezier = true;
+    for (int i = 0; i < n_cubics; i++) {
+        for (int s = 0; s < 5; s++) {
+            static const double at[5] = { 0.0, 0.21, 0.36, 0.5, 0.79 };
+            const double t = at[s], u = 1.0 - t, w[4] = { u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t };
+            const double x = w[0] * cs[i].x0 + w[1] * cs[i].x1 + w[2] * cs[i].x2 + w[3] * cs[i].x3 - cx;
+            const double y = w[0] * cs[i].y0 + w[1] * cs[i].y1 + w[2] * cs[i].y2 + w[3] * cs[i].y3 - cy, off = sqrt(x * x + y * y) - r;
+            round = round && fabs(off) <= 0.01;
+            bezier = bezier && fabs(off - r * lt_bezier_radius((float)x, (float)y)) <= 0.01;
+        }
+        if (!round && !bezier) return false;
+    }
+    *disk = (pgb_disk){ (float)cx, (float)cy, (float)r, (float)(PGB_MAX(r - r_in, r_out - r) + 1e-4), bezier };
     return true;
 }
 
-static bool lt_certify_disk_path(const pgb_path *path, pgb_mat ctm,
-                                 double *out_cx, double *out_cy,
-                                 double *out_r_in, double *out_r_out) {
+static bool lt_certify_disk_path(const pgb_path *path, pgb_mat ctm, pgb_disk *disk) {
     if (!path || path->raw_overflow || path->raw_len < 5 || path->raw_len > 68) return false;
     double cubics[64 * 8];
     int nc = 0;
@@ -1882,7 +1914,7 @@ static bool lt_certify_disk_path(const pgb_path *path, pgb_mat ctm,
         }
     }
     if (n_subs != 1 || nc < 4) return false;
-    return pgb_clip_lt_certify_disk_cubics(cubics, nc, ctm, out_cx, out_cy, out_r_in, out_r_out);
+    return pgb_clip_lt_certify_disk_cubics(cubics, nc, ctm, disk);
 }
 
 static void lt_init_uniform_state(pgb_clip_lt *lt, bool overlay) {
@@ -1905,7 +1937,7 @@ static void lt_init_uniform_state(pgb_clip_lt *lt, bool overlay) {
     }
 }
 
-bool pgb_clip_lt_add_disk(pgb_clip_lt *lt, double cx, double cy, double r_in, double r_out, bool overlay) {
+bool pgb_clip_lt_add_disk(pgb_clip_lt *lt, const pgb_disk *disk, bool overlay) {
     if (!lt) return false;
     if (lt->active && !lt->disk_mode) return false;
     if (lt->active && lt->is_empty) return true;
@@ -1930,16 +1962,10 @@ bool pgb_clip_lt_add_disk(pgb_clip_lt *lt, double cx, double cy, double r_in, do
         lt->disks_cap = nc;
     }
 
-    float r_mid = (float)(0.5 * (r_in + r_out));
-    lt_disk d;
-    d.cx = (float)cx;
-    d.cy = (float)cy;
-    d.r_in = (float)r_in;
-    d.r_out = (float)r_out;
-    d.r_mid2 = r_mid * r_mid;
-    d.col_before = lt_pack_q23_rgba8(lt->q_cur);
-    lt->disks[lt->n_disks++] = d;
+    lt->disks[lt->n_disks++] = (lt_disk){ .cx = disk->cx, .cy = disk->cy, .r_in = PGB_MAX(disk->r - disk->slack, 0.0f), .r_out = disk->r + disk->slack,
+                                          .r = disk->r, .bezier = disk->bezier, .col_before = lt_pack_q23_rgba8(lt->q_cur) };
 
+    const double cx = disk->cx, cy = disk->cy, r_out = (double)disk->r + disk->slack;
     double bx0 = cx - r_out, by0 = cy - r_out, bx1 = cx + r_out, by1 = cy + r_out;
     if (bx0 > lt->live_x0) lt->live_x0 = bx0;
     if (by0 > lt->live_y0) lt->live_y0 = by0;
@@ -2057,10 +2083,8 @@ bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bo
 
     /* Astra P5 Fast Certified Disk-Chain admission (O(1) per clip, parallel block-tree materialize!) */
     if (!lt->active || lt->disk_mode) {
-        double dcx, dcy, dr_in, dr_out;
-        if (lt_certify_disk_path(path, ctm, &dcx, &dcy, &dr_in, &dr_out)) {
-            return pgb_clip_lt_add_disk(lt, dcx, dcy, dr_in, dr_out, overlay);
-        }
+        pgb_disk disk;
+        if (lt_certify_disk_path(path, ctm, &disk)) return pgb_clip_lt_add_disk(lt, &disk, overlay);
         if (lt->active && lt->disk_mode) {
             return false; /* Non-disk clip arrived -> materialize disk chain + live clip mask & hand off! */
         }
@@ -2478,7 +2502,7 @@ static inline uint32_t lt_eval_disk_subpx(const lt_disk *disks, const int *px_ac
         for (int j = 0; j < m; j++) {
             const lt_disk *dk = &disks[px_act[j]];
             float dx = fx - dk->cx, dy = fy - dk->cy;
-            if (dx * dx + dy * dy > dk->r_mid2) {
+            if (dx * dx + dy * dy > dk->r * dk->r) {
                 *out_alive = false;
                 return dk->col_before;
             }
@@ -2488,7 +2512,7 @@ static inline uint32_t lt_eval_disk_subpx(const lt_disk *disks, const int *px_ac
         for (int di = di0; di < ov_end; di++) {
             const lt_disk *dk = &disks[di];
             float dx = fx - dk->cx, dy = fy - dk->cy;
-            if (dx * dx + dy * dy > dk->r_mid2) {
+            if (dx * dx + dy * dy > dk->r * dk->r) {
                 *out_alive = false;
                 return dk->col_before;
             }
@@ -2505,6 +2529,57 @@ static inline bool lt_cols_close(uint32_t a, uint32_t b) {
     int da = (int)((a >> 24) & 255u) - (int)((b >> 24) & 255u);
     return (dr >= -1 && dr <= 1 && dg >= -1 && dg <= 1 &&
             db >= -1 && db <= 1 && da >= -1 && da <= 1);
+}
+
+/* Under this radius the side of a disk is not a straight line within a pixel */
+#define LT_DISK_SMALL 4.0f
+static inline bool lt_any_small(const lt_disk *disks, const int *act, int m) {
+    for (int j = 0; j < m; j++) if (disks[act[j]].r_in < LT_DISK_SMALL) return true;
+    return false;
+}
+
+/* The mean of the pixel around (px, py), by the area that each disk leaves out. What is left of the pixel is a convex polygon:
+ * each disk cuts it along a line, which leaves as much on each side as the arc does */
+static uint32_t lt_disk_pixel(const lt_disk *disks, const int *act, int m, float px, float py, uint32_t last, float *left) {
+    enum { MOST = 40 };
+    float vx[2][MOST + 2] = { { -0.5f, 0.5f, 0.5f, -0.5f } }, vy[2][MOST + 2] = { { -0.5f, -0.5f, 0.5f, 0.5f } }, d[MOST + 2];
+    int k = 0, n = 4;
+    float area = 1.0f, sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int j = 0; j < m && n > 0; j++) {
+        const lt_disk *const dk = &disks[act[j]];
+        const float cx = dk->cx - px, cy = dk->cy - py, dist = sqrtf(cx * cx + cy * cy), ux = cx / dist, uy = cy / dist;
+        const float r = dk->bezier ? dk->r * (1.0f + lt_bezier_radius(ux, uy)) : dk->r, in = r - dist - 1.0f / (24.0f * r);
+        const float *const x = vx[k], *const y = vy[k];
+        float least = 1e30f;
+        for (int i = 0; i < n; i++) { d[i] = x[i] * ux + y[i] * uy + in; least = PGB_MIN(least, d[i]); }
+        if (least >= 0.0f) continue;
+        float *const ox = vx[k ^ 1], *const oy = vy[k ^ 1];
+        int o = 0;
+        for (int i = 0; i < n; i++) {
+            const int i2 = i + 1 == n ? 0 : i + 1;
+            if (d[i] >= 0.0f) { ox[o] = x[i]; oy[o++] = y[i]; }
+            if ((d[i] >= 0.0f) != (d[i2] >= 0.0f)) {
+                const float t = d[i] / (d[i] - d[i2]);
+                ox[o] = x[i] + t * (x[i2] - x[i]);
+                oy[o++] = y[i] + t * (y[i2] - y[i]);
+            }
+        }
+        k ^= 1;
+        n = PGB_MIN(o, (int)MOST);
+        float twice = 0.0f;
+        for (int i = 1; i + 1 < n; i++) twice += (ox[i] - ox[0]) * (oy[i + 1] - oy[0]) - (ox[i + 1] - ox[0]) * (oy[i] - oy[0]);
+        const float now = PGB_MIN(PGB_MAX(0.5f * twice, 0.0f), area), out = area - now;
+        for (int q = 0; q < 4; q++) sum[q] += out * (float)((dk->col_before >> (8 * q)) & 255u);
+        area = now;
+    }
+    if (n == 0) area = 0.0f;
+    *left = area;
+    uint32_t col = 0;
+    for (int q = 0; q < 4; q++) {
+        const float v = sum[q] + area * (float)((last >> (8 * q)) & 255u) + 0.5f;
+        col |= (uint32_t)PGB_MIN(v, 255.0f) << (8 * q);
+    }
+    return col;
 }
 
 static void lt_disk_tile_row_worker(int ty_idx, int wid, void *v) {
@@ -2700,6 +2775,14 @@ static void lt_disk_tile_row_worker(int ty_idx, int wid, void *v) {
                 if (m == 0 && !px_ov) {
                     lt_write_px_u32(row + (size_t)x * 4u, px_surv_col, ctx->overlay);
                     if (crow) crow[x] = px_killed ? 0u : 255u;
+                    continue;
+                }
+
+                if (!px_ov && !lt_any_small(disks, px_act, m)) {
+                    float left;
+                    const uint32_t col = lt_disk_pixel(disks, px_act, m, px, py, px_surv_col, &left);
+                    lt_write_px_u32(row + (size_t)x * 4u, col, ctx->overlay);
+                    if (crow) crow[x] = px_killed ? 0u : (uint8_t)(left * 255.0f + 0.5f);
                     continue;
                 }
 

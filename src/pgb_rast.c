@@ -58,10 +58,14 @@ void pgb_surface_free(pgb_surface *s) {
     s->rgba = NULL;
     s->rgba16 = NULL;
     s->clip = NULL;
+    s->clip_of = NULL;
     s->hi_state = 0;
     s->clip_bounded = s->clip_flat = false;
     s->clip_x0 = s->clip_y0 = s->clip_w = s->clip_h = 0;
+    pgb_inside_end(s);
 }
+
+#include "pgb_inside.inc"
 
 static inline uint8_t u16_to_u8_exact(uint32_t v) {
     if (v > 65535u) v = 65535u;
@@ -4541,9 +4545,9 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
 #endif
 }
 
-void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
-                           pgb_mat src_to_dst, double alpha,
-                           pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+static void composite_surface(pgb_surface *dst, const pgb_surface *src,
+                              pgb_mat src_to_dst, double alpha,
+                              pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
     pgb_mat dst_to_src;
     if (!pgb_mat_invert(src_to_dst, &dst_to_src)) return;
 
@@ -4661,6 +4665,20 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
     pgb_parallel_for_work(ntasks, nthreads, comp_work, task_fn, &ctx);
 #endif
     if (x_spans && x_spans != x_spans_stk) free(x_spans);
+}
+
+void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src, pgb_mat m, double alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    inside_all in;
+    bool rim = false;
+    if (dst->inside && dst->clip_of) {
+        const double x0 = m.e + PGB_MIN(0.0, m.a * src->w) + PGB_MIN(0.0, m.c * src->h), x1 = m.e + PGB_MAX(0.0, m.a * src->w) + PGB_MAX(0.0, m.c * src->h);
+        const double y0 = m.f + PGB_MIN(0.0, m.b * src->w) + PGB_MIN(0.0, m.d * src->h), y1 = m.f + PGB_MAX(0.0, m.b * src->w) + PGB_MAX(0.0, m.d * src->h);
+        const int box[4] = { (int)pgb_clampd(x0 - 2.0, 0.0, dst->w), (int)pgb_clampd(y0 - 2.0, 0.0, dst->h),
+                             (int)pgb_clampd(x1 + 3.0, 0.0, dst->w), (int)pgb_clampd(y1 + 3.0, 0.0, dst->h) };
+        rim = inside_take_all(dst, box, nthreads, &in);
+    }
+    composite_surface(dst, src, m, alpha, bm, smask, nthreads);
+    if (rim) inside_give_all(&in, nthreads);
 }
 
 /* ============================================================================
@@ -7737,7 +7755,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                 plan->left = PGB_MAX(0.f, minx); plan->top = PGB_MAX(0.f, miny);
                 plan->right = PGB_MIN((float)W, maxx); plan->bottom = PGB_MIN((float)H, maxy);
             }
-            plan->c = (band_scan_ctx){ .surf = surf, .W = W, .H = H, .y_min = qy0, .y_max = qy1, .even_odd = even_odd,
+            plan->c = (band_scan_ctx){ .surf = surf, .W = W, .H = H, .x_min = bx0, .x_max = bx1, .y_min = qy0, .y_max = qy1, .even_odd = even_odd,
                                        .r = r, .g = g, .b = b, .alpha = alpha, .bm = bm, .smask = smask };
             plan->ctm = ctm;
             memcpy(plan->pts, pts, n * sizeof(*pts));
@@ -8161,8 +8179,16 @@ static void fill_rows_task(int idx, int wid, void *v) {
 void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                      bool even_odd, float r, float g, float b, float alpha,
                      pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    inside_all in;
+    int box[4];
+    bool rim = false;
+    if (surf->inside && surf->clip_of) {
+        inside_path_box(surf, path, ctm, 0.0, box);
+        rim = inside_take_all(surf, box, nthreads, &in);
+    }
     raster_fill_impl(surf, NULL, false, surf->w, surf->h, path, ctm, even_odd,
                      r, g, b, alpha, bm, smask, nthreads, 0, surf->h, NULL, NULL);
+    if (rim) inside_give_all(&in, nthreads);
 }
 
 pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm, bool even_odd,
@@ -8212,6 +8238,8 @@ void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
     pgb_surface s_local = *c->surf;
     pgb_surf_restore_clip(&s_local, f->clip);
     s_local.track_dirty = false;
+    inside_set in;
+    const bool rim = inside_take(&s_local, c->x_min, y0, c->x_max, y1, &in);
     if (f->quick) {
         pgb_path path;
         pgb_path_init(&path);
@@ -8221,11 +8249,12 @@ void pgb_raster_fill_rows(const pgb_fill_plan *f, int y0, int y1) {
         path.subs_len = path.subs_cap = 1;
         path.simple = f->simple;
         raster_fill_impl(&s_local, NULL, false, c->W, c->H, &path, f->ctm, c->even_odd, c->r, c->g, c->b, c->alpha, c->bm, c->smask, 1, y0, y1, NULL, NULL);
-        return;
+    } else {
+        band_scan_ctx c_local = *c;
+        c_local.surf = &s_local;
+        for (int b = (y0 - c_local.y_min) / c_local.band_h; c_local.y_min + b * c_local.band_h < y1; b++) band_scan_rows(&c_local, b, y0, y1);
     }
-    band_scan_ctx c_local = *c;
-    c_local.surf = &s_local;
-    for (int b = (y0 - c_local.y_min) / c_local.band_h; c_local.y_min + b * c_local.band_h < y1; b++) band_scan_rows(&c_local, b, y0, y1);
+    if (rim) inside_give(&s_local, &in);
 }
 
 void pgb_raster_fill_span(const pgb_fill_plan *f, int *y0, int *y1) {
@@ -9185,6 +9214,16 @@ static void stroke_batch_microdash_band_task(int bidx, int wid, void *v) {
     free(ink);
 }
 
+static bool segs_take(const pgb_surface *surf, const pgb_stroke_seg *segs, size_t n, int y0, int y1, inside_set *in) {
+    float x0 = (float)surf->w, x1 = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        const pgb_stroke_seg *const s = &segs[i];
+        x0 = PGB_MIN(x0, (float)PGB_MIN(s->x0, s->x1) - s->wpx);
+        x1 = PGB_MAX(x1, (float)PGB_MAX(s->x0, s->x1) + s->wpx);
+    }
+    return inside_take(surf, (int)PGB_MAX(x0 - 2.0f, 0.0f), y0, (int)PGB_MIN(x1 + 3.0f, (float)surf->w), y1, in);
+}
+
 void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs,
                                 int bx0, int by0, int bx1, int by1, const uint8_t *flushed,
                                 uint16_t **fine, int nthreads) {
@@ -9218,6 +9257,8 @@ void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, s
     if (nbands > 16) nbands = 16;
     if (nbands > span) nbands = span;
     if (all_same_microdash && fine && !*fine) *fine = (uint16_t *)calloc((size_t)W * (size_t)H, 4u * sizeof(uint16_t));
+    inside_set in;
+    const bool rim = !flushed && surf->inside && surf->clip_of && segs_take(surf, segs, n_segs, y_min, y_max, &in);
     stroke_batch_ctx ctx = { surf, segs, n_segs, bx0, bx1, y_min, y_max, nbands, flushed, all_same_microdash && fine ? *fine : NULL };
     pgb_parallel_fn fn = all_same_microdash ? stroke_batch_microdash_band_task : stroke_batch_band_task;
     const uint64_t sb_work = (uint64_t)n_segs * 200u + (uint64_t)span * (uint64_t)(bx1 - bx0);
@@ -9227,6 +9268,7 @@ void pgb_raster_stroke_batch_ex(pgb_surface *surf, const pgb_stroke_seg *segs, s
     } else {
         pgb_parallel_for_work(nbands, nthreads, sb_work, fn, &ctx);
     }
+    if (rim) inside_give(surf, &in);
 }
 
 bool pgb_stroke_segs_apart(const pgb_stroke_seg *segs, size_t n) {
@@ -9238,8 +9280,11 @@ void pgb_raster_stroke_segs_rows(const pgb_surface *surf, pgb_clip_state clip, c
     pgb_surface s_local = *surf;
     s_local.track_dirty = false;
     pgb_surf_restore_clip(&s_local, clip);
+    inside_set in;
+    const bool rim = surf->inside && clip.of && segs_take(&s_local, segs, n, y0, y1, &in);
     stroke_batch_ctx ctx = { &s_local, segs, n, 0, surf->w, y0, y1, 1, NULL };
     stroke_batch_band_task(0, 0, &ctx);
+    if (rim) inside_give(&s_local, &in);
 }
 
 void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size_t n_segs, int nthreads) {
@@ -9393,8 +9438,8 @@ static void hair_paint_task(int idx, int wid, void *v) {
     }
 }
 
-bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
-                          float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_room *room) {
+static bool raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
+                             float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_room *room) {
     const bool any = path->pts_len > MAX_STROKE_PTS;
     if (!(width > 0.0) || width > (any ? HAIR_WIDEST : HAIR_MOST) || path->subs_len < 4096) return false;
     const size_t area = (size_t)surf->w * (size_t)surf->h;
@@ -9419,6 +9464,16 @@ bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, 
         pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
     }
     return !c.over;
+}
+
+bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
+                          float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_room *room) {
+    if (path->subs_len < 4096) return false;
+    inside_set in;
+    const bool rim = inside_take(surf, 0, 0, surf->w, surf->h, &in);
+    const bool done = raster_hairlines(surf, path, ctm, width, r, g, b, alpha, bm, smask, nthreads, room);
+    if (rim) inside_give(surf, &in);
+    return done;
 }
 
 /* Exact 2-moment analytical coverage for straight butt-capped dashed strokes (ISO 32000 §8.4.3.6).
@@ -10702,12 +10757,12 @@ static void stroke_outline_chunk_task(int bi, int wid, void *v) {
     }
 }
 
-void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
-                       double line_width, int line_cap, int line_join,
-                       double miter_limit,
-                       const double *dash, int dash_len, double dash_phase,
-                       float r, float g, float b, float alpha,
-                       pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
+                          double line_width, int line_cap, int line_join,
+                          double miter_limit,
+                          const double *dash, int dash_len, double dash_phase,
+                          float r, float g, float b, float alpha,
+                          pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
     if (!path || path->subs_len == 0) return;
 
     if (!isfinite(miter_limit) || miter_limit <= 0.0) miter_limit = 10.0;
@@ -11229,6 +11284,23 @@ void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     free(d_heap);
 }
 
+void pgb_raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double line_width, int line_cap, int line_join, double miter_limit,
+                       const double *dash, int dash_len, double dash_phase, float r, float g, float b, float alpha,
+                       pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    if (!path || !surf) return;
+    inside_all in;
+    int box[4];
+    bool rim = false;
+    if (surf->inside && surf->clip_of) {
+        const double reach = 0.5 * fabs(line_width) * PGB_MAX(line_join == 0 ? (miter_limit > 0.0 ? miter_limit : 10.0) : 1.0, 1.5) *
+                             hypot(hypot(ctm.a, ctm.b), hypot(ctm.c, ctm.d)) + 3.0;
+        inside_path_box(surf, path, ctm, reach, box);
+        rim = inside_take_all(surf, box, nthreads, &in);
+    }
+    raster_stroke(surf, path, ctm, line_width, line_cap, line_join, miter_limit, dash, dash_len, dash_phase, r, g, b, alpha, bm, smask, nthreads);
+    if (rim) inside_give_all(&in, nthreads);
+}
+
 typedef enum stroke_plan_kind {
     STROKE_PLAN_EMPTY = 0,
     STROKE_PLAN_FILL  = 1,
@@ -11483,8 +11555,12 @@ void pgb_raster_stroke_rows(const pgb_stroke_plan *s, int y0, int y1) {
         pgb_surface s_local = *s->surf;
         pgb_surf_restore_clip(&s_local, s->clip);
         s_local.track_dirty = false;
+        inside_set in;
+        const bool rim = inside_take(&s_local, (int)pgb_clampd(PGB_MIN(s->x0, s->x1) - s->wpx - 2.0, 0.0, s_local.w), ry0,
+                                     (int)pgb_clampd(PGB_MAX(s->x0, s->x1) + s->wpx + 3.0, 0.0, s_local.w), ry1, &in);
         draw_segment_analytic_rows(&s_local, s->x0, s->y0, s->x1, s->y1, s->wpx, s->line_cap,
                                    s->r, s->g, s->b, s->alpha, s->bm, s->smask, ry0, ry1);
+        if (rim) inside_give(&s_local, &in);
     }
 }
 

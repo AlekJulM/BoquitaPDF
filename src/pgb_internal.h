@@ -793,6 +793,8 @@ typedef struct pgb_surface {
     bool sharp_enlarge; /* image without /Interpolate: exact flat-texel box filter when enlarged */
     bool track_dirty;   /* when true, rasterizers update dirty_x0..dirty_y1 bounds on main thread */
     int dirty_x0, dirty_y0, dirty_x1, dirty_y1;
+    struct pgb_mask_ref *clip_of; /* or NULL. The mask that has `clip` */
+    struct pgb_inside *inside;    /* or NULL. What is painted inside the clips, where they end within a pixel: see pgb_inside.inc */
 } pgb_surface;
 
 /* For a thread about to blend over its own `n` bytes, which may be fresh from calloc. Linux gives a page that is read first as
@@ -840,10 +842,11 @@ typedef struct pgb_clip_state {
     uint8_t *clip;
     bool bounded, flat;
     int x0, y0, w, h;
+    struct pgb_mask_ref *of;
 } pgb_clip_state;
 
 static inline pgb_clip_state pgb_surf_save_clip(const pgb_surface *s) {
-    return (pgb_clip_state){ s->clip, s->clip_bounded, s->clip_flat, s->clip_x0, s->clip_y0, s->clip_w, s->clip_h };
+    return (pgb_clip_state){ s->clip, s->clip_bounded, s->clip_flat, s->clip_x0, s->clip_y0, s->clip_w, s->clip_h, s->clip_of };
 }
 
 static inline void pgb_surf_restore_clip(pgb_surface *s, pgb_clip_state c) {
@@ -854,6 +857,7 @@ static inline void pgb_surf_restore_clip(pgb_surface *s, pgb_clip_state c) {
     s->clip_y0 = c.y0;
     s->clip_w = c.w;
     s->clip_h = c.h;
+    s->clip_of = c.of;
 }
 
 static inline void pgb_surf_set_clip_box(pgb_surface *s, uint8_t *data, int x0, int y0, int w, int h, bool flat) {
@@ -864,6 +868,7 @@ static inline void pgb_surf_set_clip_box(pgb_surface *s, uint8_t *data, int x0, 
     s->clip_y0 = y0;
     s->clip_w = w;
     s->clip_h = h;
+    s->clip_of = NULL;
 }
 
 static inline void pgb_surf_set_clip_full(pgb_surface *s, uint8_t *data) {
@@ -873,10 +878,12 @@ static inline void pgb_surf_set_clip_full(pgb_surface *s, uint8_t *data) {
     s->clip_y0 = 0;
     s->clip_w = data ? s->w : 0;
     s->clip_h = data ? s->h : 0;
+    s->clip_of = NULL;
 }
 
 static inline void pgb_surf_clear_clip(pgb_surface *s) {
     s->clip = NULL;
+    s->clip_of = NULL;
     s->clip_bounded = s->clip_flat = false;
     s->clip_x0 = s->clip_y0 = s->clip_w = s->clip_h = 0;
 }
@@ -1184,10 +1191,12 @@ void pgb_clip_lt_free(pgb_clip_lt *lt);
 bool pgb_clip_lt_is_active(const pgb_clip_lt *lt);
 bool pgb_clip_lt_has_ink(const pgb_clip_lt *lt);
 bool pgb_clip_lt_is_disk_mode(const pgb_clip_lt *lt);
-bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_mat ctm,
-                                     double *out_cx, double *out_cy,
-                                     double *out_r_in, double *out_r_out);
-bool pgb_clip_lt_add_disk(pgb_clip_lt *lt, double cx, double cy, double r_in, double r_out, bool overlay);
+bool pgb_clip_lt_color(const pgb_clip_lt *lt, uint8_t color[4]); /* that of all that is inside its clips, premultiplied. False if part of it is what was there */
+/* A clip that is a disk. `r` is the radius of the circle with the same area, and the outline is within `slack` of it. `bezier`: it
+ * goes around it as four cubics do, each a quarter from an axis to the next: see lt_bezier_radius */
+typedef struct pgb_disk { float cx, cy, r, slack; bool bezier; } pgb_disk;
+bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_mat ctm, pgb_disk *disk);
+bool pgb_clip_lt_add_disk(pgb_clip_lt *lt, const pgb_disk *disk, bool overlay);
 bool pgb_clip_lt_paint_full(pgb_clip_lt *lt, float r, float g, float b, float alpha, pgb_blend_mode bm);
 bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bool overlay);
 bool pgb_clip_lt_paint(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm,
@@ -1210,6 +1219,35 @@ typedef struct pgb_mask_ref pgb_mask_ref;
 pgb_mask_ref *pgb_mask_ref_retain(pgb_mask_ref *m);
 void pgb_mask_ref_release(pgb_mask_ref *m);
 size_t pgb_mask_ref_bytes(const pgb_mask_ref *m);
+
+/* The pixels that a clip mask lets through in part, by rows. Whoever first needs one of the bands of rows looks for them */
+enum { PGB_RIM_UP = 16, PGB_RIM_ROWS = 32 };
+typedef struct pgb_rim_px { uint32_t x : 24, a : 8; } pgb_rim_px;
+typedef struct pgb_rim_band { pgb_rim_px *px; uint32_t row[PGB_RIM_ROWS + 1]; } pgb_rim_band;
+typedef struct pgb_rim {
+    const uint8_t *of;       /* the bytes of the mask */
+    uint32_t id;             /* of the clip: the same outlines cut one after another have the same */
+    uint32_t up[PGB_RIM_UP]; /* those it was cut out of, the last ones, or 0 */
+    int x0, y0, w, h;
+    bool flat;
+    pgb_rim_band *_Atomic band[];
+} pgb_rim;
+pgb_rim *pgb_mask_ref_rim(pgb_mask_ref *m); /* NULL if there is no memory */
+const pgb_rim_band *pgb_rim_find(pgb_rim *rim, int band);
+
+/* Those of the row y, of those of the mask */
+static inline const pgb_rim_px *pgb_rim_row(pgb_rim *rim, int y, const pgb_rim_px **end) {
+    const pgb_rim_band *b = atomic_load_explicit(&rim->band[y / PGB_RIM_ROWS], memory_order_acquire);
+    if (!b) b = pgb_rim_find(rim, y / PGB_RIM_ROWS);
+    if (!b) return *end = NULL;
+    *end = b->px + b->row[y % PGB_RIM_ROWS + 1];
+    return b->px + b->row[y % PGB_RIM_ROWS];
+}
+
+void pgb_inside_begin(pgb_surface *s);
+void pgb_inside_end(pgb_surface *s);
+void pgb_inside_set(pgb_surface *s, const uint8_t color[4]);
+bool pgb_inside_get(const pgb_surface *s, int x, int y, float q[4]);
 
 /* The same fill in two steps: what it takes to know what to draw, and then drawing it, some rows here and some there, as
  * long as no row is drawn twice. NULL if it is to be drawn at once. The path is not needed for the second one */
