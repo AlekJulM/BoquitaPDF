@@ -186,6 +186,13 @@ static inline void pgb_mat_apply(pgb_mat m, double x, double y, double *ox, doub
     *oy = m.b * x + m.d * y + m.f;
 }
 
+/* Where pixels are in the space that something is written in: the middle of column i is at base[0] + (i + 0.5) * num[0] / den[0]
+ * along x, or along y if it is turned. That of row i, with [1], along the other. A composed matrix has lost those digits */
+typedef struct pgb_pixels {
+    double base[2], num[2], den[2];
+    bool turned;
+} pgb_pixels;
+
 static inline bool pgb_mat_invert(pgb_mat m, pgb_mat *inv) {
     double det = m.a * m.d - m.b * m.c;
     if (det == 0.0 || !isfinite(det)) return false;
@@ -558,6 +565,11 @@ struct pgb_doc {
     int tex_nesting; /* group textures being drawn right now, one inside another */
     bool tree_open;  /* the groups being drawn now are those of a tree of layers */
     uint64_t tree_work; /* what those trees have cost, on this page */
+    const struct pgb_surface *page_surf; /* the page being drawn, and where its pixels are in the space it is written in */
+    pgb_mat page_to_dev;
+    pgb_pixels page_pixels;
+    struct { const void *on; double x[4], y[4]; } slants[32]; /* the corners of the last stencils, and of the last images drawn at an angle */
+    unsigned n_slants;
 
     /* Masks of images, reduced to about the size they are seen at */
     struct { int num, w, h; uint8_t *data; } small_masks[8];
@@ -718,13 +730,13 @@ void pgb_ps_free(pgb_ps_func *fn);
 void pgb_ps_eval_scalar(const pgb_ps_func *fn, const double *in, double *out);
 /* Batch-evaluate N points (xs[i], ys[i]) -> rgb_out[i*3 + 0..2] (or out_floats[i*n_out]). */
 void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
-                             double x0, double dx, double y0, double dy,
+                             const pgb_pixels *pixels, pgb_mat dom_to_there, /* NULL: dom_to_there is to the pixels */
                              int w, int h, int nthreads,
                              uint8_t *out_rgba, /* premult RGBA8, alpha=255 inside domain */
                              uint16_t *out_rgba16, /* optional premult RGBA16 (NULL if unused) */
                              const uint8_t *clip_mask, /* optional pixel clip mask (NULL = all active) */
                              const double *clip_domain,
-                             pgb_mat inv_mat, double page_scale_x, double page_scale_y);
+                             pgb_mat inv_mat);
 
 /* ========================== Blend Modes & Surface ========================== */
 typedef enum pgb_blend_mode {
@@ -769,7 +781,9 @@ typedef struct pgb_surface {
     int w, h;
     uint8_t *rgba; /* premultiplied RGBA8 (4 bytes/px) */
     uint8_t *clip; /* optional 1 byte/px clip mask (0..255), NULL = unclipped */
-    bool is_image;   /* sampled past its border repeats the last sample and ends sharp, so image strips meet without seams */
+    bool is_image;   /* sampled past its border repeats the last sample. It ends sharp, or by area if it is neither upright nor turned */
+    bool by_area;    /* an image that is a stencil: it covers in part the pixels that it takes in part, as a filled shape does */
+    uint8_t joins;   /* which sides of it, from the first row on and with the clock, go on in another drawn before: no seam is left there */
     const uint8_t *drawn; /* or NULL. For each row, whether each block of PGB_DRAWN_PX pixels has any drawn */
     uint16_t *rgba16; /* optional premultiplied RGBA16 [0..65535] (8 bytes/px) */
     uint8_t hi_state; /* 0 = no rgba16, 1 = rgba16 authoritative, 2 = rgba8 authoritative */

@@ -3565,6 +3565,34 @@ static bool quotient_samples(uint8_t *p, size_t nc, int64_t *iw, int64_t *ih, si
 }
 
 #include "pgb_binary.inc"
+/* Which sides of an image that ends by area lie on one of another drawn before. Of two that meet, each takes a part of the pixels between them
+ * and the page would be seen through: the second takes them whole */
+static uint8_t image_joins(render_ctx *rc, pgb_mat ctm, bool by_area) {
+    pgb_doc *const doc = rc->doc;
+    if (!by_area && (fabs(ctm.b) + fabs(ctm.c) < 1e-6 * (fabs(ctm.a) + fabs(ctm.d)) || fabs(ctm.a) + fabs(ctm.d) < 1e-6 * (fabs(ctm.b) + fabs(ctm.c)))) return 0;
+    const unsigned most = (unsigned)(sizeof(doc->slants) / sizeof(doc->slants[0]));
+    double x[4], y[4];
+    for (int i = 0; i < 4; i++) pgb_mat_apply(ctm, i == 1 || i == 2, i < 2, &x[i], &y[i]);
+    uint8_t joins = 0;
+    for (unsigned k = 0; k < PGB_MIN(doc->n_slants, most); k++) {
+        if (doc->slants[k].on != rc->surf) continue;
+        const double *const X = doc->slants[k].x, *const Y = doc->slants[k].y;
+        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {
+            const double dx = X[(j + 1) & 3] - X[j], dy = Y[(j + 1) & 3] - Y[j], len = hypot(dx, dy);
+            if (!(len > 1e-6)) continue;
+            const double ax = x[i] - X[j], ay = y[i] - Y[j], bx = x[(i + 1) & 3] - X[j], by = y[(i + 1) & 3] - Y[j];
+            if (fabs(ax * dy - ay * dx) > 0.05 * len || fabs(bx * dy - by * dx) > 0.05 * len) continue;
+            const double a = (ax * dx + ay * dy) / len, b = (bx * dx + by * dy) / len;
+            if (fmax(a, b) > 0.5 && fmin(a, b) < len - 0.5) joins |= (uint8_t)(1u << i);
+        }
+    }
+    const unsigned at = doc->n_slants++ % most;
+    doc->slants[at].on = rc->surf;
+    memcpy(doc->slants[at].x, x, sizeof(x));
+    memcpy(doc->slants[at].y, y, sizeof(y));
+    return joins;
+}
+
 static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int64_t iw = 0, ih = 0, bpc = 8;
     pgb_obj_as_int(pgb_dict_val(rc->doc, img_obj, "Width"), &iw);
@@ -4211,6 +4239,8 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     }
 
     src.is_image = true;
+    src.by_area = is_image_mask && (!want_interp || (kx < 1.0 && ky < 1.0));
+    src.joins = image_joins(rc, ctm, src.by_area);
     /* Map src pixel (px, py) -> unit square (px/iw, 1 - py/ih) -> ctm */
     pgb_mat img_to_unit = { 1.0 / (double)iw, 0.0, 0.0, -1.0 / (double)ih, 0.0, 1.0 };
     pgb_mat src_to_dst = pgb_mat_mul(img_to_unit, ctm);
@@ -4636,6 +4666,17 @@ static int render_shading_obj(render_ctx *rc, const pgb_obj *sh, int sh_num, pgb
     return r;
 }
 
+/* m takes some space to the pixels of rc->surf. The same to the space of the page, if that is what is being drawn on */
+static const pgb_pixels *pixels_of_page(const render_ctx *rc, pgb_mat m, pgb_mat *to_page) {
+    const pgb_doc *const doc = rc->doc;
+    const pgb_mat p = doc->page_to_dev;
+    if (rc->surf != doc->page_surf) return NULL;
+    if (!memcmp(&m, &p, sizeof(m))) *to_page = pgb_mat_ident();
+    else if (doc->page_pixels.turned) *to_page = (pgb_mat){ m.b / p.b, m.a / p.c, m.d / p.b, m.c / p.c, (m.f - p.f) / p.b, (m.e - p.e) / p.c };
+    else *to_page = (pgb_mat){ m.a / p.a, m.b / p.d, m.c / p.a, m.d / p.d, (m.e - p.e) / p.a, (m.f - p.f) / p.d };
+    return &doc->page_pixels;
+}
+
 static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pgb_mat sh_ctm) {
     pgb_surface_mark_dirty_full(rc->surf);
     gs_state *g = &rc->stk[rc->sp];
@@ -4662,7 +4703,9 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
         pgb_mat smat = pgb_mat_ident();
         pgb_dict_mat(rc->doc, sh, "Matrix", &smat);
         pgb_mat dom_to_dev = pgb_mat_mul(smat, sh_ctm);
-        pgb_mat dev_to_dom;
+        pgb_mat dev_to_dom, dom_to_there = dom_to_dev;
+        const pgb_pixels *const pixels = pixels_of_page(rc, sh_ctm, &dom_to_there);
+        if (pixels) dom_to_there = pgb_mat_mul(smat, dom_to_there);
         if (pgb_mat_invert(dom_to_dev, &dev_to_dom)) {
             pgb_obj *fobj = pgb_dict_get(sh, "Function");
             bool f_owned = false;
@@ -4740,9 +4783,9 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                                     rc->surf->rgba = (uint8_t *)calloc((size_t)rc->surf->w * (size_t)rc->surf->h * 4u, 1);
                                 }
                                 if (rc->surf->rgba) {
-                                    pgb_ps_eval_grid_2d_rgb(ps, 0, 0, 0, 0, rc->surf->w, rc->surf->h,
+                                    pgb_ps_eval_grid_2d_rgb(ps, pixels, dom_to_there, rc->surf->w, rc->surf->h,
                                                             rc->nthreads, rc->surf->rgba, dst16, NULL, dom,
-                                                            dev_to_dom, 1.0, 1.0);
+                                                            dev_to_dom);
                                 }
                             } else {
                                 pgb_surface tmp = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
@@ -4751,9 +4794,9 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                                     tmp.rgba16 = (uint16_t *)calloc((size_t)tmp.w * (size_t)tmp.h * 4u, sizeof(uint16_t));
                                     if (tmp.rgba16) tmp.hi_state = 1;
                                 }
-                                pgb_ps_eval_grid_2d_rgb(ps, 0, 0, 0, 0, tmp.w, tmp.h,
+                                pgb_ps_eval_grid_2d_rgb(ps, pixels, dom_to_there, tmp.w, tmp.h,
                                                         rc->nthreads, tmp.rgba, tmp.rgba16, rc->surf->clip, dom,
-                                                        dev_to_dom, 1.0, 1.0);
+                                                        dev_to_dom);
                                 pgb_composite_surface(rc->surf, &tmp, pgb_mat_ident(),
                                                       g->ca, g->bm, g->smask, rc->nthreads);
                                 pgb_surface_free(&tmp);
@@ -14507,6 +14550,13 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     /* A side that is not a whole number of pixels was rounded: that is no reason to stretch what is drawn */
     if (sx != sy && w >= h && fabs(sx * (turned ? pw : ph) - h) < 1.0) sy = sx;
     else if (sx != sy && w < h && fabs(sy * (turned ? ph : pw) - w) < 1.0) sx = sy;
+    const double across = turned ? ph : pw, down = turned ? pw : ph;
+    const bool like_x = sx == sy && w >= h, like_y = sx == sy && w < h;
+    pgb_pixels pixels = { .num = { like_y ? down : across, like_x ? across : down }, .den = { like_y ? h : w, like_x ? w : h }, .turned = turned };
+    pixels.base[0] = rot == 0 ? x0 : rot == 90 ? y0 : rot == 180 ? x1 : y1;
+    pixels.base[1] = rot == 0 ? y1 : rot == 90 ? x0 : rot == 180 ? y0 : x1;
+    if (rot == 180 || rot == 270) pixels.num[0] = -pixels.num[0];
+    if (rot == 0 || rot == 270) pixels.num[1] = -pixels.num[1];
     if (rot == 0) {
         page_to_dev = (pgb_mat){ sx, 0.0, 0.0, -sy, -x0 * sx, y1 * sy };
     } else if (rot == 90) {
@@ -14554,6 +14604,10 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     doc->shape_work = doc->shape_live = 0;
     doc->lattice_work = 0;
     doc->shape_failed = false;
+    doc->page_surf = &surf;
+    doc->n_slants = 0;
+    doc->page_to_dev = page_to_dev;
+    doc->page_pixels = pixels;
     doc->page_res = res;
     doc->page_obj_num = pr.page_obj_num;
     doc->page_seq++;

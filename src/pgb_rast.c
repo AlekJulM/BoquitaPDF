@@ -741,6 +741,31 @@ static inline box_span box_span_at_mode(double mid, double half, int n, bool cla
     return s;
 }
 
+/* The same on a surface, along its rows or down its columns. A stencil takes of a pixel what it covers, or what is left of it
+ * where the stencil goes on in another one */
+static inline box_span box_span_on(const pgb_surface *src, bool down, double mid, double half) {
+    const int n = down ? src->h : src->w;
+    box_span s = box_span_at_mode(mid, half, n, src->is_image && !src->by_area);
+    if (src->joins && src->by_area && s.from <= s.to && ((mid - half < 0.0 && (src->joins & (down ? 1u : 8u))) ||
+                                                        (mid + half > n && (src->joins & (down ? 4u : 2u))))) {
+        s.inv = (float)(1.0 / (fmin(mid + half, n) - fmax(mid - half, 0.0)));
+    }
+    return s;
+}
+
+/* How much of the pixel the span takes */
+static inline double box_span_part(const box_span *s) {
+    return (double)s->inv * (s->from == s->to ? (double)s->first : (double)s->first + s->last + (s->to - s->from - 1));
+}
+
+/* What multiplies the samples of a stencil in a pixel of which it takes a part and the clip leaves another. It is clipped
+ * later, as if both were unrelated, but its border usually goes along that of the clip: the lesser of the two is in both */
+static inline double stencil_in_clip(const box_span *u, const box_span *v, uint8_t clip) {
+    if (clip == 0u || clip == 255u) return 1.0;
+    const double part = box_span_part(u) * box_span_part(v), left = clip / 255.0;
+    return part < 0.999 ? 1.0 / PGB_MAX(part, left) : 1.0;
+}
+
 #if defined(__SSE2__)
 static inline __m128 load_u8x4_f32(const uint8_t *p) {
     uint32_t v;
@@ -1497,6 +1522,13 @@ static inline uint32_t box_horiz_f32_to_u32(const float *vbuf, int su0, const bo
 #endif
 }
 
+static inline uint32_t scaled_u32(uint32_t px, double by) {
+    if (by == 1.0) return px;
+    uint32_t out = 0u;
+    for (int k = 0; k < 32; k += 8) out |= (uint32_t)PGB_MIN(((px >> k) & 255u) * by + 0.5, 255.0) << k;
+    return out;
+}
+
 /* Blend a single 8-bit premultiplied RGBA sample with optional masks/alpha and blend mode onto dst[4]. */
 static inline void comp_surf_put_u32(uint8_t *dst_px, uint32_t rgba_u32, bool no_masks, uint32_t alpha_u8,
                                      const uint8_t *crow, int cx, const uint8_t *mrow, int x, pgb_blend_mode bm) {
@@ -1566,6 +1598,37 @@ static void clip_whole_run(const uint8_t *row, int x0, int x1, int *from, int *t
     *to = b;
 }
 
+/* How much of a pixel lies where some s is positive: s is what it is at its middle, and grows by a and c along its sides */
+static double half_plane(double s, double a, double c) {
+    a = fabs(a); c = fabs(c);
+    const double far = 0.5 * (a + c), near = 0.5 * fabs(a - c), at = fabs(s);
+    if (at >= far) return s > 0.0 ? 1.0 : 0.0;
+    const double less = at <= near ? 0.5 - at / PGB_MAX(a, c) : (far - at) * (far - at) / (2.0 * a * c);
+    return s > 0.0 ? 1.0 - less : less;
+}
+
+/* An image that is neither upright nor turned: how much of a pixel it takes, whose middle is at 16.16 (fx, fy) from that of
+ * its first sample. `clip` is what the clip leaves of the pixel, which is applied later: it usually goes along the border of
+ * the image, and then what is in both is the lesser of the two and not their product */
+static double slant_cover(const comp_surf_ctx *c, int64_t fx, int64_t fy, uint8_t clip) {
+    const pgb_mat *const m = &c->dst_to_src;
+    const double u = (double)(fx + 32768) / 65536.0, v = (double)(fy + 32768) / 65536.0;
+    double at[4] = { half_plane(v, m->b, m->d), half_plane(u - c->src->w, m->a, m->c),
+                     half_plane(v - c->src->h, m->b, m->d), half_plane(u, m->a, m->c) };
+    const uint8_t joins = c->src->joins;
+    if (joins) {
+        if ((joins & 1u) && at[0] > 0.0) at[0] = 1.0;
+        if ((joins & 2u) && at[1] < 1.0) at[1] = 0.0;
+        if ((joins & 4u) && at[2] < 1.0) at[2] = 0.0;
+        if ((joins & 8u) && at[3] > 0.0) at[3] = 1.0;
+    }
+    const double part = PGB_MAX(at[3] - at[1], 0.0) * PGB_MAX(at[0] - at[2], 0.0);
+    return clip == 0u || clip == 255u ? part : PGB_MIN(part * 255.0 / clip, 1.0);
+}
+
+/* Half of a pixel, in the samples of the surface, 16.16 */
+static inline int64_t slant_reach(double a, double c) { return (int64_t)ceil((fabs(a) + fabs(c)) * 32768.0); }
+
 static void comp_surf_task(int tile_idx, int wid, void *v) {
     (void)wid;
     comp_surf_ctx *c = (comp_surf_ctx *)v;
@@ -1584,7 +1647,7 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
     float alpha = c->alpha;
     pgb_blend_mode bm = c->bm;
 
-    const bool image = c->src->is_image;
+    const bool image = c->src->is_image && !(c->src->by_area && c->boxes);
     const bool upright = c->upright;
     const bool turned = c->turned;
     const bool boxes = c->boxes;
@@ -1610,10 +1673,12 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
         if (k == 0 || ss_y[k] < min_sy) min_sy = ss_y[k];
         if (k == 0 || ss_y[k] > max_sy) max_sy = ss_y[k];
     }
-    const int64_t outer_lo_x = image ? -32768 : (-65536 - max_sx);
-    const int64_t outer_hi_x = image ? (x_end - 1) : (((int64_t)sw << 16) - 1 - min_sx);
-    const int64_t outer_lo_y = image ? -32768 : (-65536 - max_sy);
-    const int64_t outer_hi_y = image ? (y_end - 1) : (((int64_t)sh << 16) - 1 - min_sy);
+    const bool slant = c->src->is_image && !upright && !turned;
+    const int64_t reach_x = slant ? slant_reach(m.a, m.c) : 0, reach_y = slant ? slant_reach(m.b, m.d) : 0;
+    const int64_t outer_lo_x = image ? -32768 - reach_x : (-65536 - max_sx);
+    const int64_t outer_hi_x = image ? (x_end - 1 + reach_x) : (((int64_t)sw << 16) - 1 - min_sx);
+    const int64_t outer_lo_y = image ? -32768 - reach_y : (-65536 - max_sy);
+    const int64_t outer_hi_y = image ? (y_end - 1 + reach_y) : (((int64_t)sh << 16) - 1 - min_sy);
 
     /* Reusable per-tile 1D intermediate buffers (zero per-row heap allocations) */
     float vbuf_stk[1024 * 4];
@@ -1702,8 +1767,8 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
         }
 
         if (boxes) {
-            const box_span row_span = turned ? box_span_at_mode(m.c * py + m.e, fabs(m.c) * 0.5, sw, image)
-                                             : box_span_at_mode(m.d * py + m.f, fabs(m.d) * 0.5, sh, image);
+            const box_span row_span = turned ? box_span_on(c->src, false, m.c * py + m.e, fabs(m.c) * 0.5)
+                                             : box_span_on(c->src, true, m.d * py + m.f, fabs(m.d) * 0.5);
             if (row_span.to < row_span.from) continue;
 
             if (upright && x_spans) {
@@ -1816,6 +1881,9 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
                                     const box_span *at = &x_spans[x0 + i - c->x0];
                                     const bool hidden = (crow && crow[x0 + i - rcx0] == 0u) || (mrow && mrow[x0 + i] == 0u) || at->to < at->from;
                                     part[i] = hidden ? 0u : box_horiz_f32_to_u32(vbuf, su0, at);
+                                    if (crow && c->src->by_area && part[i] != 0u) {
+                                        part[i] = scaled_u32(part[i], stencil_in_clip(at, &row_span, crow[x0 + i - rcx0]));
+                                    }
                                 }
                                 blend_row(drow + (size_t)x0 * 4u, (const uint8_t *)part, crow ? crow + (x0 - rcx0) : NULL,
                                           mrow ? mrow + x0 : NULL, alpha_u8, n, bm);
@@ -1836,8 +1904,8 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
                 const box_span *at = x_spans ? &x_spans[x - c->x0] : NULL;
                 if (!at) {
                     const double px_mid = (double)x + 0.5;
-                    at_loc = turned ? box_span_at_mode(m.b * px_mid + m.f, fabs(m.b) * 0.5, sh, image)
-                                    : box_span_at_mode(m.a * px_mid + m.e, fabs(m.a) * 0.5, sw, image);
+                    at_loc = turned ? box_span_on(c->src, true, m.b * px_mid + m.f, fabs(m.b) * 0.5)
+                                    : box_span_on(c->src, false, m.a * px_mid + m.e, fabs(m.a) * 0.5);
                     at = &at_loc;
                 }
                 if (at->to < at->from) continue;
@@ -1845,6 +1913,7 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
                 sample_box(srgba, sw, turned ? &row_span : at, turned ? at : &row_span, px);
                 if (px[3] == 0u) continue;
                 uint32_t u = px[0] | (px[1] << 8) | (px[2] << 16) | (px[3] << 24);
+                if (crow && c->src->by_area) u = scaled_u32(u, stencil_in_clip(at, &row_span, crow[x - rcx0]));
                 comp_surf_put_u32(drow + (size_t)x * 4u, u, no_masks, alpha_u8, crow, x - rcx0, mrow, x, bm);
             }
             continue;
@@ -2125,6 +2194,11 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
         clip_linear_range(fx_base, fdx, c->x0, outer_lo_x, outer_hi_x, &xa, &xb);
         clip_linear_range(fy_base, fdy, c->x0, outer_lo_y, outer_hi_y, &xa, &xb);
         if (xa >= xb) continue;
+        int xi0 = xa, xi1 = xb; /* the pixels that are wholly in it */
+        if (slant) {
+            clip_linear_range(fx_base, fdx, c->x0, reach_x - 32768, x_end - 1 - reach_x, &xi0, &xi1);
+            clip_linear_range(fy_base, fdy, c->x0, reach_y - 32768, y_end - 1 - reach_y, &xi0, &xi1);
+        }
 
         int64_t fx_cur = fx_base + (int64_t)(xa - c->x0) * fdx;
         int64_t fy_cur = fy_base + (int64_t)(xa - c->x0) * fdy;
@@ -2145,6 +2219,10 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
                 }
                 if (!any) continue;
                 for (int j = 0; j < 4; j++) px[j] = (uint32_t)((acc[j] + (uint64_t)n2 * 32768u) / ((uint64_t)n2 << 16));
+            }
+            if (x < xi0 || x >= xi1) {
+                const double part = slant_cover(c, fx_cur, fy_cur, crow ? crow[x - rcx0] : 255u);
+                for (int k = 0; k < 4; k++) px[k] = (uint32_t)(px[k] * part + 0.5);
             }
             if (px[3] == 0u) continue;
             uint32_t u = px[0] | (px[1] << 8) | (px[2] << 16) | (px[3] << 24);
@@ -3799,6 +3877,12 @@ static PGB_ALWAYS_INLINE void comp_surf_hi_bilerp_row_int(uint16_t *d16row, uint
 }
 #endif
 
+static void slant_part(const comp_surf_ctx *c, int64_t fx, int64_t fy, uint8_t clip, uint32_t *r, uint32_t *g, uint32_t *b, uint32_t *a) {
+    const double part = slant_cover(c, fx, fy, clip);
+    *r = (uint32_t)(*r * part + 0.5); *g = (uint32_t)(*g * part + 0.5);
+    *b = (uint32_t)(*b * part + 0.5); *a = (uint32_t)(*a * part + 0.5);
+}
+
 static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
     (void)wid;
     comp_surf_ctx *c = (comp_surf_ctx *)v;
@@ -3821,7 +3905,7 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
     float alpha = c->alpha;
     pgb_blend_mode bm = c->bm;
 
-    const bool image = c->src->is_image;
+    const bool image = c->src->is_image && !(c->src->by_area && c->boxes);
     const bool turned = c->turned;
     const bool boxes = c->boxes;
     const bool is_ident = c->is_ident;
@@ -3845,14 +3929,16 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
         if (k == 0 || ss_y[k] < min_sy) min_sy = ss_y[k];
         if (k == 0 || ss_y[k] > max_sy) max_sy = ss_y[k];
     }
-    const int64_t outer_lo_x = image ? -32768 : (-65536 - max_sx);
-    const int64_t outer_hi_x = image ? (x_end - 1) : (((int64_t)sw << 16) - 1 - min_sx);
-    const int64_t outer_lo_y = image ? -32768 : (-65536 - max_sy);
-    const int64_t outer_hi_y = image ? (y_end - 1) : (((int64_t)sh << 16) - 1 - min_sy);
-    const int64_t inner_lo_x = -min_sx;
-    const int64_t inner_hi_x = ((int64_t)(sw - 1) << 16) - 1 - max_sx;
-    const int64_t inner_lo_y = -min_sy;
-    const int64_t inner_hi_y = ((int64_t)(sh - 1) << 16) - 1 - max_sy;
+    const bool slant = c->src->is_image && !c->upright && !c->turned;
+    const int64_t reach_x = slant ? slant_reach(m.a, m.c) : 0, reach_y = slant ? slant_reach(m.b, m.d) : 0;
+    const int64_t outer_lo_x = image ? -32768 - reach_x : (-65536 - max_sx);
+    const int64_t outer_hi_x = image ? (x_end - 1 + reach_x) : (((int64_t)sw << 16) - 1 - min_sx);
+    const int64_t outer_lo_y = image ? -32768 - reach_y : (-65536 - max_sy);
+    const int64_t outer_hi_y = image ? (y_end - 1 + reach_y) : (((int64_t)sh << 16) - 1 - min_sy);
+    const int64_t inner_lo_x = PGB_MAX(-min_sx, reach_x - 32768);
+    const int64_t inner_hi_x = PGB_MIN(((int64_t)(sw - 1) << 16) - 1 - max_sx, x_end - 1 - reach_x);
+    const int64_t inner_lo_y = PGB_MAX(-min_sy, reach_y - 32768);
+    const int64_t inner_hi_y = PGB_MIN(((int64_t)(sh - 1) << 16) - 1 - max_sy, y_end - 1 - reach_y);
 
     float vbuf_stk[1024 * 4];
     float *vbuf_heap = NULL;
@@ -3917,8 +4003,8 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
         if (d16row) pgb_own_pages(d16row + (size_t)row_x0 * 4u, (size_t)(row_x1 - row_x0) * 4u * sizeof(uint16_t));
         /* Upright/turned exact box reduction path */
         if (boxes) {
-            const box_span row_span = turned ? box_span_at_mode(m.c * py + m.e, fabs(m.c) * 0.5, sw, image)
-                                             : box_span_at_mode(m.d * py + m.f, fabs(m.d) * 0.5, sh, image);
+            const box_span row_span = turned ? box_span_on(c->src, false, m.c * py + m.e, fabs(m.c) * 0.5)
+                                             : box_span_on(c->src, true, m.d * py + m.f, fabs(m.d) * 0.5);
             if (row_span.to < row_span.from) continue;
 
             if (c->upright && !turned && x_spans) {
@@ -3957,7 +4043,7 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                         }
                         if (row_empty) continue;
 #if PGB_ARM64 || defined(__SSE2__)
-                        if (is_fast_int_bm16(bm)) {
+                        if (is_fast_int_bm16(bm) && !(crow && c->src->by_area)) {
                             switch (bm) {
                             case PGB_BM_NORMAL:
                                 comp_surf_hi_box_row_int(d16row, d8row, vbuf, su0, hscale, x_spans, c->x0, xa, xb, opaque_row, crow, rcx0, mrow, alpha_u16, no_masks, PGB_BM_NORMAL);
@@ -3996,6 +4082,10 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                             if (at->to < at->from) continue;
                             uint32_t px[4];
                             box_horiz_f32_to_u16(vbuf, su0, at, hscale, px);
+                            if (crow && c->src->by_area) {
+                                const double by = stencil_in_clip(at, &row_span, crow[x - rcx0]);
+                                for (int k = 0; k < 4; k++) px[k] = (uint32_t)PGB_MIN(px[k] * by + 0.5, 65535.0);
+                            }
                             comp_surf_hi_put_px(d16row, d8row, x, px[0], px[1], px[2], px[3],
                                                 no_masks, alpha_u16, crow, rcx0, mrow, bm);
                         }
@@ -4011,13 +4101,17 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                 const box_span *at = x_spans ? &x_spans[x - c->x0] : NULL;
                 if (!at) {
                     const double px_mid = (double)x + 0.5;
-                    at_loc = turned ? box_span_at_mode(m.b * px_mid + m.f, fabs(m.b) * 0.5, sh, image)
-                                    : box_span_at_mode(m.a * px_mid + m.e, fabs(m.a) * 0.5, sw, image);
+                    at_loc = turned ? box_span_on(c->src, true, m.b * px_mid + m.f, fabs(m.b) * 0.5)
+                                    : box_span_on(c->src, false, m.a * px_mid + m.e, fabs(m.a) * 0.5);
                     at = &at_loc;
                 }
                 if (at->to < at->from) continue;
                 uint32_t px[4];
                 sample_box_u16(s16, s8, sw, turned ? &row_span : at, turned ? at : &row_span, px);
+                if (crow && c->src->by_area) {
+                    const double by = stencil_in_clip(at, &row_span, crow[x - rcx0]);
+                    for (int k = 0; k < 4; k++) px[k] = (uint32_t)PGB_MIN(px[k] * by + 0.5, 65535.0);
+                }
                 comp_surf_hi_put_px(d16row, d8row, x, px[0], px[1], px[2], px[3],
                                     no_masks, alpha_u16, crow, rcx0, mrow, bm);
             }
@@ -4289,6 +4383,7 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                     sr = (acc[0] + half) / (uint32_t)n2; sg = (acc[1] + half) / (uint32_t)n2;
                     sb = (acc[2] + half) / (uint32_t)n2; sa = (acc[3] + half) / (uint32_t)n2;
                 }
+                if (slant) slant_part(c, fx_cur, fy_cur, crow ? crow[x - rcx0] : 255u, &sr, &sg, &sb, &sa);
                 comp_surf_hi_put_px(d16row, d8row, x, sr, sg, sb, sa, no_masks, alpha_u16, crow, rcx0, mrow, bm);
             }
             int64_t fx_in = fx_base + (int64_t)(xi0 - c->x0) * fdx;
@@ -4342,6 +4437,7 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                     sr = (acc[0] + half) / (uint32_t)n2; sg = (acc[1] + half) / (uint32_t)n2;
                     sb = (acc[2] + half) / (uint32_t)n2; sa = (acc[3] + half) / (uint32_t)n2;
                 }
+                if (slant) slant_part(c, fx_cur, fy_cur, crow ? crow[x - rcx0] : 255u, &sr, &sg, &sb, &sa);
                 comp_surf_hi_put_px(d16row, d8row, x, sr, sg, sb, sa, no_masks, alpha_u16, crow, rcx0, mrow, bm);
             }
             continue;
@@ -4434,6 +4530,7 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
                     sb = (acc[2] + half) / (uint32_t)n2; sa = (acc[3] + half) / (uint32_t)n2;
                 }
             }
+            if (slant && !inside) slant_part(c, fx_cur, fy_cur, crow ? crow[x - rcx0] : 255u, &sr, &sg, &sb, &sa);
             comp_surf_hi_put_px(d16row, d8row, x, sr, sg, sb, sa,
                                 no_masks, alpha_u16, crow, rcx0, mrow, bm);
         }
@@ -4488,7 +4585,10 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
     const bool sharp = src->sharp_enlarge;
     const bool upright = fabs(m.b) < 1e-6 * fabs(m.a) && fabs(m.c) < 1e-6 * fabs(m.d);
     const bool turned = !upright && fabs(m.a) < 1e-6 * fabs(m.b) && fabs(m.d) < 1e-6 * fabs(m.c);
-    const bool boxes = (image && !src_hi && (upright ? (fmax(fabs(m.a), fabs(m.d)) > 1.05 || (sharp && fmin(fabs(m.a), fabs(m.d)) < 0.67))
+    /* A stencil that is laid right on the pixels is only copied */
+    const bool laid = fabs(m.a - 1.0) < 1e-6 && fabs(m.d - 1.0) < 1e-6 && fabs(m.b) < 1e-6 && fabs(m.c) < 1e-6 &&
+                      fabs(m.e - round(m.e)) < 1.0 / 512.0 && fabs(m.f - round(m.f)) < 1.0 / 512.0;
+    const bool boxes = (src->by_area && (upright || turned) && !laid) || (image && !src_hi && (upright ? (fmax(fabs(m.a), fabs(m.d)) > 1.05 || (sharp && fmin(fabs(m.a), fabs(m.d)) < 0.67))
                                                      : turned && (fmax(fabs(m.b), fabs(m.c)) > 1.05 || (sharp && fmin(fabs(m.b), fabs(m.c)) < 0.67))))
                     || (!image && (upright ? (fabs(m.a) > 1.05 && fabs(m.d) > 1.05)
                                            : turned && (fabs(m.b) > 1.05 && fabs(m.c) > 1.05)));
@@ -4511,7 +4611,7 @@ void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src,
             dx0 = x1; dx1 = x0;
             su0 = lim; su1 = -1;
             for (int i = 0; i < span_w; i++) {
-                box_span sp = box_span_at_mode(step_m * ((double)(x0 + i) + 0.5) + off_m, half_m, lim, image);
+                box_span sp = box_span_on(src, turned, step_m * ((double)(x0 + i) + 0.5) + off_m, half_m);
                 x_spans[i] = sp;
                 if (sp.from <= sp.to) {
                     int x = x0 + i;

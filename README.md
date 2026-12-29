@@ -17,6 +17,8 @@ La [arquitectura de Bandas](docs/bandas.md) conserva la geometría de los rectá
 
 La nota sobre [franjas y puntos](docs/franjas-y-puntos.md) explica cómo esos rectángulos se dibujan en paralelo con el resto de la página y cómo se mezclan las capas dentro de otras capas.
 
+La nota sobre [los bordes por área](docs/bordes-por-area.md) cuenta dónde acaban las máscaras y las imágenes giradas, y cómo casan las tiras sin costura.
+
 Estos son los módulos principales dentro de `src/`:
 
 - `src/pgb_deflate.c`: descompresor RFC 1951 paralelo sobre un único stream DEFLATE. Localiza fronteras de bloques dinámicos en paralelo mediante filtrado SWAR de 64 bits y validación de Kraft, decodifica en oleadas acotadas L2-residentes (3 a 5 MiB) con `pread()` asíncrono en doble búfer, entrega por oleada completa para reducir barreras de sincronización, tabla Huffman raíz unificada de 12 bits y, en macOS, combina `libz` del sistema con reconstrucción de diccionario por doble sonda (`D0`/`D1`) de 3 pasos, liberación diferida segura de búferes auxiliares y respaldo SIMD sin LUT (`NEON`/`AVX2`).

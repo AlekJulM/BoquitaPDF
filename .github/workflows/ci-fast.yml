@@ -102,6 +102,9 @@ jobs:
       - name: Rectangles, text and lines drawn by strips
         run: /tmp/venv/bin/python3 tests/mixed.py /tmp/boquita-bin/boquitapdf
 
+      - name: Borders of images and stencils
+        run: /tmp/venv/bin/python3 tests/borders.py /tmp/boquita-bin/boquitapdf
+
       - name: Lines wider than their segments are long
         run: /tmp/venv/bin/python3 tests/thick_strokes.py /tmp/boquita-bin/boquitapdf
 

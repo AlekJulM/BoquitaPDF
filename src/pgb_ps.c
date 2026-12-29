@@ -2992,9 +2992,35 @@ typedef struct ps_grid_ctx {
     int aa_n;
     double d0, d1, d2, d3;
     pgb_mat dev_to_dom;
+    double *col, *row; /* the middle of each pixel, from the origin of the domain, and what takes it there: see dom_u */
+    double k[4];
     _Atomic uint32_t *pal; /* Shared lock-free 64 KiB count-indexed RGBA8 palette cache */
     const struct ps_cols *cols;
 } ps_grid_ctx;
+
+/* The middle of a pixel in the domain. A function may turn on the last digit of where it is asked for: so a point goes from
+ * the pixels to the page and from there to the domain, leaving the origin out before it is scaled, and not through one matrix
+ * with all of that composed, where what cancels takes digits with it */
+static inline double dom_u(const ps_grid_ctx *g, int x, double ry) { return g->k[0] * g->col[x] + g->k[1] * ry; }
+static inline double dom_v(const ps_grid_ctx *g, int x, double ry) { return g->k[2] * g->col[x] + g->k[3] * ry; }
+
+static bool dom_points(ps_grid_ctx *g, const pgb_pixels *px, pgb_mat to) {
+    static const pgb_pixels same = { { 0.0, 0.0 }, { 1.0, 1.0 }, { 1.0, 1.0 }, false };
+    if (!px) px = &same;
+    pgb_mat in;
+    if (!pgb_mat_invert(to, &in)) return false;
+    if (to.b == 0.0 && to.c == 0.0) { in.a = 1.0 / to.a; in.d = 1.0 / to.d; }
+    if (to.a == 0.0 && to.d == 0.0) { in.b = 1.0 / to.c; in.c = 1.0 / to.b; }
+    g->col = (double *)malloc(((size_t)g->w + (size_t)g->h) * sizeof(double));
+    if (!g->col) return false;
+    g->row = g->col + g->w;
+    const double e = px->turned ? to.f : to.e, f = px->turned ? to.e : to.f;
+    for (int i = 0; i < g->w; i++) g->col[i] = (px->base[0] + ((double)i + 0.5) * px->num[0] / px->den[0]) - e;
+    for (int i = 0; i < g->h; i++) g->row[i] = (px->base[1] + ((double)i + 0.5) * px->num[1] / px->den[1]) - f;
+    if (px->turned) { g->k[0] = in.c; g->k[1] = in.a; g->k[2] = in.d; g->k[3] = in.b; }
+    else            { g->k[0] = in.a; g->k[1] = in.c; g->k[2] = in.b; g->k[3] = in.d; }
+    return true;
+}
 
 /* Centrosymmetric 14-deg rotated 4x4 grid (RGSS/CMJ) on [0, 1)^2:
  * mean = (0.5, 0.5) exact, 16 strata per axis, zero points on 45-deg diagonals,
@@ -4247,14 +4273,13 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
                                     int tx0, int ty0, int tx1, int ty1) {
     const pgb_ps_func *fn = g->fn;
     if (fn->epilogue_slot < 0 || fn->epilogue_pc != next_pc || L->stack_depth > 16) return false;
-    pgb_mat m = g->dev_to_dom;
     double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
-    double cx[4] = { (double)tx0 + 0.5, (double)(tx1 - 1) + 0.5, (double)tx0 + 0.5, (double)(tx1 - 1) + 0.5 };
-    double cy[4] = { (double)ty0 + 0.5, (double)ty0 + 0.5, (double)(ty1 - 1) + 0.5, (double)(ty1 - 1) + 0.5 };
+    const int cx[4] = { tx0, tx1 - 1, tx0, tx1 - 1 };
+    const int cy[4] = { ty0, ty0, ty1 - 1, ty1 - 1 };
     double u_lo = 1e300, u_hi = -1e300, v_lo = 1e300, v_hi = -1e300;
     for (int k = 0; k < 4; k++) {
-        double u = m.a * cx[k] + m.c * cy[k] + m.e;
-        double v = m.b * cx[k] + m.d * cy[k] + m.f;
+        double u = dom_u(g, cx[k], g->row[cy[k]]);
+        double v = dom_v(g, cx[k], g->row[cy[k]]);
         if (!(u >= d0 && u <= d1 && v >= d2 && v <= d3)) return false;
         u = pgb_clampd(u, fn->domain[0], fn->domain[1]);
         v = pgb_clampd(v, fn->domain[2], fn->domain[3]);
@@ -4600,7 +4625,6 @@ static void render_tile_pixels(const ps_grid_ctx *g, const ps_rerolled_loop *L,
                                int64_t lit, int64_t seq_it,
                                int tx0, int ty0, int tx1, int ty1) {
     const pgb_ps_func *fn = g->fn;
-    pgb_mat m = g->dev_to_dom;
     double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
 #if PGB_AVX2
     /* 2D tile 4-wide AVX2 packing: ensures 2x2 / 2x3 / 3x2 / 3x3 leaf tiles execute at full 4-wide SIMD! */
@@ -4610,12 +4634,10 @@ static void render_tile_pixels(const ps_grid_ctx *g, const ps_rerolled_loop *L,
         int n4 = 0;
         for (int y = ty0; y < ty1; y++) {
             uint8_t *row = g->out_rgba + (size_t)y * (size_t)g->w * 4u;
-            double py = (double)y + 0.5;
-            double bx = m.c * py + m.e + m.a * 0.5;
-            double by = m.d * py + m.f + m.b * 0.5;
+            const double ry = g->row[y];
             for (int x = tx0; x < tx1; x++) {
-                double u = bx + m.a * (double)x;
-                double v2 = by + m.b * (double)x;
+                double u = dom_u(g, x, ry);
+                double v2 = dom_v(g, x, ry);
                 if (!(u >= d0 && u <= d1 && v2 >= d2 && v2 <= d3)) {
                     memset(row + x * 4, 0, 4);
                     continue;
@@ -4665,15 +4687,13 @@ static void render_tile_pixels(const ps_grid_ctx *g, const ps_rerolled_loop *L,
 #endif
     for (int y = ty0; y < ty1; y++) {
         uint8_t *row = g->out_rgba + (size_t)y * (size_t)g->w * 4u;
-        double py = (double)y + 0.5;
-        double bx = m.c * py + m.e + m.a * 0.5;
-        double by = m.d * py + m.f + m.b * 0.5;
+        const double ry = g->row[y];
         int x = tx0;
 #if PGB_ARM64
         if (L && L->jit2_fn && (!S_next || S_next->jit2_fn) && fn->n_in == 2 && L->stack_depth == 2 + lpc) {
             for (; x + 1 < tx1; x += 2) {
-                double u0 = bx + m.a * x,       v0 = by + m.b * x;
-                double u1 = bx + m.a * (x + 1), v1 = by + m.b * (x + 1);
+                double u0 = dom_u(g, x, ry),     v0 = dom_v(g, x, ry);
+                double u1 = dom_u(g, x + 1, ry), v1 = dom_v(g, x + 1, ry);
                 if (u0 >= d0 && u0 <= d1 && v0 >= d2 && v0 <= d3 &&
                     u1 >= d0 && u1 <= d1 && v1 >= d2 && v1 <= d3) {
                     double s2[32];
@@ -4693,7 +4713,7 @@ static void render_tile_pixels(const ps_grid_ctx *g, const ps_rerolled_loop *L,
                     eval_epilogue_cached(fn, next_pc, stk1, L->stack_depth, g->pal, row + (x + 1) * 4);
                 } else {
                     for (int lane = 0; lane < 2; lane++) {
-                        double u = bx + m.a * (x + lane), v2 = by + m.b * (x + lane);
+                        double u = dom_u(g, x + lane, ry), v2 = dom_v(g, x + lane, ry);
                         if (u >= d0 && u <= d1 && v2 >= d2 && v2 <= d3) {
                             double in[2] = { u, v2 }, rgb[4] = {0};
                             pgb_ps_eval_scalar(fn, in, rgb);
@@ -4707,8 +4727,8 @@ static void render_tile_pixels(const ps_grid_ctx *g, const ps_rerolled_loop *L,
         }
 #endif
         for (; x < tx1; x++) {
-            double u = bx + m.a * (double)x;
-            double v2 = by + m.b * (double)x;
+            double u = dom_u(g, x, ry);
+            double v2 = dom_v(g, x, ry);
             if (u >= d0 && u <= d1 && v2 >= d2 && v2 <= d3) {
                 double in[2] = { u, v2 }, rgb[4] = {0};
                 pgb_ps_eval_scalar(fn, in, rgb);
@@ -4751,7 +4771,6 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
     int y0 = tile_idx * rows_per_task;
     int y1 = y0 + rows_per_task;
     if (y1 > g->h) y1 = g->h;
-    pgb_mat m = g->dev_to_dom;
     double d0 = g->d0, d1 = g->d1, d2 = g->d2, d3 = g->d3;
 
     int lpc = fn->main_loop_pc;
@@ -4780,9 +4799,7 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
 
     for (int y = y0; y < y1; y++) {
         uint8_t *row = g->out_rgba + (size_t)y * (size_t)g->w * 4u;
-        double py = (double)y + 0.5;
-        double bx = m.c * py + m.e + m.a * 0.5;
-        double by = m.d * py + m.f + m.b * 0.5;
+        const double ry = g->row[y];
         int x = 0;
 
 #if PGB_ARM64
@@ -4799,8 +4816,8 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
                 }
             }
             for (; x + 1 < g->w; x += 2) {
-                double u0 = bx + m.a * x,       v0 = by + m.b * x;
-                double u1 = bx + m.a * (x + 1), v1 = by + m.b * (x + 1);
+                double u0 = dom_u(g, x, ry),     v0 = dom_v(g, x, ry);
+                double u1 = dom_u(g, x + 1, ry), v1 = dom_v(g, x + 1, ry);
                 if (u0 >= d0 && u0 <= d1 && v0 >= d2 && v0 <= d3 &&
                     u1 >= d0 && u1 <= d1 && v1 >= d2 && v1 <= d3) {
                     double s2[32];
@@ -4820,7 +4837,7 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
                     eval_epilogue_cached(fn, next_pc, stk1, L->stack_depth, g->pal, row + (x + 1) * 4);
                 } else {
                     for (int lane = 0; lane < 2; lane++) {
-                        double u = bx + m.a * (x + lane), v2 = by + m.b * (x + lane);
+                        double u = dom_u(g, x + lane, ry), v2 = dom_v(g, x + lane, ry);
                         if (u >= d0 && u <= d1 && v2 >= d2 && v2 <= d3) {
                             double in[2] = { u, v2 }, rgb[4] = {0};
                             pgb_ps_eval_scalar(fn, in, rgb);
@@ -4838,8 +4855,8 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
                 bool all_in = true;
                 double us[4], vs[4];
                 for (int k = 0; k < 4; k++) {
-                    us[k] = bx + m.a * (x + k);
-                    vs[k] = by + m.b * (x + k);
+                    us[k] = dom_u(g, x + k, ry);
+                    vs[k] = dom_v(g, x + k, ry);
                     if (!(us[k] >= d0 && us[k] <= d1 && vs[k] >= d2 && vs[k] <= d3)) all_in = false;
                 }
                 if (all_in) {
@@ -4871,8 +4888,8 @@ static void ps_grid_row_task(int tile_idx, int wid, void *v) {
 #endif
 
         for (; x < g->w; x++) {
-            double u = bx + m.a * (double)x;
-            double v2 = by + m.b * (double)x;
+            double u = dom_u(g, x, ry);
+            double v2 = dom_v(g, x, ry);
             if (u >= d0 && u <= d1 && v2 >= d2 && v2 <= d3) {
                 double in[2] = { u, v2 }, rgb[4] = {0};
                 pgb_ps_eval_scalar(fn, in, rgb);
@@ -6266,11 +6283,11 @@ static void ps_cols_task(int idx, int wid, void *v) {
         uint32_t at[COLS_STRIP];
         int n = 0;
         for (int y = y0; y < y1; y++) {
-            const double py = (double)y + 0.5, bx = m.c * py + m.e + m.a * 0.5, by = m.d * py + m.f + m.b * 0.5;
+            const double ry = g->row[y];
             const uint8_t *crow = g->clip_mask ? g->clip_mask + (size_t)y * (size_t)g->w : NULL;
             for (int x = g->bx0; x < g->bx1; x++) {
                 if (crow && !crow[x]) continue;
-                const double u = bx + m.a * (double)x, w = by + m.b * (double)x;
+                const double u = dom_u(g, x, ry), w = dom_v(g, x, ry);
                 const uint32_t px = (uint32_t)y * (uint32_t)g->w + (uint32_t)x;
                 if (!(u >= g->d0 && u <= g->d1 && w >= g->d2 && w <= g->d3)) {
                     memset(g->out_rgba + (size_t)px * 4u, 0, 4);
@@ -6446,14 +6463,13 @@ static void ps_probe_variation(const ps_grid_ctx *g, double *out_mean, double *o
 }
 
 void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
-                             double x0, double dx, double y0, double dy,
+                             const pgb_pixels *pixels, pgb_mat dom_to_there,
                              int w, int h, int nthreads,
                              uint8_t *out_rgba,
                              uint16_t *out_rgba16,
                              const uint8_t *clip_mask,
                              const double *clip_domain,
-                             pgb_mat dev_to_dom, double page_scale_x, double page_scale_y) {
-    (void)x0; (void)dx; (void)y0; (void)dy; (void)page_scale_x; (void)page_scale_y;
+                             pgb_mat dev_to_dom) {
     if (w <= 0 || h <= 0) return;
 
     int bx0 = 0, by0 = 0, bx1 = w, by1 = h;
@@ -6494,6 +6510,7 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
     ctx.d2 = clip_domain ? clip_domain[2] : fn->domain[2];
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
+    if (!dom_points(&ctx, pixels, dom_to_there)) return;
 
     /* The kernels for the loops found, unless a good part of the program is out of them */
     const bool kept = fn->main_loop_pc >= 0;
@@ -6564,6 +6581,7 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
             free(coords);
         }
         ps_cols_free(cols);
+        free(ctx.col);
         return;
     }
 
@@ -6580,4 +6598,5 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
     }
 
     free(ctx.pal);
+    free(ctx.col);
 }
