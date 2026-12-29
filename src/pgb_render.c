@@ -309,6 +309,7 @@ typedef struct pgb_group_plane {
     bool bg_dst_hi;   /* whether bg_dst uses rgba16 while this plane is active */
     const pgb_surface *bg_dst;            /* borrowed immutable parent surface while active */
     const struct pgb_group_plane *bg_grp; /* borrowed immutable enclosing group while active */
+    const struct pgb_group_plane *up;     /* the enclosing group, even if this one is isolated */
     float *R;         /* 3*w*h premultiplied group result RGB */
     float *A;         /* w*h group alpha */
     float *F;         /* w*h group shape */
@@ -390,6 +391,7 @@ static pgb_group_plane *group_plane_create(int x0, int y0, int w, int h,
     gp->x0 = x0; gp->y0 = y0; gp->w = w; gp->h = h;
     gp->isolated = isolated;
     gp->knockout = knockout;
+    gp->up = parent_grp;
     if (!isolated) {
         gp->bg_grp = parent_grp;
         gp->bg_dst = parent_grp ? NULL : parent_dst;
@@ -3498,7 +3500,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     pgb_obj *im_mask = pgb_dict_val(rc->doc, img_obj, "ImageMask");
     bool is_image_mask = (im_mask && im_mask->type == PGB_OBJ_BOOL && im_mask->u.b);
     if (is_image_mask) bpc = 1;
-    if (iw <= 0 || ih <= 0 || iw > 100000 || ih > 100000 ||
+    if (iw <= 0 || ih <= 0 || iw > 1000000 || ih > 1000000 || /* what it holds is bounded below */
         (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16)) return -1;
 
     /* Skip images whose entire unit square lies strictly outside the surface or active rect clip */
@@ -5709,8 +5711,10 @@ static uint64_t form_look(const pgb_doc *doc, const render_ctx *from, bool *own)
 /* A group drawn few times on a page is drawn on a surface that matches its pixels one to one, only where it is seen:
  * what it holds is never resampled. Groups that reach each other many times go back to shared textures, and
  * those that lie deep as soon as they come twice: drawn in place at each level, their cost would multiply.
- * `place` identifies the form with its look, matrix and window. *again: it was the last place of this form too */
-static bool group_in_place(pgb_doc *doc, int num, uint64_t place, double seen, size_t data_len, bool *again) {
+ * A group that changes its look each time goes on being drawn in place: a texture would serve once, and they would
+ * fill the cache. `place` identifies the form with its look, matrix and window. *again: it was the last place of this
+ * form too */
+static bool group_in_place(pgb_doc *doc, int num, uint64_t look, uint64_t place, double seen, size_t data_len, bool *again) {
     enum { USES = 8, DEEP = 2, ROOM = 256 * 1024 * 1024 };
     const uint64_t work = (uint64_t)seen + 64u * (uint64_t)data_len + 20000u;
     *again = false;
@@ -5726,8 +5730,10 @@ static bool group_in_place(pgb_doc *doc, int num, uint64_t place, double seen, s
             doc->window_memo[slot].page_seq = doc->page_seq;
             doc->window_memo[slot].uses = 0;
         }
-        if (doc->window_memo[slot].uses >= (doc->window_nesting < DEEP ? USES : 1)) return false;
-        doc->window_memo[slot].uses++;
+        const bool new_look = doc->window_nesting == 0 && doc->window_memo[slot].look != look;
+        doc->window_memo[slot].look = look;
+        if (doc->window_memo[slot].uses >= (doc->window_nesting < DEEP ? USES : 1) && !new_look) return false;
+        if (doc->window_memo[slot].uses < USES) doc->window_memo[slot].uses++;
         *again = doc->window_memo[slot].place == place;
         doc->window_memo[slot].place = place;
     }
@@ -5832,7 +5838,10 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
 
     /* Non-isolated (/I false with non-Normal BM or child XObjects) OR Knockout (/K true) Group:
      * Execute exact Theorem 6 parametric (F, A, R) compositing plane! NEVER cache /I false! */
-    bool needs_far_group = is_group && (grp_knockout || (!grp_isolated && form_may_use_backdrop(doc, form_obj)));
+    /* Inside a knockout, what an object covers and how opaque it is are told apart (§11.4.6): a texture has only the latter */
+    bool in_knockout = false;
+    for (const pgb_group_plane *up = parent_grp; up && !in_knockout; up = up->up) in_knockout = up->knockout;
+    bool needs_far_group = is_group && (grp_knockout || in_knockout || (!grp_isolated && form_may_use_backdrop(doc, form_obj)));
     if (needs_far_group) {
         int dcx0, dcy0, dcx1, dcy1;
         pgb_surf_clip_bounds(dst, &dcx0, &dcy0, &dcx1, &dcy1);
@@ -5919,7 +5928,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         const double at[] = { full_ctm.a, full_ctm.b, full_ctm.c, full_ctm.d, full_ctm.e, full_ctm.f, wx0, wy0 };
         uint64_t place = (look ^ 14695981039346656037ull) * 1099511628211ull;
         for (size_t i = 0; i < sizeof(at); i++) place = (place ^ ((const uint8_t *)at)[i]) * 1099511628211ull;
-        window = group_in_place(doc, form_obj_num, place, (double)(wx1 - wx0) * (wy1 - wy0), form_obj->u.stm.data_len, &keep_window);
+        window = group_in_place(doc, form_obj_num, look, place, (double)(wx1 - wx0) * (wy1 - wy0), form_obj->u.stm.data_len, &keep_window);
         if (window) {
             kept_as = place ? place : 1;
             cut_sides = !mat_turns(full_ctm) && bmaxx - bminx > 2.0 && bmaxy - bminy > 2.0;
@@ -7164,7 +7173,15 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
             pgb_mat to_tex = { tw / t.xs, 0, 0, th / t.ys, 0, 0 };
             double kx0 = floor(-t.bbox[2] / t.xs) + 1, kx1 = ceil((t.xs - t.bbox[0]) / t.xs) - 1;
             double ky0 = floor(-t.bbox[3] / t.ys) + 1, ky1 = ceil((t.ys - t.bbox[1]) / t.ys) - 1;
-            const int kx = (int)pgb_clampd(kx1 - kx0 + 1, 0.0, 17.0), ky = (int)pgb_clampd(ky1 - ky0 + 1, 0.0, 17.0);
+            /* A box of many steps reaches the cell from as many places: all of them, as far as the work allows */
+            const double most = pgb_clampd((double)(1 << 30) / ((double)tw * th + 64.0 * (double)t.clen), 17.0 * 17.0, 4096.0);
+            double kx = pgb_clampd(kx1 - kx0 + 1, 0.0, most), ky = pgb_clampd(ky1 - ky0 + 1, 0.0, most);
+            if (kx * ky > most) {
+                const double side = floor(sqrt(most));
+                if (kx <= side) ky = floor(most / kx);
+                else if (ky <= side) kx = floor(most / ky);
+                else kx = ky = side;
+            }
             for (int j = 0; j < ky; j++) {
                 for (int i = 0; i < kx; i++) {
                     pgb_mat shift = { 1, 0, 0, 1, (kx0 + i) * t.xs, (ky0 + j) * t.ys };
