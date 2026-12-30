@@ -6,11 +6,14 @@
  *
  * No painter has to know. Where the clip has a rim they find Q in place of P, and they leave Q + a (Q' - Q), as with any clip:
  * what they add is what the page takes. Q is kept for the paints that come within the same clip, or within one cut out of it.
- * It is of no use once something else changed the pixel, which is told by its bytes. */
+ * It is of no use once something else changed the pixel, which is told by its bytes.
+ *
+ * Two rectangles may meet within a pixel, as the halves of a picture do. What is outside of the first one is known then, from P
+ * and Q, and the second one is painted on that: it does not see the first. */
 
 enum { INSIDE_TILE = 8, INSIDE_SLAB = 1024 /* tiles */, INSIDE_FEW = 128, INSIDE_ONE = 64 /* parts of a level */ };
 
-typedef struct inside_px { uint32_t clip, seen; int16_t q[4]; } inside_px;
+typedef struct inside_px { uint32_t clip, seen; int16_t q[4]; uint8_t part[4]; } inside_px; /* part: of the pixel, x0 y0 x1 y1, if the clip is a rectangle */
 
 /* The tiles come out of a few blocks. One by one, from many threads, they had the system stop them all again and again */
 struct pgb_inside {
@@ -92,8 +95,43 @@ static inline int inside_known(const inside_px *px, const pgb_rim *rim, uint32_t
 
 static inline uint8_t inside_level(int q) { return (uint8_t)PGB_MIN(PGB_MAX((q + INSIDE_ONE / 2) >> 6, 0), 255); }
 
-typedef struct inside_one { inside_px *px; uint8_t *at; uint32_t page; int16_t q[4]; uint8_t shown[4], a; } inside_one;
+/* What part of a pixel is in a rectangle. All of it if there is no such */
+static inline void inside_part(const float *edge, int x, int y, uint8_t part[4]) {
+    for (int k = 0; k < 4; k++) part[k] = !edge ? (k < 2 ? 0 : 255) : (uint8_t)(pgb_clampf(edge[k] - (float)(k & 1 ? y : x), 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+/* What is outside of the last clip, if it is a rectangle and this part of the pixel is all outside of it */
+static bool inside_beside(const inside_px *px, const uint8_t part[4], const uint8_t page[4], int16_t q[4]) {
+    const uint8_t *const o = px->part;
+    if (o[2] <= o[0] || o[3] <= o[1] || part[2] <= part[0] || part[3] <= part[1]) return false;
+    if (part[0] + 1 < o[2] && o[0] + 1 < part[2] && part[1] + 1 < o[3] && o[1] + 1 < part[3]) return false;
+    const int in = ((o[2] - o[0]) * (o[3] - o[1]) + 127) / 255, out = 255 - in;
+    if (out <= 0) return false;
+    for (int k = 3; k >= 0; k--) {
+        const int v = ((int)page[k] * 255 * INSIDE_ONE - px->q[k] * in) / out;
+        q[k] = (int16_t)PGB_MIN(PGB_MAX(v, 0), k < 3 ? (int)q[3] : 255 * INSIDE_ONE);
+    }
+    return true;
+}
+
+typedef struct inside_one { inside_px *px; uint8_t *at; uint32_t page; int16_t q[4]; uint8_t shown[4], a, part[4]; } inside_one;
 typedef struct inside_set { size_t n, cap; inside_one *one, few[INSIDE_FEW]; } inside_set;
+
+/* The inside of a pixel takes the place of what the page has there. Whose it is, as in inside_known */
+static inline int inside_show(inside_one *o, const pgb_rim *rim, bool box) {
+    memcpy(&o->page, o->at, 4);
+    memcpy(o->shown, o->at, 4);
+    const int whose = inside_known(o->px, rim, o->page);
+    if (whose >= 0) memcpy(o->q, o->px->q, sizeof(o->q));
+    if (whose >= 0 || (box && o->px->clip != 0u && o->px->seen == o->page && inside_beside(o->px, o->part, o->shown, o->q))) {
+        o->shown[3] = inside_level(o->q[3]);
+        for (int k = 0; k < 3; k++) o->shown[k] = PGB_MIN(inside_level(o->q[k]), o->shown[3]);
+        memcpy(o->at, o->shown, 4);
+    } else {
+        for (int k = 0; k < 4; k++) o->q[k] = (int16_t)(o->shown[k] * INSIDE_ONE);
+    }
+    return whose;
+}
 
 /* The painter finds the inside of the pixels of the rim in the box. False if there are none, and there is nothing to give */
 static bool inside_take(const pgb_surface *s, int x0, int y0, int x1, int y1, inside_set *set) {
@@ -103,6 +141,7 @@ static bool inside_take(const pgb_surface *s, int x0, int y0, int x1, int y1, in
     y0 = PGB_MAX(y0, rim->y0);
     y1 = PGB_MIN(y1, rim->y0 + rim->h);
     if (y0 >= y1 || x0 >= x1) return false;
+    const float *const edge = pgb_mask_ref_edges(s->clip_of);
     set->n = 0;
     set->cap = INSIDE_FEW;
     set->one = set->few;
@@ -133,18 +172,9 @@ static bool inside_take(const pgb_surface *s, int x0, int y0, int x1, int y1, in
                 pgb_own_pages(o->at, 1);
                 own = (uintptr_t)o->at | 4095u;
             }
-            memcpy(&o->page, o->at, 4);
-            memcpy(o->shown, o->at, 4);
-            const int whose = inside_known(o->px, rim, o->page);
-            if (whose >= 0) {
-                if (whose > PGB_RIM_UP / 2) o->px->clip = rim->id; /* it would be forgotten if nothing more changes the pixel */
-                memcpy(o->q, o->px->q, sizeof(o->q));
-                o->shown[3] = inside_level(o->q[3]);
-                for (int k = 0; k < 3; k++) o->shown[k] = PGB_MIN(inside_level(o->q[k]), o->shown[3]);
-                memcpy(o->at, o->shown, 4);
-            } else {
-                for (int k = 0; k < 4; k++) o->q[k] = (int16_t)(o->shown[k] * INSIDE_ONE);
-            }
+            inside_part(edge, (int)p.x, y, o->part);
+            const int whose = inside_show(o, rim, edge != NULL);
+            if (whose > PGB_RIM_UP / 2) o->px->clip = rim->id; /* it would be forgotten if nothing more changes the pixel */
             set->n++;
         }
     }
@@ -169,6 +199,7 @@ static void inside_give(const pgb_surface *s, inside_set *set) {
         memcpy(o->at, page, 4);
         memcpy(&o->px->seen, page, 4);
         o->px->clip = id;
+        memcpy(o->px->part, o->part, 4);
     }
     if (set->one != set->few) free(set->one);
 }
@@ -254,6 +285,7 @@ void pgb_inside_set(pgb_surface *s, const uint8_t color[4]) {
     if (!s->inside || !s->clip || !s->clip_of || s->rgba16) return;
     pgb_rim *const rim = pgb_mask_ref_rim(s->clip_of);
     if (!rim || rim->of != s->clip) return;
+    const float *const edge = pgb_mask_ref_edges(s->clip_of);
     for (int y = 0; y < rim->h; y++) {
         const pgb_rim_px *end;
         for (const pgb_rim_px *i = pgb_rim_row(rim, y, &end); i < end; i++) {
@@ -261,32 +293,68 @@ void pgb_inside_set(pgb_surface *s, const uint8_t color[4]) {
             inside_px *const p = inside_at(s->inside, x, rim->y0 + y);
             if (!p) return;
             p->clip = rim->id;
+            inside_part(edge, x, rim->y0 + y, p->part);
             memcpy(&p->seen, s->rgba + ((size_t)(rim->y0 + y) * (size_t)s->w + (size_t)x) * 4u, 4);
             for (int k = 0; k < 4; k++) p->q[k] = (int16_t)(color[k] * INSIDE_ONE);
         }
     }
 }
 
-/* The same of a clip that is a rectangle and is no longer there */
-void pgb_inside_set_box(pgb_surface *s, uint32_t id, const float box[4], const uint8_t color[4]) {
-    if (!s->inside || !s->rgba || s->rgba16) return;
+/* A rectangle is to have this colour, premultiplied, all of it: it is painted between these two. There is no clip for it. NULL if
+ * there is nothing to do after it */
+struct pgb_inside_box { inside_set set; uint32_t id; };
+
+struct pgb_inside_box *pgb_inside_open_box(pgb_surface *s, uint32_t id, const float box[4]) {
+    if (!s->inside || !s->rgba || s->rgba16) return NULL;
     const int x0 = PGB_MAX(pgb_ifloorf(box[0]), 0), x1 = PGB_MIN(pgb_iceilf(box[2]), s->w);
     const int y0 = PGB_MAX(pgb_ifloorf(box[1]), 0), y1 = PGB_MIN(pgb_iceilf(box[3]), s->h);
-    const bool part[4] = { box[0] > (float)x0, box[1] > (float)y0, box[2] < (float)x1, box[3] < (float)y1 };
+    const bool side[4] = { box[0] > (float)x0, box[1] > (float)y0, box[2] < (float)x1, box[3] < (float)y1 };
+    if (x0 >= x1 || y0 >= y1 || !(side[0] || side[1] || side[2] || side[3])) return NULL;
+    const size_t most = ((size_t)side[0] + side[2]) * (size_t)(y1 - y0) + ((size_t)side[1] + side[3]) * (size_t)(x1 - x0);
+    struct pgb_inside_box *const b = (struct pgb_inside_box *)malloc(sizeof(*b));
+    if (!b) return NULL;
+    b->id = id;
+    b->set = (inside_set){ .cap = INSIDE_FEW, .one = b->set.few };
+    if (most > INSIDE_FEW) {
+        b->set.cap = most;
+        if (!(b->set.one = (inside_one *)malloc(most * sizeof(inside_one)))) { free(b); return NULL; }
+    }
+    const pgb_rim own = { .id = id };
     for (int y = y0; y < y1; y++) {
-        const bool all = (y == y0 && part[1]) || (y == y1 - 1 && part[3]);
+        const bool all = (y == y0 && side[1]) || (y == y1 - 1 && side[3]);
         for (int x = x0; x < x1; x++) {
-            if (!all && !(x == x0 && part[0]) && !(x == x1 - 1 && part[2])) {
+            if (!all && !(x == x0 && side[0]) && !(x == x1 - 1 && side[2])) {
                 if (x < x1 - 2) x = x1 - 2; /* nothing until the other side */
                 continue;
             }
-            inside_px *const p = inside_at(s->inside, x, y);
-            if (!p) return;
-            p->clip = id;
-            memcpy(&p->seen, s->rgba + ((size_t)y * (size_t)s->w + (size_t)x) * 4u, 4);
-            for (int k = 0; k < 4; k++) p->q[k] = (int16_t)(color[k] * INSIDE_ONE);
+            inside_one *const o = &b->set.one[b->set.n];
+            if (!(o->px = inside_at(s->inside, x, y))) continue;
+            o->at = s->rgba + ((size_t)y * (size_t)s->w + (size_t)x) * 4u;
+            inside_part(box, x, y, o->part);
+            inside_show(o, &own, true);
+            b->set.n++;
         }
     }
+    return b;
+}
+
+void pgb_inside_close_box(struct pgb_inside_box *b, const uint8_t color[4]) {
+    if (!b) return;
+    for (size_t i = 0; i < b->set.n; i++) {
+        const inside_one *const o = &b->set.one[i];
+        uint8_t page[4];
+        memcpy(page, &o->page, 4);
+        for (int k = 3; k >= 0; k--) {
+            page[k] = (uint8_t)PGB_MIN(PGB_MAX((int)page[k] + (int)o->at[k] - (int)o->shown[k], 0), k < 3 ? (int)page[3] : 255);
+            o->px->q[k] = (int16_t)(color[k] * INSIDE_ONE);
+        }
+        memcpy(o->at, page, 4);
+        memcpy(&o->px->seen, page, 4);
+        memcpy(o->px->part, o->part, 4);
+        o->px->clip = b->id;
+    }
+    if (b->set.one != b->set.few) free(b->set.one);
+    free(b);
 }
 
 /* What is inside of a pixel, as far as it is known, premultiplied; and what it is from now on, for the bytes the page has */

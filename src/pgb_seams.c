@@ -9,14 +9,16 @@
 enum { STRIP = 32, PARTS = 6, SAYS = 4, STRIP_MOST = 1 << 15 };
 
 /* What a pixel has: `u` of it is still of the colour q, and each part, of the shape that was painted there. All is premultiplied */
-typedef struct seam_part { float a; uint32_t shape; uint8_t c[4]; } seam_part;
+typedef struct seam_part { float a; uint32_t shape; uint8_t c[4], half; } seam_part;
 typedef struct seam_px {
     int x, y;
     uint32_t seen;      /* its bytes when that was written: if they are others, something else was painted */
     uint32_t old;
     uint32_t shape;     /* the last one that took it */
     float u;
-    uint8_t q[4], n, n_says, same[SAYS];
+    uint8_t q[4], n, n_says, same[SAYS], half[SAYS];
+    uint8_t two[2][4];  /* the shape has these colors, */
+    float cut;          /* and this is the part of the pixel that is of the first one; or less than 0 */
     uint32_t with[SAYS]; /* the shapes that share a side with that one here, and if they are on the same side */
     seam_part part[PARTS];
 } seam_px;
@@ -118,11 +120,17 @@ static void strip_take(seam_strip *t, const pgb_surface *s, const pgb_seam *e, u
                 at->shape = shape;
                 at->old = is;
                 at->n_says = 0;
+                at->cut = -1.0f;
                 memset(px, 0, 4);
                 t->taken[t->n_taken++] = (uint32_t)(at - t->px);
             }
+            if (e->two) {
+                at->cut = (float)(e->y0 == e->y1 ? ay - y : x + 1 - ax);
+                memcpy(at->two, e->ink, sizeof(at->two));
+            }
             if (at->n_says < SAYS) {
                 at->with[at->n_says] = e->with;
+                at->half[at->n_says] = e->half;
                 at->same[at->n_says++] = e->same;
             }
         }
@@ -137,7 +145,7 @@ static void seam_cover(seam_px *p, float b, const uint8_t ink[4], uint32_t shape
         for (int i = 0; i < p->n; i++) {
             if (p->part[i].shape != p->with[k]) continue;
             known = locked[i] = true;
-            if (p->same[k]) {
+            if (p->part[i].half ? p->part[i].half == p->half[k] : p->same[k]) {
                 const float o = PGB_MIN(p->part[i].a, left);
                 p->part[i].a -= o;
                 left -= o;
@@ -168,14 +176,29 @@ static void seam_cover(seam_px *p, float b, const uint8_t ink[4], uint32_t shape
         for (int k = 0; k < 4; k++) f->c[k] = (uint8_t)((f->c[k] * f->a + g->c[k] * g->a) / a + 0.5f);
         f->a = a;
         f->shape = 0;
+        f->half = 0;
         memmove(g, g + 1, (size_t)(PARTS - 2) * sizeof(*g));
         n--;
     }
     p->part[n].a = b;
     p->part[n].shape = shape;
+    p->part[n].half = 0;
     memcpy(p->part[n].c, ink, sizeof(p->part[n].c));
     p->n = (uint8_t)(n + 1);
     if (known && p->u < 0.0025f * (float)(n + 1)) p->u = 0.0f; /* each comes rounded to a byte */
+}
+
+/* A shape that is all over the pixel, with a color on each side of a line. False if what was painted is not that */
+static bool seam_halves(seam_px *p, const uint8_t *px, uint32_t shape) {
+    if (px[3] != 255 || !(p->cut > 0.0f && p->cut < 1.0f)) return false;
+    for (int k = 0; k < 3; k++) if (fabsf(p->cut * p->two[0][k] + (1.0f - p->cut) * p->two[1][k] - px[k]) > 1.5f) return false;
+    p->u = 0.0f;
+    p->n = 2;
+    for (int i = 0; i < 2; i++) {
+        p->part[i] = (seam_part){ .a = i ? 1.0f - p->cut : p->cut, .shape = shape, .half = (uint8_t)(i + 1) };
+        memcpy(p->part[i].c, p->two[i], 4);
+    }
+    return true;
 }
 
 static void strip_give(seam_strip *t, const pgb_surface *s, const uint8_t *ink, uint32_t shape) {
@@ -184,7 +207,7 @@ static void strip_give(seam_strip *t, const pgb_surface *s, const uint8_t *ink, 
         uint8_t *const px = s->rgba + ((size_t)p->y * (size_t)s->w + (size_t)p->x) * 4u;
         if (px[3] == 0) {
             memcpy(px, &p->old, 4);
-        } else {
+        } else if (ink || !seam_halves(p, px, shape)) {
             uint8_t own[4] = { 0, 0, 0, 255 };
             for (int k = 0; !ink && k < 3; k++) own[k] = (uint8_t)PGB_MIN((px[k] * 255u + px[3] / 2u) / px[3], 255u);
             seam_cover(p, (float)px[3] * (1.0f / 255.0f), ink ? ink : own, shape);

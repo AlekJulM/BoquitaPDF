@@ -69,11 +69,17 @@ static bool run_room(void **a, size_t *cap, size_t need, size_t size) {
     return true;
 }
 
-static bool run_has(const struct fill_run *r, const run_fill *f, double x, double y) {
-    for (size_t i = 0; i < f->n_rects; i++) {
+/* The one of its rectangles that is seen there. NULL if there is none */
+static const field_rect *run_top(const struct fill_run *r, const run_fill *f, double x, double y) {
+    for (size_t i = f->n_rects; i-- > 0;) {
         const field_rect *const q = &r->rects[f->rects + i];
-        if (x > q->l && x < q->r && y > q->t && y < q->b) return true;
+        if (x > q->l && x < q->r && y > q->t && y < q->b) return q;
     }
+    return NULL;
+}
+
+static bool run_has(const struct fill_run *r, const run_fill *f, double x, double y) {
+    if (f->n_rects) return run_top(r, f, x, y) != NULL;
     int w = 0; /* how many times it goes around the point */
     for (size_t s = 0; s < f->n_subs; s++) {
         const pgb_pt *const p = r->pts + f->pts + r->subs[f->subs + s].start;
@@ -90,8 +96,9 @@ static bool run_has(const struct fill_run *r, const run_fill *f, double x, doubl
 }
 
 /* On which side of an edge is the fill, at the middle of `at`: 1 or -1, or 0 if both sides are alike, or there are too many to
- * look at. Along a long path one edge tells for the others */
-static int run_side(struct fill_run *r, const run_edge *e, const pgb_seam *at) {
+ * look at. Along a long path one edge tells for the others. ink: of each side, if there are two, and then it is TWO */
+enum { RUN_TWO = 2 };
+static int run_side(struct fill_run *r, const run_edge *e, const pgb_seam *at, uint8_t ink[2][4]) {
     const run_fill *const f = &r->fill[e->fill - r->first];
     int8_t *const all = f->n_pts > RUN_SMALL ? &r->side[f->subs + e->sub] : NULL;
     if (all && *all != 2) return e->back ? -*all : *all;
@@ -99,15 +106,25 @@ static int run_side(struct fill_run *r, const run_edge *e, const pgb_seam *at) {
     if (r->work > RUN_WINDS) return 0;
     const double dx = (double)e->x1 - e->x0, dy = (double)e->y1 - e->y0, k = 0.01 / hypot(dx, dy);
     const double x = 0.5 * ((double)at->x0 + at->x1), y = 0.5 * ((double)at->y0 + at->y1);
+    if (f->n_rects) {
+        const field_rect *const a = run_top(r, f, x + dy * k, y - dx * k), *const b = run_top(r, f, x - dy * k, y + dx * k);
+        if (!a || !b || a == b || !ink) return (int)(a != NULL) - (int)(b != NULL);
+        for (int c = 0; c < 4; c++) {
+            ink[0][c] = (uint8_t)(a->ink.c[c] * 255.0 + 0.5);
+            ink[1][c] = (uint8_t)(b->ink.c[c] * 255.0 + 0.5);
+        }
+        return RUN_TWO;
+    }
     const int side = (int)run_has(r, f, x + dy * k, y - dx * k) - (int)run_has(r, f, x - dy * k, y + dx * k);
     if (all) *all = (int8_t)(e->back ? -side : side);
     return side;
 }
 
-static bool run_say(struct fill_run *r, uint32_t shape, const pgb_seam *at, uint32_t with, bool same) {
+static bool run_say(struct fill_run *r, uint32_t shape, pgb_seam at, uint32_t with) {
     if (!run_room((void **)&r->seam, &r->cap_seams, r->n_seams + 1u, sizeof(*r->seam))) return false;
     run_fill *const f = &r->fill[shape - r->first];
-    r->seam[r->n_seams] = (run_seam){ { at->x0, at->y0, at->x1, at->y1, with, same }, f->seams };
+    at.with = with;
+    r->seam[r->n_seams] = (run_seam){ at, f->seams };
     f->seams = (uint32_t)++r->n_seams;
     return true;
 }
@@ -128,8 +145,8 @@ static bool run_common(const run_edge *a, const run_edge *b, bool flat, pgb_seam
             at_[k][i] = z;
         }
     }
-    *at = flat ? (pgb_seam){ lo, at_[0][0], hi, at_[0][1], 0, false } : (pgb_seam){ at_[0][0], lo, at_[0][1], hi, 0, false };
-    if (at->y0 > at->y1) *at = (pgb_seam){ at->x1, at->y1, at->x0, at->y0, 0, false };
+    *at = flat ? (pgb_seam){ .x0 = lo, .y0 = at_[0][0], .x1 = hi, .y1 = at_[0][1] } : (pgb_seam){ .x0 = at_[0][0], .y0 = lo, .x1 = at_[0][1], .y1 = hi };
+    if (at->y0 > at->y1) *at = (pgb_seam){ .x0 = at->x1, .y0 = at->y1, .x1 = at->x0, .y1 = at->y0 };
     return true;
 }
 
@@ -154,19 +171,27 @@ static bool run_look(struct fill_run *r, uint32_t head, const run_edge *e, int *
         const bool all = fabsf(o->x0 - e->x0) < 0.01f && fabsf(o->y0 - e->y0) < 0.01f && fabsf(o->x1 - e->x1) < 0.01f && fabsf(o->y1 - e->y1) < 0.01f;
         if (ends) {
             if (!all) continue;
-            at = e->y0 <= e->y1 ? (pgb_seam){ e->x0, e->y0, e->x1, e->y1, 0, false } : (pgb_seam){ e->x1, e->y1, e->x0, e->y0, 0, false };
+            at = e->y0 <= e->y1 ? (pgb_seam){ .x0 = e->x0, .y0 = e->y0, .x1 = e->x1, .y1 = e->y1 } : (pgb_seam){ .x0 = e->x1, .y0 = e->y1, .x1 = e->x0, .y1 = e->y0 };
         } else if (all || !run_common(e, o, flat, &at)) {
             continue;
         }
-        if (*side == 2 || !ends) *side = run_side(r, e, &at);
+        if (*side == 2 || !ends) *side = run_side(r, e, &at, NULL);
         if (!*side) return true;
-        const int other = run_side(r, o, &at);
+        uint8_t ink[2][4];
+        const int other = run_side(r, o, &at, ink);
         if (!other) continue;
-        const bool same = other == *side;
+        const bool two = other == RUN_TWO, same = two || other == *side;
         if (has[same]) continue;
         has[same] = line >= 0.0f;
+        if (two) has[false] = has[true];
         if (line - RUN_STEP >= (flat ? PGB_MIN(at.x0, at.x1) : at.y0)) continue; /* it was found before */
-        if (!run_say(r, e->fill, &at, o->fill, same) || !run_say(r, o->fill, &at, e->fill, same)) return false;
+        at.same = same;
+        at.half = !two ? 0 : *side > 0 ? 1 : 2;
+        if (!run_say(r, e->fill, at, o->fill)) return false;
+        at.half = 0;
+        at.two = two;
+        if (two) memcpy(at.ink, ink, sizeof(at.ink));
+        if (!run_say(r, o->fill, at, e->fill)) return false;
     }
     return true;
 }

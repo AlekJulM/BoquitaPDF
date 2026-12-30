@@ -1337,7 +1337,8 @@ static inline const pgb_rim_px *pgb_rim_row(pgb_rim *rim, int y, const pgb_rim_p
 void pgb_inside_begin(pgb_surface *s);
 void pgb_inside_end(pgb_surface *s);
 void pgb_inside_set(pgb_surface *s, const uint8_t color[4]);
-void pgb_inside_set_box(pgb_surface *s, uint32_t id, const float box[4], const uint8_t color[4]);
+struct pgb_inside_box *pgb_inside_open_box(pgb_surface *s, uint32_t id, const float box[4]);
+void pgb_inside_close_box(struct pgb_inside_box *b, const uint8_t color[4]);
 bool pgb_inside_get(const pgb_surface *s, int x, int y, float q[4]);
 /* For a painter that knows nothing of this: between the two, the box has what is inside of the clip. NULL if there is no need */
 struct pgb_inside_all *pgb_inside_open(const pgb_surface *s, const int box[4], int nthreads);
@@ -1507,7 +1508,14 @@ void pgb_font_set_later(pgb_later *l);
 void pgb_font_set_later_refs(pgb_later *l, pgb_mask_ref *clip_ref, pgb_mask_ref *smask_ref);
 /* Sides that shapes painted one after another share: see pgb_seams.c */
 typedef struct pgb_seams pgb_seams;
-typedef struct pgb_seam { float x0, y0, x1, y1; uint32_t with; bool same; } pgb_seam; /* y0 <= y1; with which shape, and if both are on the same side */
+typedef struct pgb_seam {
+    float x0, y0, x1, y1; /* y0 <= y1 */
+    uint32_t with;        /* which shape */
+    bool same;            /* both are on the same side */
+    uint8_t half;         /* 1 or 2: the other one has a color on each side, and this one is on that side of it. 1: right, or above */
+    bool two;             /* it is this one that has them, and the line is upright or level */
+    uint8_t ink[2][4];
+} pgb_seam;
 typedef struct pgb_seamed { pgb_seams *m; const pgb_seam *of; size_t n; uint32_t run, shape; } pgb_seamed;
 pgb_seams *pgb_seams_new(int w, int h);
 void pgb_seams_free(pgb_seams *m);

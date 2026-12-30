@@ -1318,10 +1318,11 @@ static inline void materialize_lt_if_active(render_ctx *rc, bool need_clip_mask)
             const pgb_lt_mask want = { lt_mask_room, &rc->clip_ref };
             uint8_t color[4];
             const bool known = (need_clip_mask || (ink && rc->lt_is_box)) && pgb_clip_lt_color(rc->lt, color);
+            struct pgb_inside_box *const box = known && ink && rc->lt_is_box ? pgb_inside_open_box(rc->surf, rect_id(rc->lt_box), rc->lt_box) : NULL;
             pgb_clip_lt_materialize(rc->lt, rc->surf, need_clip_mask ? &want : NULL);
+            if (box) pgb_inside_close_box(box, color); /* it may be set again */
             if (need_clip_mask) rc_apply_clip(rc);
-            if (known && need_clip_mask) pgb_inside_set(rc->surf, color);
-            else if (known) pgb_inside_set_box(rc->surf, rect_id(rc->lt_box), rc->lt_box, color); /* it may be set again */
+            if (known && !box && need_clip_mask) pgb_inside_set(rc->surf, color);
         }
         if (need_clip_mask && rc->lt_is_box) {
             for (int k = rc->lt_base_sp; k <= rc->sp; k++) {
