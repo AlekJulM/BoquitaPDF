@@ -3,7 +3,7 @@
 
     python3 tests/rules.py EXE
 """
-import hashlib, os, struct, subprocess, sys, tempfile, zlib
+import decimal, hashlib, os, struct, subprocess, sys, tempfile, zlib
 
 EXE = os.path.abspath(sys.argv[1])
 TMP = tempfile.TemporaryDirectory()
@@ -669,6 +669,16 @@ t('clip_is_what_was_filled_pattern', _half, _paper + b'/Pattern cs /P scn 0 0 50
   {5: S(b'.8 0 .6 rg 0 0 40 40 re f', b'/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 40 40]/XStep 40/YStep 40/Resources<<>>')})
 t('clip_is_what_was_filled_shading', _half, _paper + b'/S sh Q',
   b'/Shading<</S<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 500 0]/Function<</FunctionType 2/Domain[0 1]/C0[.8 0 .6]/C1[.8 0 .6]/N 1>>>>>>')
+# A number is the nearest double, and so the same as that double with all its digits; and nothing with any exponent is nothing
+LITERALS = ['0.1', '1e23', '.842', '9007199254740993', '9007199254740993.' + '0' * 30 + '1', '2.2250738585072011e-308', '5e-324', '1e-999', '3e999',
+            '0.500000000000000166533453693773481063544750213623046875', '179769313486231580793' + '0' * 288, '1' + '0' * 60 + 'e-61', '0.' + '7' * 70, '123456789012345678']
+WHOLE = ' '.join('%s %s eq and' % (a, decimal.Decimal(min(float(a), sys.float_info.max))) for a in LITERALS)
+t('number_nearest', [(250, 250, (0, 255, 0))], b'/CS cs .5 scn ' + F, b'/ColorSpace<</CS[/Separation/X/DeviceRGB 9 0 R]>>',
+  {9: sep(('{pop true %s {0 1 0}{1 0 0} ifelse}' % WHOLE).encode(), 1)})
+t('number_nothing', [(150, 350, (0, 0, 255)), (50, 350, W3)], b'0 0 1 rg 1 0e400 0e-400 1 0e99999 -0.0e400 cm 100 100 100 100 re f')
+FIELD = b'<</Type/Annot/Subtype/Widget/FT/Tx/F 4/Rect[0 0 500 500]/V(I)/DA(/F %s Tf 0.%s 1 0.%se3 rg)/MK<<>>>>' % (b'0' * 70 + b'400', b'0' * 90, b'0' * 90)
+t('number_long_in_field', [(60, 250, (0, 255, 0)), (300, 250, W3)], b'', b'',
+  {3: b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 500 500]/Contents 4 0 R/Resources<<>>/Annots[5 0 R]>>', 5: FIELD})
 # Black burned into white of any opacity leaves the white: a colour that is all of its alpha is one, and not almost one
 t('burn_into_white', [(2 * k + 1, 250, (k, k, k)) for k in range(1, 250)], b'/F Do', b'/XObject<</F 5 0 R>>',
   {5: S(b''.join(b'/A%d gs 1 g %d 0 2 500 re f ' % (k, 2 * k) for k in range(1, 250)) + b'/B gs 0 g 0 0 500 500 re f',

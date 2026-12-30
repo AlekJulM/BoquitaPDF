@@ -14375,19 +14375,58 @@ static void run_content_stream_obj(render_ctx *rc, const pgb_obj *stm) {
  * ============================================================================ */
 typedef struct txt_buf { char *s; size_t len, cap; } txt_buf;
 
+static bool txt_room(txt_buf *b, size_t more) {
+    if (b->len + more <= b->cap) return true;
+    const size_t cap = PGB_MAX(b->cap * 2, b->len + more + 2048);
+    char *const s = (char *)realloc(b->s, cap);
+    if (!s) return false;
+    b->s = s;
+    b->cap = cap;
+    return true;
+}
+
+/* What is written is read again as content. So a number has a point, whatever the system puts there in its language; and the rest
+ * of the text stays as it is, for the name of a font may have commas */
 static void __attribute__((format(printf, 2, 3))) txt_add(txt_buf *b, const char *fmt, ...) {
-    if (b->len + 512 > b->cap) {
-        size_t cap = b->cap ? b->cap * 2 : 2048;
-        char *n = (char *)realloc(b->s, cap);
-        if (!n) return;
-        b->s = n;
-        b->cap = cap;
-    }
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(b->s + b->len, b->cap - b->len, fmt, ap);
+    while (*fmt) {
+        const size_t same = strcspn(fmt, "%");
+        char how[16] = "";
+        size_t k = 0;
+        const char *const from = fmt + same;
+        while (from[k] && k + 1 < sizeof(how)) {
+            how[k] = from[k];
+            how[++k] = '\0';
+            if (strchr("fcsX", how[k - 1])) break;
+        }
+        const char kind = k ? how[k - 1] : '\0';
+        const char *const s = kind == 's' ? va_arg(ap, const char *) : NULL;
+        const size_t len = s ? strlen(s) : 0;
+        if (!txt_room(b, same + len + 512)) break;
+        memcpy(b->s + b->len, fmt, same);
+        b->len += same;
+        fmt = from + k;
+        char *const to = b->s + b->len;
+        if (s) {
+            memcpy(to, s, len);
+            b->len += len;
+        } else if (kind == 'f') { /* 309 digits at most, and those after the point */
+            const double v = va_arg(ap, double);
+            const int n = snprintf(to, 512, how, v);
+            size_t at = 0;
+            for (int i = 0; i < n; i++) {
+                const bool point = isfinite(v) && to[i] != '-' && (unsigned)to[i] - '0' >= 10u;
+                if (point && at && to[at - 1] == '.') continue; /* it takes several bytes there */
+                to[at++] = point ? '.' : to[i];
+            }
+            b->len += at;
+        } else if (kind) {
+            const int n = snprintf(to, 512, how, va_arg(ap, int));
+            b->len += (size_t)PGB_MAX(n, 0);
+        }
+    }
     va_end(ap);
-    if (n > 0 && (size_t)n < b->cap - b->len) b->len += (size_t)n;
 }
 
 /* Colour array: its length says the space. An empty or missing one means transparent. */
@@ -14529,7 +14568,7 @@ typedef struct form_field {
     const pgb_obj *widget;
     pgb_obj *form, *dr, *font; /* AcroForm, its default resources and the font of the text */
     bool dr_own, font_own;
-    char color[128];           /* what /DA says besides the font */
+    char *color;               /* what /DA says besides the font, or NULL */
     char font_name[64];
     double size;
 } form_field;
@@ -14608,27 +14647,26 @@ static void field_default_appearance(form_field *f) {
     size_t n = 0;
     char *s = field_string(da, &n);
     if (o) pgb_obj_free(da);
-    char tok[8][64];
+    char *tok[8];
     int nt = 0;
-    size_t cl = 0;
-    for (char *p = s; p && *p;) {
-        while (*p && (unsigned char)*p <= ' ') p++;
-        size_t k = 0;
-        for (; (unsigned char)*p > ' '; p++) if (k + 1 < sizeof(tok[0])) tok[nt][k++] = *p;
-        tok[nt][k] = '\0';
-        if (k == 0) break;
-        const char *t = tok[nt];
+    for (char *p = s, *const end = s + n; p && p < end;) {
+        while (p < end && (unsigned char)*p <= ' ') p++;
+        char *const t = p;
+        while (p < end && (unsigned char)*p > ' ') p++;
+        if (p == t) break;
+        *p++ = '\0'; /* there is one more byte at the end */
+        tok[nt] = t;
         bool number = strchr("+-.0123456789", t[0]) != NULL;
         if (strcmp(t, "Tf") == 0 && nt >= 2) {
             snprintf(f->font_name, sizeof(f->font_name), "%s", tok[nt - 2] + (tok[nt - 2][0] == '/'));
-            f->size = strtod(tok[nt - 1], NULL);
+            pgb_parse_double_slow((const uint8_t *)tok[nt - 1], (const uint8_t *)t - 1, &f->size);
             nt = 0;
         } else if (!strcmp(t, "g") || !strcmp(t, "rg") || !strcmp(t, "k")) {
-            cl = 0;
-            for (int i = 0; i <= nt; i++) {
-                int w = snprintf(f->color + cl, sizeof(f->color) - cl, "%s ", tok[i]);
-                if (w > 0 && (size_t)w < sizeof(f->color) - cl) cl += (size_t)w;
-            }
+            txt_buf c = { NULL, 0, 0 };
+            for (int i = 0; i <= nt; i++) txt_add(&c, "%s ", tok[i]);
+            if (c.s) c.s[c.len] = '\0';
+            free(f->color);
+            f->color = c.s;
             nt = 0;
         } else if (number || t[0] == '/') {
             if (++nt == 8) nt = 0;
@@ -14743,7 +14781,7 @@ static bool draw_form_field(render_ctx *rc, const pgb_obj *ann, const double rec
     pgb_doc *doc = rc->doc;
     pgb_obj *st = pgb_dict_get(ann, "Subtype");
     if (!st || st->type != PGB_OBJ_NAME || strcmp(st->u.name, "Widget") != 0) return false;
-    form_field f = { .doc = doc, .widget = ann, .color = "0 g ", .size = 0.0 };
+    form_field f = { .doc = doc, .widget = ann };
     f.form = pgb_acroform(doc);
     pgb_obj *need = f.form ? pgb_dict_get(f.form, "NeedAppearances") : NULL;
     const bool rebuild = need && need->type == PGB_OBJ_BOOL && need->u.b;
@@ -14826,7 +14864,7 @@ static bool draw_form_field(render_ctx *rc, const pgb_obj *ann, const double rec
             }
             size_t m = 0;
             char *t = option_text(doc, opt->u.arr.items[k], true, &m);
-            txt_add(&b, "%s BT /%s %.4f Tf ", f.color, f.font_name[0] ? f.font_name : "Helv", size);
+            txt_add(&b, "%s BT /%s %.4f Tf ", f.color ? f.color : "0 g ", f.font_name[0] ? f.font_name : "Helv", size);
             if (t) field_show(&b, t, m, pad, y + lead * 0.5 - size * 0.32);
             txt_add(&b, "ET\n");
             free(t);
@@ -14850,7 +14888,7 @@ static bool draw_form_field(render_ctx *rc, const pgb_obj *ann, const double rec
             double tw = multi || cells > 0 ? 0.0 : field_text_width(&f, s, n, 1.0);
             if (tw > 0.0 && tw * size > wide && wide > 0.0) size = wide / tw;
         }
-        txt_add(&b, "%s BT /%s %.4f Tf ", f.color, f.font_name[0] ? f.font_name : "Helv", size);
+        txt_add(&b, "%s BT /%s %.4f Tf ", f.color ? f.color : "0 g ", f.font_name[0] ? f.font_name : "Helv", size);
         if (multi) {
             field_paragraph(&f, &b, s, n, pad, h - pad - size * 0.93, wide, size, size * 1.15, quad);
         } else {
@@ -14877,6 +14915,7 @@ static bool draw_form_field(render_ctx *rc, const pgb_obj *ann, const double rec
     if (f.font_own) pgb_obj_free(f.font);
     if (fmo) pgb_obj_free(fonts);
     if (f.dr_own) pgb_obj_free(f.dr);
+    free(f.color);
 out:
     free(s);
     if (oo) pgb_obj_free(opt);

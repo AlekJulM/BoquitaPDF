@@ -225,6 +225,10 @@ static ps_op lookup_ps_op(const uint8_t *s, uint32_t len) {
     return PS_NOP;
 }
 
+/* Operands of the operators on integers. The processors do not agree about what is too large for one */
+static inline int64_t ps_whole(double v) { return v >= -9223372036854775808.0 && v < 9223372036854775808.0 ? (int64_t)v : INT64_MIN; }
+static inline int ps_count(double v) { return fabs(v) < 1e9 ? (int)v : v > 0.0 ? 1000000000 : -1000000000; }
+
 static ps_tok *lex_ps(const uint8_t *code, size_t len, int *out_n) {
     int cap = (int)(len / 4 + 64);
     ps_tok *toks = (ps_tok *)malloc((size_t)cap * sizeof(ps_tok));
@@ -250,23 +254,7 @@ static ps_tok *lex_ps(const uint8_t *code, size_t len, int *out_n) {
         uint32_t tlen = (uint32_t)(p - s);
         if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') {
             double v = 0.0;
-            bool has_fp = false;
-            for (const uint8_t *q = s; q < p; q++) {
-                if (*q == '.' || *q == 'e' || *q == 'E') { has_fp = true; break; }
-            }
-            if (has_fp) {
-                /* Exact IEEE-754 correctly-rounded parse so "0.842", ".842", ".8420" produce identical bit patterns! */
-                if (tlen < 63) {
-                    char nb[64];
-                    memcpy(nb, s, tlen);
-                    nb[tlen] = '\0';
-                    v = strtod(nb, NULL);
-                } else {
-                    pgb_fast_parse_double(s, p, &v);
-                }
-            } else {
-                pgb_fast_parse_double(s, p, &v);
-            }
+            pgb_fast_parse_double(s, p, &v);
             toks[n++] = (ps_tok){ s, tlen, 1, v, PS_PUSH };
         } else if (tlen == 4 && memcmp(s, "true", 4) == 0) {
             toks[n++] = (ps_tok){ s, tlen, 1, 1.0, PS_PUSH };
@@ -2297,7 +2285,7 @@ static int track_op_delta(const ps_tok *toks, int idx, int cur_depth) {
     case PS_INDEX: return cur_depth >= 2 ? cur_depth : -1;
     case PS_ROLL: return cur_depth >= 2 ? cur_depth - 2 : -1;
     case PS_COPY:
-        if (idx > 0 && toks[idx - 1].kind == 1) return cur_depth - 1 + (int)toks[idx - 1].num;
+        if (idx > 0 && toks[idx - 1].kind == 1) return cur_depth - 1 + ps_count(toks[idx - 1].num);
         return -1;
     default: return -1;
     }
@@ -2650,7 +2638,7 @@ static bool sim_epilogue_deps(const ps_inst *code, int pc0, int pc1,
         case PS_INDEX:
             if (sp < 1 || !is_const[sp - 1]) return false;
             {
-                int idx = (int)cval[--sp];
+                int idx = ps_count(cval[--sp]);
                 if (idx < 0 || idx >= sp) return false;
                 mask[sp] = mask[sp - 1 - idx];
                 is_const[sp] = is_const[sp - 1 - idx];
@@ -2661,7 +2649,7 @@ static bool sim_epilogue_deps(const ps_inst *code, int pc0, int pc1,
         case PS_COPY:
             if (sp < 1 || !is_const[sp - 1]) return false;
             {
-                int n = (int)cval[--sp];
+                int n = ps_count(cval[--sp]);
                 if (n < 0 || n > sp || sp + n > 128) return false;
                 for (int k = 0; k < n; k++) {
                     mask[sp + k] = mask[sp - n + k];
@@ -2674,7 +2662,7 @@ static bool sim_epilogue_deps(const ps_inst *code, int pc0, int pc1,
         case PS_ROLL:
             if (sp < 2 || !is_const[sp - 1] || !is_const[sp - 2]) return false;
             {
-                int j = (int)cval[--sp], n = (int)cval[--sp];
+                int j = ps_count(cval[--sp]), n = ps_count(cval[--sp]);
                 if (n <= 0 || n > sp) return false;
                 j %= n; if (j < 0) j += n;
                 uint32_t tm[128]; bool tc[128]; double tv[128];
@@ -2889,8 +2877,8 @@ static int run_code(const pgb_ps_func *fn, int pc, int stop, double *stk, int sp
         case PS_SUB: stk[sp - 2] -= stk[sp - 1]; sp--; break;
         case PS_MUL: stk[sp - 2] *= stk[sp - 1]; sp--; break;
         case PS_DIV: stk[sp - 2] /= stk[sp - 1]; sp--; break;
-        case PS_IDIV: { int64_t b = (int64_t)stk[sp-1], a = (int64_t)stk[sp-2]; stk[sp-2] = b == -1 ? -(double)a : b ? (double)(a/b) : 0.0; sp--; } break;
-        case PS_MOD:  { int64_t b = (int64_t)stk[sp-1], a = (int64_t)stk[sp-2]; stk[sp-2] = b && b != -1 ? (double)(a%b) : 0.0; sp--; } break;
+        case PS_IDIV: { int64_t b = ps_whole(stk[sp-1]), a = ps_whole(stk[sp-2]); stk[sp-2] = b == -1 ? -(double)a : b ? (double)(a/b) : 0.0; sp--; } break;
+        case PS_MOD:  { int64_t b = ps_whole(stk[sp-1]), a = ps_whole(stk[sp-2]); stk[sp-2] = b && b != -1 ? (double)(a%b) : 0.0; sp--; } break;
         case PS_NEG:   stk[sp - 1] = -stk[sp - 1]; break;
         case PS_ABS:   stk[sp - 1] = fabs(stk[sp - 1]); break;
         case PS_CEIL:  stk[sp - 1] = ceil(stk[sp - 1]); break;
@@ -2913,15 +2901,15 @@ static int run_code(const pgb_ps_func *fn, int pc, int stop, double *stk, int sp
         case PS_GE:    stk[sp - 2] = (stk[sp - 2] >= stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
         case PS_LT:    stk[sp - 2] = (stk[sp - 2] <  stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
         case PS_LE:    stk[sp - 2] = (stk[sp - 2] <= stk[sp - 1]) ? 1.0 : 0.0; sp--; break;
-        case PS_AND:   stk[sp - 2] = (double)((int64_t)stk[sp - 2] & (int64_t)stk[sp - 1]); sp--; break;
-        case PS_OR:    stk[sp - 2] = (double)((int64_t)stk[sp - 2] | (int64_t)stk[sp - 1]); sp--; break;
-        case PS_XOR:   stk[sp - 2] = (double)((int64_t)stk[sp - 2] ^ (int64_t)stk[sp - 1]); sp--; break;
+        case PS_AND:   stk[sp - 2] = (double)(ps_whole(stk[sp - 2]) & ps_whole(stk[sp - 1])); sp--; break;
+        case PS_OR:    stk[sp - 2] = (double)(ps_whole(stk[sp - 2]) | ps_whole(stk[sp - 1])); sp--; break;
+        case PS_XOR:   stk[sp - 2] = (double)(ps_whole(stk[sp - 2]) ^ ps_whole(stk[sp - 1])); sp--; break;
         case PS_NOT:   stk[sp - 1] = (stk[sp - 1] == 0.0) ? 1.0 : 0.0; break;
         case PS_BITSHIFT:
             { /* on integers of 32 bits (Table 42) */
                 const double by = stk[sp - 1];
                 const int sh = fabs(by) < 32.0 ? (int)by : 32;
-                const uint32_t v = (uint32_t)(int64_t)stk[sp - 2];
+                const uint32_t v = (uint32_t)ps_whole(stk[sp - 2]);
                 stk[sp - 2] = sh == 32 ? 0.0 : (double)(int32_t)(sh >= 0 ? v << sh : v >> -sh);
                 sp--;
             } break;

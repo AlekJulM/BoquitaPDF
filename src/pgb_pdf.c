@@ -7,74 +7,6 @@
 #include <zlib.h>
 #endif
 
-const uint8_t *pgb_parse_double_slow(const uint8_t *p, const uint8_t *end, double *out) {
-    const uint8_t *start = p;
-    bool neg = false;
-    if (p < end) {
-        if (*p == '-') { neg = true; p++; }
-        else if (*p == '+') { p++; }
-    }
-    uint64_t mant = 0;
-    int digits = 0;
-    int frac_digits = 0;
-    int extra_int_digits = 0;
-
-    while (p < end && (unsigned)(*p - '0') < 10u) {
-        if (PGB_LIKELY(digits < 18)) {
-            mant = mant * 10u + (uint64_t)(*p - '0');
-            digits++;
-        } else {
-            extra_int_digits++;
-        }
-        p++;
-    }
-    if (p < end && *p == '.') {
-        p++;
-        while (p < end && (unsigned)(*p - '0') < 10u) {
-            if (PGB_LIKELY(digits < 18)) {
-                mant = mant * 10u + (uint64_t)(*p - '0');
-                digits++;
-                frac_digits++;
-            }
-            p++;
-        }
-    }
-    if (PGB_UNLIKELY(digits == 0 && extra_int_digits == 0)) {
-        *out = 0.0;
-        return start;
-    }
-
-    int exp10 = extra_int_digits - frac_digits;
-    if (PGB_UNLIKELY(p < end && (*p == 'e' || *p == 'E'))) {
-        const uint8_t *ep = p + 1;
-        bool eneg = false;
-        if (ep < end && (*ep == '-' || *ep == '+')) { eneg = (*ep == '-'); ep++; }
-        if (ep < end && (unsigned)(*ep - '0') < 10u) {
-            int e = 0;
-            while (ep < end && (unsigned)(*ep - '0') < 10u) {
-                if (e < 10000) e = e * 10 + (*ep - '0');
-                ep++;
-            }
-            exp10 += eneg ? -e : e;
-            p = ep;
-        }
-    }
-
-    double v = (double)mant;
-    const double rest = (double)(int64_t)(mant - (uint64_t)v); /* what 17 or 18 digits have over a double */
-    if (exp10 < -22 || exp10 > 22) {
-        v *= pow(10.0, (double)exp10);
-    } else if (exp10 < 0) {
-        const double by = k_pow10[-exp10], q = v / by;
-        v = rest == 0.0 ? q : q + (fma(-q, by, v) + rest) / by;
-    } else {
-        const double by = k_pow10[exp10], q = v * by;
-        v = rest == 0.0 ? q : q + (fma(v, by, -q) + rest * by);
-    }
-    *out = neg ? -v : v;
-    return p;
-}
-
 /* ============================================================================
  * PDF Lexical helpers
  * ============================================================================ */
@@ -2778,14 +2710,21 @@ static inline const uint8_t *skip_ws_ptr(const uint8_t *p, const uint8_t *end) {
     return p;
 }
 
+/* Digits. A number that is too large stays at the largest one */
+static inline const uint8_t *whole_ptr(const uint8_t *p, const uint8_t *end, int *out) {
+    int64_t v = 0;
+    for (; p < end && (unsigned)(*p - '0') < 10u; p++) if (v <= INT32_MAX) v = v * 10 + (*p - '0');
+    *out = (int)PGB_MIN(v, INT32_MAX);
+    return p;
+}
+
 static inline const uint8_t *parse_int_ptr(const uint8_t *p, const uint8_t *end, int *out) {
     p = skip_ws_ptr(p, end);
     bool neg = false;
     if (p < end && *p == '-') { neg = true; p++; }
     else if (p < end && *p == '+') p++;
-    int v = 0;
-    while (p < end && (unsigned)(*p - '0') < 10u) v = v * 10 + (*p++ - '0');
-    *out = neg ? -v : v;
+    p = whole_ptr(p, end, out);
+    if (neg) *out = -*out;
     return p;
 }
 
@@ -3197,9 +3136,11 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
             const uint8_t *hend = dec + first;
             for (int i = 0; i < n_objs; i++) {
                 while (hp < hend && *hp <= ' ') hp++;
-                int v1 = 0; while (hp < hend && (unsigned)(*hp - '0') < 10u) v1 = v1 * 10 + (*hp++ - '0');
+                int v1 = 0;
+                hp = whole_ptr(hp, hend, &v1);
                 while (hp < hend && *hp <= ' ') hp++;
-                int v2 = 0; while (hp < hend && (unsigned)(*hp - '0') < 10u) v2 = v2 * 10 + (*hp++ - '0');
+                int v2 = 0;
+                hp = whole_ptr(hp, hend, &v2);
                 onums[i] = v1;
                 ooffs[i] = v2;
             }
@@ -3821,6 +3762,14 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
     }
     int64_t rot;
     if (pgb_obj_as_int(pgb_dict_val(doc, pdict, "Rotate"), &rot)) inh_rot = (int)rot;
+    /* Nor can a side beyond the reals of the standard (Annex C), which would leave the other one without pixels: only that one is
+     * replaced */
+    const double real_most = 3.403e38;
+    for (int k = 0; k < 2; k++) {
+        if (fabs(inh_mb[k]) <= real_most && fabs(inh_mb[k + 2]) <= real_most) continue;
+        inh_mb[k] = 0.0;
+        inh_mb[k + 2] = k ? 792.0 : 612.0;
+    }
     if (fabs(inh_mb[2] - inh_mb[0]) < 1e-6 || fabs(inh_mb[3] - inh_mb[1]) < 1e-6) {
         /* An empty page box cannot be meant: fall back to US Letter as other viewers do */
         inh_mb[0] = inh_mb[1] = 0.0;
@@ -3829,7 +3778,7 @@ static int resolve_page_tree(pgb_doc *doc, int page_index, pgb_page_resolved *ou
     }
     double uu = 1.0;
     pgb_obj_as_num(pgb_dict_val(doc, pdict, "UserUnit"), &uu);
-    if (!(uu > 0.0) || !isfinite(uu)) uu = 1.0;
+    if (!(uu > 0.0 && uu <= real_most)) uu = 1.0;
 
     pgb_obj *final_res = NULL;
     bool used_inline_ancestor_res = false;

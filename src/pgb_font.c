@@ -3182,6 +3182,27 @@ static bool cff_index_item(const cff_index *ix, uint16_t idx, const uint8_t **pt
     return true;
 }
 
+/* A real number of a dictionary: half a byte for each digit or sign, up to one that is 15. All are read, however many */
+static double cff_real(const uint8_t **pp, const uint8_t *end) {
+    static const char k_half[16][3] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "E", "E-", "", "-", "" };
+    const uint8_t *const p = *pp;
+    size_t n = 0, len = 0;
+    while (p + n < end && (p[n] >> 4) != 15 && (p[n] & 15) != 15) n++;
+    if (p + n < end) n++;
+    *pp = p + n;
+    uint8_t few[64] = "", *const s = 4 * n > sizeof(few) ? (uint8_t *)calloc(n, 4) : few;
+    double v = 0.0;
+    if (!s) return v;
+    for (size_t i = 0; i < 2 * n; i++) {
+        const int half = i & 1 ? p[i / 2] & 15 : p[i / 2] >> 4;
+        if (half == 15) break;
+        for (const char *c = k_half[half]; *c; c++) s[len++] = (uint8_t)*c;
+    }
+    pgb_parse_double_slow(s, s + len, &v);
+    if (s != few) free(s);
+    return v;
+}
+
 typedef struct cff_dict_vals {
     int32_t encoding_off; /* 0 = Standard, 1 = Expert, else offset */
     int32_t charset_off;
@@ -3197,6 +3218,9 @@ typedef struct cff_dict_vals {
     double def_width, nom_width;
 } cff_dict_vals;
 
+/* What is no place at all is the same one on every processor */
+static inline int32_t cff_place(double v) { return v > -2147483649.0 && v < 2147483648.0 ? (int32_t)v : INT32_MIN; }
+
 static void cff_parse_dict(const uint8_t *p, size_t len, cff_dict_vals *v, bool is_priv) {
     const uint8_t *end = p + len;
     double stk[48];
@@ -3207,19 +3231,19 @@ static void cff_parse_dict(const uint8_t *p, size_t len, cff_dict_vals *v, bool 
             int op = b0;
             if (b0 == 12 && p < end) op = 0x100 | (*p++);
             if (!is_priv) {
-                if (op == 15 && sp >= 1) v->charset_off = (int32_t)stk[0];
-                else if (op == 16 && sp >= 1) v->encoding_off = (int32_t)stk[0];
-                else if (op == 17 && sp >= 1) v->charstrings_off = (int32_t)stk[0];
-                else if (op == 18 && sp >= 2) { v->priv_size = (int32_t)stk[0]; v->priv_off = (int32_t)stk[1]; }
+                if (op == 15 && sp >= 1) v->charset_off = cff_place(stk[0]);
+                else if (op == 16 && sp >= 1) v->encoding_off = cff_place(stk[0]);
+                else if (op == 17 && sp >= 1) v->charstrings_off = cff_place(stk[0]);
+                else if (op == 18 && sp >= 2) { v->priv_size = cff_place(stk[0]); v->priv_off = cff_place(stk[1]); }
                 else if (op == (0x100 | 30)) v->is_cid = true; /* ROS */
-                else if (op == (0x100 | 36) && sp >= 1) v->fdarray_off = (int32_t)stk[0];
-                else if (op == (0x100 | 37) && sp >= 1) v->fdselect_off = (int32_t)stk[0];
+                else if (op == (0x100 | 36) && sp >= 1) v->fdarray_off = cff_place(stk[0]);
+                else if (op == (0x100 | 37) && sp >= 1) v->fdselect_off = cff_place(stk[0]);
                 else if (op == (0x100 | 7) && sp >= 6) {
                     for (int i = 0; i < 6; i++) v->font_mat[i] = stk[i];
                     v->has_fm = true;
                 }
             } else {
-                if (op == 19 && sp >= 1) v->subrs_off = (int32_t)stk[0];
+                if (op == 19 && sp >= 1) v->subrs_off = cff_place(stk[0]);
                 else if (op == 20 && sp >= 1) v->def_width = stk[0];
                 else if (op == 21 && sp >= 1) v->nom_width = stk[0];
             }
@@ -3231,22 +3255,8 @@ static void cff_parse_dict(const uint8_t *p, size_t len, cff_dict_vals *v, bool 
             int32_t iv = rd_i32be(p); p += 4;
             if (sp < 48) stk[sp++] = (double)iv;
         } else if (b0 == 30) {
-            char nbuf[64]; int nl = 0;
-            static const char *nib_str[16] = {
-                "0","1","2","3","4","5","6","7","8","9",".","E","E-","","-",""
-            };
-            bool done = false;
-            while (p < end && !done) {
-                uint8_t b = *p++;
-                for (int h = 0; h < 2 && !done; h++) {
-                    int n = (h == 0) ? (b >> 4) : (b & 15);
-                    if (n == 0xF) { done = true; break; }
-                    const char *s = nib_str[n];
-                    while (*s && nl + 1 < 64) nbuf[nl++] = *s++;
-                }
-            }
-            nbuf[nl] = '\0';
-            if (sp < 48) stk[sp++] = strtod(nbuf, NULL);
+            const double v = cff_real(&p, end);
+            if (sp < 48) stk[sp++] = v;
         } else if (b0 >= 32 && b0 <= 246) {
             if (sp < 48) stk[sp++] = (double)((int)b0 - 139);
         } else if (b0 >= 247 && b0 <= 250 && p < end) {

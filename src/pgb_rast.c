@@ -9942,7 +9942,7 @@ static void dash_moments_init(pgb_dash_moments *dm, const double *d_arr, int d_c
     dm->n_on = 0;
     double pos = 0.0;
     for (int i = 0; i < d_cnt; i++) {
-        double len = d_arr[i] > 0.0 ? d_arr[i] : 0.0;
+        double len = d_arr[i] > 0.0 ? PGB_MIN(d_arr[i], 1e100) : 0.0; /* longer than all drawings, and its square is a number too */
         if ((i & 1) == 0 && len > 0.0) {
             double u = pos, v = pos + len;
             dm->on_u[dm->n_on] = u;

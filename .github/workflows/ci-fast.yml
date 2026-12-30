@@ -84,6 +84,19 @@ jobs:
           cc -O2 -Isrc -Iinclude tests/numbers.c build/libboquitapdf.a -lm -lpthread $ARCH_FLAGS -o /tmp/numbers
           /tmp/numbers
 
+      - name: Verify that every decimal gives the nearest double, in any language
+        run: |
+          ARCH_FLAGS=""
+          if [ "$(uname)" = Darwin ]; then ARCH_FLAGS="-mcpu=apple-m1 -lz"; elif [ "$(uname -m)" = x86_64 ]; then ARCH_FLAGS="-mavx2 -mfma"; fi
+          cc -O2 -Isrc -Iinclude tests/decimals.c build/libboquitapdf.a -lm -lpthread $ARCH_FLAGS -o /tmp/decimals
+          python3 tests/decimals.py /tmp/decimals
+          if [ "$(uname)" = Linux ]; then sudo locale-gen es_ES.UTF-8 > /dev/null; fi
+          python3 tests/decimals.py /tmp/decimals 2 es_ES.UTF-8
+          if nm build/libboquitapdf.a | grep -wE "U _?(strto[dfl]|strtold|atof|sscanf|localeconv)"; then echo "it depends on the language"; exit 1; fi
+
+      - name: Verify that numbers out of range leave the rest of the page
+        run: python3 tests/extremes.py /tmp/boquita-bin/boquitapdf
+
       - name: Verify that the same picture written in two ways comes out the same
         run: /tmp/venv/bin/python3 tests/pairs.py /tmp/boquita-bin/boquitapdf
 
