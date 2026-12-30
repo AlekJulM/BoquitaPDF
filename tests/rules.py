@@ -662,6 +662,9 @@ for n, (ordering, cid) in enumerate(((b'Japan1', 272), (b'GB1', 854), (b'CNS1', 
 # The same clip set again: what is painted within it covers what was painted before, up to its border
 _cut = b'q 10.4 10.4 479.2 479.2 re W n '
 t('clip_set_again', [(10, 250, W3), (250, 10, W3), (489, 250, W3), (250, 489, W3)], _cut + b'0 0 .3 rg ' + F + b' Q ' + _cut + b'1 g ' + F + b' Q')
+# Lines written as stencils of one sample take whole pixels
+t('line_as_stencil', [(250, 249, B0), (250, 247, W3), (250, 252, W3), (100, 250, B0)], b'0 g q 0 500 1.3 0 99.6 0 cm /I Do Q q 300 0 0 0.4 150 250.3 cm /I Do Q',
+  b'/XObject<</I 5 0 R>>', {5: S(b'\0', b'/Type/XObject/Subtype/Image/Width 1/Height 1/ImageMask true/BitsPerComponent 1')})
 # An image that comes again: finer than its colours in its mask, larger than before, a stencil in another colour, and with other default spaces
 _im = lambda w, h, data, more=b'/BitsPerComponent 8/ColorSpace/DeviceRGB': S(data, b'/Type/XObject/Subtype/Image/Width %d/Height %d' % (w, h) + more)
 _at = lambda *q: b' '.join(b'q %d 0 0 %d %d %d cm /I Do Q' % (c, c, x, y) for c, x, y in q)

@@ -529,6 +529,7 @@ typedef struct render_ctx {
     /* Streaming lifetime-telescoping clip-paint engine (optional) */
     pgb_clip_lt *lt;
     int lt_base_sp;
+    bool letter;            /* what is drawn is a glyph of a Type 3 font */
     bool lt_is_box;         /* rc->lt began over no clip, and has cut nothing but this upright rectangle */
     int lt_box_paints;      /* what has been painted since then */
     float lt_box[4];
@@ -4150,6 +4151,15 @@ static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     return lay_image(rc, img_obj, src, !stays, is_image_mask, seen_box);
 }
 
+/* A stencil with no holes is a rectangle, as many programs write their lines: it takes whole pixels, as images do. Not in a letter, that
+ * would not match the others */
+static bool paints_all(const pgb_surface *s) {
+    const size_t n = (size_t)s->w * (size_t)s->h;
+    if (n > 1u << 20) return false;
+    for (size_t i = 0; i < n; i++) if (s->rgba[i * 4u + 3u] != 255u) return false;
+    return true;
+}
+
 /* Lays the samples of an image, `owned` if they are to be freed, within the box it is seen in */
 static int lay_image(render_ctx *rc, const pgb_obj *img_obj, pgb_surface src, bool owned, bool is_image_mask, const double seen_box[4]) {
     const gs_state *const g = &rc->stk[rc->sp];
@@ -4190,7 +4200,7 @@ static int lay_image(render_ctx *rc, const pgb_obj *img_obj, pgb_surface src, bo
     }
 
     src.is_image = true;
-    src.by_area = is_image_mask && (!want_interp || (kx < 1.0 && ky < 1.0));
+    src.by_area = is_image_mask && (!want_interp || (kx < 1.0 && ky < 1.0)) && (rc->letter || !paints_all(&src));
     src.joins = image_joins(rc, ctm, src.by_area);
     /* Map src pixel (px, py) -> unit square (px/iw, 1 - py/ih) -> ctm */
     pgb_mat img_to_unit = { 1.0 / (double)iw, 0.0, 0.0, -1.0 / (double)ih, 0.0, 1.0 };
@@ -6732,7 +6742,7 @@ static _Thread_local const t3_gs_snap *g_t3_gs, *g_t3_text_gs;
 static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
                       const uint8_t *code, size_t clen, pgb_mat glyph_to_dev,
                       pgb_surface *surf, float r, float g, float b, float alpha,
-                      pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth, bool uncolored, bool as_shape) {
+                      pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth, bool uncolored, bool as_shape, bool letter) {
     if (!code || clen == 0 || depth > 16) return;
     render_ctx sub;
     memset(&sub, 0, sizeof(sub));
@@ -6746,6 +6756,7 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     sub.depth = depth + 1;
     sub.uncolored = uncolored;
     sub.as_shape = as_shape;
+    sub.letter = letter;
     gs_init_default(&sub.stk[0], glyph_to_dev);
     sub.stk[0].fr = sub.stk[0].sr = r;
     sub.stk[0].fg = sub.stk[0].sg = g;
@@ -6794,7 +6805,7 @@ void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
                            pgb_surface *surf, float r, float g, float b, float alpha,
                            pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth) {
     g_t3_gs = g_t3_text_gs;
-    exec_cell(doc, resources, code, clen, glyph_to_dev, surf, r, g, b, alpha, bm, smask, nthreads, depth, false, false);
+    exec_cell(doc, resources, code, clen, glyph_to_dev, surf, r, g, b, alpha, bm, smask, nthreads, depth, false, false, true);
 }
 
 /* ============================================================================
@@ -7342,7 +7353,7 @@ static void tile_cell_draw(const tile_cell *t, pgb_surface *surf, pgb_mat m, uin
         pgb_surf_set_clip_full(surf, clip_buf);
     }
     exec_cell(t->rc->doc, t->res, t->code, t->clen, m, surf, t->r, t->g, t->b, 1.0f, PGB_BM_NORMAL, NULL,
-              t->rc->nthreads, t->rc->depth, t->uncolored, t->rc->as_shape);
+              t->rc->nthreads, t->rc->depth, t->uncolored, t->rc->as_shape, t->rc->letter);
     pgb_surf_clear_clip(surf);
 }
 
@@ -14682,7 +14693,7 @@ static void draw_bare_annotation(render_ctx *rc, const pgb_obj *ann, const doubl
     }
     if (b.len) {
         exec_cell(doc, NULL, (const uint8_t *)b.s, b.len, rc->page_to_dev, rc->surf, 0, 0, 0,
-                  (float)pgb_clampd(alpha, 0.0, 1.0), bm, NULL, rc->nthreads, 0, false, false);
+                  (float)pgb_clampd(alpha, 0.0, 1.0), bm, NULL, rc->nthreads, 0, false, false, false);
     }
     free(b.s);
     free(v);
@@ -15036,7 +15047,7 @@ static bool draw_form_field(render_ctx *rc, const pgb_obj *ann, const double rec
     }
     if (b.len) {
         exec_cell(doc, f.dr, (const uint8_t *)b.s, b.len, rc->page_to_dev, rc->surf, 0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL,
-                  rc->nthreads, 0, false, false);
+                  rc->nthreads, 0, false, false, false);
     }
     free(b.s);
     if (bso) pgb_obj_free(bs);

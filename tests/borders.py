@@ -53,8 +53,8 @@ def page(rng):
     back = [rng.randrange(256) for _ in range(3)]
     content.append("%s rg 0 0 %d %d re f" % (" ".join("%.6f" % (v / 255) for v in back), SIDE, SIDE))
     seen[:] = back
-    kind = rng.choice(["image", "stencil", "strips"])
-    angle = rng.choice([0, 0, 90, 180]) if kind == "strips" else rng.uniform(0, 360) if kind == "image" or rng.random() < 0.5 else 0
+    kind = rng.choice(["image", "stencil", "strips", "full strips"])
+    angle = rng.choice([0, 0, 90, 180]) if "strips" in kind else rng.uniform(0, 360) if kind == "image" or rng.random() < 0.5 else 0
     w, h = rng.uniform(30, 55), rng.uniform(30, 55)
     co, si = math.cos(math.radians(angle)), math.sin(math.radians(angle))
     mx, my = rng.uniform(44, 52), rng.uniform(44, 52)
@@ -68,19 +68,24 @@ def page(rng):
     else:
         objects.append(("/Subtype/Image/Width 8/Height 4/ImageMask true/BitsPerComponent 1", bytes([0b00011000, 0, 0, 0b01100110])))
         bits = np.unpackbits(np.frombuffer(objects[-1][1], np.uint8)).reshape(4, 8)
-        if kind != "strips":
+        n = rng.randrange(2, 7)
+        if kind == "strips":  # one sample of each is not painted
+            objects[-1] = (objects[-1][0], bytes([0, 16, 0, 0]))
+            inside &= ~((np.floor((v * n) % 1 * 4) == 2) & (np.floor(u * 8) == 3))
+        elif kind == "stencil":
             inside &= bits[np.clip(((1 - v) * 4).astype(int), 0, 3), np.clip((u * 8).astype(int), 0, 7)] == 0
         else:
             objects[-1] = (objects[-1][0], bytes(4))
+            mu, mv = unit(m, np.arange(SIDE)[None, :] + 0.5, SIDE - np.arange(SIDE)[:, None] - 0.5)
+            whole = (mu >= 0) & (mu < 1) & (mv >= 0) & (mv < 1)
     content.append("%s rg q" % " ".join("%.6f" % (p / 255) for p in paint))
     if angle != 0:
         kind = {"image": "image turned", "stencil": "stencil turned"}.get(kind, kind)
-    if kind != "strips" and rng.random() < 0.5:
+    if "strips" not in kind and rng.random() < 0.5:
         kind += " and clipped"
         corner = [(m[4], m[5]), (m[4] + m[0], m[5] + m[1]), (m[4] + m[0] + m[2], m[5] + m[1] + m[3]), (m[4] + m[2], m[5] + m[3])]
         content.append(" ".join("%.5f %.5f %s" % (*p, "l" if i else "m") for i, p in enumerate(corner)) + " h W n")
-    if kind == "strips":
-        n = rng.randrange(2, 7)
+    if "strips" in kind:
         for i in range(n):
             s = (m[0], m[1], m[2] / n, m[3] / n, m[4] + m[2] * i / n, m[5] + m[3] * i / n)
             content.append("q %s cm /I0 Do Q" % " ".join("%.6f" % t for t in s))
@@ -91,7 +96,9 @@ def page(rng):
     part = inside.reshape(SIDE, FINE, SIDE, FINE).mean((1, 3))
     seen = seen.reshape(SIDE, FINE, SIDE, FINE, 3).mean((1, 3))
     border = (part > 0) & (part < 1)
-    if kind.startswith("strips"):  # where two of them meet
+    if kind == "full strips":  # without holes it takes whole pixels, those with their middle in it
+        seen = np.where(whole[:, :, None], np.array(paint, np.float32), np.array(back, np.float32))
+    if "strips" in kind:  # where two of them meet
         border |= inside.reshape(SIDE, FINE, SIDE, FINE).all((1, 3))
     return kind, " ".join(content).encode(), objects, seen, border
 
