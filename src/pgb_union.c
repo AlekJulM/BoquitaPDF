@@ -19,9 +19,11 @@ enum { TILE = 10, SPAN = 4, BLOCK = TILE * SPAN };
 /* Directions go around from -1 to 3, where 4 is half a turn */
 #define TURN 4.0
 
-/* From v = a + b u to v = c + d u, where lo < u < hi. The page has u along x and v along y, or the other way if turned:
+/* broad: PIECE if it is a part of something wider, WIDE if it may cover most of a pixel; end: another strip of the same shape is longer.
+ * From v = a + b u to v = c + d u, where lo < u < hi. The page has u along x and v along y, or the other way if turned:
  * the way in which it is longer */
-typedef struct strip { double a, b, c, d, lo, hi, key; int turned, broad; } strip; /* broad: it may cover whole pixels, or is a piece of something that may */
+typedef struct strip { double a, b, c, d, lo, hi, key; short turned, broad; int end; } strip;
+enum { WIDE = 1, PIECE = 2 };
 typedef struct dot { double x, y; } dot;
 
 static inline double least(double a, double b) { return a < b ? a : b; }
@@ -63,7 +65,7 @@ static int in_pixel(const strip *q, int x, int y, strip *to) {
     const double a = q->b * u + q->a - v, b = q->b, c = q->d * u + q->c - v, d = q->d;
     if (least(a + b * lo, a + b * hi) >= 1.0 || most(c + d * lo, c + d * hi) <= 0.0) return 0;
     if (lo == 0.0 && hi == 1.0 && most(a, a + b) <= 0.0 && least(c, c + d) >= 1.0) return 2;
-    *to = (strip){ a, b, c, d, lo, hi, q->key, q->turned, q->broad };
+    *to = (strip){ a, b, c, d, lo, hi, q->key, q->turned, q->broad, q->end };
     return 1;
 }
 
@@ -274,8 +276,10 @@ static int strip_order(const void *a, const void *b) { /* those that go all thro
 /* Without error, or not at all */
 static double pixel_union_sure(strip *r, int n, tile_room *w) {
     if (n > 8) {
-        qsort(r, (size_t)n, sizeof(*r), strip_order);
         int k = 1;
+        while (k < n && strip_order(&r[k - 1], &r[k]) <= 0) k++;
+        if (k < n) qsort(r, (size_t)n, sizeof(*r), strip_order);
+        k = 1;
         for (int i = 1; i < n; i++) if (!strip_join(&r[k - 1], &r[i])) r[k++] = r[i];
         n = k;
     }
@@ -741,7 +745,24 @@ static void tile_finely(const tile_in *b) {
         double from = low + 0.5, to = high - 0.5;
         const double wide = sc - sa + most((sd - sb) * from, (sd - sb) * to);
         if (wide >= 2.0) {
-            for (int j = low; j < high; j++) fine_step(at, du, dv, sa, sb, sc, sd, j, j, j + 1);
+            if (most(fabs(sb), fabs(sd)) > 64.0) {
+                for (int j = low; j < high; j++) fine_step(at, du, dv, sa, sb, sc, sd, j, j, j + 1);
+                continue;
+            }
+            /* In 32.32, from -1 to one more than there are */
+            int64_t f = llrint((sa + sb * (low + 0.5) + 1.0) * 0x1p32), z = llrint((sc + sd * (low + 0.5) + 1.0) * 0x1p32);
+            const int64_t df = llrint(sb * 0x1p32), dz = llrint(sd * 0x1p32), end = (int64_t)(FINE_ROW + 1) << 32, one = (int64_t)1 << 32;
+            float *s = at + low * du - dv;
+            for (int j = low; j < high; j++, s += du, f += df, z += dz) {
+                const int64_t g = PGB_MAX(f, one - 1), h = PGB_MIN(z, end);
+                if (g >= h) continue;
+                const int first = (int)(g >> 32), last = (int)(h >> 32); /* those between are covered whole */
+                const float left = (float)(uint32_t)g * 0x1p-32f, right = (float)(uint32_t)h * 0x1p-32f;
+                if (first == last) { s[first * dv] *= 1.0f - (right - left); continue; }
+                s[first * dv] *= left;
+                for (int k = first + 1; k < last; k++) s[k * dv] = 0.0f;
+                s[last * dv] *= 1.0f - right;
+            }
             continue;
         }
         if (!keep_where(sa + 2.5, sb, &from, &to, true) || !keep_where(FINE_ROW + 0.5 - sa, -sb, &from, &to, true)) {
@@ -804,15 +825,20 @@ static bool bunched(const tile_in *b) {
         int j = i + 1;
         while (j < b->n && b->all[b->ids[j]].key - key <= 1e-4) j++;
         float in[PLACES];
-        if (j - i > 2) memset(in, 0, sizeof(in));
+        int shapes[PLACES]; /* two can meet by chance */
+        if (j - i > 2) for (int k = 0; k < PLACES; k++) in[k] = 0.0f, shapes[k] = 0;
         for (int k = i; j - i > 2 && k < j; k++) {
             const strip *const q = &b->all[b->ids[k]];
+            if (q->end) continue;
             const double wide = strip_width(q), at = (strip_place(b, q) - (q->turned ? b->x : b->y)) * PER_PIXEL + 0.5 * (PLACES - TILE * PER_PIXEL);
+            int before = -1;
             for (int h = -1; h < 2; h += 2) { /* each half */
                 const double z = at + h * wide * 0.25 * PER_PIXEL;
                 if (!(z >= 0.0 && z < PLACES)) continue;
                 in[(int)z] += (float)(0.5 * wide);
-                if (in[(int)z] >= 0.8f / PER_PIXEL) return true;
+                shapes[(int)z] += (int)z != before;
+                before = (int)z;
+                if (in[(int)z] >= 0.8f / PER_PIXEL && shapes[(int)z] > 2) return true;
             }
         }
         i = j;
@@ -833,35 +859,13 @@ static void tile_add(const tile_in *b, const float *also) {
     }
 }
 
-static void tile_cover(const tile_in *b) {
-    if (b->exact || b->n < FEW) { tile_by_pixels(b, true); return; }
-    int broad = 0;
-    for (int i = 0; i < b->n; i++) broad += b->all[b->ids[i]].broad;
-    if (broad) { /* those cross no pixel evenly: only what very many others leave free there does not depend on them */
-        tile_in thin = *b, rest = *b;
-        uint32_t *const ids = b->w->split;
-        thin.ids = ids;
-        rest.ids = ids + (b->n - broad);
-        thin.n = rest.n = 0;
-        for (int i = 0; i < b->n; i++) {
-            if (b->all[b->ids[i]].broad) ids[b->n - broad + rest.n++] = b->ids[i];
-            else ids[thin.n++] = b->ids[i];
-        }
-        if (thin.n < FEW || same_way(&thin) || bunched(&thin)) { tile_by_pixels(b, true); return; }
-        float also[TILE * TILE];
-        rest.cov = also;
-        rest.stride = TILE;
-        tile_by_pixels(&rest, true);
-        tile_cover(&thin);
-        tile_add(b, also);
-        return;
-    }
-    if (same_way(b)) { tile_by_pixels(b, false); return; }
-    if (bunched(b)) { tile_by_pixels(b, true); return; }
+/* Thin ones, or many, that cross each other all over it */
+static void tile_at_random(const tile_in *b) {
     if (b->w->fine) {
         double widest = 0.0;
         for (int i = 0; i < b->n; i++) widest = most(widest, strip_width(&b->all[b->ids[i]]));
         if (widest > THIN_LINE && scattered(b)) { tile_finely(b); return; }
+        if (widest > 0.5) { tile_by_pixels(b, true); return; }
     }
     if (from_all_sides(b)) { tile_from_all_sides(b, TILE); return; }
     for (int i = 0; i < b->n; i++) {
@@ -894,6 +898,41 @@ static void tile_cover(const tile_in *b) {
         float *const to = &b->cov[(size_t)(i / TILE) * b->stride + (size_t)(i % TILE)];
         *to = (float)(1.0 - free_of[i] * (1.0 - (left ? *to : 0.0f)));
     }
+}
+
+static void tile_cover(const tile_in *b) {
+    if (b->exact || b->n < FEW) { tile_by_pixels(b, true); return; }
+    int n_broad[3] = { 0 };
+    double widest = 0.0;
+    for (int i = 0; i < b->n; i++) {
+        const strip *const q = &b->all[b->ids[i]];
+        n_broad[q->broad]++;
+        if (q->broad == WIDE) widest = most(widest, strip_width(q));
+    }
+    /* So many that cover less than a pixel each are like the others */
+    const int from = n_broad[WIDE] >= FEW && widest <= 1.0 ? PIECE : WIDE, broad = n_broad[PIECE] + (from == WIDE ? n_broad[WIDE] : 0);
+    if (broad) { /* those cross no pixel evenly: only what very many others leave free there does not depend on them */
+        tile_in thin = *b, rest = *b;
+        uint32_t *const ids = b->w->split;
+        thin.ids = ids;
+        rest.ids = ids + (b->n - broad);
+        thin.n = rest.n = 0;
+        for (int i = 0; i < b->n; i++) {
+            if (b->all[b->ids[i]].broad >= from) ids[b->n - broad + rest.n++] = b->ids[i];
+            else ids[thin.n++] = b->ids[i];
+        }
+        if (thin.n < FEW || same_way(&thin) || bunched(&thin)) { tile_by_pixels(b, true); return; }
+        float also[TILE * TILE];
+        rest.cov = also;
+        rest.stride = TILE;
+        tile_by_pixels(&rest, true);
+        tile_at_random(&thin);
+        tile_add(b, also);
+        return;
+    }
+    if (same_way(b)) { tile_by_pixels(b, n_broad[WIDE] > 0); return; }
+    if (bunched(b)) { tile_by_pixels(b, true); return; }
+    tile_at_random(b);
 }
 
 /* ---- The page ---- */
@@ -1107,7 +1146,7 @@ static int convex_strips(const dot *p, int n, int W, int H, strip *out, double *
     }
     const double end = turned ? H : W;
     const double slope = least(1.0, most(-1.0, (V(last) - V(first)) / (U(last) - U(first)))), key = turned ? 2.0 - slope : slope;
-    int k = 0, i = first, j = first; /* one goes around each way */
+    int k = 0, longest = 0, i = first, j = first; /* one goes around each way */
     double at = U(first);
     while (at < U(last)) {
         int i1 = i + 1 < n ? i + 1 : 0, j1 = j ? j - 1 : n - 1;
@@ -1119,13 +1158,15 @@ static int convex_strips(const dot *p, int n, int W, int H, strip *out, double *
         *widest = most(*widest, most(fabs(w0), fabs(w1)));
         if (next > 0.0 && at < end) {
             const double lo = most(at, 0.0), hi = least(next, end);
-            out[k++] = w0 + w1 >= 0.0 ? (strip){ a, b, c, d, lo, hi, key, turned, 0 } : (strip){ c, d, a, b, lo, hi, key, turned, 0 };
-            out[k - 1].broad = strip_width(&out[k - 1]) > 0.5;
+            out[k++] = w0 + w1 >= 0.0 ? (strip){ a, b, c, d, lo, hi, key, turned, 0, 1 } : (strip){ c, d, a, b, lo, hi, key, turned, 0, 1 };
+            if (out[k - 1].hi - out[k - 1].lo > out[longest].hi - out[longest].lo) longest = k - 1;
+            out[k - 1].broad = strip_width(&out[k - 1]) > 0.5 ? WIDE : 0;
         }
         at = next;
     }
 #undef U
 #undef V
+    if (k) out[longest].end = 0;
     return k;
 }
 
@@ -1173,7 +1214,7 @@ typedef struct loops_ctx {
     int W, H, way; /* most turn this way */
     strip *strips;
     loops_part *part;
-    const box *near; /* the convex ones that touch any of these boxes, unless they are thin, go with the others: they may have holes */
+    const box *near; /* the convex ones that touch any of these boxes, unless they are thin, go with the others: they have holes */
     int n_near;
 } loops_ctx;
 
@@ -1218,7 +1259,8 @@ static void loops_task(int idx, int wid, void *v) {
     dot *const pts = (dot *)malloc((longest + 1u) * sizeof(*pts)); /* the way from the start of the outline, without loops */
     pgb_pt *const at = (pgb_pt *)malloc((longest + 1u) * sizeof(*at));
     uint32_t *const seen = (uint32_t *)malloc(places * sizeof(*seen)); /* where in it a point may be */
-    t->ok = pts && at && seen;
+    uint32_t *const kept = (uint32_t *)malloc((longest + 1u) * sizeof(*kept)); /* and where in `seen` each point is */
+    t->ok = pts && at && seen && kept;
     enum { SIDES = 8 };
     dot last[SIDES];
     int n_last = 0;
@@ -1238,15 +1280,17 @@ static void loops_task(int idx, int wid, void *v) {
             memcpy(&ky, &q.y, 4);
             uint32_t h = (kx * 0x9e3779b1u) ^ (ky * 0x85ebca6bu);
             h = ((h ^ (h >> 15)) * 0x2c1b3c6du) >> (32u - bits);
-            /* A place that is no longer on the way can be used again, but does not end the search */
+            /* A place whose point is no longer on the way can be used again, but does not end the search */
             uint32_t j = UINT32_MAX, put = UINT32_MAX;
             for (;; h = (h + 1u) & mask) {
                 const uint32_t k = seen[h];
                 if (k == UINT32_MAX) { if (put == UINT32_MAX) put = h; break; }
-                if (k < n && at[k].x == q.x && at[k].y == q.y) { j = k; break; }
+                if (k >= n || kept[k] != h) { if (put == UINT32_MAX) put = h; continue; }
+                if (at[k].x == q.x && at[k].y == q.y) { j = k; break; }
             }
             if (j == UINT32_MAX) {
                 seen[put] = n;
+                kept[n] = put;
                 at[n] = q;
                 pts[n++] = (dot){ c->ctm.a * q.x + c->ctm.c * q.y + c->ctm.e, c->ctm.b * q.x + c->ctm.d * q.y + c->ctm.f };
                 continue;
@@ -1273,7 +1317,7 @@ static void loops_task(int idx, int wid, void *v) {
                     t->n_strips += (size_t)k;
                     for (size_t h = from; joined && h < t->n_strips; h++) {
                         strip *const q = &c->strips[t->strips_at + h];
-                        q->broad = 1;
+                        q->broad = PIECE;
                         t->joined += (q->hi - q->lo) * (1.5 + strip_width(q));
                     }
                     t->wide = t->wide || widest > THIN_LINE;
@@ -1286,6 +1330,7 @@ static void loops_task(int idx, int wid, void *v) {
     free(pts);
     free(at);
     free(seen);
+    free(kept);
 }
 
 /* ---- The other loops ---- */
@@ -1319,7 +1364,7 @@ static bool side_ends(side *s, strips_out *o) {
     }
     const side *const r = s->right;
     const double b = (s->x1 - s->x0) / (s->y1 - s->y0), d = (r->x1 - r->x0) / (r->y1 - r->y0);
-    o->at[o->n++] = (strip){ s->x0 - b * s->y0, b, r->x0 - d * r->y0, d, s->from, s->to, 2.0 - least(1.0, most(-1.0, 0.5 * (b + d))), 1, 1 };
+    o->at[o->n++] = (strip){ s->x0 - b * s->y0, b, r->x0 - d * r->y0, d, s->from, s->to, 2.0 - least(1.0, most(-1.0, 0.5 * (b + d))), 1, PIECE, 0 };
     s->right = NULL;
     return true;
 }
@@ -1471,7 +1516,7 @@ static strip *strips_sorted(const strip *from, const loops_part *part, int parts
 
 float *pgb_union_cover(const pgb_path *path, pgb_mat ctm, int W, int H, size_t *stride) {
     enum { PARTS = 32, SOLID_MOST = 1 << 16 };
-    if (W <= 0 || H <= 0 || W > (1 << 20) || H > (1 << 20) || path->pts_len > (1u << 30)) return NULL;
+    if (W <= 0 || H <= 0 || W > (1 << 20) || H > (1 << 20) || path->pts_len > (1u << 23)) return NULL;
     loops_part part[PARTS + 1]; /* and one for what solid_strips makes */
     memset(part, 0, sizeof(part));
     int parts = 0;
@@ -1526,12 +1571,16 @@ float *pgb_union_cover(const pgb_path *path, pgb_mat ctm, int W, int H, size_t *
         for (int i = 0; i < parts; i++) {
             const dot *p = part[i].solid;
             for (size_t j = 0; j < part[i].n_len; p += part[i].solid_len[j++]) {
+                double turn = 0.0;
+                for (uint32_t h = 2; h < part[i].solid_len[j]; h++) turn += (p[h - 1].x - p[0].x) * (p[h].y - p[0].y) - (p[h - 1].y - p[0].y) * (p[h].x - p[0].x);
+                if (turn * way > 0.0) continue; /* it needs no other */
                 const box q = box_of(p, part[i].solid_len[j]);
                 if (l.n_near < HOLES_MOST) { near[l.n_near++] = q; continue; }
                 box *const z = &near[HOLES_MOST - 1]; /* this one takes the rest */
                 *z = (box){ least(z->x0, q.x0), least(z->y0, q.y0), most(z->x1, q.x1), most(z->y1, q.y1) };
             }
         }
+        if (!l.n_near) break;
     }
     if (!ok) goto done;
     if (n_sides) {
