@@ -1,4 +1,5 @@
 #include "pgb_internal.h"
+#include "pgb_v4.h"
 #include "pgb_words.h"
 #include <unistd.h>
 #include <stdarg.h>
@@ -394,471 +395,7 @@ static inline void pgb_blend_rgb_f(pgb_blend_mode bm,
     *ob_ = bm_sep(bm, bb, sb);
 }
 
-/* Parametric (F, A, R) Transparency Group Plane (ISO 32000-1 §11.4.5-6 / Theorem 6).
- * Initial backdrop (P0, alpha0) is evaluated on demand from the immutable parent surface
- * or enclosing group only at pixels with non-Normal blend modes. */
-typedef struct pgb_group_plane {
-    int x0, y0, w, h; /* origin in pixels of the surface it was opened on: page or enclosing group */
-    bool isolated;
-    bool knockout;
-    bool shape_observed; /* an enclosing knockout needs F separately from A, even across isolation */
-    bool gray;        /* blending space is DeviceGray */
-    bool bg_dst_hi;   /* whether bg_dst uses rgba16 while this plane is active */
-    const pgb_surface *bg_dst;            /* borrowed immutable parent surface while active */
-    const struct pgb_group_plane *bg_grp; /* borrowed immutable enclosing group while active */
-    float *R;         /* 3*w*h premultiplied group result RGB */
-    float *A;         /* w*h group alpha */
-    float *F;         /* w*h group shape, NULL when compositing directly to the page */
-    int *row_x0;      /* h entries: first touched x in row (w if clean) */
-    int *row_x1;      /* h entries: past-end touched x in row (0 if clean) */
-} pgb_group_plane;
-
-static inline float gray_of(float r, float g, float b) { return 0.3f * r + 0.59f * g + 0.11f * b; } /* §10.3.2 */
-
-/* Evaluate initial premultiplied backdrop (P0, alpha0) at plane-local pixel (gx, gy). */
-static void group_plane_backdrop(const pgb_group_plane *gp, int gx, int gy,
-                                 float *out_r, float *out_g, float *out_b, float *out_a) {
-    if (!gp || gp->isolated) {
-        *out_r = *out_g = *out_b = *out_a = 0.0f;
-        return;
-    }
-    if (gp->bg_grp) {
-        const pgb_group_plane *pg = gp->bg_grp;
-        int px = gp->x0 + gx, py = gp->y0 + gy;
-        if ((unsigned)px >= (unsigned)pg->w || (unsigned)py >= (unsigned)pg->h) {
-            *out_r = *out_g = *out_b = *out_a = 0.0f;
-            return;
-        }
-        if (pg->knockout || px < pg->row_x0[py] || px >= pg->row_x1[py]) {
-            group_plane_backdrop(pg, px, py, out_r, out_g, out_b, out_a);
-            return;
-        }
-        size_t si = (size_t)py * (size_t)pg->w + (size_t)px;
-        float pA = pg->A[si];
-        if (pA == 0.0f) {
-            group_plane_backdrop(pg, px, py, out_r, out_g, out_b, out_a);
-            return;
-        }
-        float invA = 1.0f - pA;
-        float b_r = 0.0f, b_g = 0.0f, b_b = 0.0f, b_a = 0.0f;
-        if (invA != 0.0f) group_plane_backdrop(pg, px, py, &b_r, &b_g, &b_b, &b_a);
-        *out_a = pA + invA * b_a;
-        *out_r = pg->R[si * 3u + 0u] + invA * b_r;
-        *out_g = pg->R[si * 3u + 1u] + invA * b_g;
-        *out_b = pg->R[si * 3u + 2u] + invA * b_b;
-        return;
-    }
-    if (gp->bg_dst) {
-        const pgb_surface *d = gp->bg_dst;
-        int dx = gp->x0 + gx, dy = gp->y0 + gy;
-        if ((unsigned)dx >= (unsigned)d->w || (unsigned)dy >= (unsigned)d->h) {
-            *out_r = *out_g = *out_b = *out_a = 0.0f;
-            return;
-        }
-        if (gp->bg_dst_hi && d->rgba16) {
-            const float inv16 = 1.0f / 65535.0f;
-            const uint16_t *sp = d->rgba16 + ((size_t)dy * (size_t)d->w + (size_t)dx) * 4u;
-            *out_r = (float)sp[0] * inv16;
-            *out_g = (float)sp[1] * inv16;
-            *out_b = (float)sp[2] * inv16;
-            *out_a = (float)sp[3] * inv16;
-            return;
-        }
-        if (d->rgba) {
-            const uint8_t *sp = d->rgba + ((size_t)dy * (size_t)d->w + (size_t)dx) * 4u;
-            *out_r = (float)sp[0] * (1.0f / 255.0f);
-            *out_g = (float)sp[1] * (1.0f / 255.0f);
-            *out_b = (float)sp[2] * (1.0f / 255.0f);
-            *out_a = (float)sp[3] * (1.0f / 255.0f);
-            return;
-        }
-    }
-    *out_r = *out_g = *out_b = *out_a = 0.0f;
-}
-
-static pgb_group_plane *group_plane_create(int x0, int y0, int w, int h,
-                                           bool isolated, bool knockout,
-                                           const pgb_surface *parent_dst,
-                                           const pgb_group_plane *parent_grp) {
-    if (w <= 0 || h <= 0) return NULL;
-    size_t npx = (size_t)w * (size_t)h;
-    pgb_group_plane *gp = (pgb_group_plane *)calloc(1, sizeof(pgb_group_plane));
-    if (!gp) return NULL;
-    gp->x0 = x0; gp->y0 = y0; gp->w = w; gp->h = h;
-    gp->isolated = isolated;
-    gp->knockout = knockout;
-    gp->shape_observed = parent_grp && (parent_grp->knockout || parent_grp->shape_observed);
-    if (!isolated) {
-        gp->bg_grp = parent_grp;
-        gp->bg_dst = parent_grp ? NULL : parent_dst;
-        gp->bg_dst_hi = (gp->bg_dst && gp->bg_dst->rgba16 && gp->bg_dst->hi_state == 1);
-    }
-    gp->R = (float *)calloc(npx * 3u, sizeof(float));
-    gp->A = (float *)calloc(npx, sizeof(float));
-    /* Exit to a surface observes only A and R. Even for a knockout, the
-     * internal recurrence uses each input's shape, never the accumulated F. */
-    gp->F = parent_grp ? (float *)calloc(npx, sizeof(float)) : NULL;
-    gp->row_x0 = (int *)malloc((size_t)h * sizeof(int));
-    gp->row_x1 = (int *)calloc((size_t)h, sizeof(int));
-    if (!gp->R || !gp->A || (parent_grp && !gp->F) || !gp->row_x0 || !gp->row_x1) {
-        free(gp->R); free(gp->A); free(gp->F); free(gp->row_x0); free(gp->row_x1);
-        free(gp);
-        return NULL;
-    }
-    for (int y = 0; y < h; y++) gp->row_x0[y] = w;
-    return gp;
-}
-
-static void group_plane_free(pgb_group_plane *gp) {
-    if (!gp) return;
-    free(gp->R); free(gp->A); free(gp->F); free(gp->row_x0); free(gp->row_x1);
-    free(gp);
-}
-
-/* Commit an atomic object rendered over [ox0,ox0+w)x[oy0,oy0+h) (at alpha=1, BM_NORMAL, no smask) into gp.
- * If clip_surf has an active clip, modulates shape f_j by its clip value at (gx, gy).
- * If const_rgb is true, uses (cr, cg, cb) as unpremultiplied C_s and obj_surf alpha as shape f_j.
- * `shape`, if not NULL, has f_j in its alpha, and obj_surf has there the opacity too */
-static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_surf,
-                                    int ox0, int oy0, const pgb_surface *clip_surf,
-                                    bool const_rgb, float cr, float cg, float cb,
-                                    float q_const, pgb_blend_mode bm, const uint8_t *smask, const pgb_surface *shape) {
-    if (!gp || !obj_surf || !obj_surf->rgba) return;
-    int ow = obj_surf->w, oh = obj_surf->h;
-    int y0 = (oy0 < 0) ? -oy0 : 0;
-    int x0 = (ox0 < 0) ? -ox0 : 0;
-    int y1 = (oy0 + oh > gp->h) ? (gp->h - oy0) : oh;
-    int x1 = (ox0 + ow > gp->w) ? (gp->w - ox0) : ow;
-    if (obj_surf->track_dirty) {
-        if (obj_surf->dirty_x0 > x0) x0 = obj_surf->dirty_x0;
-        if (obj_surf->dirty_y0 > y0) y0 = obj_surf->dirty_y0;
-        if (obj_surf->dirty_x1 < x1) x1 = obj_surf->dirty_x1;
-        if (obj_surf->dirty_y1 < y1) y1 = obj_surf->dirty_y1;
-    }
-    if (x0 >= x1 || y0 >= y1) return;
-    const bool has_clip = (clip_surf != NULL && clip_surf->clip != NULL);
-    const bool ko = gp->knockout;
-    const bool need_blend = (bm != PGB_BM_NORMAL);
-    for (int y = y0; y < y1; y++) {
-        int gy = oy0 + y;
-        int rcx0 = 0, rcx1 = gp->w;
-        const uint8_t *crow = has_clip ? pgb_surf_clip_row(clip_surf, gy, &rcx0, &rcx1) : NULL;
-        if (has_clip && !crow) continue;
-        int sx0 = crow ? PGB_MAX(x0, rcx0 - ox0) : x0;
-        int sx1 = crow ? PGB_MIN(x1, rcx1 - ox0) : x1;
-        if (sx0 >= sx1) continue;
-        size_t grow = (size_t)gy * (size_t)gp->w;
-        size_t orow = (size_t)y * (size_t)ow;
-        int rx0 = gp->w, rx1 = 0;
-        for (int x = sx0; x < sx1; x++) {
-            size_t oi = orow + (size_t)x;
-            const uint8_t oa = obj_surf->rgba[oi * 4u + 3u], fa = shape ? PGB_MAX(oa, shape->rgba[oi * 4u + 3u]) : oa;
-            if (fa == 0) continue;
-            int gx = ox0 + x;
-            uint8_t cv = crow ? crow[gx - rcx0] : 255u;
-            if (cv == 0) continue;
-            if (gx < rx0) rx0 = gx;
-            if (gx + 1 > rx1) rx1 = gx + 1;
-            size_t i = grow + (size_t)gx;
-            float f = (float)fa * (1.0f / 255.0f);
-            if (cv < 255u) f *= (float)cv * (1.0f / 255.0f);
-            float sr, sg, sb;
-            if (const_rgb) {
-                sr = cr; sg = cg; sb = cb;
-            } else {
-                float inv = 1.0f / (float)PGB_MAX(oa, 1);
-                sr = pgb_clampf((float)obj_surf->rgba[oi * 4u + 0u] * inv, 0.0f, 1.0f);
-                sg = pgb_clampf((float)obj_surf->rgba[oi * 4u + 1u] * inv, 0.0f, 1.0f);
-                sb = pgb_clampf((float)obj_surf->rgba[oi * 4u + 2u] * inv, 0.0f, 1.0f);
-            }
-            if (gp->gray) sr = sg = sb = gray_of(sr, sg, sb);
-            float q = shape ? q_const * (float)oa / (float)fa : q_const;
-            if (smask) q *= (float)smask[i] * (1.0f / 255.0f);
-            float a = f * q;
-
-            float cur_A = gp->A[i];
-            float cur_Rr = gp->R[i * 3u + 0u];
-            float cur_Rg = gp->R[i * 3u + 1u];
-            float cur_Rb = gp->R[i * 3u + 2u];
-
-            float A_b = ko ? 0.0f : cur_A;
-            float R_br = ko ? 0.0f : cur_Rr;
-            float R_bg = ko ? 0.0f : cur_Rg;
-            float R_bb = ko ? 0.0f : cur_Rb;
-
-            float hr = sr, hg = sg, hb = sb;
-            if (need_blend && a > 0.0f) {
-                float p0_r, p0_g, p0_b, a0;
-                group_plane_backdrop(gp, gx, gy, &p0_r, &p0_g, &p0_b, &a0);
-                float alpha_b, P_br, P_bg, P_bb;
-                if (ko) {
-                    alpha_b = a0;
-                    P_br = p0_r; P_bg = p0_g; P_bb = p0_b;
-                } else {
-                    float invA = 1.0f - cur_A;
-                    alpha_b = cur_A + invA * a0;
-                    P_br = cur_Rr + invA * p0_r;
-                    P_bg = cur_Rg + invA * p0_g;
-                    P_bb = cur_Rb + invA * p0_b;
-                }
-                if (alpha_b > 1e-6f) {
-                    float inv_ab = 1.0f / alpha_b;
-                    float b_r = pgb_clampf(P_br * inv_ab, 0.0f, 1.0f);
-                    float b_g = pgb_clampf(P_bg * inv_ab, 0.0f, 1.0f);
-                    float b_b = pgb_clampf(P_bb * inv_ab, 0.0f, 1.0f);
-                    float blr, blg, blb;
-                    pgb_blend_rgb_f(bm, b_r, b_g, b_b, sr, sg, sb, &blr, &blg, &blb);
-                    float inv_a_b = 1.0f - alpha_b;
-                    hr = inv_a_b * sr + alpha_b * blr;
-                    hg = inv_a_b * sg + alpha_b * blg;
-                    hb = inv_a_b * sb + alpha_b * blb;
-                }
-            }
-
-            float inv_f = 1.0f - f;
-            float f_m_a = f - a;
-            if (gp->F) gp->F[i] = f + inv_f * gp->F[i];
-            gp->A[i] = inv_f * cur_A + f_m_a * A_b + a;
-            gp->R[i * 3u + 0u] = inv_f * cur_Rr + f_m_a * R_br + a * hr;
-            gp->R[i * 3u + 1u] = inv_f * cur_Rg + f_m_a * R_bg + a * hg;
-            gp->R[i * 3u + 2u] = inv_f * cur_Rb + f_m_a * R_bb + a * hb;
-        }
-        if (rx0 < rx1) {
-            if (rx0 < gp->row_x0[gy]) gp->row_x0[gy] = rx0;
-            if (rx1 > gp->row_x1[gy]) gp->row_x1[gy] = rx1;
-        }
-    }
-}
-
-static void group_commit_object(pgb_group_plane *gp, const pgb_surface *obj_surf,
-                                bool const_rgb, float cr, float cg, float cb,
-                                float q_const, pgb_blend_mode bm, const uint8_t *smask) {
-    group_commit_object_box(gp, obj_surf, 0, 0, NULL, const_rgb, cr, cg, cb, q_const, bm, smask, NULL);
-}
-
-typedef struct group_exit_ctx {
-    const pgb_group_plane *gp;
-    pgb_surface *dst;
-    pgb_group_plane *parent_grp;
-    float grp_alpha;
-    pgb_blend_mode grp_bm;
-    const uint8_t *smask;
-    int y_base;
-    bool dst_hi;
-} group_exit_ctx;
-
-static void group_exit_row_task(int idx, int wid, void *arg) {
-    (void)wid;
-    const group_exit_ctx *c = (const group_exit_ctx *)arg;
-    const pgb_group_plane *gp = c->gp;
-    int y = c->y_base + idx;
-    int rx0 = gp->row_x0[y], rx1 = gp->row_x1[y];
-    if (rx0 >= rx1) return;
-
-    if (c->parent_grp) {
-        pgb_group_plane *parent_grp = c->parent_grp;
-        pgb_surface *dst = c->dst;
-        int py = gp->y0 + y;
-        if (py < 0 || py >= parent_grp->h) return;
-        int rcx0 = 0, rcx1 = dst ? dst->w : parent_grp->w;
-        const uint8_t *crow = (dst && dst->clip) ? pgb_surf_clip_row(dst, py, &rcx0, &rcx1) : NULL;
-        if (dst && dst->clip && !crow) return;
-        int sx0 = rx0, sx1 = rx1;
-        if (gp->x0 + sx0 < 0) sx0 = -gp->x0;
-        if (gp->x0 + sx1 > parent_grp->w) sx1 = parent_grp->w - gp->x0;
-        if (crow) {
-            if (sx0 < rcx0 - gp->x0) sx0 = rcx0 - gp->x0;
-            if (sx1 > rcx1 - gp->x0) sx1 = rcx1 - gp->x0;
-        }
-        if (sx0 >= sx1) return;
-        const bool ko = parent_grp->knockout;
-        const bool need_blend = (c->grp_bm != PGB_BM_NORMAL);
-        const uint8_t *srow = (c->smask && dst) ? (c->smask + (size_t)py * (size_t)dst->w) : NULL;
-        int prx0 = parent_grp->w, prx1 = 0;
-        for (int x = sx0; x < sx1; x++) {
-            int px = gp->x0 + x;
-            size_t si = (size_t)y * (size_t)gp->w + (size_t)x;
-            float fg = gp->F[si];
-            float ag = gp->A[si];
-            if (fg <= 1e-6f && ag <= 1e-6f) continue;
-            uint8_t cv = crow ? crow[px - rcx0] : 255u;
-            if (cv == 0) continue;
-            if (px < prx0) prx0 = px;
-            if (px + 1 > prx1) prx1 = px + 1;
-            size_t di = (size_t)py * (size_t)parent_grp->w + (size_t)px;
-            float clip_v = (cv < 255u) ? ((float)cv * (1.0f / 255.0f)) : 1.0f;
-            float q = c->grp_alpha;
-            if (srow) q *= (float)srow[px] * (1.0f / 255.0f);
-            float f = fg * clip_v;
-            float a = ag * clip_v * q;
-            float sr = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 0u] / ag, 0.0f, 1.0f) : 0.0f;
-            float sg = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 1u] / ag, 0.0f, 1.0f) : 0.0f;
-            float sb = (ag > 1e-6f) ? pgb_clampf(gp->R[si * 3u + 2u] / ag, 0.0f, 1.0f) : 0.0f;
-            if (parent_grp->gray) sr = sg = sb = gray_of(sr, sg, sb);
-
-            float cur_A = parent_grp->A[di];
-            float cur_Rr = parent_grp->R[di * 3u + 0u], cur_Rg = parent_grp->R[di * 3u + 1u], cur_Rb = parent_grp->R[di * 3u + 2u];
-            float A_b = ko ? 0.0f : cur_A;
-            float R_br = ko ? 0.0f : cur_Rr, R_bg = ko ? 0.0f : cur_Rg, R_bb = ko ? 0.0f : cur_Rb;
-            float hr = sr, hg = sg, hb = sb;
-            if (need_blend && a > 0.0f) {
-                float p0_r, p0_g, p0_b, a0;
-                group_plane_backdrop(parent_grp, px, py, &p0_r, &p0_g, &p0_b, &a0);
-                float alpha_b, P_br, P_bg, P_bb;
-                if (ko) {
-                    alpha_b = a0;
-                    P_br = p0_r; P_bg = p0_g; P_bb = p0_b;
-                } else {
-                    float invA = 1.0f - cur_A;
-                    alpha_b = cur_A + invA * a0;
-                    P_br = cur_Rr + invA * p0_r;
-                    P_bg = cur_Rg + invA * p0_g;
-                    P_bb = cur_Rb + invA * p0_b;
-                }
-                if (alpha_b > 1e-6f) {
-                    float inv_ab = 1.0f / alpha_b;
-                    float blr, blg, blb;
-                    pgb_blend_rgb_f(c->grp_bm, pgb_clampf(P_br * inv_ab, 0.0f, 1.0f),
-                                    pgb_clampf(P_bg * inv_ab, 0.0f, 1.0f),
-                                    pgb_clampf(P_bb * inv_ab, 0.0f, 1.0f), sr, sg, sb, &blr, &blg, &blb);
-                    float inv_a_b = 1.0f - alpha_b;
-                    hr = inv_a_b * sr + alpha_b * blr;
-                    hg = inv_a_b * sg + alpha_b * blg;
-                    hb = inv_a_b * sb + alpha_b * blb;
-                }
-            }
-            float inv_f = 1.0f - f, f_m_a = f - a;
-            if (parent_grp->F) parent_grp->F[di] = f + inv_f * parent_grp->F[di];
-            parent_grp->A[di] = inv_f * cur_A + f_m_a * A_b + a;
-            parent_grp->R[di * 3u + 0u] = inv_f * cur_Rr + f_m_a * R_br + a * hr;
-            parent_grp->R[di * 3u + 1u] = inv_f * cur_Rg + f_m_a * R_bg + a * hg;
-            parent_grp->R[di * 3u + 2u] = inv_f * cur_Rb + f_m_a * R_bb + a * hb;
-        }
-        if (prx0 < prx1) {
-            if (prx0 < parent_grp->row_x0[py]) parent_grp->row_x0[py] = prx0;
-            if (prx1 > parent_grp->row_x1[py]) parent_grp->row_x1[py] = prx1;
-        }
-        return;
-    }
-
-    pgb_surface *dst = c->dst;
-    int W = dst->w, H = dst->h;
-    int dy = gp->y0 + y;
-    if (dy < 0 || dy >= H) return;
-    int rcx0 = 0, rcx1 = W;
-    const uint8_t *crow = pgb_surf_clip_row(dst, dy, &rcx0, &rcx1);
-    if (dst->clip && !crow) return;
-    int sx0 = rx0, sx1 = rx1;
-    if (gp->x0 + sx0 < 0) sx0 = -gp->x0;
-    if (gp->x0 + sx1 > W) sx1 = W - gp->x0;
-    if (crow) {
-        if (sx0 < rcx0 - gp->x0) sx0 = rcx0 - gp->x0;
-        if (sx1 > rcx1 - gp->x0) sx1 = rcx1 - gp->x0;
-    }
-    if (sx0 >= sx1) return;
-
-    const bool dst_hi = c->dst_hi;
-    uint16_t *d16row = dst_hi ? (dst->rgba16 + (size_t)dy * (size_t)W * 4u) : NULL;
-    uint8_t *drow = dst_hi ? NULL : (dst->rgba + (size_t)dy * (size_t)W * 4u);
-    const uint8_t *srow = c->smask ? (c->smask + (size_t)dy * (size_t)W) : NULL;
-    for (int x = sx0; x < sx1; x++) {
-        int dx = gp->x0 + x;
-        size_t si = (size_t)y * (size_t)gp->w + (size_t)x;
-        float A = gp->A[si];
-        if (A <= 1e-6f) continue;
-        float q = c->grp_alpha;
-        if (crow) q *= (float)crow[dx - rcx0] * (1.0f / 255.0f);
-        if (srow) q *= (float)srow[dx] * (1.0f / 255.0f);
-        if (q <= 1e-6f) continue;
-
-        float d_r, d_g, d_b, d_a;
-        if (dst_hi) {
-            const uint16_t *dp16 = d16row + (size_t)dx * 4u;
-            const float inv16 = 1.0f / 65535.0f;
-            d_r = (float)dp16[0] * inv16;
-            d_g = (float)dp16[1] * inv16;
-            d_b = (float)dp16[2] * inv16;
-            d_a = (float)dp16[3] * inv16;
-        } else {
-            const uint8_t *dp = drow + (size_t)dx * 4u;
-            d_r = (float)dp[0] * (1.0f / 255.0f);
-            d_g = (float)dp[1] * (1.0f / 255.0f);
-            d_b = (float)dp[2] * (1.0f / 255.0f);
-            d_a = (float)dp[3] * (1.0f / 255.0f);
-        }
-
-        float a_eff = pgb_clampf(A * q, 0.0f, 1.0f);
-        float out_a = a_eff + (1.0f - a_eff) * d_a;
-        float out_r, out_g, out_b;
-        if (c->grp_bm == PGB_BM_NORMAL) {
-            float inv = 1.0f - a_eff;
-            out_r = q * gp->R[si * 3u + 0u] + inv * d_r;
-            out_g = q * gp->R[si * 3u + 1u] + inv * d_g;
-            out_b = q * gp->R[si * 3u + 2u] + inv * d_b;
-        } else {
-            float cg_r = pgb_clampf(gp->R[si * 3u + 0u] / A, 0.0f, 1.0f);
-            float cg_g = pgb_clampf(gp->R[si * 3u + 1u] / A, 0.0f, 1.0f);
-            float cg_b = pgb_clampf(gp->R[si * 3u + 2u] / A, 0.0f, 1.0f);
-            float hr = cg_r, hg = cg_g, hb = cg_b;
-            if (d_a > 1e-6f) {
-                float inv_da = 1.0f / d_a;
-                float blr, blg, blb;
-                pgb_blend_rgb_f(c->grp_bm, pgb_clampf(d_r * inv_da, 0.0f, 1.0f),
-                                pgb_clampf(d_g * inv_da, 0.0f, 1.0f),
-                                pgb_clampf(d_b * inv_da, 0.0f, 1.0f),
-                                cg_r, cg_g, cg_b, &blr, &blg, &blb);
-                hr = (1.0f - d_a) * cg_r + d_a * blr;
-                hg = (1.0f - d_a) * cg_g + d_a * blg;
-                hb = (1.0f - d_a) * cg_b + d_a * blb;
-            }
-            float inv = 1.0f - a_eff;
-            out_r = a_eff * hr + inv * d_r;
-            out_g = a_eff * hg + inv * d_g;
-            out_b = a_eff * hb + inv * d_b;
-        }
-        if (dst_hi) {
-            uint16_t *dp16 = d16row + (size_t)dx * 4u;
-            dp16[0] = (uint16_t)(pgb_clampf(out_r, 0.0f, 1.0f) * 65535.0f + 0.5f);
-            dp16[1] = (uint16_t)(pgb_clampf(out_g, 0.0f, 1.0f) * 65535.0f + 0.5f);
-            dp16[2] = (uint16_t)(pgb_clampf(out_b, 0.0f, 1.0f) * 65535.0f + 0.5f);
-            dp16[3] = (uint16_t)(pgb_clampf(out_a, 0.0f, 1.0f) * 65535.0f + 0.5f);
-        } else {
-            uint8_t *dp = drow + (size_t)dx * 4u;
-            dp[0] = pgb_f2u8(out_r);
-            dp[1] = pgb_f2u8(out_g);
-            dp[2] = pgb_f2u8(out_b);
-            dp[3] = pgb_f2u8(out_a);
-        }
-    }
-}
-
-/* Composite completed group plane back onto parent destination surface or enclosing group plane. */
-static void group_plane_composite_exit(const pgb_group_plane *gp, pgb_surface *dst,
-                                       pgb_group_plane *parent_grp,
-                                       float grp_alpha, pgb_blend_mode grp_bm,
-                                       const uint8_t *smask, int nthreads) {
-    if (!gp) return;
-    if (!parent_grp && (!dst || (!dst->rgba && !(dst->rgba16 && dst->hi_state == 1)))) return;
-    int dy0 = gp->h, dy1 = 0;
-    uint64_t dirty_px = 0;
-    for (int y = 0; y < gp->h; y++) {
-        if (gp->row_x0[y] < gp->row_x1[y]) {
-            if (y < dy0) dy0 = y;
-            dy1 = y + 1;
-            dirty_px += (uint64_t)(gp->row_x1[y] - gp->row_x0[y]);
-        }
-    }
-    if (dy0 >= dy1) return;
-    if (!parent_grp) pgb_surface_mark_dirty_full(dst);
-    group_exit_ctx ctx = {
-        .gp = gp, .dst = dst, .parent_grp = parent_grp,
-        .grp_alpha = grp_alpha, .grp_bm = grp_bm, .smask = smask,
-        .y_base = dy0,
-        .dst_hi = (!parent_grp && dst->rgba16 != NULL && dst->hi_state == 1)
-    };
-    int nrows = dy1 - dy0;
-    pgb_parallel_for_work(nrows, nthreads, dirty_px * 6u, group_exit_row_task, &ctx);
-}
+#include "pgb_planes.inc"
 
 typedef struct gs_state {
     pgb_mat ctm;
@@ -1664,7 +1201,7 @@ static void flush_stroke_batch_box(render_ctx *rc, int bx0, int by0, int bx1, in
     }
 }
 
-static bool path_dev_box_pad(const pgb_path *path, pgb_mat m, double pad, int W, int H, int box[4]) {
+bool pgb_path_dev_box(const pgb_path *path, pgb_mat m, double pad, int W, int H, int box[4]) {
     if (!path || path->pts_len == 0) return false;
     double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
     for (size_t i = 0; i < path->pts_len; i++) {
@@ -1694,7 +1231,7 @@ static inline void flush_stroke_batch_for_path(render_ctx *rc, const pgb_path *p
     if (PGB_UNLIKELY(rc->stroke_len > 0 && rc->stroke_batch[0].is_micro_dash && !rc->clip_pending && !rc->grp)) {
         if (PGB_UNLIKELY(rc->dot_active)) flush_dot_batch(rc);
         int pbox[4];
-        if (path_dev_box_pad(path, ctm, pad, rc->surf->w, rc->surf->h, pbox)) {
+        if (pgb_path_dev_box(path, ctm, pad, rc->surf->w, rc->surf->h, pbox)) {
             flush_stroke_batch_box(rc, pbox[0], pbox[1], pbox[2], pbox[3]);
         }
         return;
@@ -4446,7 +3983,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             if (obj.rgba) {
                 pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ix0, -(double)iy0 };
                 pgb_composite_surface(&obj, &src, pgb_mat_mul(src_to_dst, shift), 1.0, PGB_BM_NORMAL, NULL, rc->nthreads);
-                group_commit_object_box(rc->grp, &obj, ix0, iy0, rc->surf, false, 0, 0, 0, g->ca, g->bm, g->smask, NULL);
+                group_commit_object_box(rc->grp, &obj, ix0, iy0, rc->surf, false, 0, 0, 0, g->ca, g->bm, g->smask, NULL, rc->nthreads);
                 pgb_surface_free(&obj);
             }
         }
@@ -5116,7 +4653,7 @@ static void free_ir_pool(render_ctx *rc);
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
                                   pgb_mat ctm, pgb_surface *dst, pgb_group_plane *parent_grp,
                                   double alpha, pgb_blend_mode bm, const uint8_t *smask,
-                                  int nthreads, int depth, bool force_isolated, const render_ctx *from);
+                                  int nthreads, int depth, bool force_isolated, render_ctx *from);
 
 static bool extgstate_dict_is_neutral(const pgb_obj *gs) {
     if (!gs || gs->type != PGB_OBJ_DICT) return false;
@@ -5232,6 +4769,38 @@ static const char *blend_mode_name(pgb_doc *doc, const pgb_obj *bm) {
 
 static void parse_form_bbox_matrix(pgb_doc *doc, const pgb_obj *form_obj, double bbox[4], pgb_mat *fmat);
 
+/* The three colours of four pixels, by weight */
+static PGB_ALWAYS_INLINE pgb_f4 px_weigh(pgb_i4 v, float r, float g, float b, float more) {
+    const pgb_i4 low = i4_all(255);
+    const pgb_f4 vr = i4_float(i4_and(v, low)), vg = i4_float(i4_and(i4_shr(v, 8), low)), vb = i4_float(i4_and(i4_shr(v, 16), low));
+    return f4_add(f4_add(f4_add(f4_mul(f4_all(r), vr), f4_mul(f4_all(g), vg)), f4_mul(f4_all(b), vb)), f4_all(more));
+}
+
+/* Each pixel to its gray, as gray_of */
+static void px_to_gray(uint8_t *px, size_t n) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4, px += 16) {
+        int32_t at[4];
+        memcpy(at, px, 16);
+        if ((at[0] | at[1] | at[2] | at[3]) == 0) continue;
+        const pgb_i4 v = i4_load(at), y = f4_trunc(px_weigh(v, 0.3f, 0.59f, 0.11f, 0.5f));
+        i4_store(at, i4_or(i4_or(y, i4_shl(y, 8)), i4_or(i4_shl(y, 16), i4_and(v, i4_all((int32_t)0xff000000u)))));
+        memcpy(px, at, 16);
+    }
+    for (; i < n; i++, px += 4) px[0] = px[1] = px[2] = (uint8_t)(gray_of(px[0], px[1], px[2]) + 0.5f);
+}
+
+/* (77 r + 151 g + 28 b + 128) / 256 of each pixel */
+static void px_lum_row(const uint8_t *px, uint8_t *out, int n) {
+    int x = 0;
+    for (; x + 4 <= n; x += 4, px += 16) {
+        int32_t at[4];
+        memcpy(at, px, 16);
+        i4_to_bytes(out + x, f4_trunc(f4_mul(px_weigh(i4_load(at), 77.0f, 151.0f, 28.0f, 128.0f), f4_all(1.0f / 256.0f))));
+    }
+    for (; x < n; x++, px += 4) out[x] = (uint8_t)((77u * px[0] + 151u * px[1] + 28u * px[2] + 128u) >> 8);
+}
+
 typedef struct smask_extract_ctx {
     const uint8_t *srgba;
     uint8_t *mbuf;
@@ -5250,16 +4819,8 @@ static void smask_extract_task(int band, int wid, void *v) {
         const uint8_t *sr = c->srgba + (size_t)y * (size_t)c->gw * 4u;
         uint8_t *dr = c->mbuf + (size_t)(c->gy0 + y) * (size_t)c->W + (size_t)c->gx0;
         if (c->is_lum) {
-            if (c->has_tr) {
-                for (int x = 0; x < c->gw; x++) {
-                    uint8_t mv = (uint8_t)((77u * sr[x * 4 + 0] + 151u * sr[x * 4 + 1] + 28u * sr[x * 4 + 2] + 128u) >> 8);
-                    dr[x] = c->tr_lut[mv];
-                }
-            } else {
-                for (int x = 0; x < c->gw; x++) {
-                    dr[x] = (uint8_t)((77u * sr[x * 4 + 0] + 151u * sr[x * 4 + 1] + 28u * sr[x * 4 + 2] + 128u) >> 8);
-                }
-            }
+            px_lum_row(sr, dr, c->gw);
+            if (c->has_tr) for (int x = 0; x < c->gw; x++) dr[x] = c->tr_lut[dr[x]];
         } else {
             if (c->has_tr) {
                 for (int x = 0; x < c->gw; x++) dr[x] = c->tr_lut[sr[x * 4 + 3]];
@@ -6075,8 +5636,7 @@ static bool box_is_turned(pgb_mat m) {
 /* Takes from a finished group what is out of its box. If there is nothing, its marks end where the box does: their edge
  * already is that of the box, and cutting it again would thin it */
 static void group_plane_cut(pgb_group_plane *gp, const double bbox[4], pgb_mat m) {
-    const size_t n = (size_t)gp->w * (size_t)gp->h;
-    uint8_t *const in = (uint8_t *)malloc(n);
+    uint8_t *const in = (uint8_t *)malloc((size_t)gp->w * (size_t)gp->h);
     if (!in) return;
     pgb_path box;
     pgb_path_init(&box);
@@ -6084,13 +5644,20 @@ static void group_plane_cut(pgb_group_plane *gp, const double bbox[4], pgb_mat m
     pgb_raster_clip_mask(&box, m, false, gp->w, gp->h, in, false);
     pgb_path_free(&box);
     bool beyond = false;
-    for (size_t i = 0; i < n && !beyond; i++) beyond = in[i] == 0 && (gp->A[i] > 0.0f || (gp->F && gp->F[i] > 0.0f));
-    for (size_t i = 0; beyond && i < n; i++) {
-        if (in[i] == 255) continue;
-        const float c = (float)in[i] * (1.0f / 255.0f);
-        for (int k = 0; k < 3; k++) gp->R[i * 3u + (size_t)k] *= c;
-        gp->A[i] *= c;
-        if (gp->F) gp->F[i] *= c;
+    for (int pass = 0; pass < 1 + beyond; pass++) {
+        for (int y = 0; y < gp->h; y++) {
+            for (int x = gp->row[y][0]; x < gp->row[y][1]; x++) {
+                const size_t i = (size_t)y * (size_t)gp->w + (size_t)x;
+                float *const px = gp->px + i * 4u;
+                if (pass == 0) {
+                    beyond |= in[i] == 0 && (px[3] > 0.0f || (gp->F && gp->F[i] > 0.0f));
+                } else if (in[i] != 255) {
+                    const float c = (float)in[i] * (1.0f / 255.0f);
+                    for (int k = 0; k < 4; k++) px[k] *= c;
+                    if (gp->F) gp->F[i] *= c;
+                }
+            }
+        }
     }
     free(in);
 }
@@ -6255,7 +5822,7 @@ typedef struct pgb_kept_planes {
 } pgb_kept_planes;
 
 static void kept_plane_drop(pgb_kept_planes *k, int i) {
-    group_plane_free(k->at[i].plane);
+    group_plane_free(NULL, k->at[i].plane);
     free(k->at[i].below);
     k->bytes -= k->at[i].bytes;
     memset(&k->at[i], 0, sizeof(k->at[i]));
@@ -6266,8 +5833,8 @@ static void kept_planes_free(pgb_doc *doc) {
     doc->kept_planes = NULL;
 }
 
-/* The one that was drawn over what is now below `over`, of which only its place counts; or NULL */
-static const pgb_group_plane *kept_plane(pgb_doc *doc, const plane_key *key, const pgb_group_plane *over) {
+/* The one that was drawn over what there is now below: a surface or, if not NULL, an open group. Or NULL */
+static const pgb_group_plane *kept_plane(pgb_doc *doc, const plane_key *key, const pgb_group_plane *grp, const pgb_surface *dst) {
     pgb_kept_planes *const k = doc->kept_planes;
     for (int i = 0; k && i < PLANES_KEPT; i++) {
         const pgb_group_plane *const was = k->at[i].plane;
@@ -6275,10 +5842,12 @@ static const pgb_group_plane *kept_plane(pgb_doc *doc, const plane_key *key, con
         bool same = true;
         const float *b = k->at[i].below;
         for (int y = 0; same && b && y < was->h; y++) {
-            for (int x = 0; same && x < was->w; x++, b += 4) {
-                float v[4];
-                group_plane_backdrop(over, was->x0 - over->x0 + x, was->y0 - over->y0 + y, &v[0], &v[1], &v[2], &v[3]);
-                same = v[0] == b[0] && v[1] == b[1] && v[2] == b[2] && v[3] == b[3];
+            for (int x = 0, n; same && x < was->w; x += n, b += (size_t)n * 4u) {
+                float now[PLANE_RUN * 4], room[PLANE_RUN * 4];
+                n = PGB_MIN(PLANE_RUN, was->w - x);
+                if (grp) plane_seen(grp, was->y0 + y, was->x0 + x, was->x0 + x + n, now, room);
+                else     surface_seen(dst, dst->rgba16 && dst->hi_state == 1, was->y0 + y, was->x0 + x, was->x0 + x + n, now);
+                same = memcmp(now, b, (size_t)n * 4u * sizeof(float)) == 0;
             }
         }
         if (!same) continue;
@@ -6293,9 +5862,9 @@ static void keep_plane(pgb_doc *doc, const plane_key *key, const pgb_group_plane
     pgb_kept_planes *const k = doc->kept_planes;
     int x0 = gp->w, y0 = gp->h, x1 = 0, y1 = 0;
     for (int y = 0; y < gp->h; y++) {
-        if (gp->row_x0[y] >= gp->row_x1[y]) continue;
-        x0 = PGB_MIN(x0, gp->row_x0[y]);
-        x1 = PGB_MAX(x1, gp->row_x1[y]);
+        if (gp->row[y][0] >= gp->row[y][1]) continue;
+        x0 = PGB_MIN(x0, gp->row[y][0]);
+        x1 = PGB_MAX(x1, gp->row[y][1]);
         y0 = PGB_MIN(y0, y);
         y1 = y + 1;
     }
@@ -6303,28 +5872,20 @@ static void keep_plane(pgb_doc *doc, const plane_key *key, const pgb_group_plane
     const int w = x1 - x0, h = y1 - y0;
     const size_t n = (size_t)w * (size_t)h, bytes = n * 9u * sizeof(float);
     if (!k || bytes > PLANES_ROOM / 4) return;
-    pgb_group_plane *const own = group_plane_create(gp->x0 + x0, gp->y0 + y0, w, h, true, gp->knockout, NULL, NULL);
+    pgb_group_plane *const own = plane_copy(gp, x0, y0, w, h);
     float *const below = gp->isolated ? NULL : (float *)malloc(n * 4u * sizeof(float));
-    if (own && gp->F) own->F = (float *)malloc(n * sizeof(float));
-    if (!own || (!below && !gp->isolated) || (gp->F && !own->F)) {
-        group_plane_free(own);
+    if (!own || (!below && !gp->isolated)) {
+        group_plane_free(NULL, own);
         free(below);
         return;
     }
-    own->shape_observed = gp->shape_observed;
-    own->gray = gp->gray;
-    for (int y = 0; y < h; y++) {
-        const size_t from = (size_t)(y0 + y) * (size_t)gp->w + (size_t)x0, to = (size_t)y * (size_t)w;
-        memcpy(own->R + to * 3u, gp->R + from * 3u, (size_t)w * 3u * sizeof(float));
-        memcpy(own->A + to, gp->A + from, (size_t)w * sizeof(float));
-        if (gp->F) memcpy(own->F + to, gp->F + from, (size_t)w * sizeof(float));
-        if (gp->row_x0[y0 + y] < gp->row_x1[y0 + y]) {
-            own->row_x0[y] = gp->row_x0[y0 + y] - x0;
-            own->row_x1[y] = gp->row_x1[y0 + y] - x0;
-        }
-        for (int x = 0; below && x < w; x++) {
-            float *const b = below + (to + (size_t)x) * 4u;
-            group_plane_backdrop(gp, x0 + x, y0 + y, &b[0], &b[1], &b[2], &b[3]);
+    for (int y = 0; below && y < h; y++) {
+        for (int x = 0, c; x < w; x += c) {
+            float room[PLANE_RUN * 4], *const to = below + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            c = PGB_MIN(PLANE_RUN, w - x);
+            const float *const b = plane_below(gp, y0 + y, x0 + x, x0 + x + c, room);
+            if (b) memcpy(to, b, (size_t)c * 4u * sizeof(float));
+            else   memset(to, 0, (size_t)c * 4u * sizeof(float));
         }
     }
     int slot;
@@ -6349,7 +5910,7 @@ static void keep_plane(pgb_doc *doc, const plane_key *key, const pgb_group_plane
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
                                   pgb_mat ctm, pgb_surface *dst, pgb_group_plane *parent_grp,
                                   double alpha, pgb_blend_mode bm, const uint8_t *smask,
-                                  int nthreads, int depth, bool force_isolated, const render_ctx *from) {
+                                  int nthreads, int depth, bool force_isolated, render_ctx *from) {
     if (!form_obj || form_obj->type != PGB_OBJ_STREAM || too_deep_for(doc, depth, dst)) return -1;
 
     double bbox[4];
@@ -6406,8 +5967,11 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     const bool intrinsic_plane = is_group && (grp_knockout || (!grp_isolated && form_may_use_backdrop(doc, form_obj)));
     const bool shape_plane = is_group && needs_shape && !intrinsic_plane;
     const bool needs_far_group = intrinsic_plane || shape_plane;
+    /* What the content before it left for later must be on the page before anything reads or writes it here */
+#define SETTLE_DST() do { if (from && from->surf == dst) later_settle(from); } while (0)
     if (needs_far_group) {
         if (doc->shape_failed) return -1;
+        SETTLE_DST();
         int dcx0, dcy0, dcx1, dcy1;
         pgb_surf_clip_bounds(dst, &dcx0, &dcy0, &dcx1, &dcy1);
         int gx0 = pgb_ifloor(bminx); if (gx0 < dcx0) gx0 = dcx0;
@@ -6434,9 +5998,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             key.nesting = doc->tex_nesting;
             key.isolated = grp_isolated; key.knockout = grp_knockout; key.gray = grp_gray;
             key.has_shape = parent_grp != NULL; key.observed = needs_shape;
-            const pgb_group_plane over = { .x0 = gx0, .y0 = gy0, .w = gw, .h = gh, .isolated = grp_isolated, .bg_grp = parent_grp,
-                                           .bg_dst = parent_grp ? NULL : dst, .bg_dst_hi = !parent_grp && dst->rgba16 && dst->hi_state == 1 };
-            const pgb_group_plane *const was = kept_plane(doc, &key, &over);
+            const pgb_group_plane *const was = kept_plane(doc, &key, parent_grp, dst);
             if (was) {
                 group_plane_composite_exit(was, dst, parent_grp, (float)alpha, bm, smask, nthreads);
                 return 0;
@@ -6452,7 +6014,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             }
             doc->shape_work += work;
         }
-        pgb_group_plane *gp = group_plane_create(gx0, gy0, gw, gh, grp_isolated, grp_knockout,
+        pgb_group_plane *gp = group_plane_create(doc, gx0, gy0, gw, gh, grp_isolated, grp_knockout,
                                                  dst, parent_grp);
         if (!gp) {
             if (needs_shape) doc->shape_failed = true;
@@ -6504,7 +6066,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         if (keep && !doc->shape_failed && doc->forms_cut == cut_was) keep_plane(doc, &key, gp);
 
         group_plane_composite_exit(gp, dst, parent_grp, (float)alpha, bm, smask, nthreads);
-        group_plane_free(gp);
+        group_plane_free(doc, gp);
         if (shape_plane) doc->shape_live -= area;
         return 0;
     }
@@ -6530,6 +6092,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     if (is_group && !parent_grp && doc->tex_nesting == 0 && !doc->tree_open && form_nests_groups(doc, form_obj) && form_may_use_backdrop(doc, form_obj)) {
         pgb_surface s = { .w = wx1 - wx0, .h = wy1 - wy0, .hi_state = 1 };
         s.rgba16 = (uint16_t *)malloc((size_t)s.w * (size_t)s.h * 8u);
+        SETTLE_DST();
         const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)wx0, -(double)wy0 }, back = { 1.0, 0.0, 0.0, 1.0, (double)wx0, (double)wy0 };
         const bool drawn = s.rgba16 && draw_as_tree(doc, form_obj_num, form_obj, pgb_mat_mul(full_ctm, shift), s.w, s.h, s.rgba16, nthreads, depth);
         if (drawn) pgb_composite_surface(dst, &s, back, alpha, bm, smask, nthreads);
@@ -6594,6 +6157,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                       ((depth <= 1 && (uint64_t)cw * (uint64_t)ch > 8000000ULL && bbox_covers_dst) ||
                        (depth == 0 && (!ce || ce->use_count < 2) && bbox_covers_dst)));
     if (direct_ok) {
+        SETTLE_DST();
         if (!sees_page && !ce && form_obj_num > 0 && !too_big_for_cache) {
             pgb_tex_cache_entry *ne = alloc_tex_cache_slot(doc);
             if (ne) {
@@ -6770,10 +6334,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
                     px16[0] = px16[1] = px16[2] = g16;
                 }
             } else if (tex.rgba) {
-                uint8_t *px = tex.rgba;
-                for (size_t i = (size_t)cw * (size_t)ch; i > 0; i--, px += 4) {
-                    px[0] = px[1] = px[2] = (uint8_t)(gray_of(px[0], px[1], px[2]) + 0.5f);
-                }
+                px_to_gray(tex.rgba, (size_t)cw * (size_t)ch);
             }
         }
 
@@ -6823,17 +6384,31 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     };
     pgb_mat tex_to_dst = window ? (pgb_mat){ 1.0, 0.0, 0.0, 1.0, (double)wx0, (double)wy0 } : pgb_mat_mul(tex_to_form, full_ctm);
     if (parent_grp) {
-        pgb_surface obj = pgb_surface_create(dst->w, dst->h, 0);
+        const int x0 = PGB_MAX(pgb_ifloor(fmax(bminx, 0.0)) - 2, dcx0), x1 = PGB_MIN(pgb_iceil(fmin(bmaxx, dst->w)) + 2, dcx1);
+        const int y0 = PGB_MAX(pgb_ifloor(fmax(bminy, 0.0)) - 2, dcy0), y1 = PGB_MIN(pgb_iceil(fmin(bmaxy, dst->h)) + 2, dcy1);
+        pgb_surface obj = { 0 };
+        if (x1 > x0 && y1 > y0) obj = pgb_surface_create(x1 - x0, y1 - y0, 0);
         if (obj.rgba) {
-            pgb_surf_restore_clip(&obj, pgb_surf_save_clip(dst));
-            pgb_composite_surface(&obj, &tex, tex_to_dst, 1.0, PGB_BM_NORMAL, NULL, nthreads);
-            pgb_surf_clear_clip(&obj);
-            group_commit_object(parent_grp, &obj, false, 0, 0, 0, (float)alpha, bm, smask);
+            const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)x0, -(double)y0 };
+            pgb_composite_surface(&obj, &tex, pgb_mat_mul(tex_to_dst, shift), 1.0, PGB_BM_NORMAL, NULL, nthreads);
+            group_commit_object_box(parent_grp, &obj, x0, y0, dst, false, 0, 0, 0, (float)alpha, bm, smask, NULL, nthreads);
             pgb_surface_free(&obj);
         }
     } else {
+        if (from && from->surf == dst && from->later && !from->clip_pending) {
+            const gs_state *const g = &from->stk[from->sp];
+            free(tex.clip);
+            tex.clip = NULL;
+            field_close(from);
+            if (pgb_later_laid(from->later, dst, from->clip_ref, &tex, owned_tex, tex_to_dst, alpha, bm, smask, smask == g->smask ? g->smask_ref : NULL)) {
+                from->later_waits = true;
+                return 0;
+            }
+        }
+        SETTLE_DST();
         pgb_composite_surface(dst, &tex, tex_to_dst, alpha, bm, smask, nthreads);
     }
+#undef SETTLE_DST
 
     if (owned_tex) pgb_surface_free(&tex);
     else free(tex.clip);
@@ -8080,7 +7655,7 @@ static void paint_pattern_mask_box(render_ctx *rc, const pgb_obj *po, int num, b
             mask_px(obj.rgba, mask, box_px);
             if (shape.rgba) mask_px(shape.rgba, mask, box_px);
             if (rc->grp) {
-                group_commit_object_box(rc->grp, &obj, mx0, my0, NULL, false, 0, 0, 0, alpha, g->bm, g->smask, shape.rgba ? &shape : NULL);
+                group_commit_object_box(rc->grp, &obj, mx0, my0, NULL, false, 0, 0, 0, alpha, g->bm, g->smask, shape.rgba ? &shape : NULL, rc->nthreads);
             } else {
                 pgb_clip_state old = pgb_surf_save_clip(surf);
                 pgb_surf_clear_clip(surf);
@@ -8163,15 +7738,24 @@ static void paint_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_ma
     /* Vector-only cells have an exact evaluator that also survives extreme zooms */
     bool done = !stroke && ptype != 2 && !rc->grp &&
                 pgb_render_tiling_pattern(rc->doc, num, po, g->fill_pat_base, path_mat, path, eo, g->fr, g->fg, g->fb,
-                                          rc->surf, g->ca, g->bm, g->smask, rc->nthreads) <= 0;
+                                          rc->surf, g->ca, g->bm, g->smask, rc->nthreads, (const int[4]){ 0, 0, rc->surf->w, rc->surf->h }) <= 0;
     if (!done && !stroke && ptype != 2 && rc->grp) {
-        pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
+        int box[4], x0, y0, x1, y1;
+        pgb_surf_clip_bounds(rc->surf, &x0, &y0, &x1, &y1);
+        if (pgb_path_dev_box(path, path_mat, 2.0, rc->surf->w, rc->surf->h, box)) {
+            x0 = PGB_MAX(x0, box[0]); y0 = PGB_MAX(y0, box[1]);
+            x1 = PGB_MIN(x1, box[2]); y1 = PGB_MIN(y1, box[3]);
+        }
+        if (x1 <= x0 || y1 <= y0) {
+            if (own) pgb_obj_free(po);
+            return;
+        }
+        pgb_surface obj = pgb_surface_create(x1 - x0, y1 - y0, 0);
         if (obj.rgba) {
-            pgb_surf_restore_clip(&obj, pgb_surf_save_clip(rc->surf));
-            done = pgb_render_tiling_pattern(rc->doc, num, po, g->fill_pat_base, path_mat, path, eo, g->fr, g->fg, g->fb,
-                                             &obj, 1.0, PGB_BM_NORMAL, NULL, rc->nthreads) <= 0;
-            pgb_surf_clear_clip(&obj);
-            if (done) group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
+            const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)x0, -(double)y0 };
+            done = pgb_render_tiling_pattern(rc->doc, num, po, pgb_mat_mul(g->fill_pat_base, shift), pgb_mat_mul(path_mat, shift), path, eo,
+                                             g->fr, g->fg, g->fb, &obj, 1.0, PGB_BM_NORMAL, NULL, rc->nthreads, (const int[4]){ x0, y0, rc->surf->w, rc->surf->h }) <= 0;
+            if (done) group_commit_object_box(rc->grp, &obj, x0, y0, rc->surf, false, 0, 0, 0, g->ca, g->bm, g->smask, NULL, rc->nthreads);
         }
         pgb_surface_free(&obj);
     }
@@ -8179,7 +7763,7 @@ static void paint_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_ma
         int box[4], cx0, cy0, cx1, cy1;
         pgb_surf_clip_bounds(rc->surf, &cx0, &cy0, &cx1, &cy1);
         bool has_box = stroke ? stroke_box(rc, path, path_mat, box)
-                              : path_dev_box_pad(path, path_mat, 2.0, rc->surf->w, rc->surf->h, box);
+                              : pgb_path_dev_box(path, path_mat, 2.0, rc->surf->w, rc->surf->h, box);
         int mx0 = has_box ? PGB_MAX(box[0], cx0) : cx0;
         int my0 = has_box ? PGB_MAX(box[1], cy0) : cy0;
         int mx1 = has_box ? PGB_MIN(box[2], cx1) : cx1;
@@ -8652,7 +8236,7 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
     } else if (rc->grp) {
         int box[4], cx0, cy0, cx1, cy1;
         pgb_surf_clip_bounds(rc->surf, &cx0, &cy0, &cx1, &cy1);
-        if (path_dev_box_pad(path, path_mat, 2.0, rc->surf->w, rc->surf->h, box)) {
+        if (pgb_path_dev_box(path, path_mat, 2.0, rc->surf->w, rc->surf->h, box)) {
             if (box[0] < cx0) box[0] = cx0;
             if (box[1] < cy0) box[1] = cy0;
             if (box[2] > cx1) box[2] = cx1;
@@ -8667,7 +8251,7 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
                 pgb_raster_fill(&obj, path, pgb_mat_mul(path_mat, shift), eo,
                                 g->fr, g->fg, g->fb, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
                 group_commit_object_box(rc->grp, &obj, box[0], box[1], rc->surf,
-                                        true, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, NULL);
+                                        true, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, NULL, rc->nthreads);
                 pgb_surface_free(&obj);
             }
         }
@@ -8790,7 +8374,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
                                       1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
                 }
                 group_commit_object_box(rc->grp, &obj, box[0], box[1], rc->surf,
-                                        true, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, NULL);
+                                        true, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, NULL, rc->nthreads);
                 pgb_surface_free(&obj);
             }
         }
@@ -8863,7 +8447,7 @@ static void paint_both(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
         return;
     }
     if (rc->grp) {
-        pgb_group_plane *outer = rc->grp, *both = group_plane_create(0, 0, outer->w, outer->h, false, true, NULL, outer);
+        pgb_group_plane *outer = rc->grp, *both = group_plane_create(rc->doc, 0, 0, outer->w, outer->h, false, true, NULL, outer);
         if (both) {
             both->gray = outer->gray;
             rc->grp = both;
@@ -8872,7 +8456,7 @@ static void paint_both(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
         paint_stroke(rc, path, path_mat);
         rc->grp = outer;
         if (both) group_plane_composite_exit(both, NULL, outer, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads); /* each object has the clip already */
-        group_plane_free(both);
+        group_plane_free(rc->doc, both);
         return;
     }
     later_settle(rc);
@@ -9002,8 +8586,8 @@ static bool show_type3_text(render_ctx *rc, const pgb_obj *font, bool paints, do
     if (ok && pat) {
         paint_alpha_with_pattern_box(rc, &obj, ox, oy, false, NULL);
     } else if (ok && apart) {
-        if (bounded) group_commit_object_box(rc->grp, &obj, ox, oy, NULL, false, 0, 0, 0, g->ca, g->bm, g->smask, NULL);
-        else group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
+        if (bounded) group_commit_object_box(rc->grp, &obj, ox, oy, NULL, false, 0, 0, 0, g->ca, g->bm, g->smask, NULL, rc->nthreads);
+        else group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask, rc->nthreads);
     }
     if (apart && !bounded && !rc->t3_obj.rgba && obj.rgba) {
         int zx0 = PGB_MAX(0, obj.dirty_x0), zy0 = PGB_MAX(0, obj.dirty_y0);
@@ -9205,7 +8789,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
             uint64_t npx_u = (uint64_t)rc->surf->w * (uint64_t)rc->surf->h;
             if (npx_u > 4000000ULL && rc->path.pts_len <= 4096) {
                 int pbox[4];
-                if (!path_dev_box_pad(&rc->path, g->ctm, 1.0, rc->surf->w, rc->surf->h, pbox) ||
+                if (!pgb_path_dev_box(&rc->path, g->ctm, 1.0, rc->surf->w, rc->surf->h, pbox) ||
                     (uint64_t)(pbox[2] - pbox[0]) * (uint64_t)(pbox[3] - pbox[1]) * 4ULL < npx_u) {
                     skip_lt_small_hi = true;
                 }
@@ -9913,18 +9497,22 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 flush_stroke_batch(rc);
                 rc->surf_is_uniform = false;
                 if (rc->grp) {
-                    pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
+                    int x0, y0, x1, y1;
+                    pgb_surf_clip_bounds(rc->surf, &x0, &y0, &x1, &y1);
+                    pgb_surface obj = { 0 };
+                    if (x1 > x0 && y1 > y0) obj = pgb_surface_create(x1 - x0, y1 - y0, 0);
                     if (obj.rgba) {
-                        pgb_surf_restore_clip(&obj, pgb_surf_save_clip(rc->surf));
+                        const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)x0, -(double)y0 }, saved_ctm = g->ctm;
                         pgb_surface *saved_surf = rc->surf;
                         float saved_ca = g->ca;
                         pgb_blend_mode saved_bm = g->bm;
                         const uint8_t *saved_sm = g->smask;
                         rc->surf = &obj; g->ca = 1.0f; g->bm = PGB_BM_NORMAL; g->smask = NULL;
+                        g->ctm = pgb_mat_mul(g->ctm, shift);
                         render_shading(rc, rc->last_name);
                         rc->surf = saved_surf; g->ca = saved_ca; g->bm = saved_bm; g->smask = saved_sm;
-                        pgb_surf_clear_clip(&obj);
-                        group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
+                        g->ctm = saved_ctm;
+                        group_commit_object_box(rc->grp, &obj, x0, y0, rc->surf, false, 0, 0, 0, g->ca, g->bm, g->smask, NULL, rc->nthreads);
                         pgb_surface_free(&obj);
                     }
                 } else {
@@ -9958,7 +9546,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                 } else if (strcmp(st->u.name, "Form") == 0) {
                                     /* A group is painted in place if it needs no surface, else by render_form_xobject_ex */
                                     bool has_group_key = (pgb_dict_get(xo, "Group") != NULL);
-                                    if (has_group_key || rc->grp) later_settle(rc);
+                                    if (rc->grp) later_settle(rc);
                                     bool did_inline = has_group_key && dissolve_group(rc, xnum, xo);
                                     if (!has_group_key) {
                                         double bbox[4];
@@ -10022,7 +9610,6 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                         }
                                     }
                                     if (!did_inline) {
-                                        later_settle(rc);
                                         materialize_lt_if_active(rc, true);
                                         if (!rc->grp) ensure_bg_cleared(rc);
                                         flush_stroke_batch(rc);
@@ -10185,7 +9772,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                 pgb_surf_clear_clip(&obj);
                                 if (handled) {
                                     group_commit_object(rc->grp, &obj, true, g->fr, g->fg, g->fb,
-                                                        g->ca, g->bm, g->smask);
+                                                        g->ca, g->bm, g->smask, rc->nthreads);
                                 }
                                 pgb_surface_free(&obj);
                             }
@@ -10220,7 +9807,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                                 g->fr, g->fg, g->fb, 1.0f, PGB_BM_NORMAL, NULL);
                                 pgb_surf_clear_clip(&obj);
                                 group_commit_object(rc->grp, &obj, true, g->fr, g->fg, g->fb,
-                                                    g->ca, g->bm, g->smask);
+                                                    g->ca, g->bm, g->smask, rc->nthreads);
                                 pgb_surface_free(&obj);
                             }
                         } else {
@@ -15424,6 +15011,8 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     free_ir_pool(&rc);
     pgb_inside_end(&surf);
     kept_planes_free(doc);
+    plane_pool_free(doc);
+    pgb_pat_layers_free(doc);
     pgb_clip_lt_free(rc.lt);
     free(rc.dot_mask);
     free(rc.hair_room.p);

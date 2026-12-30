@@ -1,4 +1,5 @@
 #include "pgb_internal.h"
+#include "pgb_v4.h"
 
 /* ============================================================================
  * Recursive Type 1 Tiling Pattern DAG Evaluator (ISO 32000-1 §8.7.3)
@@ -68,6 +69,10 @@ typedef struct pat_node {
     float *soft;
     int soft_w, soft_h;
     double soft_px;
+    /* And averaged over a square of the page with sides of 1, 1/2, 1/4 and 1/8 of a pixel, one after the other, each of
+     * soft_w x soft_h; for each way that pixels come to the cell, wherever they fall */
+    struct pat_wide { pgb_mat m; float *tex; } wide[8];
+    int n_wide;
 } pat_node;
 
 typedef struct pat_dag {
@@ -76,6 +81,8 @@ typedef struct pat_dag {
     pat_node *pats;
     int n_pats, pats_cap;
     bool unsupported;       /* some cell needs the full interpreter */
+    bool has_wide;          /* some cell has `wide` */
+    bool only_rects;        /* and no pattern that lets see others is over anything */
     bool fast_opaque_rects; /* true iff entire DAG is opaque, rect-only, full-bbox */
 } pat_dag;
 
@@ -90,6 +97,7 @@ static void pat_dag_free(pat_dag *dag) {
         free(pn->polys);
         free(pn->cmds);
         free(pn->soft);
+        for (int k = 0; k < pn->n_wide; k++) free(pn->wide[k].tex);
     }
     free(dag->pats);
     dag->pats = NULL;
@@ -759,6 +767,32 @@ static inline bool pat_pt_in_poly(const pat_node *pn, const pat_cmd *c, double u
     return pl->eo ? ((wn & 1) != 0) : (wn != 0);
 }
 
+/* Whether a side of the polygon, as wide as `pad` to each side, may touch a turned box that is within that one, whose half
+ * sides are the vectors in `half`. Without any, all of it is as one point is */
+static bool pat_poly_crosses(const pat_node *pn, const pat_cmd *c, double u0, double v0, double u1, double v1, const double half[4], double pad) {
+    if (c->poly_idx < 0) return true;
+    const pat_poly *pl = &pn->polys[c->poly_idx];
+    const double *px = pl->x, *py = pl->y;
+    u0 -= pad; v0 -= pad; u1 += pad; v1 += pad;
+    int k0 = 0, k1 = pl->n;
+    if (pl->n_bins > 0) {
+        const double b0 = floor((v0 - pl->y0) * pl->per_y), b1 = floor((v1 - pl->y0) * pl->per_y);
+        if (b1 - b0 > 0.5 * pl->n_bins) return true; /* so tall a box is split first */
+        k0 = pl->off[(int)pgb_clampd(b0, 0.0, pl->n_bins - 1)];
+        k1 = pl->off[(int)pgb_clampd(b1, 0.0, pl->n_bins - 1) + 1];
+    }
+    const double mu = 0.5 * (u0 + u1), mv = 0.5 * (v0 + v1), hu = u1 - mu, hv = v1 - mv;
+    for (int k = k0; k < k1; k++) {
+        const int i = pl->n_bins > 0 ? pl->at[k] : k, j = i > 0 ? i - 1 : pl->n - 1;
+        const double ax = px[j] - mu, ay = py[j] - mv, bx = px[i] - mu, by = py[i] - mv;
+        if ((ax < -hu && bx < -hu) || (ax > hu && bx > hu) || (ay < -hv && by < -hv) || (ay > hv && by > hv)) continue;
+        const double dx = bx - ax, dy = by - ay;
+        const double reach = fabs(half[0] * dy - half[1] * dx) + fabs(half[2] * dy - half[3] * dx);
+        if (fabs(ax * dy - ay * dx) <= reach + pad * (fabs(dx) + fabs(dy))) return true;
+    }
+    return false;
+}
+
 /* Exact point-to-polyline distance test for stroked polygon commands */
 static inline bool pat_pt_on_stroke_poly(const pat_node *pn, const pat_cmd *c, double u, double v) {
     double hw = 0.5 * c->lw;
@@ -872,7 +906,7 @@ typedef struct pat_seen {
     double x, y, px;
     float rgba[4];
     pgb_mat m;
-    int tile[4];
+    double tile[4];
     bool set, asked, blank;
 } pat_seen;
 static pat_seen *pat_seen_new(const pat_dag *dag) {
@@ -1003,17 +1037,18 @@ static void compute_avg_rgba(pat_dag *dag, int idx) {
 }
 
 /* Between texels, and round the cell: the one beside it is the same */
-static inline void pat_soft_at(const pat_node *pn, double u, double v, float out[4]) {
-    const int w = pn->soft_w, h = pn->soft_h;
+static inline void pat_tex_at(const pat_node *pn, const float *tex, double u, double v, float out[4]) {
+    const int w = pn->soft_w, h = pn->soft_h; /* powers of two */
     const float x = (float)((u - pn->bbox[0]) * pn->inv_xstep) * (float)w + 0.5f, y = (float)((v - pn->bbox[1]) * pn->inv_ystep) * (float)h + 0.5f;
     const int ix = (int)x, iy = (int)y;
-    const float fx = x - (float)ix, fy = y - (float)iy;
-    const int xa = (ix + w - 1) % w, xb = ix % w, ya = (iy + h - 1) % h, yb = iy % h;
-    const float *p = pn->soft + 4 * ((size_t)ya * (size_t)w + (size_t)xa), *q = pn->soft + 4 * ((size_t)ya * (size_t)w + (size_t)xb);
-    const float *r = pn->soft + 4 * ((size_t)yb * (size_t)w + (size_t)xa), *s = pn->soft + 4 * ((size_t)yb * (size_t)w + (size_t)xb);
-    const float kp = (1.0f - fx) * (1.0f - fy), kq = fx * (1.0f - fy), kr = (1.0f - fx) * fy, ks = fx * fy;
-    for (int k = 0; k < 4; k++) out[k] = kp * p[k] + kq * q[k] + kr * r[k] + ks * s[k];
+    const pgb_f4 fx = f4_all(x - (float)ix), fy = f4_all(y - (float)iy);
+    const size_t xa = 4u * (size_t)((ix - 1) & (w - 1)), xb = 4u * (size_t)(ix & (w - 1));
+    const float *const p = tex + 4u * (size_t)((iy - 1) & (h - 1)) * (size_t)w, *const q = tex + 4u * (size_t)(iy & (h - 1)) * (size_t)w;
+    const pgb_f4 pa = f4_load(p + xa), qa = f4_load(q + xa);
+    const pgb_f4 pm = f4_add(pa, f4_mul(fx, f4_sub(f4_load(p + xb), pa))), qm = f4_add(qa, f4_mul(fx, f4_sub(f4_load(q + xb), qa)));
+    f4_store(out, f4_add(pm, f4_mul(fy, f4_sub(qm, pm))));
 }
+static inline void pat_soft_at(const pat_node *pn, double u, double v, float out[4]) { pat_tex_at(pn, pn->soft, u, v, out); }
 static inline bool pat_soft_for(const pat_node *pn, double px) {
     return pn->soft && px > 0.99 * pn->soft_px && px < 1.01 * pn->soft_px;
 }
@@ -1156,10 +1191,7 @@ static void sample_pattern_pt_depth(const pat_dag *dag, pat_seen *seen, int pat_
 }
 
 static inline uint32_t pat_pack_rgba(float r, float g, float b) {
-    uint32_t rr = (uint32_t)(pgb_clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f);
-    uint32_t gg = (uint32_t)(pgb_clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f);
-    uint32_t bb = (uint32_t)(pgb_clampf(b, 0.0f, 1.0f) * 255.0f + 0.5f);
-    return rr | (gg << 8) | (bb << 16) | 0xFF000000u;
+    return (uint32_t)pgb_f2u8(r) | ((uint32_t)pgb_f2u8(g) << 8) | ((uint32_t)pgb_f2u8(b) << 16) | 0xFF000000u;
 }
 
 /* Consecutive Fibonacci numbers */
@@ -1187,18 +1219,90 @@ static void pat_soft_row(int y, int wid, void *v) {
     }
 }
 
+/* A turned square is four of half its side: from the averages over those, those over it. Each point is read between
+ * its 4 x 4 neighbours by cubics that go through them, which does not blur */
+enum { WIDE_SIDES = 4 };
+typedef struct pat_wide_ctx { const float *from; float *to; int w, h; double dx[4], dy[4]; } pat_wide_ctx;
+static inline void pat_cubic(float t, float k[4]) {
+    k[0] = t * (-0.5f + t * (1.0f - 0.5f * t));
+    k[1] = 1.0f + t * t * (-2.5f + 1.5f * t);
+    k[2] = t * (0.5f + t * (2.0f - 1.5f * t));
+    k[3] = t * t * (-0.5f + 0.5f * t);
+}
+static void pat_wide_row(int y, int wid, void *v) {
+    (void)wid;
+    const pat_wide_ctx *c = (const pat_wide_ctx *)v;
+    const int w = c->w, h = c->h;
+    float *out = c->to + 4 * (size_t)y * (size_t)w;
+    memset(out, 0, (size_t)w * 4u * sizeof(float));
+    for (int i = 0; i < 4; i++) {
+        const double ax = floor(c->dx[i]), ay = floor(c->dy[i]);
+        const int ix = (int)ax, iy = (int)ay;
+        float kx[4], ky[4];
+        pat_cubic((float)(c->dx[i] - ax), kx);
+        pat_cubic((float)(c->dy[i] - ay), ky);
+        for (int j = 0; j < 4; j++) {
+            const float *row = c->from + 4 * (size_t)((((y + iy + j - 1) % h) + h) % h) * (size_t)w;
+            for (int k = 0; k < 4; k++) {
+                const pgb_f4 f = f4_all(0.25f * ky[j] * kx[k]);
+                int from = (((ix + k - 1) % w) + w) % w;
+                for (int x = 0; x < w; x++) {
+                    f4_store(out + 4 * x, f4_add(f4_load(out + 4 * x), f4_mul(f, f4_load(row + 4 * from))));
+                    if (++from == w) from = 0;
+                }
+            }
+        }
+    }
+}
+static inline const float *pat_wide_for(const pat_node *pn, pgb_mat m) {
+    for (int i = 0; i < pn->n_wide; i++) {
+        const pgb_mat *const w = &pn->wide[i].m;
+        if (fabs(m.a - w->a) + fabs(m.b - w->b) + fabs(m.c - w->c) + fabs(m.d - w->d) <= 0.01 * pn->soft_px) return pn->wide[i].tex;
+    }
+    return NULL;
+}
+static void pat_widen(pat_node *pn, pgb_mat m, int nthreads) {
+    if (pn->n_wide == (int)(sizeof(pn->wide) / sizeof(pn->wide[0])) || pat_wide_for(pn, m)) return;
+    const size_t each = 4u * (size_t)pn->soft_w * (size_t)pn->soft_h;
+    float *wide = (float *)malloc(WIDE_SIDES * each * sizeof(float));
+    if (!wide) return;
+    const double kx = pn->soft_w * pn->inv_xstep, ky = pn->soft_h * pn->inv_ystep;
+    const float *from = pn->soft;
+    double side = 1.0 / (1 << WIDE_SIDES);
+    /* The first one, half as large as the smallest that is kept, takes the place of the next but one until that is made */
+    for (int s = WIDE_SIDES; s >= 0; s--, side *= 2.0) {
+        pat_wide_ctx c = { from, wide + (size_t)(s < WIDE_SIDES ? s : WIDE_SIDES - 2) * each, pn->soft_w, pn->soft_h, { 0 }, { 0 } };
+        double d = 0.25 * side;
+        if (s == WIDE_SIDES) { /* texels are squares that already average: only what is missing */
+            const double texel = 1.0 / sqrt(kx * ky) / pn->soft_px;
+            d = sqrt(fmax(0.0, side * side - texel * texel) / 12.0);
+        }
+        for (int i = 0; i < 4; i++) {
+            const double x = i & 1 ? d : -d, y = i & 2 ? d : -d;
+            c.dx[i] = (m.a * x + m.c * y) * kx;
+            c.dy[i] = (m.b * x + m.d * y) * ky;
+        }
+        pgb_parallel_for_work(c.h, nthreads, (uint64_t)each * 40u, pat_wide_row, &c);
+        from = c.to;
+    }
+    pn->wide[pn->n_wide++] = (struct pat_wide){ m, wide };
+}
 static inline bool pat_mat_even(pgb_mat m) {
     const double a = m.a * m.a + m.b * m.b, b = m.c * m.c + m.d * m.d;
     return fabs(a - b) <= 0.05 * (a + b) && fabs(m.a * m.c + m.b * m.d) <= 0.05 * (a + b);
 }
 
-/* Goes down from the cell seen with pixels of `px` to those that are of the size of a pixel, and averages them once.
+/* Goes down from the cell seen with pixels of `px`, that come to it by `m`, to those that are of the size of a pixel, and averages them once.
  * Only where nothing else is left inside to go down to */
-static void pat_soften(pat_dag *dag, int idx, double px, int depth, uint8_t *seen, int nthreads) {
-    enum { SIDE = 64, PER_PX = 12, WORK = 16384 };
+static void pat_soften(pat_dag *dag, int idx, pgb_mat m, double px, int depth, uint8_t *seen, int nthreads) {
+    enum { SIDE = 96, PER_PX = 16, WORK = 16384, VISITS = 16 };
     pat_node *pn = &dag->pats[idx];
-    if (seen[idx] || depth > 128 || !(px > 0.0) || px > pn->cutoff_px) return;
-    seen[idx] = 1;
+    if (seen[idx] == VISITS || depth > 128 || !(px > 0.0) || px > pn->cutoff_px) return;
+    seen[idx]++;
+    if (pn->soft) { /* by another way */
+        if (pat_soft_for(pn, px)) pat_widen(pn, m, nthreads);
+        return;
+    }
     bool last = true;
     for (int i = 0; i < pn->n_cmds; i++) {
         const pat_cmd *c = &pn->cmds[i];
@@ -1206,7 +1310,7 @@ static void pat_soften(pat_dag *dag, int idx, double px, int depth, uint8_t *see
         const pat_node *sub = &dag->pats[c->sub_pat_idx];
         if (px * sub->inv_scale > sub->cutoff_px) continue;
         last = false;
-        if (pat_mat_even(sub->inv_matrix)) pat_soften(dag, c->sub_pat_idx, px * sub->inv_scale, depth + 1, seen, nthreads);
+        if (pat_mat_even(sub->inv_matrix)) pat_soften(dag, c->sub_pat_idx, pgb_mat_mul(m, sub->inv_matrix), px * sub->inv_scale, depth + 1, seen, nthreads);
     }
     if (!last || px * SIDE < PER_PX * fmax(pn->xstep, pn->ystep)) return;
     int w = 4, h = 4;
@@ -1220,6 +1324,8 @@ static void pat_soften(pat_dag *dag, int idx, double px, int depth, uint8_t *see
     pat_soft_ctx c = { dag, pn, out, w, h, fib[f][0], fib[f][1] };
     pgb_parallel_for(h, nthreads, pat_soft_row, &c);
     pn->soft = out; pn->soft_w = w; pn->soft_h = h; pn->soft_px = px;
+    pat_widen(pn, m, nthreads);
+    dag->has_wide |= pn->n_wide > 0;
 }
 
 typedef struct pat_quad_ctx {
@@ -1231,10 +1337,50 @@ typedef struct pat_quad_ctx {
     float alpha;
     pgb_blend_mode bm;
     const uint8_t *smask;
-    const uint8_t *fill_mask;
+    const uint8_t *fill_mask; /* of the pixels in `box`, or NULL */
+    int box[4];
     bool fast_opaque;
     pat_seen *seen; /* or NULL. Of each task */
 } pat_quad_ctx;
+
+static inline const uint8_t *pat_mask_row(const pat_quad_ctx *c, int y) {
+    return c->fill_mask ? c->fill_mask + (size_t)(y - c->box[1]) * (size_t)(c->box[2] - c->box[0]) : NULL;
+}
+
+/* An opaque colour through the mask alone */
+static inline void pat_put_masked(uint8_t *dp, const uint8_t s[4], uint8_t fm) {
+    if (PGB_LIKELY(fm == 255)) { memcpy(dp, s, 4); return; }
+    const uint32_t inv = 255u - fm;
+    dp[0] = (uint8_t)(((s[0] * fm + 127u) / 255u) + ((dp[0] * inv + 127u) / 255u));
+    dp[1] = (uint8_t)(((s[1] * fm + 127u) / 255u) + ((dp[1] * inv + 127u) / 255u));
+    dp[2] = (uint8_t)(((s[2] * fm + 127u) / 255u) + ((dp[2] * inv + 127u) / 255u));
+    dp[3] = (uint8_t)(fm + ((dp[3] * inv + 127u) / 255u));
+}
+
+/* A premultiplied colour, and what of it goes on each pixel of a row [x0, x1): `each` is 4 to take one for each, 0 for one for all */
+static void pat_put_row(const pat_quad_ctx *c, int y, int x0, int x1, const uint8_t *s, int each) {
+    int rcx0, rcx1;
+    const uint8_t *crow = pgb_surf_clip_row(c->dst, y, &rcx0, &rcx1);
+    if (c->dst->clip && !crow) return;
+    uint8_t *drow = c->dst->rgba + (size_t)y * (size_t)c->dst->w * 4u;
+    const uint8_t *frow = pat_mask_row(c, y);
+    const uint8_t *srow = c->smask ? c->smask + (size_t)y * (size_t)c->dst->w : NULL;
+    const uint32_t alpha_u8 = (uint32_t)(pgb_clampf(c->alpha, 0.0f, 1.0f) * 255.0f + 0.5f);
+    const bool alone = c->bm == PGB_BM_NORMAL && c->alpha >= 0.999f && !c->dst->clip && !c->smask && frow;
+    for (int x = x0; x < x1; x++, s += each) {
+        uint32_t cov = alpha_u8;
+        const uint8_t fm = frow ? frow[x - c->box[0]] : 255;
+        if (fm == 0 || s[3] == 0) continue;
+        if (alone && s[3] == 255) { pat_put_masked(drow + x * 4, s, fm); continue; }
+        if (frow) cov = (cov * fm + 127u) / 255u;
+        if (crow) { uint8_t cv = crow[x - rcx0]; if (cv == 0) continue; cov = (cov * cv + 127u) / 255u; }
+        if (srow) { if (srow[x] == 0) continue; cov = (cov * srow[x] + 127u) / 255u; }
+        const uint8_t sa = (uint8_t)((s[3] * cov + 127u) / 255u);
+        if (sa == 0) continue;
+        const uint8_t sr = (uint8_t)((s[0] * cov + 127u) / 255u), sg = (uint8_t)((s[1] * cov + 127u) / 255u), sb = (uint8_t)((s[2] * cov + 127u) / 255u);
+        pgb_composite_pixel_premul(drow + x * 4, PGB_MIN(sr, sa), PGB_MIN(sg, sa), PGB_MIN(sb, sa), sa, c->bm);
+    }
+}
 
 /* Composite premultiplied tile color (pr, pg, pb, pa) over [x0, x1) x [y0, y1). */
 static inline void pat_fill_tile_solid(const pat_quad_ctx *c, int x0, int y0, int x1, int y1,
@@ -1251,74 +1397,17 @@ static inline void pat_fill_tile_solid(const pat_quad_ctx *c, int x0, int y0, in
         }
         return;
     }
-    const uint8_t *dclip = c->dst->clip;
-    uint8_t pr8 = pgb_f2u8(pr);
-    uint8_t pg8 = pgb_f2u8(pg);
-    uint8_t pb8 = pgb_f2u8(pb);
-    uint8_t pa8 = pgb_f2u8(pa);
-    if (pa8 == 0) return;
-    if (pr8 > pa8) pr8 = pa8;
-    if (pg8 > pa8) pg8 = pa8;
-    if (pb8 > pa8) pb8 = pa8;
-
-    /* Fast path for opaque pattern clipped only by fill_mask (e.g. babel/portada f* hole!) */
-    if (pa8 == 255 && c->bm == PGB_BM_NORMAL && c->alpha >= 0.999f && !dclip && !c->smask && c->fill_mask) {
-        uint32_t col = (uint32_t)pr8 | ((uint32_t)pg8 << 8) | ((uint32_t)pb8 << 16) | 0xFF000000u;
-        for (int y = y0; y < y1; y++) {
-            uint8_t *drow = c->dst->rgba + (size_t)y * (size_t)W * 4u;
-            const uint8_t *frow = c->fill_mask + (size_t)y * (size_t)W;
-            for (int x = x0; x < x1; x++) {
-                uint8_t fm = frow[x];
-                if (fm == 0) continue;
-                uint8_t *dp = drow + x * 4;
-                if (PGB_LIKELY(fm == 255)) {
-                    memcpy(dp, &col, 4);
-                } else {
-                    uint32_t inv = 255u - fm;
-                    dp[0] = (uint8_t)(((pr8 * fm + 127u) / 255u) + ((dp[0] * inv + 127u) / 255u));
-                    dp[1] = (uint8_t)(((pg8 * fm + 127u) / 255u) + ((dp[1] * inv + 127u) / 255u));
-                    dp[2] = (uint8_t)(((pb8 * fm + 127u) / 255u) + ((dp[2] * inv + 127u) / 255u));
-                    dp[3] = (uint8_t)(fm + ((dp[3] * inv + 127u) / 255u));
-                }
-            }
-        }
-        return;
-    }
-
-    uint32_t alpha_u8 = (uint32_t)(pgb_clampf(c->alpha, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint8_t px[4] = { pgb_f2u8(pr), pgb_f2u8(pg), pgb_f2u8(pb), pgb_f2u8(pa) };
+    if (px[3] == 0) return;
+    for (int k = 0; k < 3; k++) px[k] = PGB_MIN(px[k], px[3]);
     int cy0, cy1, cx0_b, cx1_b;
     pgb_surf_clip_bounds(c->dst, &cx0_b, &cy0, &cx1_b, &cy1);
-    int py0 = PGB_MAX(y0, cy0), py1 = PGB_MIN(y1, cy1);
-    int px0 = PGB_MAX(x0, cx0_b), px1 = PGB_MIN(x1, cx1_b);
-    for (int y = py0; y < py1; y++) {
-        uint8_t *drow = c->dst->rgba + (size_t)y * (size_t)W * 4u;
-        int rcx0, rcx1;
-        const uint8_t *crow = pgb_surf_clip_row(c->dst, y, &rcx0, &rcx1);
-        if (dclip && !crow) continue;
-        const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
-        const uint8_t *frow = c->fill_mask ? (c->fill_mask + (size_t)y * (size_t)W) : NULL;
-        for (int x = px0; x < px1; x++) {
-            uint32_t cov = alpha_u8;
-            if (frow) { if (frow[x] == 0) continue; cov = (cov * frow[x] + 127u) / 255u; }
-            if (crow) { uint8_t cv = crow[x - rcx0]; if (cv == 0) continue; cov = (cov * cv + 127u) / 255u; }
-            if (srow) { if (srow[x] == 0) continue; cov = (cov * srow[x] + 127u) / 255u; }
-            if (cov == 0) continue;
-            uint8_t sa = (uint8_t)((pa8 * cov + 127u) / 255u);
-            if (sa == 0) continue;
-            uint8_t sr = (uint8_t)((pr8 * cov + 127u) / 255u);
-            uint8_t sg = (uint8_t)((pg8 * cov + 127u) / 255u);
-            uint8_t sb = (uint8_t)((pb8 * cov + 127u) / 255u);
-            if (sr > sa) sr = sa;
-            if (sg > sa) sg = sa;
-            if (sb > sa) sb = sa;
-            pgb_composite_pixel_premul(drow + x * 4, sr, sg, sb, sa, c->bm);
-        }
-    }
+    for (int y = PGB_MAX(y0, cy0); y < PGB_MIN(y1, cy1); y++) pat_put_row(c, y, PGB_MAX(x0, cx0_b), PGB_MIN(x1, cx1_b), px, 0);
 }
 
-static inline bool pat_tile_fill_mask_empty(const uint8_t *fill_mask, int W, int x0, int y0, int x1, int y1) {
+static inline bool pat_tile_fill_mask_empty(const pat_quad_ctx *c, int x0, int y0, int x1, int y1) {
     for (int y = y0; y < y1; y++) {
-        const uint8_t *row = fill_mask + (size_t)y * (size_t)W + (size_t)x0;
+        const uint8_t *row = pat_mask_row(c, y) + (x0 - c->box[0]);
         int n = x1 - x0;
         int x = 0;
         for (; x + 8 <= n; x += 8) {
@@ -1334,7 +1423,7 @@ static inline bool pat_tile_fill_mask_empty(const uint8_t *fill_mask, int W, int
 }
 
 /* Whether it is known that a pattern paints nothing in those pixels. `d2p` goes from them to its space */
-static bool pat_blank_at(const pat_quad_ctx *c, int pat, pgb_mat d2p, double px_sz, const int tile[4], int depth) {
+static bool pat_blank_at(const pat_quad_ctx *c, int pat, pgb_mat d2p, double px_sz, const double tile[4], int depth) {
     const pat_node *const pn = &c->dag->pats[pat];
     if (depth >= 128 || px_sz > pn->cutoff_px || pn->soft) return pn->avg_rgba[3] == 0.0f;
     pat_seen *const s = c->seen ? &c->seen[pat] : NULL;
@@ -1372,39 +1461,37 @@ static bool pat_blank_at(const pat_quad_ctx *c, int pat, pgb_mat d2p, double px_
     return blank;
 }
 
-static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, double px_sz,
-                               int x0, int y0, int x1, int y1, int depth) {
-    /* Instant empty-tile cull when clipped by fill_mask (skips margins & even-odd holes in babel/portada!) */
-    if (c->fill_mask) {
-        if (x1 - x0 == 1 && y1 - y0 == 1) {
-            if (c->fill_mask[(size_t)y0 * (size_t)c->dst->w + (size_t)x0] == 0) return;
-        } else if (pat_tile_fill_mask_empty(c->fill_mask, c->dst->w, x0, y0, x1, y1)) {
-            return;
-        }
-    }
+/* Where a tile of the page has got to in the patterns: the one it is in, how it goes to its space, and the size of a pixel there */
+typedef struct pat_place { pgb_mat d2p; double px; int pat, depth; } pat_place;
 
+/* Goes down with a tile while it is within one thing alone. True: it is of one colour, or known as a whole. `side`: that of
+ * the tile is of 1 / 2^side pixels; or < 0, it is larger */
+static bool pat_tile_down(const pat_quad_ctx *c, pat_place *at, double x0, double y0, double x1, double y1, int side, float out[4]) {
     const pat_dag *dag = c->dag;
+    int cur_pat = at->pat, depth = at->depth;
+    pgb_mat d2p = at->d2p;
+    double px_sz = at->px;
     for (; depth < 128; depth++) {
         const pat_node *pn = &dag->pats[cur_pat];
         if (px_sz > pn->cutoff_px) {
-            pat_fill_tile_solid(c, x0, y0, x1, y1,
-                                pn->avg_rgba[0], pn->avg_rgba[1], pn->avg_rgba[2], pn->avg_rgba[3]);
-            return;
+            memcpy(out, pn->avg_rgba, sizeof(pn->avg_rgba));
+            return true;
         }
 
-        double cx0 = d2p.a * x0 + d2p.c * y0 + d2p.e;
-        double cy0 = d2p.b * x0 + d2p.d * y0 + d2p.f;
-        double cx1 = d2p.a * x1 + d2p.c * y0 + d2p.e;
-        double cy1 = d2p.b * x1 + d2p.d * y0 + d2p.f;
-        double cx2 = d2p.a * x1 + d2p.c * y1 + d2p.e;
-        double cy2 = d2p.b * x1 + d2p.d * y1 + d2p.f;
-        double cx3 = d2p.a * x0 + d2p.c * y1 + d2p.e;
-        double cy3 = d2p.b * x0 + d2p.d * y1 + d2p.f;
+        const float *const wide = pn->n_wide ? pat_wide_for(pn, d2p) : NULL;
+        if (wide) {
+            if (side < 0) break;
+            const double mx = 0.5 * (x0 + x1), my = 0.5 * (y0 + y1);
+            const double u = mod_cell_fast_d(d2p.a * mx + d2p.c * my + d2p.e, pn->bbox[0], pn->xstep, pn->inv_xstep);
+            const double v = mod_cell_fast_d(d2p.b * mx + d2p.d * my + d2p.f, pn->bbox[1], pn->ystep, pn->inv_ystep);
+            pat_tex_at(pn, wide + (size_t)side * 4u * (size_t)pn->soft_w * (size_t)pn->soft_h, u, v, out);
+            return true;
+        }
 
-        double minx = fmin(fmin(cx0, cx1), fmin(cx2, cx3));
-        double maxx = fmax(fmax(cx0, cx1), fmax(cx2, cx3));
-        double miny = fmin(fmin(cy0, cy1), fmin(cy2, cy3));
-        double maxy = fmax(fmax(cy0, cy1), fmax(cy2, cy3));
+        const double hx = 0.5 * (x1 - x0), hy = 0.5 * (y1 - y0), mx = x0 + hx, my = y0 + hy;
+        const double hu = fabs(d2p.a) * hx + fabs(d2p.c) * hy, hv = fabs(d2p.b) * hx + fabs(d2p.d) * hy;
+        const double mu = d2p.a * mx + d2p.c * my + d2p.e, mv = d2p.b * mx + d2p.d * my + d2p.f;
+        const double minx = mu - hu, maxx = mu + hu, miny = mv - hv, maxy = mv + hv;
 
         double tx = floor((minx - pn->bbox[0]) * pn->inv_xstep);
         double tx2 = floor((maxx - pn->bbox[0]) * pn->inv_xstep);
@@ -1418,7 +1505,8 @@ static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, 
 
         if (!pn->full_bbox) {
             if (u1 <= pn->bbox[0] || u0 >= pn->bbox[2] || v1 <= pn->bbox[1] || v0 >= pn->bbox[3]) {
-                return;
+                memset(out, 0, 4 * sizeof(*out));
+                return true;
             }
             if (u0 < pn->bbox[0] || u1 > pn->bbox[2] || v0 < pn->bbox[1] || v1 > pn->bbox[3]) {
                 break;
@@ -1442,16 +1530,16 @@ static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, 
                                    (u1 <= cmd->x0 + hw || u0 >= cmd->x1 - hw ||
                                     v1 <= cmd->y0 + hw || v0 >= cmd->y1 - hw);
                     if (on_edge) {
-                        pat_fill_tile_solid(c, x0, y0, x1, y1, cmd->r, cmd->g, cmd->b, 1.0f);
-                        return;
+                        out[0] = cmd->r; out[1] = cmd->g; out[2] = cmd->b; out[3] = 1.0f;
+                        return true;
                     }
                     straddles = true;
                     break;
                 }
             } else if (cmd->kind == PAT_CMD_FILL_RECT) {
                 if (u0 >= cmd->x0 && u1 <= cmd->x1 && v0 >= cmd->y0 && v1 <= cmd->y1) {
-                    pat_fill_tile_solid(c, x0, y0, x1, y1, cmd->r, cmd->g, cmd->b, 1.0f);
-                    return;
+                    out[0] = cmd->r; out[1] = cmd->g; out[2] = cmd->b; out[3] = 1.0f;
+                    return true;
                 }
                 if (!(u1 <= cmd->x0 || u0 >= cmd->x1 || v1 <= cmd->y0 || v0 >= cmd->y1)) {
                     straddles = true;
@@ -1462,7 +1550,7 @@ static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, 
                 const pat_node *const in = &dag->pats[cmd->sub_pat_idx];
                 if (i > 0 && !in->is_opaque) {
                     const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -ox, -oy };
-                    const int tile[4] = { x0, y0, x1, y1 };
+                    const double tile[4] = { x0, y0, x1, y1 };
                     if (pat_blank_at(c, cmd->sub_pat_idx, pgb_mat_mul(pgb_mat_mul(d2p, shift), in->inv_matrix), px_sz * in->inv_scale, tile, depth + 1)) continue;
                 }
                 if (u0 >= cmd->x0 && u1 <= cmd->x1 && v0 >= cmd->y0 && v1 <= cmd->y1) {
@@ -1473,19 +1561,29 @@ static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, 
                 straddles = true;
                 break;
             } else {
-                /* General polygon or stroked polygon command: conservative AABB straddle check */
-                double pad = (cmd->kind == PAT_CMD_STROKE_POLY) ? (0.5 * cmd->lw) : 0.0;
-                if (!(u1 <= cmd->x0 - pad || u0 >= cmd->x1 + pad ||
-                      v1 <= cmd->y0 - pad || v0 >= cmd->y1 + pad)) {
+                const bool stroke = cmd->kind == PAT_CMD_STROKE_POLY;
+                const double pad = stroke ? 0.5 * cmd->lw : 0.0;
+                if (u1 <= cmd->x0 - pad || u0 >= cmd->x1 + pad || v1 <= cmd->y0 - pad || v0 >= cmd->y1 + pad) continue;
+                const double half[4] = { d2p.a * hx, d2p.b * hx, d2p.c * hy, d2p.d * hy };
+                if (pat_poly_crosses(pn, cmd, u0, v0, u1, v1, half, pad)) {
                     straddles = true;
                     break;
                 }
+                if (stroke || !pat_pt_in_poly(pn, cmd, 0.5 * (u0 + u1), 0.5 * (v0 + v1))) continue;
+                if (cmd->kind == PAT_CMD_FILL_POLY) {
+                    out[0] = cmd->r; out[1] = cmd->g; out[2] = cmd->b; out[3] = 1.0f;
+                    return true;
+                }
+                found_sub = cmd->sub_pat_idx;
+                found_sub_cmd = i;
+                break;
             }
         }
         if (straddles) break;
         if (found_sub < 0) {
             /* Strictly misses all commands -> transparent cell background! */
-            return;
+            memset(out, 0, 4 * sizeof(*out));
+            return true;
         }
         /* If sub-pattern has transparency AND earlier cmds overlap [u0,u1]x[v0,v1], subdivide instead of tail-descending */
         if (!dag->pats[found_sub].is_opaque && found_sub_cmd > 0) {
@@ -1508,49 +1606,207 @@ static void pat_eval_tile_quad(const pat_quad_ctx *c, int cur_pat, pgb_mat d2p, 
         px_sz *= dag->pats[found_sub].inv_scale;
         cur_pat = found_sub;
     }
+    *at = (pat_place){ d2p, px_sz, cur_pat, depth };
+    return false;
+}
 
-    int tw = x1 - x0, th = y1 - y0;
-    if (tw > 1 || th > 1) {
+/* `n` points in a square, of a Fibonacci lattice: no two share a row or a column, so an edge at any angle gets n
+ * different coverages (a regular 4x4 grid only has 5 for an upright one) */
+static inline void pat_lattice(const pat_quad_ctx *c, const pat_place *at, double x0, double y0, double size, int n, int step, double sum[4]) {
+    const pat_dag *dag = c->dag;
+    const pgb_mat d2p = at->d2p;
+    const double each = size / n;
+    double s[4] = { 0.0, 0.0, 0.0, 0.0 };
+    for (int k = 0, t = 0; k < n; k++) {
+        const double px = x0 + (k + 0.5) * each, py = y0 + (t + 0.5) * each;
+        t += step;
+        if (t >= n) t -= n;
+        const double x = d2p.a * px + d2p.c * py + d2p.e, y = d2p.b * px + d2p.d * py + d2p.f;
+        float v[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        if (PGB_LIKELY(dag->fast_opaque_rects)) sample_pattern_pt_fast(dag, at->pat, x, y, at->px, at->depth, v);
+        else sample_pattern_pt_depth(dag, c->seen, at->pat, x, y, at->px, at->depth, v);
+        for (int i = 0; i < 4; i++) s[i] += v[i];
+    }
+    for (int i = 0; i < 4; i++) sum[i] += s[i] * (size * size / n);
+}
+
+#ifndef LEAF_N
+#define LEAF_N 8
+#define LEAF_STEP 5
+#define LEAF_SIDE 3
+#endif
+/* What a pixel, or a part of it, that crosses edges is on the whole: by quarters, down to what is within one thing alone
+ * and to eighths of a pixel. Most of it is averages that are known, and only what the edges cross is sampled */
+static void pat_pixel_parts(const pat_quad_ctx *c, const pat_place *at, double x0, double y0, int side, double sum[4]) {
+    const double half = 0.5 / (1 << side);
+    side++;
+    for (int i = 0; i < 4; i++) {
+        const double x = x0 + (i & 1 ? half : 0.0), y = y0 + (i & 2 ? half : 0.0);
+        pat_place in = *at;
+        float v[4];
+        if (pat_tile_down(c, &in, x, y, x + half, y + half, side, v)) for (int k = 0; k < 4; k++) sum[k] += v[k] * (half * half);
+        else if (side < LEAF_SIDE) pat_pixel_parts(c, &in, x, y, side, sum);
+        else pat_lattice(c, &in, x, y, half, LEAF_N, LEAF_STEP, sum);
+    }
+}
+
+/* A part of a pixel with straight sides, in the space of a pattern, and how much of the pixel one unit of it is */
+enum { PIECE_PTS = 24 };
+typedef struct pat_piece { double x[PIECE_PTS], y[PIECE_PTS], each; int n; } pat_piece;
+
+/* Cuts it at x = at, or y = at if `by_y`: what is below stays, and what is above goes to `up` */
+static void pat_piece_cut(pat_piece *p, bool by_y, double at, pat_piece *up) {
+    const pat_piece in = *p;
+    const double *const k = by_y ? in.y : in.x;
+    p->n = up->n = 0;
+    up->each = in.each;
+    for (int i = 0, j = in.n - 1; i < in.n; j = i++) {
+        if ((k[i] < at) != (k[j] < at)) {
+            const double t = (at - k[j]) / (k[i] - k[j]);
+            const double x = by_y ? in.x[j] + t * (in.x[i] - in.x[j]) : at, y = by_y ? at : in.y[j] + t * (in.y[i] - in.y[j]);
+            p->x[p->n] = up->x[up->n] = x;
+            p->y[p->n++] = up->y[up->n++] = y;
+        }
+        pat_piece *const to = k[i] < at ? p : up;
+        to->x[to->n] = in.x[i];
+        to->y[to->n++] = in.y[i];
+    }
+}
+
+/* What a piece is on the whole in a pattern where everything is rectangles: it is cut along their sides and those of the
+ * cells until each part is within one thing alone. Exact at any angle; after `cuts`, a point of each part does */
+static void pat_piece_sum(const pat_dag *dag, pat_piece *p, int pat, double px, int depth, int *cuts, double sum[4]) {
+    for (; depth < 128; depth++) {
+        const pat_node *pn = &dag->pats[pat];
+        double u0 = 1e300, v0 = 1e300, u1 = -1e300, v1 = -1e300, area = 0.0;
+        for (int i = 0, j = p->n - 1; i < p->n; j = i++) {
+            u0 = PGB_MIN(u0, p->x[i]); u1 = PGB_MAX(u1, p->x[i]);
+            v0 = PGB_MIN(v0, p->y[i]); v1 = PGB_MAX(v1, p->y[i]);
+            area += (p->x[j] - p->x[0]) * (p->y[i] - p->y[0]) - (p->x[i] - p->x[0]) * (p->y[j] - p->y[0]);
+        }
+        area = 0.5 * fabs(area) * p->each;
+        const double eps = 1e-7 * px;
+        u0 += eps; v0 += eps; u1 -= eps; v1 -= eps;
+        if (!(u1 > u0 && v1 > v0)) return;
+        const float *ink = NULL;
+        float solid[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        double at = 0.0;
+        bool cut = false, by_y = false;
+#define CUT_AT(lo, hi, where, is_y) if (!cut && (where) > (lo) && (where) < (hi)) { cut = true; by_y = (is_y); at = (where); }
+        if (px > pn->cutoff_px) ink = pn->avg_rgba;
+        else {
+            const double tx = floor((u0 - pn->bbox[0]) * pn->inv_xstep), ty = floor((v0 - pn->bbox[1]) * pn->inv_ystep);
+            CUT_AT(u0, u1, pn->bbox[0] + (tx + 1.0) * pn->xstep, false)
+            CUT_AT(v0, v1, pn->bbox[1] + (ty + 1.0) * pn->ystep, true)
+            const double ox = tx * pn->xstep, oy = ty * pn->ystep;
+            int sub = -1;
+            if (!cut) {
+                for (int i = 0; i < p->n; i++) { p->x[i] -= ox; p->y[i] -= oy; }
+                u0 -= ox; u1 -= ox; v0 -= oy; v1 -= oy;
+                CUT_AT(u0, u1, pn->bbox[2], false)
+                CUT_AT(v0, v1, pn->bbox[3], true)
+                if (!cut && (u0 >= pn->bbox[2] || v0 >= pn->bbox[3])) return;
+            }
+            for (int i = pn->n_cmds - 1; i >= 0 && !cut && !ink && sub < 0; i--) {
+                const pat_cmd *const c = &pn->cmds[i];
+                const bool ring = c->kind == PAT_CMD_STROKE_RECT;
+                const double hw = ring ? 0.5 * c->lw : 0.0;
+                if (u1 <= c->x0 - hw || u0 >= c->x1 + hw || v1 <= c->y0 - hw || v0 >= c->y1 + hw) continue;
+                if (ring && u0 >= c->x0 + hw && u1 <= c->x1 - hw && v0 >= c->y0 + hw && v1 <= c->y1 - hw) continue;
+                CUT_AT(u0, u1, c->x0 - hw, false)
+                CUT_AT(u0, u1, c->x1 + hw, false)
+                CUT_AT(v0, v1, c->y0 - hw, true)
+                CUT_AT(v0, v1, c->y1 + hw, true)
+                if (ring && c->x0 + hw < c->x1 - hw && c->y0 + hw < c->y1 - hw && /* some of the hole */
+                    u1 > c->x0 + hw && u0 < c->x1 - hw && v1 > c->y0 + hw && v0 < c->y1 - hw) {
+                    CUT_AT(u0, u1, c->x0 + hw, false)
+                    CUT_AT(u0, u1, c->x1 - hw, false)
+                    CUT_AT(v0, v1, c->y0 + hw, true)
+                    CUT_AT(v0, v1, c->y1 - hw, true)
+                }
+                if (cut) break;
+                if (c->kind == PAT_CMD_FILL_SUBPAT_RECT) { sub = c->sub_pat_idx; break; }
+                solid[0] = c->r; solid[1] = c->g; solid[2] = c->b;
+                ink = solid;
+            }
+            if (!cut && sub >= 0) {
+                const pat_node *const in = &dag->pats[sub];
+                const pgb_mat m = in->inv_matrix;
+                for (int i = 0; i < p->n; i++) {
+                    const double x = p->x[i], y = p->y[i];
+                    p->x[i] = m.a * x + m.c * y + m.e;
+                    p->y[i] = m.b * x + m.d * y + m.f;
+                }
+                p->each /= fabs(m.a * m.d - m.b * m.c);
+                px *= in->inv_scale;
+                pat = sub;
+                continue;
+            }
+            if (!cut && !ink) return;
+        }
+#undef CUT_AT
+        if (ink) {
+            for (int k = 0; k < 4; k++) sum[k] += ink[k] * area;
+            return;
+        }
+        if (--*cuts < 0 || p->n > PIECE_PTS - 2) {
+            double x = 0.0, y = 0.0;
+            for (int i = 0; i < p->n; i++) { x += p->x[i] / p->n; y += p->y[i] / p->n; }
+            float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            sample_pattern_pt_depth(dag, NULL, pat, x, y, px, depth, v);
+            for (int k = 0; k < 4; k++) sum[k] += v[k] * area;
+            return;
+        }
+        pat_piece up;
+        pat_piece_cut(p, by_y, at, &up);
+        if (up.n >= 3) pat_piece_sum(dag, &up, pat, px, depth, cuts, sum);
+        if (p->n < 3) return;
+        depth--;
+    }
+}
+
+static void pat_eval_tile_quad(const pat_quad_ctx *c, const pat_place *from, int x0, int y0, int x1, int y1) {
+    if (c->fill_mask && pat_tile_fill_mask_empty(c, x0, y0, x1, y1)) return;
+
+    const int tw = x1 - x0, th = y1 - y0;
+    const bool one = tw == 1 && th == 1;
+    pat_place at = *from;
+    float v[4];
+    if (pat_tile_down(c, &at, x0, y0, x1, y1, one ? 0 : -1, v)) {
+        pat_fill_tile_solid(c, x0, y0, x1, y1, v[0], v[1], v[2], v[3]);
+        return;
+    }
+    if (!one) {
         int mx = (tw > 1) ? (x0 + tw / 2) : x1;
         int my = (th > 1) ? (y0 + th / 2) : y1;
-        pat_eval_tile_quad(c, cur_pat, d2p, px_sz, x0, y0, mx, my, depth);
-        if (mx < x1) pat_eval_tile_quad(c, cur_pat, d2p, px_sz, mx, y0, x1, my, depth);
-        if (my < y1) pat_eval_tile_quad(c, cur_pat, d2p, px_sz, x0, my, mx, y1, depth);
-        if (mx < x1 && my < y1) pat_eval_tile_quad(c, cur_pat, d2p, px_sz, mx, my, x1, y1, depth);
+        pat_eval_tile_quad(c, &at, x0, y0, mx, my);
+        if (mx < x1) pat_eval_tile_quad(c, &at, mx, y0, x1, my);
+        if (my < y1) pat_eval_tile_quad(c, &at, x0, my, mx, y1);
+        if (mx < x1 && my < y1) pat_eval_tile_quad(c, &at, mx, my, x1, y1);
         return;
     }
 
-    /* Boundary pixel: Fibonacci lattice. No two points share a row or a column, so an edge at any angle gets
-     * PAT_LATTICE_N different coverages (a regular 4x4 grid only has 5 for an upright one) */
-    double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
-    const double inv_n = 1.0 / PAT_LATTICE_N;
-    for (int k = 0, t = 0; k < PAT_LATTICE_N; k++) {
-        double px = (double)x0 + (k + 0.5) * inv_n, py = (double)y0 + (t + 0.5) * inv_n;
-        t += PAT_LATTICE_STEP;
-        if (t >= PAT_LATTICE_N) t -= PAT_LATTICE_N;
-        double x = d2p.a * px + d2p.c * py + d2p.e, y = d2p.b * px + d2p.d * py + d2p.f;
-        float v[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-        if (PGB_LIKELY(dag->fast_opaque_rects)) sample_pattern_pt_fast(dag, cur_pat, x, y, px_sz, depth, v);
-        else sample_pattern_pt_depth(dag, c->seen, cur_pat, x, y, px_sz, depth, v);
-        sr += v[0]; sg += v[1]; sb += v[2]; sa += v[3];
-    }
-    pat_fill_tile_solid(c, x0, y0, x1, y1, (float)(sr * inv_n), (float)(sg * inv_n), (float)(sb * inv_n), (float)(sa * inv_n));
+    double sum[4] = { 0.0, 0.0, 0.0, 0.0 };
+    if (c->dag->only_rects) {
+        const pgb_mat m = at.d2p;
+        pat_piece p = { .n = 4, .each = 1.0 / fabs(m.a * m.d - m.b * m.c) };
+        for (int i = 0; i < 4; i++) pgb_mat_apply(m, x0 + (i == 1 || i == 2), y0 + (i >= 2), &p.x[i], &p.y[i]);
+        int cuts = 256;
+        pat_piece_sum(c->dag, &p, at.pat, at.px, at.depth, &cuts, sum);
+    } else if (c->dag->has_wide) pat_pixel_parts(c, &at, x0, y0, 0, sum);
+    else pat_lattice(c, &at, x0, y0, 1.0, PAT_LATTICE_N, PAT_LATTICE_STEP, sum);
+    pat_fill_tile_solid(c, x0, y0, x1, y1, (float)sum[0], (float)sum[1], (float)sum[2], (float)sum[3]);
 }
 
+static int pat_strip_rows(const pat_quad_ctx *c) { return c->dst->h <= 256 ? 8 : 16; }
+static int pat_strips(const pat_quad_ctx *c) { return (c->box[3] - c->box[1] + pat_strip_rows(c) - 1) / pat_strip_rows(c); }
 static void pat_quad_strip_task(int strip_idx, int wid, void *v) {
     (void)wid;
     pat_quad_ctx own = *(const pat_quad_ctx *)v, *const c = &own;
     own.seen = pat_seen_new(own.dag);
-    int sh = (c->dst->h <= 256) ? 8 : 16;
-    int y0 = strip_idx * sh;
-    int y1 = y0 + sh;
-    if (y1 > c->dst->h) y1 = c->dst->h;
-    int W = c->dst->w;
-    for (int x0 = 0; x0 < W; x0 += 16) {
-        int x1 = x0 + 16;
-        if (x1 > W) x1 = W;
-        pat_eval_tile_quad(c, c->start_pat, c->dev_to_start, c->start_px_size, x0, y0, x1, y1, 0);
-    }
+    const pat_place from = { c->dev_to_start, c->start_px_size, c->start_pat, 0 };
+    const int y0 = c->box[1] + strip_idx * pat_strip_rows(c), y1 = PGB_MIN(y0 + pat_strip_rows(c), c->box[3]);
+    for (int x0 = c->box[0]; x0 < c->box[2]; x0 += 16) pat_eval_tile_quad(c, &from, x0, y0, PGB_MIN(x0 + 16, c->box[2]), y1);
     free(own.seen);
 }
 
@@ -1583,68 +1839,71 @@ static void pat_tile_rep_task(int bidx, int wid, void *v) {
     }
 }
 
-int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_obj,
-                              pgb_mat page_to_dev, pgb_mat ctm,
-                              const pgb_path *clip_path, bool even_odd,
-                              float uncol_r, float uncol_g, float uncol_b,
-                              pgb_surface *dst,
-                              double alpha, pgb_blend_mode bm, const uint8_t *smask,
-                              int nthreads) {
-    for (size_t i = 0; pat_obj_num > 0 && i < sizeof(doc->pat_general) / sizeof(doc->pat_general[0]); i++) {
-        if (doc->pat_general[i] == pat_obj_num) return 1;
-    }
-    pat_dag dag;
-    memset(&dag, 0, sizeof(dag));
-    dag.doc = doc;
-    dag.uncol_r = uncol_r;
-    dag.uncol_g = uncol_g;
-    dag.uncol_b = uncol_b;
+/* What it takes to draw a pattern on w x h pixels: its cells, with averages, and the one to start from. 1 if it is not one for
+ * this, < 0 if it cannot be drawn; of the cells nothing is left then */
+static int pat_prepare(pgb_doc *doc, pat_dag *dag, int pat_obj_num, const pgb_obj *pat_obj, pgb_mat page_to_dev,
+                       float uncol_r, float uncol_g, float uncol_b, int w, int h, pat_place *start, int nthreads) {
+    *dag = (pat_dag){ 0 };
+    dag->doc = doc;
+    dag->uncol_r = uncol_r;
+    dag->uncol_g = uncol_g;
+    dag->uncol_b = uncol_b;
 
-    int root_idx = pat_dag_load(&dag, pat_obj_num, pat_obj);
-    if (dag.unsupported) {
-        pat_dag_free(&dag);
+    int root_idx = pat_dag_load(dag, pat_obj_num, pat_obj);
+    if (dag->unsupported) {
+        pat_dag_free(dag);
         if (pat_obj_num > 0) {
             const int cap = (int)(sizeof(doc->pat_general) / sizeof(doc->pat_general[0]));
             doc->pat_general[doc->pat_general_len++ % cap] = pat_obj_num;
         }
         return 1;
     }
-    if (root_idx < 0 || !dag.pats[root_idx].valid ||
-        dag.pats[root_idx].xstep <= 0.0 || dag.pats[root_idx].ystep <= 0.0) {
-        pat_dag_free(&dag);
+    if (root_idx < 0 || !dag->pats[root_idx].valid ||
+        dag->pats[root_idx].xstep <= 0.0 || dag->pats[root_idx].ystep <= 0.0) {
+        pat_dag_free(dag);
         return -1;
     }
 
-    compute_avg_rgba(&dag, root_idx);
-    dag.fast_opaque_rects = true;
-    for (int i = 0; i < dag.n_pats; i++) {
-        if (!dag.pats[i].is_opaque || dag.pats[i].has_poly || !dag.pats[i].full_bbox) {
-            dag.fast_opaque_rects = false;
-            break;
-        }
-    }
-
     /* Per ISO 32000 §8.7.3.1, Pattern Matrix maps pattern space to initial page space (`page_to_dev`). */
-    pgb_mat pat_to_dev = pgb_mat_mul(dag.pats[root_idx].matrix, page_to_dev);
+    pgb_mat pat_to_dev = pgb_mat_mul(dag->pats[root_idx].matrix, page_to_dev);
     pgb_mat dev_to_pat;
     if (!pgb_mat_invert(pat_to_dev, &dev_to_pat)) {
-        pat_dag_free(&dag);
+        pat_dag_free(dag);
         return -1;
     }
 
     /* Curves and slanted lines with no patterns within: drawn once, and right, as any other content. Sampling is for the
      * patterns that go on inside, and for cells as small as a pixel */
-    const pat_node *top = &dag.pats[root_idx];
-    if (top->has_poly && dag.n_pats == 1 && top->xstep * hypot(pat_to_dev.a, pat_to_dev.b) >= 2.0 &&
+    const pat_node *top = &dag->pats[root_idx];
+    if (top->has_poly && dag->n_pats == 1 && top->xstep * hypot(pat_to_dev.a, pat_to_dev.b) >= 2.0 &&
         top->ystep * hypot(pat_to_dev.c, pat_to_dev.d) >= 2.0) {
-        pat_dag_free(&dag);
+        pat_dag_free(dag);
         return 1;
     }
     /* Narrower than a pixel one way but not the other: neither its average nor points of it */
     const double wide = top->xstep * hypot(pat_to_dev.a, pat_to_dev.b), high = top->ystep * hypot(pat_to_dev.c, pat_to_dev.d);
-    if (dag.n_pats == 1 && fmin(wide, high) < 0.5 && fmax(wide, high) >= 0.5) {
-        pat_dag_free(&dag);
+    if (dag->n_pats == 1 && fmin(wide, high) < 0.5 && fmax(wide, high) >= 0.5) {
+        pat_dag_free(dag);
         return 1;
+    }
+
+    compute_avg_rgba(dag, root_idx);
+    dag->fast_opaque_rects = true;
+    for (int i = 0; i < dag->n_pats; i++) {
+        if (!dag->pats[i].is_opaque || dag->pats[i].has_poly || !dag->pats[i].full_bbox) {
+            dag->fast_opaque_rects = false;
+            break;
+        }
+    }
+    dag->only_rects = true;
+    for (int i = 0; i < dag->n_pats && dag->only_rects; i++) {
+        const pat_node *const pn = &dag->pats[i];
+        if (pn->has_poly || pn->bbox[2] - pn->bbox[0] > pn->xstep * (1.0 + 1e-9) || pn->bbox[3] - pn->bbox[1] > pn->ystep * (1.0 + 1e-9)) dag->only_rects = false;
+        for (int k = 0; k < pn->n_cmds; k++) {
+            const pat_cmd *const cmd = &pn->cmds[k];
+            if (cmd->kind != PAT_CMD_FILL_RECT && cmd->kind != PAT_CMD_STROKE_RECT &&
+                (cmd->kind != PAT_CMD_FILL_SUBPAT_RECT || (k > 0 && !dag->pats[cmd->sub_pat_idx].is_opaque))) dag->only_rects = false;
+        }
     }
 
     /* Exact scale-skipping for extreme zooms (e.g. 10^20x!) */
@@ -1653,12 +1912,12 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
     double cur_px = pgb_mat_scale(cur_d2p);
 
     for (int skip = 0; skip < 128; skip++) {
-        const pat_node *pn = &dag.pats[cur_pat];
+        const pat_node *pn = &dag->pats[cur_pat];
         double cx[4], cy[4];
         pgb_mat_apply(cur_d2p, 0, 0, &cx[0], &cy[0]);
-        pgb_mat_apply(cur_d2p, dst->w, 0, &cx[1], &cy[1]);
-        pgb_mat_apply(cur_d2p, dst->w, dst->h, &cx[2], &cy[2]);
-        pgb_mat_apply(cur_d2p, 0, dst->h, &cx[3], &cy[3]);
+        pgb_mat_apply(cur_d2p, w, 0, &cx[1], &cy[1]);
+        pgb_mat_apply(cur_d2p, w, h, &cx[2], &cy[2]);
+        pgb_mat_apply(cur_d2p, 0, h, &cx[3], &cy[3]);
         double minx = fmin(fmin(cx[0], cx[1]), fmin(cx[2], cx[3]));
         double maxx = fmax(fmax(cx[0], cx[1]), fmax(cx[2], cx[3]));
         double miny = fmin(fmin(cy[0], cy[1]), fmin(cy[2], cy[3]));
@@ -1711,13 +1970,172 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
             }
         }
         if (blocked || found_sub < 0) break;
-        if (!dag.pats[found_sub].is_opaque && found_sub_cmd > 0) break;
+        if (!dag->pats[found_sub].is_opaque && found_sub_cmd > 0) break;
 
         pgb_mat shift = { 1, 0, 0, 1, -ox, -oy };
         pgb_mat local_d2p = pgb_mat_mul(cur_d2p, shift);
-        cur_d2p = pgb_mat_mul(local_d2p, dag.pats[found_sub].inv_matrix);
+        cur_d2p = pgb_mat_mul(local_d2p, dag->pats[found_sub].inv_matrix);
         cur_px = pgb_mat_scale(cur_d2p);
         cur_pat = found_sub;
+    }
+
+    if ((size_t)w * (size_t)h >= 4096 && pat_mat_even(cur_d2p) && !(dag->only_rects && dag->n_pats == 1)) {
+        uint8_t *seen = (uint8_t *)calloc((size_t)dag->n_pats, 1);
+        if (seen) pat_soften(dag, cur_pat, cur_d2p, cur_px, 0, seen, nthreads);
+        free(seen);
+    }
+    *start = (pat_place){ cur_d2p, cur_px, cur_pat, 0 };
+    return 0;
+}
+
+/* The page as a pattern paints it, in tiles of 16 x 16 that are drawn when something first shows them: from the second
+ * object that it fills, however many there are */
+enum { PAT_LAYERS = 64, PAT_LAYER_PX = 40 * 1024 * 1024, PAT_TILE = 16 };
+typedef struct pat_layer {
+    int num, w, h, state; /* 0: seen once, 1: ready, -1: not for this */
+    int refused;          /* what pat_prepare said, if that is why */
+    pgb_mat m;
+    uint32_t last;
+    bool bare;            /* uncoloured: only its alpha matters */
+    pat_dag dag;
+    pat_place start;
+    uint8_t *rgba, *done;
+} pat_layer;
+struct pgb_pat_layers { pat_layer at[PAT_LAYERS]; uint32_t uses; size_t px; /* of those ready */ };
+
+static void pat_layer_drop(struct pgb_pat_layers *all, pat_layer *l) {
+    if (l->state == 1) {
+        pat_dag_free(&l->dag);
+        all->px -= (size_t)l->w * (size_t)l->h;
+    }
+    free(l->rgba);
+    free(l->done);
+    *l = (pat_layer){ 0 };
+}
+void pgb_pat_layers_free(pgb_doc *doc) {
+    for (int i = 0; doc->pat_layers && i < PAT_LAYERS; i++) pat_layer_drop(doc->pat_layers, &doc->pat_layers->at[i]);
+    free(doc->pat_layers);
+    doc->pat_layers = NULL;
+}
+
+static pat_layer *pat_layer_for(pgb_doc *doc, int num, const pgb_obj *obj, pgb_mat m, int w, int h, int nthreads) {
+    const size_t px = (size_t)w * (size_t)h;
+    if (num <= 0 || pgb_in_parallel() || px > PAT_LAYER_PX / 2) return NULL;
+    if (!doc->pat_layers && !(doc->pat_layers = (struct pgb_pat_layers *)calloc(1, sizeof(struct pgb_pat_layers)))) return NULL;
+    struct pgb_pat_layers *const all = doc->pat_layers;
+    int64_t type = 1;
+    pgb_obj_as_int(pgb_dict_val(doc, obj, "PaintType"), &type);
+    const bool bare = type == 2;
+    pat_layer *l = &all->at[0];
+    bool found = false;
+    for (int i = 0; i < PAT_LAYERS && !found; i++) {
+        pat_layer *const k = &all->at[i];
+        found = k->num == num && k->w == w && k->h == h && memcmp(&k->m, &m, sizeof(m)) == 0;
+        if (found || k->last < l->last) l = k;
+    }
+    if (!found) {
+        pat_layer_drop(all, l);
+        *l = (pat_layer){ .num = num, .w = w, .h = h, .m = m, .bare = bare, .last = ++all->uses };
+        return NULL;
+    }
+    l->last = ++all->uses;
+    if (l->state == 0) {
+        l->state = -1;
+        while (all->px + px > PAT_LAYER_PX) {
+            pat_layer *old = NULL;
+            for (int i = 0; i < PAT_LAYERS; i++) if (all->at[i].state == 1 && (!old || all->at[i].last < old->last)) old = &all->at[i];
+            pat_layer_drop(all, old);
+        }
+        l->refused = pat_prepare(doc, &l->dag, num, obj, m, 1.0f, 1.0f, 1.0f, w, h, &l->start, nthreads);
+        if (l->refused == 0) {
+            l->state = 1;
+            l->rgba = (uint8_t *)calloc((size_t)w * (size_t)h, 4);
+            l->done = (uint8_t *)calloc((size_t)((w + PAT_TILE - 1) / PAT_TILE), (size_t)((h + PAT_TILE - 1) / PAT_TILE));
+            if (!l->rgba || !l->done || (bare && l->dag.n_pats > 1)) { pat_dag_free(&l->dag); l->state = -1; }
+            else all->px += px;
+        }
+    }
+    return l->state == 1 || l->refused ? l : NULL;
+}
+
+typedef struct pat_tiles_ctx { pat_layer *l; pgb_surface to; pat_quad_ctx q; const int *tiles; int across; } pat_tiles_ctx;
+static void pat_tiles_task(int i, int wid, void *v) {
+    (void)wid;
+    const pat_tiles_ctx *c = (const pat_tiles_ctx *)v;
+    pat_quad_ctx q = c->q;
+    q.seen = pat_seen_new(q.dag);
+    const int x = c->tiles[i] % c->across * PAT_TILE, y = c->tiles[i] / c->across * PAT_TILE;
+    pat_eval_tile_quad(&q, &c->l->start, x, y, PGB_MIN(x + PAT_TILE, c->l->w), PGB_MIN(y + PAT_TILE, c->l->h));
+    free(q.seen);
+}
+
+/* Lays on q->dst what the mask of q->box lets see of a layer, which starts at (-ox, -oy) of it */
+static bool pat_layer_put(pat_layer *l, const pat_quad_ctx *q, int ox, int oy, const float col[3], int nthreads) {
+    const int *b = q->box, across = (l->w + PAT_TILE - 1) / PAT_TILE;
+    if (b[0] + ox < 0 || b[1] + oy < 0 || b[2] + ox > l->w || b[3] + oy > l->h) return false;
+    const int tx0 = (b[0] + ox) / PAT_TILE, tx1 = (b[2] + ox - 1) / PAT_TILE, ty0 = (b[1] + oy) / PAT_TILE, ty1 = (b[3] + oy - 1) / PAT_TILE;
+    int *const want = (int *)malloc((size_t)(tx1 - tx0 + 1) * (size_t)(ty1 - ty0 + 1) * sizeof(int)), n = 0;
+    if (!want) return false;
+    for (int ty = ty0; ty <= ty1; ty++) for (int tx = tx0; tx <= tx1; tx++) {
+        const int k = ty * across + tx;
+        if (l->done[k]) continue;
+        if (q->fill_mask && pat_tile_fill_mask_empty(q, PGB_MAX(tx * PAT_TILE - ox, b[0]), PGB_MAX(ty * PAT_TILE - oy, b[1]),
+                                                     PGB_MIN((tx + 1) * PAT_TILE - ox, b[2]), PGB_MIN((ty + 1) * PAT_TILE - oy, b[3]))) continue;
+        l->done[k] = 1;
+        want[n++] = k;
+    }
+    if (n > 0) {
+        pat_tiles_ctx c = { .l = l, .to = { .w = l->w, .h = l->h, .rgba = l->rgba }, .tiles = want, .across = across };
+        c.q = (pat_quad_ctx){ .dag = &l->dag, .dst = &c.to, .alpha = 1.0f, .bm = PGB_BM_NORMAL, .box = { 0, 0, l->w, l->h },
+                              .fast_opaque = l->dag.pats[l->start.pat].is_opaque };
+        pgb_parallel_for_work(n, nthreads, (uint64_t)n * PAT_TILE * PAT_TILE * 200u, pat_tiles_task, &c);
+    }
+    free(want);
+    int x0, y0, x1, y1;
+    pgb_surf_clip_bounds(q->dst, &x0, &y0, &x1, &y1);
+    x0 = PGB_MAX(x0, b[0]); x1 = PGB_MIN(x1, b[2]);
+    uint8_t inks[256][4];
+    if (l->bare) for (int a = 0; a < 256; a++) {
+        for (int k = 0; k < 3; k++) inks[a][k] = (uint8_t)PGB_MIN((int)pgb_f2u8(col[k] * (float)a / 255.0f), a);
+        inks[a][3] = (uint8_t)a;
+    }
+    for (int y = PGB_MAX(y0, b[1]); y < PGB_MIN(y1, b[3]); y++) {
+        const uint8_t *row = l->rgba + 4u * ((size_t)(y + oy) * (size_t)l->w + (size_t)(x0 + ox));
+        if (!l->bare) { pat_put_row(q, y, x0, x1, row, 4); continue; }
+        uint8_t inked[4 * 256];
+        for (int x = x0; x < x1; x += 256, row += 4 * 256) {
+            const int m = PGB_MIN(256, x1 - x);
+            for (int k = 0; k < m; k++) memcpy(inked + 4 * k, inks[row[4 * k + 3]], 4);
+            pat_put_row(q, y, x, x + m, inked, 4);
+        }
+    }
+    return true;
+}
+
+int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_obj,
+                              pgb_mat page_to_dev, pgb_mat ctm,
+                              const pgb_path *clip_path, bool even_odd,
+                              float uncol_r, float uncol_g, float uncol_b,
+                              pgb_surface *dst,
+                              double alpha, pgb_blend_mode bm, const uint8_t *smask,
+                              int nthreads, const int page[4]) {
+    for (size_t i = 0; pat_obj_num > 0 && i < sizeof(doc->pat_general) / sizeof(doc->pat_general[0]); i++) {
+        if (doc->pat_general[i] == pat_obj_num) return 1;
+    }
+    const int W = dst->w, H = dst->h;
+    int box[4] = { 0, 0, W, H };
+    if (clip_path && clip_path->subs_len > 0 && !pgb_path_dev_box(clip_path, ctm, 2.0, W, H, box)) return 0;
+    const float col[3] = { uncol_r, uncol_g, uncol_b };
+    pgb_mat on_page = page_to_dev;
+    on_page.e += page[0];
+    on_page.f += page[1];
+    pat_layer *const layer = pat_layer_for(doc, pat_obj_num, pat_obj, on_page, page[2], page[3], nthreads);
+    pat_dag dag;
+    pat_place start;
+    if (layer && layer->refused) return layer->refused;
+    if (!layer) {
+        const int r = pat_prepare(doc, &dag, pat_obj_num, pat_obj, page_to_dev, uncol_r, uncol_g, uncol_b, W, H, &start, nthreads);
+        if (r != 0) return r;
     }
 
     /* Rasterize fill path mask (honoring even_odd for `f*`!) unless clip_path is an axis-aligned full-viewport rect */
@@ -1734,21 +2152,30 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
                 covers_all = true;
             }
         }
-        if (!covers_all) {
-            fill_mask = (uint8_t *)calloc((size_t)dst->w * (size_t)dst->h, 1);
-            if (fill_mask) pgb_raster_clip_mask_mt(clip_path, ctm, even_odd, dst->w, dst->h, fill_mask, false, nthreads);
+        if (covers_all) {
+            box[0] = box[1] = 0; box[2] = W; box[3] = H;
+        } else {
+            const int bw = box[2] - box[0], bh = box[3] - box[1];
+            const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)box[0], -(double)box[1] };
+            fill_mask = (uint8_t *)calloc((size_t)bw * (size_t)bh, 1);
+            if (fill_mask) pgb_raster_clip_mask_mt(clip_path, box[0] || box[1] ? pgb_mat_mul(ctm, shift) : ctm, even_odd, bw, bh, fill_mask, false, nthreads);
         }
     }
 
-    if ((size_t)dst->w * (size_t)dst->h >= 4096 && pat_mat_even(cur_d2p)) {
-        uint8_t *seen = (uint8_t *)calloc((size_t)dag.n_pats, 1);
-        if (seen) pat_soften(&dag, cur_pat, cur_px, 0, seen, nthreads);
-        free(seen);
+    if (layer) {
+        const pat_quad_ctx q = { .dst = dst, .alpha = (float)alpha, .bm = bm, .smask = smask, .fill_mask = fill_mask, .box = { box[0], box[1], box[2], box[3] } };
+        pgb_surface_mark_dirty(dst, box[0], box[1], box[2], box[3]);
+        const bool put = pat_layer_put(layer, &q, page[0], page[1], col, nthreads);
+        free(fill_mask);
+        return put ? 0 : -1;
     }
+    const int cur_pat = start.pat;
+    const pgb_mat cur_d2p = start.d2p;
+    const double cur_px = start.px;
 
     bool pat_opaque = dag.pats[cur_pat].is_opaque;
     bool fast_opaque = (pat_opaque && bm == PGB_BM_NORMAL && alpha >= 0.999 && !dst->clip && !smask && !fill_mask);
-    pgb_surface_mark_dirty_full(dst);
+    pgb_surface_mark_dirty(dst, box[0], box[1], box[2], box[3]);
 
     /* Exact Finite Lattice Quotient Z^2 / Lambda (only when pattern is fully opaque and unmasked) */
     bool used_quotient = false;
@@ -1769,8 +2196,8 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
                     if (cell_rgba) {
                         pgb_surface cell_surf = { .w = nx, .h = ny, .rgba = cell_rgba };
                         pat_quad_ctx cctx = { &dag, cur_pat, cur_d2p, cur_px, &cell_surf,
-                                              1.0f, PGB_BM_NORMAL, NULL, NULL, true, NULL };
-                        int ctasks = (ny + 7) / 8;
+                                              1.0f, PGB_BM_NORMAL, NULL, NULL, { 0, 0, nx, ny }, true, NULL };
+                        int ctasks = pat_strips(&cctx);
                         if (ctasks > 1 && nthreads > 1) {
                             pgb_parallel_for(ctasks, nthreads, pat_quad_strip_task, &cctx);
                         } else {
@@ -1793,10 +2220,9 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
     }
 
     if (!used_quotient) {
-        int sh = (dst->h <= 256) ? 8 : 16;
-        int ntasks = (dst->h + sh - 1) / sh;
-        pat_quad_ctx qctx = { &dag, cur_pat, cur_d2p, cur_px, dst, (float)alpha, bm, smask, fill_mask, fast_opaque, NULL };
-        pgb_parallel_for(ntasks, nthreads, pat_quad_strip_task, &qctx);
+        pat_quad_ctx qctx = { &dag, cur_pat, cur_d2p, cur_px, dst, (float)alpha, bm, smask, fill_mask,
+                              { box[0], box[1], box[2], box[3] }, fast_opaque, NULL };
+        pgb_parallel_for_work(pat_strips(&qctx), nthreads, (uint64_t)(box[2] - box[0]) * (uint64_t)(box[3] - box[1]) * 200u, pat_quad_strip_task, &qctx);
     }
 
     free(fill_mask);

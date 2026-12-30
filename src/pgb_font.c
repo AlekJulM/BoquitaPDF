@@ -2116,7 +2116,7 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
 
 /* Unified strip display list for deferred page drawing: collects text, fills, and strokes across
  * clip and soft-mask changes, plans them in parallel, and replays each horizontal strip once in L2. */
-typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE, LATER_SEGS, LATER_OVER, LATER_FIELD } later_kind;
+typedef enum later_kind { LATER_TEXT, LATER_FILL, LATER_STROKE, LATER_SEGS, LATER_OVER, LATER_FIELD, LATER_LAID } later_kind;
 
 enum {
     LATER_JOBS = 32768,
@@ -2161,6 +2161,7 @@ typedef struct later_job {
     bool fills;                           /* a stroke that fills its path too */
     pgb_over_map *map;                    /* owned only by LATER_OVER */
     pgb_field_plan *field;                /* owned only by LATER_FIELD, if it has more than one rectangle */
+    pgb_laid *laid;                       /* owned only by LATER_LAID */
 } later_job;
 
 typedef struct later_rows {
@@ -2194,6 +2195,7 @@ struct pgb_later {
     double work;
     size_t mask_bytes;
     size_t maps;
+    size_t laid_bytes;
     bool clear_bg;
     uint32_t bg_rgba;
     pgb_paper *paper;                     /* has painted part of the background, or will */
@@ -2257,6 +2259,7 @@ static void later_release_jobs(pgb_later *l) {
         later_job *const j = &l->jobs[i];
         if (j->kind == LATER_OVER) free(j->map);
         if (j->kind == LATER_FIELD) free(j->field);
+        if (j->kind == LATER_LAID) pgb_laid_free(j->laid);
         pgb_mask_ref_release(j->clip_ref);
         pgb_mask_ref_release(j->smask_ref);
         j->plan = NULL;
@@ -2270,6 +2273,7 @@ static void later_release_jobs(pgb_later *l) {
     l->work = 0.0;
     l->mask_bytes = 0;
     l->maps = 0;
+    l->laid_bytes = 0;
 }
 
 static void later_wait(pgb_later *l);
@@ -2443,6 +2447,7 @@ static void later_clear_surf(pgb_later *l) {
 
 static void later_draw_direct(const pgb_later *l, const later_job *j, pgb_path *room, int nthreads) {
     if (j->kind == LATER_OVER) { pgb_over_apply(j->map, l->surf, j->y0, j->y1); return; }
+    if (j->kind == LATER_LAID) { pgb_laid_rows(j->laid, j->y0, j->y1); return; }
     if (j->kind == LATER_FIELD) {
         const field_rect *const r = l->rects + j->items;
         if (!pgb_field_draw(l->surf, r, (int)j->n_items, nthreads)) {
@@ -2482,7 +2487,7 @@ static void later_plan(const pgb_later *l, size_t from, size_t to) {
     pgb_plan_room *const plans = &l->rooms[k].plans;
     for (size_t i = from; i < to; i++) {
         later_job *const j = &l->jobs[i];
-        if (j->kind == LATER_SEGS || j->kind == LATER_OVER) continue;
+        if (j->kind == LATER_SEGS || j->kind == LATER_OVER || j->kind == LATER_LAID) continue;
         if (j->kind == LATER_FIELD) {
             if (j->n_items > 1) j->field = pgb_field_prepare(l->surf, l->rects + j->items, (int)j->n_items);
             continue;
@@ -2564,6 +2569,7 @@ static void later_rows_task(int idx, int wid, void *v) {
             }
         }
         if (j->kind == LATER_OVER) pgb_over_apply(j->map, l->surf, y0, y1);
+        else if (j->kind == LATER_LAID) pgb_laid_rows(j->laid, y0, y1);
         else if (j->kind == LATER_FIELD)
             pgb_field_rows(j->field, l->surf, l->rects + j->items, PGB_MAX(y0, j->y0), PGB_MIN(y1, j->y1));
         else if (j->kind == LATER_SEGS)
@@ -2636,7 +2642,7 @@ static bool later_deal(pgb_later *l, size_t from, size_t to, bool clear_bg) {
 
 /* Whether it needs no plan, or none that says its rows */
 static bool later_has_rows(const later_job *j) {
-    return j->kind == LATER_SEGS || j->kind == LATER_OVER || (j->kind == LATER_FIELD && (j->n_items == 1 || j->field));
+    return j->kind == LATER_SEGS || j->kind == LATER_OVER || j->kind == LATER_LAID || (j->kind == LATER_FIELD && (j->n_items == 1 || j->field));
 }
 
 /* The rows of each job. Says if all are ready to be drawn by strips */
@@ -2747,6 +2753,7 @@ static bool later_hand_out(pgb_later *l) {
     LATER_SWAP(double, work);            LATER_SWAP(bool, clear_bg);
     LATER_SWAP(size_t, mask_bytes);
     LATER_SWAP(size_t, maps);
+    LATER_SWAP(size_t, laid_bytes);
 #undef LATER_SWAP
     b->bg_rgba = l->bg_rgba;
     b->paper = l->paper;
@@ -2766,7 +2773,7 @@ static bool later_hand_out(pgb_later *l) {
 static size_t later_mem_used(const pgb_later *l) {
     return l->n * sizeof(later_job) + l->n_items * sizeof(glyph_run_item) + l->n_segs * sizeof(pgb_stroke_seg)
          + l->n_pts * sizeof(pgb_pt) + l->n_subs * sizeof(pgb_subpath) + l->n_rects * sizeof(field_rect)
-         + l->n_bends * sizeof(pgb_bend) + l->maps * sizeof(pgb_over_map);
+         + l->n_bends * sizeof(pgb_bend) + l->maps * sizeof(pgb_over_map) + l->laid_bytes;
 }
 
 /* Room for one more in the list */
@@ -2937,6 +2944,32 @@ bool pgb_later_stroke(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_
     for (int i = 0; i < n_dash; i++) j.dash[i] = dash[i];
     j.r = r; j.g = g; j.b = b; j.alpha = alpha; j.bm = bm; j.smask = smask;
     return later_add_path(l, &j, surf, clip_ref, smask_ref, path);
+}
+
+bool pgb_later_laid(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_surface *src, bool owned, pgb_mat m,
+                    double alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref) {
+    if (surf != l->surf) return false;
+    later_next(l);
+    if (!later_room((void **)&l->jobs, &l->cap, l->n, 1, sizeof(*l->jobs))) return false;
+    later_job j;
+    memset(&j, 0, sizeof(j));
+    j.kind = LATER_LAID;
+    int rows[2];
+    double ns;
+    size_t bytes;
+    if (!(j.laid = pgb_laid_new(surf, src, owned, m, alpha, bm, smask, rows, &ns, &bytes))) return false;
+    if (rows[0] >= rows[1]) {
+        pgb_laid_free(j.laid);
+        return true;
+    }
+    j.y0 = rows[0];
+    j.y1 = rows[1];
+    j.work = (float)(ns / LATER_WORK_NS);
+    l->jobs[l->n++] = j;
+    later_keep_masks(l, clip_ref, smask_ref);
+    l->laid_bytes += bytes;
+    l->work += j.work;
+    return true;
 }
 
 bool pgb_later_field(pgb_later *l, const pgb_surface *surf, const field_rect *r, int n) {

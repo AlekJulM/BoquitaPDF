@@ -37,6 +37,34 @@ static PGB_ALWAYS_INLINE pgb_f4 f4_bytes(const uint8_t *p) {
     const __m128i zero = _mm_setzero_si128();
     return _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(v), zero), zero));
 }
+static PGB_ALWAYS_INLINE pgb_f4 f4_words(const uint16_t *p) {
+    return _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_loadl_epi64((const __m128i *)p), _mm_setzero_si128()));
+}
+static PGB_ALWAYS_INLINE pgb_f4 f4_last(pgb_f4 a) { return _mm_shuffle_ps(a, a, 0xff); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_of(float a, float b, float c, float d) { return _mm_setr_ps(a, b, c, d); }
+/* Of the first three lanes, in all */
+static PGB_ALWAYS_INLINE pgb_f4 f4_sum3(pgb_f4 a) {
+    const __m128 t = _mm_add_ss(_mm_add_ss(a, _mm_shuffle_ps(a, a, 0x55)), _mm_shuffle_ps(a, a, 0xaa));
+    return _mm_shuffle_ps(t, t, 0);
+}
+static PGB_ALWAYS_INLINE pgb_f4 f4_min3(pgb_f4 a) {
+    const __m128 t = _mm_min_ss(_mm_min_ss(a, _mm_shuffle_ps(a, a, 0x55)), _mm_shuffle_ps(a, a, 0xaa));
+    return _mm_shuffle_ps(t, t, 0);
+}
+static PGB_ALWAYS_INLINE pgb_f4 f4_max3(pgb_f4 a) {
+    const __m128 t = _mm_max_ss(_mm_max_ss(a, _mm_shuffle_ps(a, a, 0x55)), _mm_shuffle_ps(a, a, 0xaa));
+    return _mm_shuffle_ps(t, t, 0);
+}
+/* Of lanes that fit */
+static PGB_ALWAYS_INLINE void i4_to_bytes(uint8_t *p, pgb_i4 a) {
+    a = _mm_packs_epi32(a, a);
+    const int32_t v = _mm_cvtsi128_si32(_mm_packus_epi16(a, a));
+    memcpy(p, &v, 4);
+}
+static PGB_ALWAYS_INLINE void i4_to_words(uint16_t *p, pgb_i4 a) {
+    a = _mm_srai_epi32(_mm_slli_epi32(a, 16), 16);
+    _mm_storel_epi64((__m128i *)p, _mm_packs_epi32(a, a));
+}
 static PGB_ALWAYS_INLINE pgb_i4 i4_load(const int32_t *p) { return _mm_loadu_si128((const __m128i *)p); }
 static PGB_ALWAYS_INLINE void i4_store(int32_t *p, pgb_i4 a) { _mm_storeu_si128((__m128i *)p, a); }
 static PGB_ALWAYS_INLINE pgb_i4 i4_all(int32_t v) { return _mm_set1_epi32(v); }
@@ -106,6 +134,20 @@ static PGB_ALWAYS_INLINE pgb_f4 f4_bytes(const uint8_t *p) {
     memcpy(&v, p, 4);
     return vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(v)))));
 }
+static PGB_ALWAYS_INLINE pgb_f4 f4_words(const uint16_t *p) { return vcvtq_f32_u32(vmovl_u16(vld1_u16(p))); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_last(pgb_f4 a) { return vdupq_laneq_f32(a, 3); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_of(float a, float b, float c, float d) {
+    return vsetq_lane_f32(d, vsetq_lane_f32(c, vsetq_lane_f32(b, vdupq_n_f32(a), 1), 2), 3);
+}
+static PGB_ALWAYS_INLINE pgb_f4 f4_sum3(pgb_f4 a) { return vdupq_n_f32(vgetq_lane_f32(a, 0) + vgetq_lane_f32(a, 1) + vgetq_lane_f32(a, 2)); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_min3(pgb_f4 a) { return vdupq_n_f32(vminvq_f32(vcopyq_laneq_f32(a, 3, a, 0))); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_max3(pgb_f4 a) { return vdupq_n_f32(vmaxvq_f32(vcopyq_laneq_f32(a, 3, a, 0))); }
+static PGB_ALWAYS_INLINE void i4_to_bytes(uint8_t *p, pgb_i4 a) {
+    const uint16x4_t w = vmovn_u32(vreinterpretq_u32_s32(a));
+    const uint32_t v = vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(w, w))), 0);
+    memcpy(p, &v, 4);
+}
+static PGB_ALWAYS_INLINE void i4_to_words(uint16_t *p, pgb_i4 a) { vst1_u16(p, vmovn_u32(vreinterpretq_u32_s32(a))); }
 static PGB_ALWAYS_INLINE pgb_i4 i4_load(const int32_t *p) { return vld1q_s32(p); }
 static PGB_ALWAYS_INLINE void i4_store(int32_t *p, pgb_i4 a) { vst1q_s32(p, a); }
 static PGB_ALWAYS_INLINE pgb_i4 i4_all(int32_t v) { return vdupq_n_s32(v); }
@@ -170,6 +212,14 @@ static PGB_ALWAYS_INLINE void f4_part(pgb_f4 *a, pgb_f4 *b) {
 }
 static PGB_ALWAYS_INLINE pgb_f4 i4_float(pgb_i4 a) { V4_EACH(pgb_f4, (float)a.v[i]); }
 static PGB_ALWAYS_INLINE pgb_f4 f4_bytes(const uint8_t *p) { V4_EACH(pgb_f4, (float)p[i]); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_words(const uint16_t *p) { V4_EACH(pgb_f4, (float)p[i]); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_last(pgb_f4 a) { return f4_all(a.v[3]); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_of(float a, float b, float c, float d) { return (pgb_f4){ { a, b, c, d } }; }
+static PGB_ALWAYS_INLINE pgb_f4 f4_sum3(pgb_f4 a) { return f4_all(a.v[0] + a.v[1] + a.v[2]); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_min3(pgb_f4 a) { return f4_all(fminf(a.v[0], fminf(a.v[1], a.v[2]))); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_max3(pgb_f4 a) { return f4_all(fmaxf(a.v[0], fmaxf(a.v[1], a.v[2]))); }
+static PGB_ALWAYS_INLINE void i4_to_bytes(uint8_t *p, pgb_i4 a) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)a.v[i]; }
+static PGB_ALWAYS_INLINE void i4_to_words(uint16_t *p, pgb_i4 a) { for (int i = 0; i < 4; i++) p[i] = (uint16_t)a.v[i]; }
 static PGB_ALWAYS_INLINE pgb_i4 i4_load(const int32_t *p) { V4_EACH(pgb_i4, p[i]); }
 static PGB_ALWAYS_INLINE void i4_store(int32_t *p, pgb_i4 a) { for (int i = 0; i < 4; i++) p[i] = a.v[i]; }
 static PGB_ALWAYS_INLINE pgb_i4 i4_all(int32_t v) { V4_EACH(pgb_i4, v); }

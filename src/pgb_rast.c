@@ -4593,18 +4593,19 @@ static void image_seen(const pgb_surface *src, pgb_mat *m) {
     }
 }
 
-static void composite_surface(pgb_surface *dst, const pgb_surface *src,
-                              pgb_mat src_to_dst, double alpha,
-                              pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+/* What it takes to lay `src` on `dst`, and where: false if nowhere. x_spans may be in `room`, for ROOM of them, or for free() */
+enum { SPANS_ROOM = 1024 };
+static bool comp_surf_ready(pgb_surface *dst, const pgb_surface *src, pgb_mat src_to_dst, double alpha, pgb_blend_mode bm,
+                            const uint8_t *smask, comp_surf_ctx *out, box_span *room) {
     pgb_mat dst_to_src;
-    if (!pgb_mat_invert(src_to_dst, &dst_to_src)) return;
+    if (!pgb_mat_invert(src_to_dst, &dst_to_src)) return false;
 
     /* Compute tight destination bounding box of src corners */
     double cx[4] = { 0, (double)src->w, (double)src->w, 0 };
     double cy[4] = { 0, 0, (double)src->h, (double)src->h };
     if (src->ink) { /* and as far as a pixel looks */
         const int *const ink = src->ink;
-        if (ink[0] >= ink[2]) return;
+        if (ink[0] >= ink[2]) return false;
         const double u = 2.0 + fabs(dst_to_src.a) + fabs(dst_to_src.c), v = 2.0 + fabs(dst_to_src.b) + fabs(dst_to_src.d);
         cx[0] = cx[3] = fmax(0.0, ink[0] - u);
         cx[1] = cx[2] = fmin(src->w, ink[2] + u);
@@ -4620,7 +4621,7 @@ static void composite_surface(pgb_surface *dst, const pgb_surface *src,
         if (dy < miny) miny = dy;
         if (dy > maxy) maxy = dy;
     }
-    if (!(minx < dst->w && miny < dst->h && maxx > 0.0 && maxy > 0.0)) return;
+    if (!(minx < dst->w && miny < dst->h && maxx > 0.0 && maxy > 0.0)) return false;
     int x0 = minx > 1.0 ? pgb_ifloor(minx) - 1 : 0, x1 = maxx < dst->w - 1 ? pgb_iceil(maxx) + 1 : dst->w;
     int y0 = miny > 1.0 ? pgb_ifloor(miny) - 1 : 0, y1 = maxy < dst->h - 1 ? pgb_iceil(maxy) + 1 : dst->h;
     if (dst->clip) {
@@ -4631,11 +4632,11 @@ static void composite_surface(pgb_surface *dst, const pgb_surface *src,
         if (cx1_b < x1) x1 = cx1_b;
         if (cy1_b < y1) y1 = cy1_b;
     }
-    if (x0 >= x1 || y0 >= y1) return;
+    if (x0 >= x1 || y0 >= y1) return false;
 
     bool src_hi = (src->rgba16 != NULL && src->hi_state == 1);
     bool dst_hi = (dst->rgba16 != NULL);
-    if ((!src_hi && !src->rgba) || (!dst_hi && !dst->rgba)) return;
+    if ((!src_hi && !src->rgba) || (!dst_hi && !dst->rgba)) return false;
     if (dst_hi && dst->hi_state == 2) {
         pgb_surface_8_to_16(dst);
         dst->hi_state = 1;
@@ -4660,11 +4661,10 @@ static void composite_surface(pgb_surface *dst, const pgb_surface *src,
 
     /* Precompute per-column box_spans once for all tiles (avoids O(tiles) malloc + recompute) */
     const int span_w = x1 - x0;
-    box_span x_spans_stk[1024];
     box_span *x_spans = NULL;
     int dx0 = x0, dx1 = x1, su0 = 0, su1 = -1;
     if (boxes && !is_ident && span_w > 0) {
-        x_spans = span_w <= 1024 ? x_spans_stk : (box_span *)malloc((size_t)span_w * sizeof(box_span));
+        x_spans = span_w <= SPANS_ROOM ? room : (box_span *)malloc((size_t)span_w * sizeof(box_span));
         if (x_spans) {
             const double step_m = turned ? m.b : m.a;
             const double off_m  = turned ? m.f : m.e;
@@ -4684,23 +4684,37 @@ static void composite_surface(pgb_surface *dst, const pgb_surface *src,
                 }
             }
             if (dx0 >= dx1) {
-                if (x_spans != x_spans_stk) free(x_spans);
-                return;
+                if (x_spans != room) free(x_spans);
+                return false;
             }
         }
     }
+    *out = (comp_surf_ctx){ dst, src, dst_to_src, (float)alpha, bm, smask, x0, x1, y0, y1,
+                            x_spans, dx0, dx1, su0, su1, upright, turned, boxes, is_ident };
+    return true;
+}
 
+static uint64_t comp_surf_work(const comp_surf_ctx *c) {
+    const bool src_hi = c->src->rgba16 != NULL && c->src->hi_state == 1, dst_hi = c->dst->rgba16 != NULL;
+    const uint64_t px_cost = (src_hi || dst_hi) ? (c->boxes ? 20u : (c->bm != PGB_BM_NORMAL ? 16u : 8u))
+                                                : (c->is_ident ? 2u : (c->boxes ? 6u : 5u));
+    return (uint64_t)(c->x1 - c->x0) * (uint64_t)(c->y1 - c->y0) * px_cost;
+}
+
+static void composite_surface(pgb_surface *dst, const pgb_surface *src,
+                              pgb_mat src_to_dst, double alpha,
+                              pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    box_span room[SPANS_ROOM];
+    comp_surf_ctx ctx;
+    if (!comp_surf_ready(dst, src, src_to_dst, alpha, bm, smask, &ctx, room)) return;
+    const bool src_hi = src->rgba16 != NULL && src->hi_state == 1, dst_hi = dst->rgba16 != NULL;
     pgb_parallel_fn task_fn = (src_hi || dst_hi) ? comp_surf_hi_task : comp_surf_task;
-    pgb_surface_mark_dirty(dst, x0, y0, x1, y1);
-
-    comp_surf_ctx ctx = { dst, src, dst_to_src, (float)alpha, bm, smask, x0, x1, y0, y1,
-                          x_spans, dx0, dx1, su0, su1, upright, turned, boxes, is_ident };
-    int rows = y1 - y0;
-    int ntasks = (rows + 15) / 16;
-    const uint64_t px_cost = (src_hi || dst_hi) ? (boxes ? 20u : (bm != PGB_BM_NORMAL ? 16u : 8u))
-                                                : (is_ident ? 2u : (boxes ? 6u : 5u));
-    const uint64_t comp_work = (uint64_t)(x1 - x0) * (uint64_t)rows * px_cost;
+    pgb_surface_mark_dirty(dst, ctx.x0, ctx.y0, ctx.x1, ctx.y1);
+    int ntasks = (ctx.y1 - ctx.y0 + 15) / 16;
+    const uint64_t comp_work = comp_surf_work(&ctx);
 #ifdef PGB_DISPATCH_PROF
+    const pgb_mat m = ctx.dst_to_src;
+    const bool boxes = ctx.boxes, turned = ctx.turned, is_ident = ctx.is_ident;
     static const char *const k_hi_tags[6][3] = {
         { "comp_hi:ident:norm",    "comp_hi:ident:int",    "comp_hi:ident:flt"    },
         { "comp_hi:shift:norm",    "comp_hi:shift:int",    "comp_hi:shift:flt"    },
@@ -4722,7 +4736,64 @@ static void composite_surface(pgb_surface *dst, const pgb_surface *src,
 #else
     pgb_parallel_for_work(ntasks, nthreads, comp_work, task_fn, &ctx);
 #endif
-    if (x_spans && x_spans != x_spans_stk) free(x_spans);
+    if (ctx.x_spans && ctx.x_spans != room) free((void *)ctx.x_spans);
+}
+
+struct pgb_laid {
+    pgb_surface dst, src;
+    comp_surf_ctx ctx;
+    bool owned;
+};
+
+pgb_laid *pgb_laid_new(const pgb_surface *dst, const pgb_surface *src, bool owned, pgb_mat m, double alpha, pgb_blend_mode bm,
+                       const uint8_t *smask, int rows[2], double *ns, size_t *bytes) {
+    if (dst->rgba16 || (dst->inside && dst->clip_of) || !dst->rgba) return NULL;
+    pgb_laid *const l = (pgb_laid *)malloc(sizeof(*l));
+    if (!l) return NULL;
+    l->dst = *dst;
+    l->dst.track_dirty = false;
+    l->src = *src;
+    l->src.clip = NULL;
+    l->owned = false;
+    box_span room[SPANS_ROOM];
+    size_t n = 0;
+    rows[0] = rows[1] = 0;
+    *ns = 0.0;
+    if (!comp_surf_ready(&l->dst, &l->src, m, alpha, bm, smask, &l->ctx, room)) {
+        l->ctx = (comp_surf_ctx){ .dst = &l->dst, .src = &l->src };
+    } else {
+        n = l->ctx.x_spans ? (size_t)(l->ctx.x1 - l->ctx.x0) * sizeof(box_span) : 0;
+        if (l->ctx.x_spans == room) {
+            box_span *const own = (box_span *)malloc(n);
+            if (!own) { free(l); return NULL; }
+            memcpy(own, room, n);
+            l->ctx.x_spans = own;
+        }
+        rows[0] = l->ctx.y0;
+        rows[1] = l->ctx.y1;
+        *ns = (double)comp_surf_work(&l->ctx);
+    }
+    l->owned = owned;
+    *bytes = sizeof(*l) + n + (owned ? (size_t)src->w * (size_t)src->h * ((src->rgba ? 4u : 0u) + (src->rgba16 ? 8u : 0u)) : 0u);
+    return l;
+}
+
+void pgb_laid_rows(const pgb_laid *l, int y0, int y1) {
+    comp_surf_ctx c = l->ctx;
+    c.y0 = PGB_MAX(c.y0, y0);
+    c.y1 = PGB_MIN(c.y1, y1);
+    const bool hi = l->src.rgba16 != NULL && l->src.hi_state == 1;
+    for (int i = 0; c.y0 + i * 16 < c.y1; i++) {
+        if (hi) comp_surf_hi_task(i, 0, &c);
+        else    comp_surf_task(i, 0, &c);
+    }
+}
+
+void pgb_laid_free(pgb_laid *l) {
+    if (!l) return;
+    free((void *)l->ctx.x_spans);
+    if (l->owned) pgb_surface_free(&l->src);
+    free(l);
 }
 
 void pgb_composite_surface(pgb_surface *dst, const pgb_surface *src, pgb_mat m, double alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads) {

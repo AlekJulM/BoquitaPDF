@@ -509,6 +509,8 @@ struct pgb_doc {
     uint32_t planes_drawn;          /* groups that needed a plane of their own, on this page */
     uint32_t forms_cut;             /* forms not drawn because they reach themselves, or for lack of stack */
     struct pgb_kept_planes *kept_planes; /* or NULL. Some of those, on this page: see kept_plane */
+    struct pgb_plane_pool *plane_pool;   /* or NULL. Room of those that are over */
+    struct pgb_pat_layers *pat_layers;   /* or NULL. Patterns that fill one thing after another on this page */
     struct pgb_reach *reach;
     bool reach_enabled;
     struct { int num; uint32_t page_seq; uint16_t uses; bool plain; } group_memo[128]; /* see dissolve_group */
@@ -1482,6 +1484,16 @@ void pgb_field_rows(const pgb_field_plan *q, pgb_surface *s, const field_rect *r
 bool pgb_field_draw(pgb_surface *s, const field_rect *r, int n, int nthreads);
 bool pgb_later_field(pgb_later *l, const pgb_surface *surf, const field_rect *r, int n);
 bool pgb_later_segs(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_stroke_seg *segs, size_t n);
+/* A surface that is ready to be laid on another of 8 bits, by rows; NULL if it cannot be put off. Its pixels are not copied:
+ * they go with it if they are `owned`. rows[0] == rows[1]: it falls nowhere */
+typedef struct pgb_laid pgb_laid;
+pgb_laid *pgb_laid_new(const pgb_surface *dst, const pgb_surface *src, bool owned, pgb_mat m, double alpha, pgb_blend_mode bm,
+                       const uint8_t *smask, int rows[2], double *ns, size_t *bytes);
+void pgb_laid_rows(const pgb_laid *l, int y0, int y1);
+void pgb_laid_free(pgb_laid *l);
+/* pgb_composite_surface, put off. False if it cannot be, and then `src` still is of whoever calls */
+bool pgb_later_laid(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_surface *src, bool owned, pgb_mat m,
+                    double alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref);
 /* Filled and stroked with the same colour, opaque */
 bool pgb_later_both(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat ctm, bool even_odd,
                     double width, int cap, int join, double miter, float r, float g, float b);
@@ -1517,7 +1529,10 @@ int pgb_render_tiling_pattern(pgb_doc *doc, int pat_obj_num, const pgb_obj *pat_
                               float uncol_r, float uncol_g, float uncol_b,
                               pgb_surface *dst,
                               double alpha, pgb_blend_mode bm, const uint8_t *smask,
-                              int nthreads);
+                              int nthreads, const int page[4]); /* page: where dst starts on the page, and how large that is */
+void pgb_pat_layers_free(pgb_doc *doc);
+/* The pixels that a path may reach, with `pad` around, within W x H. False if none */
+bool pgb_path_dev_box(const pgb_path *path, pgb_mat m, double pad, int W, int H, int box[4]);
 
 /* ========================== Giant Image & Content Renderer ========================== */
 int pgb_render_page_internal(pgb_doc *doc, int page_index, int w, int h,

@@ -643,6 +643,26 @@ t('font_unreadable', [(113, 390, B0), (113, 200, B0), (230, 390, W3)], b'BT /F 5
 prof_cmyk = icc_wrap(b'CMYK', b'Lab ', b'A2B0', icc_mft1(4, [v for i in range(16) for v in ((64, 128, 128) if i & 1 else (255 - 12 * bin(i).count('1'), 128, 128))]))
 t('icc_cmyk_black', [(100, 250, B0), (400, 250, W3)], b'/C cs 0 0 0 1 scn 0 0 250 500 re f 0 0 0 0 scn 250 0 250 500 re f', b'/ColorSpace<</C[/ICCBased 5 0 R]>>', {5: S(prof_cmyk, b'/N 4')})
 
+# Groups wait to be laid with what is under and over them, in the order of the page
+GR = lambda x, c, r=b'': S(c, b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency%s>>/Resources<<%s>>' % (x, r))
+t('group_among_rects', [(100, 100, (128, 0, 128)), (250, 250, (0, 255, 0)), (400, 400, (128, 0, 128)), (20, 480, (0, 0, 255))],
+  b'0 0 1 rg ' + F + b' q /A gs /G Do Q 0 1 0 rg 200 200 100 100 re f', b'/ExtGState<</A<</ca .5>>>>/XObject<</G 5 0 R>>',
+  {5: GR(b'', b'1 0 0 rg 50 50 300 400 re f 150 50 300 400 re f')})
+t('group_twice_in_order', [(150, 250, (255, 0, 0)), (250, 250, (0, 0, 255)), (350, 250, (0, 0, 255))],
+  b'1 1 0 rg ' + F + b' /G Do /H Do', b'/XObject<</G 5 0 R/H 6 0 R>>',
+  {5: GR(b'/I true/K true', b'1 0 0 rg 100 100 200 300 re f'), 6: GR(b'/I true/K true', b'0 0 1 rg 200 100 200 300 re f')})
+# One pattern on several things, straight and turned, with colours of its own and with those of what it fills
+PT = lambda n, m: b'/Type/Pattern/PatternType 1/TilingType 1/PaintType %d/BBox[0 0 100 100]/XStep 100/YStep 100/Matrix[%s]/Resources<<>>' % (n, m)
+t('pattern_kept', [(25, 75, (255, 0, 0)), (25, 25, W3), (275, 25, (0, 0, 255)), (225, 475, (255, 0, 0)), (275, 475, W3), (475, 225, (0, 0, 255))],
+  b'/Pattern cs /P scn 0 300 200 200 re f 200 300 200 200 re f 200 0 200 300 re f 400 0 100 500 re f', b'/Pattern<</P 5 0 R>>',
+  {5: S(b'1 0 0 rg 0 0 50 50 re f 0 0 1 rg 50 50 50 50 re f', PT(1, b'1 0 0 1 0 0'))})
+t('pattern_kept_turned', [(250, 215, (255, 0, 0)), (285, 180, W3), (250, 145, (0, 0, 255)), (215, 180, W3)],
+  b'/Pattern cs /P scn 0 0 250 250 re f 250 0 250 250 re f 0 250 500 250 re f', b'/Pattern<</P 5 0 R>>',
+  {5: S(b'1 0 0 rg 0 0 50 50 re f 0 0 1 rg 50 50 50 50 re f', PT(1, b'.70710678 .70710678 -.70710678 .70710678 250 250'))})
+t('pattern_kept_colours', [(25, 475, (255, 0, 0)), (75, 475, W3), (225, 475, (0, 255, 0)), (425, 475, (0, 0, 255))],
+  b'/U cs 1 0 0 /P scn 0 0 200 500 re f 0 1 0 /P scn 200 0 200 500 re f 0 0 1 /P scn 400 0 100 500 re f',
+  b'/ColorSpace<</U[/Pattern/DeviceRGB]>>/Pattern<</P 5 0 R>>', {5: S(b'0 0 50 50 re f', PT(2, b'1 0 0 1 0 0'))})
+
 
 def pixels(path):
     data = open(path, 'rb').read()
