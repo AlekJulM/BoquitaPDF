@@ -1501,8 +1501,17 @@ void pgb_paper_give_up(pgb_paper *p); /* all of it is about to be drawn over */
 void pgb_paper_free(pgb_paper *p);
 void pgb_font_set_later(pgb_later *l);
 void pgb_font_set_later_refs(pgb_later *l, pgb_mask_ref *clip_ref, pgb_mask_ref *smask_ref);
+/* Sides that shapes painted one after another share: see pgb_seams.c */
+typedef struct pgb_seams pgb_seams;
+typedef struct pgb_seam { float x0, y0, x1, y1; uint32_t with; bool same; } pgb_seam; /* y0 <= y1; with which shape, and if both are on the same side */
+typedef struct pgb_seamed { pgb_seams *m; const pgb_seam *of; size_t n; uint32_t run, shape; } pgb_seamed;
+pgb_seams *pgb_seams_new(int w, int h);
+void pgb_seams_free(pgb_seams *m);
+void pgb_seams_take(pgb_seams *m, const pgb_surface *s, const pgb_seam *e, size_t n, uint32_t run, uint32_t shape, int y0, int y1);
+void pgb_seams_give(pgb_seams *m, const pgb_surface *s, const float rgb[3], uint32_t shape, int y0, int y1);
+
 bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat m, bool even_odd,
-                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref);
+                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref, const pgb_seamed *seamed);
 /* Lines of a batch; false if they cannot wait */
 /* A stack of rectangles that is composed before it is integrated (pgb_field.inc), l <= r and t <= b in pixels */
 typedef struct field_ink { double c[4]; } field_ink; /* premultiplied */
@@ -1511,7 +1520,7 @@ typedef struct pgb_field_plan pgb_field_plan;
 pgb_field_plan *pgb_field_prepare(pgb_surface *s, const field_rect *r, int n); /* for free(). Not needed for one */
 void pgb_field_rows(const pgb_field_plan *q, pgb_surface *s, const field_rect *r, int y0, int y1);
 bool pgb_field_draw(pgb_surface *s, const field_rect *r, int n, int nthreads);
-bool pgb_later_field(pgb_later *l, const pgb_surface *surf, const field_rect *r, int n);
+bool pgb_later_field(pgb_later *l, const pgb_surface *surf, const field_rect *r, int n, const pgb_seamed *seamed);
 bool pgb_later_segs(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_stroke_seg *segs, size_t n);
 /* A surface that is ready to be laid on another of 8 bits, by rows; NULL if it cannot be put off. Its pixels are not copied:
  * they go with it if they are `owned`. rows[0] == rows[1]: it falls nowhere */

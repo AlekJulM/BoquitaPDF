@@ -957,9 +957,12 @@ static void flush_specks(render_ctx *rc) {
     rc->n_specks_in = 0;
 }
 
+#include "pgb_run.inc"
+
 /* Draws what waits, before something else is painted or the clip changes */
 static void later_settle(render_ctx *rc) {
     if (!rc->later_waits) return;
+    run_close(rc);
     rc->later_waits = false;
     pgb_later_settle(rc->later);
     if (rc->field && rc->field->n && !field_render(rc->field,rc->nthreads)) {
@@ -971,15 +974,16 @@ static void later_settle(render_ctx *rc) {
 /* Something else is painted over the rectangles: they wait with it, as one more job, if there is a list */
 static void field_close(render_ctx *rc) {
     pgb_field *const f=rc->field;
+    run_close(rc);
     if (!f || !f->n) return;
     if (rc->later && !rc->grp && !rc->surf->rgba16 && f->n<=FIELD_LIMIT && f->surface==rc->surf &&
-        pgb_later_field(rc->later,rc->surf,field_rects(f),f->n)) { f->n=0; return; }
+        pgb_later_field(rc->later,rc->surf,field_rects(f),f->n,NULL)) { f->n=0; return; }
     if (rc->later && !rc->grp && !rc->surf->rgba16 && f->flat && f->n>FIELD_LIMIT && f->surface==rc->surf) {
         const field_ink ink=f->many[0].ink;
         pgb_path all;
         pgb_path_init(&all);
         const bool waits=field_union(f,&all) &&
-            pgb_later_fill(rc->later,rc->surf,rc->clip_ref,&all,pgb_mat_ident(),false,(float)ink.c[0],(float)ink.c[1],(float)ink.c[2],1.f,PGB_BM_NORMAL,NULL,NULL);
+            pgb_later_fill(rc->later,rc->surf,rc->clip_ref,&all,pgb_mat_ident(),false,(float)ink.c[0],(float)ink.c[1],(float)ink.c[2],1.f,PGB_BM_NORMAL,NULL,NULL,NULL);
         pgb_path_free(&all);
         if (waits) { f->n=0; return; }
     }
@@ -8344,9 +8348,15 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
             }
         }
     }
+    if (rc->field && rc->field->surface == rc->surf && !rc->grp && !rc->surf->rgba16 && !rc->clip_pending && !g->fill_is_pat && !g->smask &&
+        g->bm == PGB_BM_NORMAL && g->ca == 1.0f) {
+        if (rc->field->n && !run_add_field(rc)) field_close(rc);
+        const float ink[3] = { g->fr, g->fg, g->fb };
+        if (run_add(rc, path, path_mat, eo, ink)) { rc->later_waits = true; return; }
+    }
     field_close(rc);
     if (rc->later && !rc->grp && !keep_hi && !g->fill_is_pat && !rc->clip_pending &&
-        pgb_later_fill(rc->later, rc->surf, rc->clip_ref, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, g->smask_ref)) {
+        pgb_later_fill(rc->later, rc->surf, rc->clip_ref, path, path_mat, eo, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, g->smask_ref, NULL)) {
         rc->later_waits = true;
         return;
     }
@@ -8594,7 +8604,7 @@ static void paint_both(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
     const bool ready = before && shape.rgba;
     if (ready) copy_box(before, small, at, row, w, h);
     paint_fill(rc, path, path_mat, eo);
-    if (rc->field && rc->field->n) later_settle(rc);
+    if (rc->field && (rc->field->n || run_waits(rc))) later_settle(rc);
     if (ready) {
         const pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)box[0], -(double)box[1] };
         const gs_state saved = *g;
@@ -15087,6 +15097,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     }
     ensure_bg_cleared(&rc);
     rc.field=NULL;
+    run_free(field.run);
     free(field.many);
     pgb_surface_free(&rc.period);
     if (c_owned) pgb_obj_free(contents);

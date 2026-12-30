@@ -8,6 +8,7 @@ typedef struct pgb_field {
     field_rect single, *many;
     int n, capacity;
     int nb, bands[FIELD_BANDS];
+    struct fill_run *run; /* or NULL. Fills that are not rectangles: only one of the two has any */
     bool flat; /* all of one opaque colour: they are their union, no matter how many */
 } pgb_field;
 typedef struct field_event { double x; int id; bool end; } field_event;

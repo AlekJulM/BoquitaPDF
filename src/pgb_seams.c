@@ -1,0 +1,225 @@
+/* Opaque shapes that share a side. Each covers part of the pixels that the side goes through, and mixing them one after another, as
+ * if where they lie within a pixel had nothing to do, lets the background show through a seam that is not there. Where the paths
+ * say so, what each one leaves of the others and of the background is kept for those pixels, and nothing else shows. */
+#include "pgb_internal.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { STRIP = 32, PARTS = 6, SAYS = 4, STRIP_MOST = 1 << 15 };
+
+/* What a pixel has: `u` of it is still of the colour q, and each part, of the shape that was painted there. All is premultiplied */
+typedef struct seam_part { float a; uint32_t shape; uint8_t c[4]; } seam_part;
+typedef struct seam_px {
+    int x, y;
+    uint32_t seen;      /* its bytes when that was written: if they are others, something else was painted */
+    uint32_t old;
+    uint32_t shape;     /* the last one that took it */
+    float u;
+    uint8_t q[4], n, n_says, same[SAYS];
+    uint32_t with[SAYS]; /* the shapes that share a side with that one here, and if they are on the same side */
+    seam_part part[PARTS];
+} seam_px;
+
+typedef struct seam_strip {
+    uint32_t *slot; /* 1 more than the index in px, or 0 */
+    uint32_t slots, n, cap, n_taken, cap_taken, run;
+    seam_px *px;
+    uint32_t *taken;
+} seam_strip;
+
+struct pgb_seams { int w, n; seam_strip strip[]; };
+
+pgb_seams *pgb_seams_new(int w, int h) {
+    const int n = (h + STRIP - 1) / STRIP;
+    pgb_seams *const s = (pgb_seams *)calloc(1, sizeof(*s) + (size_t)n * sizeof(seam_strip));
+    if (s) { s->w = w; s->n = n; }
+    return s;
+}
+
+void pgb_seams_free(pgb_seams *s) {
+    if (!s) return;
+    for (int i = 0; i < s->n; i++) { free(s->strip[i].slot); free(s->strip[i].px); free(s->strip[i].taken); }
+    free(s);
+}
+
+static inline uint32_t seam_hash(int x, int y) {
+    uint32_t h = (uint32_t)x * 0x9e3779b1u ^ (uint32_t)y * 0x85ebca77u;
+    return h ^ h >> 15;
+}
+
+static bool strip_grow(seam_strip *t) {
+    const uint32_t cap = t->cap ? 2u * t->cap : 128u, slots = 2u * cap;
+    if (cap > STRIP_MOST) return false;
+    seam_px *const px = (seam_px *)realloc(t->px, cap * sizeof(*px));
+    if (!px) return false;
+    t->px = px;
+    uint32_t *const taken = (uint32_t *)realloc(t->taken, cap * sizeof(*taken));
+    if (!taken) return false;
+    t->taken = taken;
+    uint32_t *const slot = (uint32_t *)calloc(slots, sizeof(*slot));
+    if (!slot) return false;
+    free(t->slot);
+    t->slot = slot;
+    t->slots = slots;
+    t->cap = cap;
+    for (uint32_t i = 0; i < t->n; i++) {
+        uint32_t h = seam_hash(px[i].x, px[i].y) & (slots - 1u);
+        while (slot[h]) h = (h + 1u) & (slots - 1u);
+        slot[h] = i + 1u;
+    }
+    return true;
+}
+
+/* NULL if there is no room */
+static seam_px *strip_at(seam_strip *t, int x, int y) {
+    if (t->n == t->cap && !strip_grow(t)) return NULL;
+    uint32_t h = seam_hash(x, y) & (t->slots - 1u);
+    for (; t->slot[h]; h = (h + 1u) & (t->slots - 1u)) {
+        seam_px *const p = &t->px[t->slot[h] - 1u];
+        if (p->x == x && p->y == y) return p;
+    }
+    seam_px *const p = &t->px[t->n];
+    p->x = x;
+    p->y = y;
+    p->shape = 0;
+    p->n = 0;
+    p->u = 0.0f;
+    p->seen = 0;
+    t->slot[h] = ++t->n;
+    return p;
+}
+
+static inline uint32_t bytes_of(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+static void strip_take(seam_strip *t, const pgb_surface *s, const pgb_seam *e, uint32_t shape, int y0, int y1) {
+    const double ax = e->x0, ay = e->y0, bx = e->x1, by = e->y1;
+    const double turn = by > ay ? (bx - ax) / (by - ay) : 0.0;
+    for (int y = PGB_MAX(y0, (int)ay); y < y1 && y < by; y++) {
+        const double p = ay < y ? ax + (y - ay) * turn : ax, q = by > y + 1 ? ax + (y + 1 - ay) * turn : bx;
+        const double l = PGB_MIN(p, q), r = PGB_MAX(p, q);
+        if (!(r > 0.0) || !(l < s->w)) continue;
+        const int x0 = PGB_MAX((int)l, 0), x1 = r < s->w ? PGB_MAX((int)ceil(r), x0 + 1) : s->w;
+        int cx0 = 0, cx1 = s->w;
+        const uint8_t *const clip = s->clip ? pgb_surf_clip_row(s, y, &cx0, &cx1) : NULL;
+        if (s->clip && !clip) continue;
+        for (int x = PGB_MAX(x0, cx0); x < PGB_MIN(x1, cx1); x++) {
+            if (clip && clip[x - cx0] != 255) continue;
+            seam_px *const at = strip_at(t, x, y);
+            if (!at) return;
+            uint8_t *const px = s->rgba + ((size_t)y * (size_t)s->w + (size_t)x) * 4u;
+            if (at->shape != shape) {
+                const uint32_t is = bytes_of(px);
+                if (!at->shape || at->seen != is) {
+                    at->n = 0;
+                    at->u = 1.0f;
+                    memcpy(at->q, px, 4);
+                }
+                at->shape = shape;
+                at->old = is;
+                at->n_says = 0;
+                memset(px, 0, 4);
+                t->taken[t->n_taken++] = (uint32_t)(at - t->px);
+            }
+            if (at->n_says < SAYS) {
+                at->with[at->n_says] = e->with;
+                at->same[at->n_says++] = e->same;
+            }
+        }
+    }
+}
+
+/* `b` of the pixel is of a new shape. What it covers of each of the others is what the sides that they share say */
+static void seam_cover(seam_px *p, float b, const uint8_t ink[4], uint32_t shape) {
+    float left = b;
+    bool known = false, locked[PARTS] = { false };
+    for (int k = 0; k < p->n_says; k++) {
+        for (int i = 0; i < p->n; i++) {
+            if (p->part[i].shape != p->with[k]) continue;
+            known = locked[i] = true;
+            if (p->same[k]) {
+                const float o = PGB_MIN(p->part[i].a, left);
+                p->part[i].a -= o;
+                left -= o;
+            }
+        }
+    }
+    if (known) {
+        const float o = PGB_MIN(p->u, left);
+        p->u -= o;
+        left -= o;
+        for (int again = 0; again < 2 && left > 0.0f; again++) {
+            float sum = 0.0f;
+            for (int i = 0; i < p->n; i++) if (locked[i] == (again == 1)) sum += p->part[i].a;
+            if (!(sum > 0.0f)) continue;
+            const float f = PGB_MIN(1.0f, left / sum);
+            for (int i = 0; i < p->n; i++) if (locked[i] == (again == 1)) p->part[i].a -= p->part[i].a * f;
+            left -= f * sum;
+        }
+    } else {
+        p->u *= 1.0f - b;
+        for (int i = 0; i < p->n; i++) p->part[i].a *= 1.0f - b;
+    }
+    int n = 0;
+    for (int i = 0; i < p->n; i++) if (p->part[i].a > 0.001f) p->part[n++] = p->part[i];
+    if (n == PARTS) { /* the two oldest are one from now on */
+        seam_part *const f = &p->part[0], *const g = &p->part[1];
+        const float a = f->a + g->a;
+        for (int k = 0; k < 4; k++) f->c[k] = (uint8_t)((f->c[k] * f->a + g->c[k] * g->a) / a + 0.5f);
+        f->a = a;
+        f->shape = 0;
+        memmove(g, g + 1, (size_t)(PARTS - 2) * sizeof(*g));
+        n--;
+    }
+    p->part[n].a = b;
+    p->part[n].shape = shape;
+    memcpy(p->part[n].c, ink, sizeof(p->part[n].c));
+    p->n = (uint8_t)(n + 1);
+    if (known && p->u < 0.0025f * (float)(n + 1)) p->u = 0.0f; /* each comes rounded to a byte */
+}
+
+static void strip_give(seam_strip *t, const pgb_surface *s, const uint8_t *ink, uint32_t shape) {
+    for (uint32_t i = 0; i < t->n_taken; i++) {
+        seam_px *const p = &t->px[t->taken[i]];
+        uint8_t *const px = s->rgba + ((size_t)p->y * (size_t)s->w + (size_t)p->x) * 4u;
+        if (px[3] == 0) {
+            memcpy(px, &p->old, 4);
+        } else {
+            uint8_t own[4] = { 0, 0, 0, 255 };
+            for (int k = 0; !ink && k < 3; k++) own[k] = (uint8_t)PGB_MIN((px[k] * 255u + px[3] / 2u) / px[3], 255u);
+            seam_cover(p, (float)px[3] * (1.0f / 255.0f), ink ? ink : own, shape);
+            float sum = p->u, v[4];
+            for (int k = 0; k < 4; k++) v[k] = p->u * p->q[k];
+            for (int j = 0; j < p->n; j++) {
+                sum += p->part[j].a;
+                for (int k = 0; k < 4; k++) v[k] += p->part[j].a * p->part[j].c[k];
+            }
+            const float f = sum > 0.0f ? 1.0f / sum : 0.0f;
+            for (int k = 0; k < 4; k++) px[k] = (uint8_t)PGB_MIN(v[k] * f + 0.5f, 255.0f);
+        }
+        p->seen = bytes_of(px);
+    }
+    t->n_taken = 0;
+}
+
+/* Before the shape is painted in the rows [y0, y1): the pixels that its seams go through are left empty, to see what it covers.
+ * Each strip of 32 rows is of one thread at a time */
+void pgb_seams_take(pgb_seams *m, const pgb_surface *s, const pgb_seam *e, size_t n, uint32_t run, uint32_t shape, int y0, int y1) {
+    for (int i = PGB_MAX(y0, 0) / STRIP; i < m->n && i * STRIP < y1; i++) {
+        seam_strip *const t = &m->strip[i];
+        if (t->run != run) {
+            if (t->n) memset(t->slot, 0, t->slots * sizeof(*t->slot));
+            t->n = 0;
+            t->run = run;
+        }
+        const int a = PGB_MAX(y0, i * STRIP), b = PGB_MIN(PGB_MIN(y1, s->h), (i + 1) * STRIP);
+        for (size_t k = 0; k < n; k++) if (e[k].y1 > (float)a && e[k].y0 < (float)b) strip_take(t, s, &e[k], shape, a, b);
+    }
+}
+
+/* And after it. rgb: its colour, or NULL if it has several */
+void pgb_seams_give(pgb_seams *m, const pgb_surface *s, const float rgb[3], uint32_t shape, int y0, int y1) {
+    uint8_t ink[4] = { 0, 0, 0, 255 };
+    for (int k = 0; rgb && k < 3; k++) ink[k] = (uint8_t)(PGB_MIN(PGB_MAX(rgb[k], 0.0f), 1.0f) * 255.0f + 0.5f);
+    for (int i = PGB_MAX(y0, 0) / STRIP; i < m->n && i * STRIP < y1; i++) strip_give(&m->strip[i], s, rgb ? ink : NULL, shape);
+}

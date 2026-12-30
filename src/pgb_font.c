@@ -2162,6 +2162,9 @@ typedef struct later_job {
     pgb_over_map *map;                    /* owned only by LATER_OVER */
     pgb_field_plan *field;                /* owned only by LATER_FIELD, if it has more than one rectangle */
     pgb_laid *laid;                       /* owned only by LATER_LAID */
+    pgb_seams *seamed;                    /* or NULL: a fill that shares sides with others, in seams */
+    size_t seams, n_seams;
+    uint32_t run, shape;
 } later_job;
 
 typedef struct later_rows {
@@ -2192,6 +2195,8 @@ struct pgb_later {
     size_t n_subs, cap_subs;
     pgb_bend *bends;
     size_t n_bends, cap_bends;
+    pgb_seam *seams;
+    size_t n_seams, cap_seams;
     double work;
     size_t mask_bytes;
     size_t maps;
@@ -2269,7 +2274,7 @@ static void later_release_jobs(pgb_later *l) {
         j->smask_ref = NULL;
     }
     for (int i = 0; i < l->n_rooms; i++) pgb_plan_room_empty(&l->rooms[i].plans);
-    l->n = l->n_items = l->n_segs = l->n_rects = l->n_pts = l->n_subs = l->n_bends = 0;
+    l->n = l->n_items = l->n_segs = l->n_rects = l->n_pts = l->n_subs = l->n_bends = l->n_seams = 0;
     l->work = 0.0;
     l->mask_bytes = 0;
     l->maps = 0;
@@ -2292,6 +2297,7 @@ void pgb_later_free(pgb_later *l) {
     free(l->pts);
     free(l->subs);
     free(l->bends);
+    free(l->seams);
     free(l->span);
     free(l->strip_off);
     free(l->strip_cur);
@@ -2445,14 +2451,30 @@ static void later_clear_surf(pgb_later *l) {
     }
 }
 
+static inline void later_seams_take(const pgb_later *l, const later_job *j, int y0, int y1) {
+    if (!j->seamed) return;
+    pgb_surface s = *l->surf;
+    pgb_surf_restore_clip(&s, j->clip);
+    pgb_seams_take(j->seamed, &s, l->seams + j->seams, j->n_seams, j->run, j->shape, y0, y1);
+}
+static inline void later_seams_give(const pgb_later *l, const later_job *j, int y0, int y1) {
+    const float rgb[3] = { j->r, j->g, j->b };
+    if (j->seamed) pgb_seams_give(j->seamed, l->surf, j->kind == LATER_FIELD ? NULL : rgb, j->shape, y0, y1);
+}
+
+/* It may be mixed with those around before it gets to the page */
+static inline bool later_over_candidate(const later_job *j) { return !j->seamed && pgb_over_candidate(j->plan); }
+
 static void later_draw_direct(const pgb_later *l, const later_job *j, pgb_path *room, int nthreads) {
     if (j->kind == LATER_OVER) { pgb_over_apply(j->map, l->surf, j->y0, j->y1); return; }
     if (j->kind == LATER_LAID) { pgb_laid_rows(j->laid, j->y0, j->y1); return; }
     if (j->kind == LATER_FIELD) {
         const field_rect *const r = l->rects + j->items;
+        later_seams_take(l, j, 0, l->surf->h);
         if (!pgb_field_draw(l->surf, r, (int)j->n_items, nthreads)) {
             for (size_t i = 0; i < j->n_items; i++) pgb_field_rows(NULL, l->surf, r + i, j->y0, j->y1);
         }
+        later_seams_give(l, j, 0, l->surf->h);
         return;
     }
     if (j->kind == LATER_SEGS) { pgb_raster_stroke_segs_rows(l->surf, j->clip, l->segs + j->items, j->n_items, j->y0, j->y1); return; }
@@ -2473,8 +2495,10 @@ static void later_draw_direct(const pgb_later *l, const later_job *j, pgb_path *
                               j->n_dash ? j->dash : NULL, j->n_dash, j->phase,
                               j->r, j->g, j->b, j->alpha, j->bm, j->smask, nthreads);
         } else {
+            later_seams_take(l, j, 0, l->surf->h);
             pgb_raster_fill(l->surf, &path, j->m, j->even_odd,
                             j->r, j->g, j->b, j->alpha, j->bm, j->smask, nthreads);
+            later_seams_give(l, j, 0, l->surf->h);
         }
     }
     pgb_surf_restore_clip(l->surf, saved);
@@ -2545,7 +2569,7 @@ static void later_rows_task(int idx, int wid, void *v) {
     uint32_t first = b;
     if (b - a >= 4) {
         while (first > a && b - first < PGB_OVER_MAX &&
-               pgb_over_candidate(l->jobs[r->strip_ops[first - 1]].plan)) --first;
+               later_over_candidate(&l->jobs[r->strip_ops[first - 1]])) --first;
         if (first > a && first < b) {
             for (uint32_t i = first; i < b; ++i) run[i - first] = l->jobs[r->strip_ops[i]].plan;
             if (pgb_over_strip(run, (int)(b - first), y0, y1, true)) return;
@@ -2554,11 +2578,11 @@ static void later_rows_task(int idx, int wid, void *v) {
     uint32_t tested = a;
     for (uint32_t k = a; k < b; k++) {
         const later_job *const j = &l->jobs[r->strip_ops[k]];
-        if (k >= tested && b - k >= 4 && pgb_over_candidate(j->plan)) {
+        if (k >= tested && b - k >= 4 && later_over_candidate(j)) {
             uint32_t end = k;
             while (end < b && end - k < PGB_OVER_MAX) {
                 const pgb_fill_plan *f = l->jobs[r->strip_ops[end]].plan;
-                if (!pgb_over_candidate(f)) break;
+                if (!later_over_candidate(&l->jobs[r->strip_ops[end]])) break;
                 run[end - k] = f;
                 ++end;
             }
@@ -2570,14 +2594,20 @@ static void later_rows_task(int idx, int wid, void *v) {
         }
         if (j->kind == LATER_OVER) pgb_over_apply(j->map, l->surf, y0, y1);
         else if (j->kind == LATER_LAID) pgb_laid_rows(j->laid, y0, y1);
-        else if (j->kind == LATER_FIELD)
+        else if (j->kind == LATER_FIELD) {
+            later_seams_take(l, j, y0, y1);
             pgb_field_rows(j->field, l->surf, l->rects + j->items, PGB_MAX(y0, j->y0), PGB_MIN(y1, j->y1));
-        else if (j->kind == LATER_SEGS)
+            later_seams_give(l, j, y0, y1);
+        } else if (j->kind == LATER_SEGS)
             pgb_raster_stroke_segs_rows(l->surf, j->clip, l->segs + j->items, j->n_items, PGB_MAX(y0, j->y0), PGB_MIN(y1, j->y1));
         else if (j->kind == LATER_STROKE) {
             if (j->under) pgb_raster_fill_rows(j->under, y0, y1);
             pgb_raster_stroke_rows(j->splan, y0, y1);
-        } else pgb_raster_fill_rows(j->plan, y0, y1);
+        } else {
+            later_seams_take(l, j, y0, y1);
+            pgb_raster_fill_rows(j->plan, y0, y1);
+            later_seams_give(l, j, y0, y1);
+        }
     }
 }
 
@@ -2750,6 +2780,7 @@ static bool later_hand_out(pgb_later *l) {
     LATER_SWAP(pgb_pt *, pts);           LATER_SWAP(size_t, n_pts);   LATER_SWAP(size_t, cap_pts);
     LATER_SWAP(pgb_subpath *, subs);     LATER_SWAP(size_t, n_subs);  LATER_SWAP(size_t, cap_subs);
     LATER_SWAP(pgb_bend *, bends);         LATER_SWAP(size_t, n_bends); LATER_SWAP(size_t, cap_bends);
+    LATER_SWAP(pgb_seam *, seams);       LATER_SWAP(size_t, n_seams); LATER_SWAP(size_t, cap_seams);
     LATER_SWAP(double, work);            LATER_SWAP(bool, clear_bg);
     LATER_SWAP(size_t, mask_bytes);
     LATER_SWAP(size_t, maps);
@@ -2773,7 +2804,7 @@ static bool later_hand_out(pgb_later *l) {
 static size_t later_mem_used(const pgb_later *l) {
     return l->n * sizeof(later_job) + l->n_items * sizeof(glyph_run_item) + l->n_segs * sizeof(pgb_stroke_seg)
          + l->n_pts * sizeof(pgb_pt) + l->n_subs * sizeof(pgb_subpath) + l->n_rects * sizeof(field_rect)
-         + l->n_bends * sizeof(pgb_bend) + l->maps * sizeof(pgb_over_map) + l->laid_bytes;
+         + l->n_bends * sizeof(pgb_bend) + l->n_seams * sizeof(pgb_seam) + l->maps * sizeof(pgb_over_map) + l->laid_bytes;
 }
 
 /* Room for one more in the list */
@@ -2887,17 +2918,30 @@ static bool later_add_path(pgb_later *l, later_job *j, const pgb_surface *surf, 
     return true;
 }
 
+/* The job that was put last shares sides with others */
+static void later_keep_seams(pgb_later *l, const pgb_seamed *seamed) {
+    if (!seamed || !later_room((void **)&l->seams, &l->cap_seams, l->n_seams, seamed->n, sizeof(*l->seams))) return;
+    later_job *const j = &l->jobs[l->n - 1];
+    memcpy(l->seams + l->n_seams, seamed->of, seamed->n * sizeof(*l->seams));
+    j->seamed = seamed->m;
+    j->seams = l->n_seams;
+    j->n_seams = seamed->n;
+    j->run = seamed->run;
+    j->shape = seamed->shape;
+    l->n_seams += seamed->n;
+}
+
 bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat m, bool even_odd,
-                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref) {
+                    float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref, const pgb_seamed *seamed) {
     /* Only the interpreter's current, unsent tail is mutable. Comparing the
      * actual representation can lose a hit but can never create a false one.
      * Four vertices, one contour: both fill rules take the same rectangle. */
-    if (l->n && surf == l->surf && !surf->clip && !smask && bm == PGB_BM_NORMAL &&
+    if (l->n && !seamed && surf == l->surf && !surf->clip && !smask && bm == PGB_BM_NORMAL &&
         path->subs_len == 1 && path->pts_len == 4 && path->subs[0].count == 4 && path->subs[0].start == 0 &&
         !path->has_deferred_cubics && path->px_tol == 0.0 &&
         r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1 && alpha >= 0 && alpha <= 1) {
         later_job *tail = &l->jobs[l->n - 1];
-        if ((tail->kind == LATER_OVER || tail->kind == LATER_FILL) && tail->n_pts == 4 && tail->n_subs == 1 &&
+        if ((tail->kind == LATER_OVER || (tail->kind == LATER_FILL && !tail->seamed)) && tail->n_pts == 4 && tail->n_subs == 1 &&
             !tail->clip.clip && !tail->smask && tail->bm == PGB_BM_NORMAL &&
             l->subs[tail->subs].start == 0 && l->subs[tail->subs].count == 4 &&
             !memcmp(&tail->m, &m, sizeof(m)) && !memcmp(l->pts + tail->pts, path->pts, 4 * sizeof(pgb_pt))) {
@@ -2920,7 +2964,9 @@ bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_re
     memset(&j, 0, sizeof(j));
     j.kind = LATER_FILL; j.m = m; j.even_odd = even_odd;
     j.r = r; j.g = g; j.b = b; j.alpha = alpha; j.bm = bm; j.smask = smask;
-    return later_add_path(l, &j, surf, clip_ref, smask_ref, path);
+    if (!later_add_path(l, &j, surf, clip_ref, smask_ref, path)) return false;
+    later_keep_seams(l, seamed);
+    return true;
 }
 
 bool pgb_later_both(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat ctm, bool even_odd,
@@ -2972,7 +3018,7 @@ bool pgb_later_laid(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_re
     return true;
 }
 
-bool pgb_later_field(pgb_later *l, const pgb_surface *surf, const field_rect *r, int n) {
+bool pgb_later_field(pgb_later *l, const pgb_surface *surf, const field_rect *r, int n, const pgb_seamed *seamed) {
     if (surf != l->surf || surf->clip || n <= 0) return false;
     later_next(l);
     if (!later_room((void **)&l->jobs, &l->cap, l->n, 1, sizeof(*l->jobs)) ||
@@ -2995,6 +3041,7 @@ bool pgb_later_field(pgb_later *l, const pgb_surface *surf, const field_rect *r,
     l->n_rects += (size_t)n;
     l->jobs[l->n++] = j;
     l->work += j.work;
+    later_keep_seams(l, seamed);
     return true;
 }
 
@@ -3047,7 +3094,7 @@ static bool later_add_glyph_path(pgb_path *dev_path, pgb_surface *surf,
     double saved_tol = dev_path->px_tol;
     dev_path->px_tol = 0.0;
     bool ok = pgb_later_fill(g_later, surf, g_later->cur_clip_ref, dev_path, pgb_mat_ident(), false,
-                             fr, fg, fb, fa, bm, smask, g_later->cur_smask_ref);
+                             fr, fg, fb, fa, bm, smask, g_later->cur_smask_ref, NULL);
     dev_path->px_tol = saved_tol;
     return ok;
 }
