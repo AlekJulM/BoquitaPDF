@@ -1084,7 +1084,7 @@ static pgb_obj *parse_obj_depth(const uint8_t *buf, size_t len, size_t *pos, int
             if (i < len && (buf[i] == '-' || buf[i] == '+')) i++;
             while (i < len && buf[i] >= '0' && buf[i] <= '9') i++;
         }
-        *pos = i;
+        *pos = i > start + 1 ? (size_t)(pgb_number_rest(buf + i, buf + len) - buf) : i;
         if (!has_dot && (i - start) <= 18) {
             int64_t val = 0;
             bool neg = (buf[start] == '-');

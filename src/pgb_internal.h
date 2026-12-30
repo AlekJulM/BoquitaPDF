@@ -1058,6 +1058,7 @@ typedef struct pgb_path {
     size_t n_bends, cap_bends;
     bool simple; /* known to go in and out only once anywhere: no outline meets itself or another */
     bool piled;  /* known to go around no point clockwise: see pgb_piled.inc */
+    int8_t turn; /* 1 or -1: how the glyphs of this line go around. 0: there are none yet */
     size_t ring_from; /* or 0. The outlines from this one on are of a stroke: what any goes around is covered too, whatever the others say */
     bool keep_curves; /* curves are kept as they are: pts has their control points too, that start where ctl says */
     uint32_t *ctl;    /* index << 1, and 1 more if it is only one */
@@ -1106,7 +1107,7 @@ bool pgb_path_piece_apart(const pgb_path *p, size_t prev, size_t mid, float ux, 
 static inline void pgb_path_reset(pgb_path *p) {
     p->pts_len = 0; p->subs_len = 0; p->has_cur = p->ended = false;
     p->raw_len = 0; p->raw_overflow = false; p->has_deferred_cubics = false; p->simple = p->piled = false; p->ring_from = 0;
-    p->n_bends = 0; p->n_ctl = 0;
+    p->n_bends = 0; p->n_ctl = 0; p->turn = 0;
 }
 
 static inline void pgb_path_moveto(pgb_path *p, double x, double y) {
@@ -1290,6 +1291,8 @@ typedef struct pgb_rim {
     pgb_rim_band *_Atomic band[];
 } pgb_rim;
 pgb_rim *pgb_mask_ref_rim(pgb_mask_ref *m); /* NULL if there is no memory */
+/* Where the mask ends, x0 y0 x1 y1 in pixels, if it is a rectangle that covers some of them in part. NULL otherwise */
+const float *pgb_mask_ref_edges(const struct pgb_mask_ref *m);
 const pgb_rim_band *pgb_rim_find(pgb_rim *rim, int band);
 
 /* Those of the row y, of those of the mask */
@@ -1612,6 +1615,13 @@ static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, 
     return p;
 }
 #endif
+
+/* A number ends at a sign in its middle, and what goes on from there up to the next word is no other number: some programs
+ * write 0.00-16054709 for one that is almost nothing. p is where the number was left */
+static inline const uint8_t *pgb_number_rest(const uint8_t *p, const uint8_t *end) {
+    if (p < end && *p == '-') while (p < end && (((unsigned)*p - '0') < 10u || *p == '-' || *p == '.')) p++;
+    return p;
+}
 
 /* Which of the 64 bytes at p are white space or controls (up to ' '): bit i for p[i]. Past the end all are */
 static inline uint64_t pgb_blanks64(const uint8_t *p, const uint8_t *end) {

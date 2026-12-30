@@ -2408,19 +2408,13 @@ static void lt_scan_worker(int task_idx, int wid, void *v) {
 /* The clip that is left, out of what its arcs wrote on the plane: only the box outside which it is zero is asked for */
 static void lt_mask_from_plane(pgb_clip_lt *lt, const pgb_lt_mask *mask) {
     const lt_plane *const pl = &lt->plane;
-    int x0 = pl->w, x1 = 0;
+    /* To the left of all that is written there is nothing, unless the clip goes on past the edge of the page */
+    int x0 = lt->live_x0 > 0.0 ? pl->w : 0, x1 = 0;
     for (int y = lt->dirty_y0; y < lt->dirty_y1; y++) {
         const uint64_t seen = pl->seen[y];
         if (!seen) continue;
-        const int lo = __builtin_ctzll(seen) << pl->shift, hi = PGB_MIN((64 - __builtin_clzll(seen)) << pl->shift, pl->w);
-        x1 = PGB_MAX(x1, hi);
-        if (lo >= x0) continue;
-        /* To the left of all that is written there is nothing, unless the clip goes on past the edge of the page */
-        uint32_t acc = 0;
-        for (int to = hi, from; to > lo; to = from)
-            if (lt_next_run(pl, seen, to, &from))
-                for (int x = 0; x < to - from; x++) acc += lt_plane_at(pl, y, from)[(size_t)x * 4u];
-        x0 = lt_q23_to_u8((int32_t)acc) ? 0 : lo;
+        x0 = PGB_MIN(x0, __builtin_ctzll(seen) << pl->shift);
+        x1 = PGB_MAX(x1, PGB_MIN((64 - __builtin_clzll(seen)) << pl->shift, pl->w));
     }
     const int y0 = lt->dirty_y0, y1 = lt->dirty_y1, bw = x1 - x0;
     const bool none = x0 >= x1 || y0 >= y1;

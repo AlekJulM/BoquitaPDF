@@ -162,10 +162,11 @@ t('dct_gray_hv22',[(100,100,(0,0,0)),(400,100,(0,0,0)),(100,400,W3),(400,400,W3)
   b'q 500 0 0 500 0 0 cm /I Do Q',b'/XObject<</I 5 0 R>>',
   {5:S(_jpg_hv22,b'/Subtype/Image/Width 32/Height 16/BitsPerComponent 8/ColorSpace/DeviceGray/Filter/DCTDecode')})
 # ISO 32000-1 9.6.6.4: Symbolic TrueType ignores /Encoding; nonsymbolic (1,0) maps names via MacRoman
-def _mini_ttf(cmaps):
+def _mini_ttf(cmaps, glyphs=None):
     sq = struct.pack('>hhhhhHHBBBBhhhhhhhh', 1, 0, 0, 800, 800, 3, 0, 1, 1, 1, 1, 0, 800, 0, -800, 0, 0, 800, 0) + b'\x00\x00'
-    glyf = sq + sq
-    loca = struct.pack('>5I', 0, 0, 0, len(sq), len(glyf))
+    one, two = glyphs or (sq, sq)
+    glyf = one + two
+    loca = struct.pack('>5I', 0, 0, 0, len(one), len(glyf))
     head = bytearray(54); struct.pack_into('>H', head, 18, 1000); struct.pack_into('>h', head, 50, 1)
     hhea = bytearray(36); struct.pack_into('>H', hhea, 34, 4)
     hmtx = struct.pack('>Hh', 1000, 0) * 4
@@ -223,10 +224,10 @@ def _ttf_name_table(family):
         body += val
     return hdr + bytes(tbl) + bytes(body)
 # OpenType/TrueType composite glyph bytecode on tricky families: part instructions run before composite instructions
-def _mini_ttf_vm():
+def _mini_ttf_vm(family='DFKai-SB', pad=b'', glyph=None):
     thin = struct.pack('>hhhhhHH3sBBBBhhhhhhhh', 1, 0, 0, 100, 800, 3, 3, b'\xb0\x00\x2b', 1, 1, 1, 1, 0, 100, 0, -100, 0, 0, 800, 0) + b'\x00\x00\x00'
     comp = struct.pack('>hhhhhHHhhH', -1, 0, 0, 800, 800, 0x0103, 1, 0, 0, 3) + b'\xb0\x01\x2b' + b'\x00'
-    glyf = thin + comp
+    glyf = thin + (glyph or comp)
     loca = struct.pack('>4I', 0, 0, len(thin), len(glyf))
     head = bytearray(54); struct.pack_into('>H', head, 18, 1000); struct.pack_into('>h', head, 50, 1)
     hhea = bytearray(36); struct.pack_into('>H', hhea, 34, 3)
@@ -241,7 +242,8 @@ def _mini_ttf_vm():
     ])
     sub = _cmap4([(0x41, 2)])
     cmap = struct.pack('>HHHHI', 0, 1, 3, 1, 12) + sub
-    name = _ttf_name_table('DFKai-SB')
+    fpgm += pad
+    name = _ttf_name_table(family)
     tabs = sorted([('cmap', cmap), ('cvt ', cvt), ('fpgm', fpgm), ('glyf', glyf), ('head', bytes(head)),
                    ('hhea', bytes(hhea)), ('hmtx', hmtx), ('loca', loca), ('maxp', maxp), ('name', name)])
     out = bytearray(struct.pack('>IHHHH', 0x00010000, len(tabs), 128, 3, 0))
@@ -568,6 +570,52 @@ t('stroke_long_dashed', [(250, 250, (127, 127, 255)), (101, 301, (127, 127, 255)
   b'/H gs 0 0 1 RG 2 w [501 1] 0 d 50 50 m ' + rows[:len(rows) // 6].rsplit(b' ', 3)[0] + b' S', half)
 # Hairlines by the thousand on top of one another: together they cover no more than one
 t('hairs_repeated', [(250, 250, (242, 242, 255)), (250, 252, (255, 255, 255))], b'0 0 1 RG .05 w ' + b'50 249.5 m 450 249.5 l ' * 40000 + b'S')
+
+# A sign in the middle of a number ends it, and what follows is no number
+t('number_sign', [(50, 250, GRN), (450, 250, GRN)], b'0 1 0 rg 0 0 500.00-16054709 500 re f')
+# A rule clipped to its own box: its edge is counted once
+t('clip_rule', [(250, 249, (178, 178, 178)), (250, 250, (140, 140, 140)), (250, 251, W3)], b'q 100 249.55 300 .75 re W n .75 w 100 249.925 m 400 249.925 l S Q')
+t('clip_rule_fill', [(250, 249, (178, 178, 178)), (250, 250, (140, 140, 140))], b'q 100 249.55 300 .75 re W n 110 249.55 280 .75 re f Q')
+# A clip that goes on past the left of the page, and starts in a row of which it takes next to nothing
+t('clip_past_left', [(1, 250, GRN), (250, 250, GRN), (250, 90, W3), (450, 250, W3)], b'q -50 100 m 400 100 l 400 400.001 l -50 400.001 l h W n q 500 0 0 500 0 0 cm /I Do Q Q', b'/XObject<</I 5 0 R>>', {
+    5: S(b'\0\xff\0' * 4, b'/Subtype/Image/Width 2/Height 2/BitsPerComponent 8/ColorSpace/DeviceRGB')})
+# Names that a form does not have are those of its page
+t('form_names', [(250, 250, (127, 127, 255))], b'/X Do', b'/ExtGState<</H<</ca .5>>>>/XObject<</X 5 0 R>>', {
+    5: S(b'/H gs 0 0 1 rg ' + F, b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<<>>')})
+t('form_names_part', [(250, 250, (127, 127, 255))], b'/X Do', b'/ExtGState<</H<</ca .5>>>>/XObject<</X 5 0 R>>', {
+    5: S(b'/H gs 0 0 1 rg ' + F, b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<</ProcSet[/PDF]>>')})
+# A scanned page: ink of a few samples through a stencil of very many
+t('mask_large', [(100, 250, W3), (400, 250, GRN)], b'q 500 0 0 500 0 0 cm /I Do Q', b'/XObject<</I 5 0 R>>', {
+    5: S(b'\0\xff\0' * 4, b'/Subtype/Image/Width 2/Height 2/BitsPerComponent 8/ColorSpace/DeviceRGB/Mask 6 0 R'),
+    6: S(flate((b'\xff' * 320 + bytes(320)) * 4096), b'/Subtype/Image/ImageMask true/Width 5120/Height 4096/BitsPerComponent 1/Filter/FlateDecode')})
+# Two letters that go round opposite ways, one over the other; and one whose outlines end before they start, that is not drawn
+box = lambda xs, ys: struct.pack('>hhhhhHHBBBBhhhhhhhh', 1, 0, 0, 800, 800, 3, 0, 1, 1, 1, 1, *xs, *ys) + b'\0\0'
+cw, ccw = box((0, 800, 0, -800), (0, 0, 800, 0)), box((0, 0, 800, 0), (0, 800, 0, -800))
+broken = struct.pack('>hhhhhHHHBBBBhhhhhhhh', 2, 0, 0, 800, 800, 3, 1, 0, 1, 1, 1, 1, 0, 800, 0, -800, 0, 0, 800, 0)
+def letters(name, exp, two):
+    t(name, exp, b'0 g BT /F 200 Tf 50 170 Td (AB) Tj ET', b'/Font<</F 5 0 R>>', {
+        5: b'<</Type/Font/Subtype/TrueType/BaseFont/T/FirstChar 65/LastChar 66/Widths[400 400]/Encoding/WinAnsiEncoding/FontDescriptor 6 0 R>>',
+        6: b'<</Type/FontDescriptor/FontName/T/Flags 32/FontBBox[0 0 800 800]/FontFile2 7 0 R>>', 7: S(_mini_ttf([(3, 1, _cmap4([(65, 2), (66, 3)]))], (cw, two)))})
+letters('letters_over', [(90, 250, B0), (170, 250, B0), (250, 250, B0)], ccw)
+letters('letter_broken', [(90, 250, B0), (170, 250, B0), (250, 250, W3)], broken)
+# A font that puts its strokes together with its own program, as large as a library
+t('tt_library', [(220, 250, B0)], b'0 g BT /F 200 Tf 100 170 Td (A) Tj ET', b'/Font<</F 5 0 R>>', {
+    5: b'<</Type/Font/Subtype/TrueType/BaseFont/Quux/FirstChar 65/LastChar 65/Widths[1000]/Encoding/WinAnsiEncoding/FontDescriptor 6 0 R>>',
+    6: b'<</Type/FontDescriptor/FontName/Quux/Flags 32/FontBBox[0 0 800 800]/FontFile2 7 0 R>>', 7: S(_mini_ttf_vm('Quux', b'\xb0\0\x21' * 6000))})
+# The program of a glyph puts its strokes together, but does not move them to the pixels: this one is 8.5 high and stays so
+tall = struct.pack('>hhhhhHH6sBBBBhhhhhhhh', 1, 0, 0, 800, 850, 3, 6, b'\0\xb1\1\2\x2f\x2f', 1, 1, 1, 1, 0, 0, 800, 0, 0, 850, 0, -850)
+t('tt_no_grid', [(104, 391, (127, 127, 127)), (104, 392, B0), (104, 390, W3)], b'0 g BT /F 10 Tf 100 100 Td (A) Tj ET', b'/Font<</F 5 0 R>>', {
+    5: b'<</Type/Font/Subtype/TrueType/BaseFont/DFKai-SB/FirstChar 65/LastChar 65/Widths[1000]/Encoding/WinAnsiEncoding/FontDescriptor 6 0 R>>',
+    6: b'<</Type/FontDescriptor/FontName/DFKai-SB/Flags 32/FontBBox[0 0 800 850]/FontFile2 7 0 R>>', 7: S(_mini_ttf_vm(glyph=tall))})
+# A font that can not be read: its text is still told by /ToUnicode, and here it is an H
+t('font_unreadable', [(113, 390, B0), (113, 200, B0), (230, 390, W3)], b'BT /F 500 Tf 50 50 Td <0001> Tj ET', b'/Font<</F 5 0 R>>', {
+    5: b'<</Type/Font/Subtype/Type0/BaseFont/ABCDEF+Arial/Encoding/Identity-H/DescendantFonts[6 0 R]/ToUnicode 9 0 R>>',
+    6: b'<</Type/Font/Subtype/CIDFontType2/BaseFont/ABCDEF+Arial/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 7 0 R/DW 722>>',
+    7: b'<</Type/FontDescriptor/FontName/ABCDEF+Arial/Flags 32/FontBBox[0 0 1000 1000]/FontFile2 8 0 R>>', 8: S(b'\0\1\0\0' + b'\xff' * 400),
+    9: S(b'1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <0048> endbfchar')})
+# The black of a CMYK profile, that is no better than a dark gray, is the black of the screen
+prof_cmyk = icc_wrap(b'CMYK', b'Lab ', b'A2B0', icc_mft1(4, [v for i in range(16) for v in ((64, 128, 128) if i & 1 else (255 - 12 * bin(i).count('1'), 128, 128))]))
+t('icc_cmyk_black', [(100, 250, B0), (400, 250, W3)], b'/C cs 0 0 0 1 scn 0 0 250 500 re f 0 0 0 0 scn 250 0 250 500 re f', b'/ColorSpace<</C[/ICCBased 5 0 R]>>', {5: S(prof_cmyk, b'/N 4')})
 
 
 def pixels(path):

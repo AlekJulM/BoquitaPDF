@@ -21,6 +21,8 @@ typedef struct pgb_mask_ref {
     bool flat;              /* data[] is three rows: see pgb_clip_flat_row */
     bool has_box;           /* box[] = pixels that are not zero, x0 y0 x1 y1 in surface coords; computed on demand */
     int box[4];
+    bool thin;              /* it is a rectangle with a side within a pixel, and edge[] is where it ends, x0 y0 x1 y1 */
+    float edge[4];
     uint32_t id, up[PGB_RIM_UP]; /* see pgb_rim */
     pgb_rim *_Atomic rim;   /* made when it is first asked for */
     uint8_t data[];
@@ -45,7 +47,7 @@ static inline pgb_mask_ref *mask_ref_alloc(size_t n) {
         m->refs = 1;
         m->size = n;
         m->x0 = m->y0 = m->bw = m->bh = 0;
-        m->has_box = m->flat = false;
+        m->has_box = m->flat = m->thin = false;
         m->n_cut = 0;
         m->id = mask_new_id();
         memset(m->up, 0, sizeof(m->up));
@@ -157,6 +159,16 @@ static void rim_free(pgb_rim *rim) {
         free(b);
     }
     free(rim);
+}
+
+const float *pgb_mask_ref_edges(const pgb_mask_ref *m) { return m->thin ? m->edge : NULL; }
+
+/* What the mask is now: a rectangle that ends there, or something else */
+static void mask_is_rect(pgb_mask_ref *m, bool rect, float x0, float y0, float x1, float y1) {
+    const float e[4] = { x0, y0, x1, y1 };
+    m->thin = false;
+    memcpy(m->edge, e, sizeof(e));
+    for (int k = 0; k < 4; k++) m->thin |= rect && fabsf(e[k] - rintf(e[k])) > 1.0f / 512.0f;
 }
 
 pgb_rim *pgb_mask_ref_rim(pgb_mask_ref *m) {
@@ -1807,6 +1819,7 @@ static inline void materialize_lt_if_active(render_ctx *rc, bool need_clip_mask)
                 rc->stk[k].clip_x0 = rc->lt_box[0]; rc->stk[k].clip_y0 = rc->lt_box[1];
                 rc->stk[k].clip_x1 = rc->lt_box[2]; rc->stk[k].clip_y1 = rc->lt_box[3];
             }
+            if (rc->clip_ref && rc->clip_ref->bw > 0) mask_is_rect(rc->clip_ref, true, rc->lt_box[0], rc->lt_box[1], rc->lt_box[2], rc->lt_box[3]);
         }
         rc->lt_is_box = false;
         if (any_deferred_q) {
@@ -2890,6 +2903,18 @@ static bool eval_cs_obj_rgb(pgb_doc *doc, const pgb_obj *res, const pgb_obj *cs_
     return ok;
 }
 
+/* Where a name is written: what the resources of a form lack may be in those of its page */
+static const pgb_obj *resources_with(const render_ctx *rc, const char *kind, const char *name) {
+    const pgb_obj *const page = rc->doc->page_res;
+    if (rc->resources == page || !page) return rc->resources;
+    const pgb_obj *const all[2] = { rc->resources, page };
+    for (int i = 0; i < 2; i++) {
+        const pgb_obj *const d = pgb_dict_val(rc->doc, all[i], kind);
+        if (d && d->type == PGB_OBJ_DICT && pgb_dict_get(d, name)) return all[i];
+    }
+    return rc->resources;
+}
+
 static bool eval_named_cs_rgb(render_ctx *rc, const char *cs_name,
                               const double *comps, int n_comps,
                               float *or_, float *og_, float *ob_) {
@@ -2930,7 +2955,7 @@ static bool eval_named_cs_rgb(render_ctx *rc, const char *cs_name,
         return false;
     }
     if (!rc->resources) return false;
-    pgb_obj *csd = pgb_dict_get(rc->resources, "ColorSpace");
+    pgb_obj *csd = pgb_dict_get(resources_with(rc, "ColorSpace", cs_name), "ColorSpace");
     bool cd_o = false;
     csd = pgb_resolve(rc->doc, csd, &cd_o);
     bool ok = false;
@@ -4174,12 +4199,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         int64_t fw = 0, fh = 0;
         pgb_obj_as_int(pgb_dict_val(rc->doc, fine, "Width"), &fw);
         pgb_obj_as_int(pgb_dict_val(rc->doc, fine, "Height"), &fh);
-        if (fine == img_sm) mask_size_for(&fw, &fh, seen_w, seen_h, pgb_dict_get(img_sm, "Matte") != NULL);
-        else {
-            const int64_t cut = mask_reduction(fw, fh);
-            fw /= cut;
-            fh /= cut;
-        }
+        mask_size_for(&fw, &fh, seen_w, seen_h, fine == img_sm && pgb_dict_get(img_sm, "Matte") != NULL);
         if (fw < iw) fw = iw;
         if (fh < ih) fh = ih;
         if ((fw > iw || fh > ih) && fw <= 100000 && fh <= 100000 && fw * fh <= 16777216) {
@@ -4290,7 +4310,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         int64_t mw = 0, mh = 0;
         pgb_obj_as_int(pgb_dict_val(rc->doc, img_mk, "Width"), &mw);
         pgb_obj_as_int(pgb_dict_val(rc->doc, img_mk, "Height"), &mh);
-        if (mw > 0 && mh > 0 && (uint64_t)mw * (uint64_t)mh <= 16777216ULL) {
+        if (mw > 0 && mh > 0 && mw <= 1000000 && mh <= 1000000) {
             double md0 = 0.0, md1 = 1.0;
             bool mdo = false;
             pgb_obj *mdec = pgb_resolve(rc->doc, pgb_dict_get(img_mk, "Decode"), &mdo);
@@ -4311,12 +4331,24 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
                         mlen = need;
                     }
                 }
+                fin.mbpc = fin.mstep = 1;
+                fin.mask_row = ((size_t)mw + 7u) / 8u;
+                int64_t less_w = mw, less_h = mh;
+                mask_size_for(&less_w, &less_h, seen_w, seen_h, false);
+                if ((less_w != mw || less_h != mh) &&
+                    mask_shrink(&mdata, &mlen, fin.mask_row, mw, mh, 1, 1, less_w, less_h, rc->nthreads)) {
+                    /* How much of it is ones */
+                    const double d0 = pgb_clampd(md0, 0.0, 1.0), d1 = pgb_clampd(md1, 0.0, 1.0);
+                    for (int k = 0; k < 256; k++) fin.tone[k] = pgb_f2u8(1.0 - (d0 + k / 255.0 * (d1 - d0)));
+                    mw = less_w;
+                    mh = less_h;
+                    fin.mask_row = (size_t)mw;
+                    fin.mbpc = 8;
+                }
                 fin.mask = mask_data = mdata;
                 fin.mask_len = mlen;
-                fin.mask_row = ((size_t)mw + 7u) / 8u;
                 fin.mw = (int)mw;
                 fin.mh = (int)mh;
-                fin.mbpc = fin.mstep = 1;
             }
         }
     }
@@ -5046,7 +5078,7 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
 
 static int render_shading(render_ctx *rc, const char *sh_name) {
     if (!rc->resources) return -1;
-    pgb_obj *sh_dict = pgb_dict_get(rc->resources, "Shading");
+    pgb_obj *sh_dict = pgb_dict_get(resources_with(rc, "Shading", sh_name), "Shading");
     bool sd_owned = false;
     sh_dict = pgb_resolve(rc->doc, sh_dict, &sd_owned);
     if (!sh_dict) return -1;
@@ -5239,7 +5271,7 @@ static void smask_extract_task(int band, int wid, void *v) {
 static void apply_extgstate(render_ctx *rc, const char *gs_name) {
     if (!rc->resources || !gs_name || !gs_name[0]) return;
     if (is_cached_neutral_gs(rc, gs_name)) return;
-    pgb_obj *gsd = pgb_dict_get(rc->resources, "ExtGState");
+    pgb_obj *gsd = pgb_dict_get(resources_with(rc, "ExtGState", gs_name), "ExtGState");
     bool gd_owned = false;
     gsd = pgb_resolve(rc->doc, gsd, &gd_owned);
     if (!gsd) return;
@@ -5619,11 +5651,11 @@ static bool form_nests_groups(pgb_doc *doc, const pgb_obj *form_obj) {
     return found;
 }
 
-/* A form or pattern without /Resources uses those of its page (§7.8.3) */
+/* A form or pattern without /Resources, or with none in them, uses those of its page (§7.8.3) */
 static pgb_obj *form_resources(pgb_doc *doc, const pgb_obj *obj, bool *owned) {
     *owned = false;
     pgb_obj *res = pgb_resolve_kept(doc, pgb_dict_get(obj, "Resources"), owned);
-    if (res && res->type == PGB_OBJ_DICT) return res;
+    if (res && res->type == PGB_OBJ_DICT && res->u.dict.len > 0) return res;
     if (*owned) pgb_obj_free(res);
     *owned = false;
     return (pgb_obj *)(uintptr_t)doc->page_res;
@@ -7338,6 +7370,7 @@ static inline void commit_clip_path_cow(render_ctx *rc, const pgb_path *cpath, p
         } else {
             g->clip_is_rect = false;
         }
+        if (rc->clip_ref->bw > 0) mask_is_rect(rc->clip_ref, g->clip_is_rect, g->clip_x0, g->clip_y0, g->clip_x1, g->clip_y1);
     }
     rc->surf_is_uniform = false;
 }
@@ -9234,8 +9267,9 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     uint8_t *code = NULL;
     size_t clen = 0;
     if (pgb_decode_stream(doc, form_obj, rc->nthreads, &code, &clen) != 0) return false;
-    /* Without /Resources, any name in it is of the page that shows it */
-    if (!pgb_dict_get(form_obj, "Resources") && names_resources(code, clen)) { free(code); return false; }
+    /* Without resources, any name in it is of the page that shows it */
+    const pgb_obj *const its = pgb_dict_val(doc, form_obj, "Resources");
+    if (!(its && its->type == PGB_OBJ_DICT && its->u.dict.len > 0) && names_resources(code, clen)) { free(code); return false; }
     pgb_surface tex = pgb_surface_create(k->w, k->h, 0);
     if (!tex.rgba) { free(code); return false; }
     pgb_inside_begin(&tex);
@@ -9373,7 +9407,7 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
     bool r_owned = false;
     pgb_obj *const res_entry = pgb_dict_get(form_obj, "Resources");
     pgb_obj *fres = pgb_resolve_kept(rc->doc, res_entry, &r_owned);
-    if (fres) { def_drop(rc); rc->resources = fres; }
+    if (fres && !(fres->type == PGB_OBJ_DICT && fres->u.dict.len == 0)) { def_drop(rc); rc->resources = fres; }
 
     /* Clip to Form /BBox unless it already provably covers the entire destination */
     if (!bbox_covers_dst) {
@@ -9618,8 +9652,9 @@ static void set_color(render_ctx *rc, bool stroke) {
     if (stroke ? g->stroke_is_pat : g->fill_is_pat) {
         if (!rc->last_name[0] || (stroke ? g->stroke_none : g->fill_none)) return;
         snprintf(stroke ? g->stroke_pat_name : g->fill_pat_name, sizeof(g->fill_pat_name), "%.63s", rc->last_name);
-        if (stroke) { g->stroke_pat_res = rc->resources; g->stroke_pat_base = rc->page_to_dev; }
-        else { g->fill_pat_res = rc->resources; g->fill_pat_base = rc->page_to_dev; }
+        const pgb_obj *const res = resources_with(rc, "Pattern", rc->last_name);
+        if (stroke) { g->stroke_pat_res = res; g->stroke_pat_base = rc->page_to_dev; }
+        else { g->fill_pat_res = res; g->fill_pat_base = rc->page_to_dev; }
         if (nn == 0) return;
         /* Uncoloured tiling patterns take their colour from the operands, in the underlying space */
         pgb_cs *cs = load_named_cs(rc, cs_name);
@@ -9876,7 +9911,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             bool repeated=rc->repeat_do;
             rc->repeat_do=false;
             if (rc->oc_hidden_depth == 0 && rc->resources && rc->last_name[0]) {
-                pgb_obj *xod = pgb_dict_get(rc->resources, "XObject");
+                pgb_obj *xod = pgb_dict_get(resources_with(rc, "XObject", rc->last_name), "XObject");
                 bool xd_o = false; xod = pgb_resolve(rc->doc, xod, &xd_o);
                 if (xod) {
                     pgb_obj *xref = pgb_dict_get(xod, rc->last_name);
@@ -10184,7 +10219,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         } else if (memcmp(os, "BDC", 3) == 0) {
             uint8_t hidden = 0;
             if (strcmp(rc->prev_name, "OC") == 0 && rc->resources && rc->last_name[0]) {
-                pgb_obj *props = pgb_dict_get(rc->resources, "Properties");
+                pgb_obj *props = pgb_dict_get(resources_with(rc, "Properties", rc->last_name), "Properties");
                 bool po = false; props = pgb_resolve(rc->doc, props, &po);
                 if (props && props->type == PGB_OBJ_DICT) {
                     pgb_obj *ocg = pgb_dict_get(props, rc->last_name);
@@ -11054,6 +11089,10 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                 while (p < end && *p <= ' ') p++;
                 if (p >= near) break;
                 uint8_t nc = *p;
+                if (PGB_UNLIKELY(p == np && nc == '-')) {
+                    p = pgb_number_rest(p, end);
+                    break;
+                }
                 if (!((nc >= '0' && nc <= '9') || nc == '-' || nc == '+' || nc == '.')) break;
             }
             if (PGB_UNLIKELY(p == num_start)) p++;
@@ -12179,6 +12218,10 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                 while (p < end && *p <= ' ') p++;
                 if (p >= end) break;
                 uint8_t nc = *p;
+                if (PGB_UNLIKELY(p == np && nc == '-')) {
+                    p = pgb_number_rest(p, end);
+                    break;
+                }
                 if (!((nc >= '0' && nc <= '9') || nc == '-' || nc == '+' || nc == '.')) break;
             }
             if (PGB_UNLIKELY(p == ns)) { ok = false; break; }
@@ -12262,7 +12305,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                             for (const uint8_t *q = tnum_s; q && q < tnum_e;) {
                                 const uint8_t *nq = pgb_fast_parse_double(q, tnum_e, &ty);
                                 if (nq == q) break;
-                                for (q = nq; q < tnum_e && *q <= ' ';) q++;
+                                for (q = pgb_number_rest(nq, tnum_e); q < tnum_e && *q <= ' ';) q++;
                             }
                             left_out.has_tl = true;
                             left_out.tl = -ty;
@@ -12318,7 +12361,7 @@ static void content_ir_slice_task(int idx, int wid, void *v) {
                             const uint8_t *nq = pgb_fast_parse_double(q, tnum_e, &val);
                             if (nq == q) break;
                             if (n_nums < 64) nums[n_nums++] = val;
-                            q = nq;
+                            q = pgb_number_rest(nq, tnum_e);
                         }
                         tnum_s = tnum_e = NULL;
                     }

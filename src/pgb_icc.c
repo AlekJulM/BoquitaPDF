@@ -18,6 +18,7 @@ struct pgb_icc {
     bool has_mat;
     double mat[12];         /* 3x3 matrix (+ 3 offsets for mAB); for RGB matrix profiles, device to linear sRGB */
     double l_max, ab_max;   /* what 1.0 means in L*, and in a* and b* (which start at -128) */
+    double black;           /* Y of the darkest neutral of the device: it becomes the black of the screen */
     float *fast;            /* PGB_CMYK_FAST^4 sRGB points, built for the first large image */
     pthread_mutex_t mu;
 };
@@ -179,6 +180,8 @@ void pgb_icc_free(pgb_icc *f) {
     free(f);
 }
 
+static void find_black(pgb_icc *f, const uint8_t *d, size_t len);
+
 static bool load_a2b_lut(pgb_icc *f, const uint8_t *d, size_t len, int n_in) {
     const bool pcs_lab = memcmp(d + 20, "Lab ", 4) == 0;
     const bool pcs_xyz = memcmp(d + 20, "XYZ ", 4) == 0;
@@ -205,6 +208,7 @@ pgb_icc *pgb_icc_load_cmyk(const uint8_t *d, size_t len) {
     if (!f) return NULL;
     pthread_mutex_init(&f->mu, NULL);
     if (!load_a2b_lut(f, d, len, 4)) { pgb_icc_free(f); return NULL; }
+    if (d != k_cmyk_profile) find_black(f, d, len); /* DeviceCMYK says nothing of its black */
     return f;
 }
 
@@ -270,6 +274,7 @@ static pgb_icc *g_default;
 static pthread_once_t g_default_once = PTHREAD_ONCE_INIT;
 static void default_load(void) { g_default = pgb_icc_load_cmyk(k_cmyk_profile, sizeof(k_cmyk_profile)); }
 
+static const double k_d50[3] = { 0.9642, 1.0, 0.8249 };
 /* XYZ under D50 to linear sRGB, Bradford adaptation included */
 static const double k_d50_to_srgb[9] = { 3.1341864, -1.6172090, -0.4906941, -0.9787485, 1.9161301, 0.0334334, 0.0719639, -0.2289939, 1.4057537 };
 
@@ -279,7 +284,8 @@ static float srgb_curve(double l) {
 
 static double lab_inv(double f) { return f > 6.0 / 29.0 ? f * f * f : (108.0 / 841.0) * (f - 4.0 / 29.0); }
 
-static void icc_eval_lut(const pgb_icc *f, const double *c, float rgb[3]) {
+/* XYZ under D50 */
+static void icc_eval_xyz(const pgb_icc *f, const double *c, double xyz[3]) {
     float v[3];
     if (f->clut) {
         float x[4];
@@ -299,25 +305,127 @@ static void icc_eval_lut(const pgb_icc *f, const double *c, float rgb[3]) {
         for (int i = 0; i < 3; i++) w[i] = (float)(m[i * 3] * v[0] + m[i * 3 + 1] * v[1] + m[i * 3 + 2] * v[2] + m[9 + i]);
         memcpy(v, w, sizeof(v));
     }
-    double X, Y, Z;
     if (f->pcs_xyz) {
         const double xyz_scale = 65535.0 / 32768.0;
-        X = curve_at(f->out[0], v[0]) * xyz_scale;
-        Y = curve_at(f->out[1], v[1]) * xyz_scale;
-        Z = curve_at(f->out[2], v[2]) * xyz_scale;
+        for (int i = 0; i < 3; i++) xyz[i] = curve_at(f->out[i], v[i]) * xyz_scale;
     } else {
         const double L = curve_at(f->out[0], v[0]) * f->l_max;
         const double a = curve_at(f->out[1], v[1]) * f->ab_max - 128.0;
         const double b = curve_at(f->out[2], v[2]) * f->ab_max - 128.0;
         const double fy = (L + 16.0) / 116.0;
-        X = 0.9642 * lab_inv(fy + a / 500.0);
-        Y = lab_inv(fy);
-        Z = 0.8249 * lab_inv(fy - b / 200.0);
+        xyz[0] = k_d50[0] * lab_inv(fy + a / 500.0);
+        xyz[1] = lab_inv(fy);
+        xyz[2] = k_d50[2] * lab_inv(fy - b / 200.0);
     }
+}
+
+/* Black point compensation (ISO 18619): XYZ is stretched for the black of the device to fall on that of the screen, with
+ * the white where it was. Without it no ink would ever be black */
+static void icc_eval_lut(const pgb_icc *f, const double *c, float rgb[3]) {
+    double xyz[3];
+    icc_eval_xyz(f, c, xyz);
+    const double k = 1.0 / (1.0 - f->black);
+    for (int i = 0; i < 3; i++) xyz[i] = (xyz[i] - k_d50[i] * f->black) * k;
     const double *M = k_d50_to_srgb;
     for (int i = 0; i < 3; i++) {
-        rgb[i] = srgb_curve(M[i * 3] * X + M[i * 3 + 1] * Y + M[i * 3 + 2] * Z);
+        rgb[i] = srgb_curve(M[i * 3] * xyz[0] + M[i * 3 + 1] * xyz[1] + M[i * 3 + 2] * xyz[2]);
     }
+}
+
+static const uint8_t *tag_find(const uint8_t *d, size_t len, const char *name, size_t *size) {
+    size_t n = be32(d + 128);
+    for (size_t i = 0; i < n && 132 + 12 * (i + 1) <= len; i++) {
+        const uint8_t *t = d + 132 + 12 * i;
+        const size_t off = be32(t + 4), sz = be32(t + 8);
+        if (memcmp(t, name, 4) != 0 || off > len || sz > len - off) continue;
+        *size = sz;
+        return d + off;
+    }
+    return NULL;
+}
+
+static inline double sample_at(const uint8_t *p, size_t i, int bytes) { return bytes == 1 ? p[i] / 255.0 : be16(p + 2 * i) / 65535.0; }
+
+static double table_at(const uint8_t *p, size_t n, int bytes, double x) {
+    const double at = pgb_clampd(x, 0.0, 1.0) * (double)(n - 1);
+    const size_t k = PGB_MIN((size_t)at, n - 2);
+    const double a = sample_at(p, k, bytes);
+    return a + (at - (double)k) * (sample_at(p, k + 1, bytes) - a);
+}
+
+/* A table of three inputs and four outputs, at one point */
+static bool ink_table(const uint8_t *p, size_t len, const uint8_t grid[3], int bytes, const double v[3], double ink[4]) {
+    if (grid[0] < 2 || grid[1] < 2 || grid[2] < 2 || (size_t)grid[0] * grid[1] * grid[2] * 4u * (size_t)bytes > len) return false;
+    size_t k[3];
+    double f[3];
+    for (int i = 0; i < 3; i++) {
+        const double at = pgb_clampd(v[i], 0.0, 1.0) * (grid[i] - 1);
+        k[i] = PGB_MIN((size_t)at, (size_t)grid[i] - 2u);
+        f[i] = at - (double)k[i];
+    }
+    memset(ink, 0, 4 * sizeof(double));
+    for (unsigned c = 0; c < 8; c++) {
+        const size_t a = c & 1u, b = c >> 1 & 1u, d = c >> 2;
+        const double w = (a ? f[0] : 1.0 - f[0]) * (b ? f[1] : 1.0 - f[1]) * (d ? f[2] : 1.0 - f[2]);
+        const size_t at = (((k[0] + a) * grid[1] + k[1] + b) * grid[2] + k[2] + d) * 4u;
+        for (size_t i = 0; i < 4; i++) ink[i] += w * sample_at(p, at + i, bytes);
+    }
+    return true;
+}
+
+/* The ink that a profile with PCS Lab gives to black, out of its table for the perceptual intent */
+static bool ink_of_black(const uint8_t *p, size_t len, double ink[4]) {
+    if (len < 32 || p[8] != 3 || p[9] != 4) return false;
+    if (memcmp(p, "mft1", 4) == 0 || memcmp(p, "mft2", 4) == 0) {
+        const int bytes = p[3] == '1' ? 1 : 2;
+        const size_t b = (size_t)bytes, at = bytes == 1 ? 48 : 52;
+        if (len < at) return false;
+        const size_t n_in = bytes == 1 ? 256 : be16(p + 48), n_out = bytes == 1 ? 256 : be16(p + 50), cells = (size_t)p[10] * p[10] * p[10] * 4u;
+        if (n_in < 2 || n_out < 2 || at + (3u * n_in + cells + 4u * n_out) * b > len) return false;
+        const uint8_t grid[3] = { p[10], p[10], p[10] };
+        const double zero = bytes == 1 ? 128.0 / 255.0 : 32768.0 / 65535.0;
+        double v[3];
+        for (size_t i = 0; i < 3; i++) v[i] = table_at(p + at + i * n_in * b, n_in, bytes, i ? zero : 0.0);
+        const uint8_t *const table = p + at + 3u * n_in * b;
+        if (!ink_table(table, cells * b, grid, bytes, v, ink)) return false;
+        for (size_t i = 0; i < 4; i++) ink[i] = table_at(table + (cells + i * n_out) * b, n_out, bytes, ink[i]);
+        return true;
+    }
+    if (memcmp(p, "mBA ", 4) != 0) return false;
+    const size_t b = be32(p + 12), mat = be32(p + 16), m = be32(p + 20), clut = be32(p + 24), a = be32(p + 28);
+    float *cb[3] = { NULL }, *cm[3] = { NULL }, *ca[4] = { NULL };
+    bool ok = b && a && clut && clut <= len && len - clut >= 20 && (p[clut + 16] == 1 || p[clut + 16] == 2) &&
+              curve_set(p, len, b, 3, cb) && curve_set(p, len, a, 4, ca) && (!m || curve_set(p, len, m, 3, cm)) &&
+              (!mat || (mat <= len && len - mat >= 48));
+    if (ok) {
+        double v[3];
+        for (int i = 0; i < 3; i++) v[i] = curve_at(cb[i], i ? 128.0f / 255.0f : 0.0f);
+        if (mat) {
+            const double u[3] = { v[0], v[1], v[2] };
+            for (size_t i = 0; i < 3; i++) {
+                v[i] = s15f16(p + mat + 36 + 4 * i);
+                for (size_t k = 0; k < 3; k++) v[i] += s15f16(p + mat + 4 * (i * 3 + k)) * u[k];
+            }
+        }
+        if (m) for (int i = 0; i < 3; i++) v[i] = curve_at(cm[i], (float)v[i]);
+        ok = ink_table(p + clut + 20, len - clut - 20, p + clut, p[clut + 16], v, ink);
+        for (int i = 0; ok && i < 4; i++) ink[i] = curve_at(ca[i], (float)ink[i]);
+    }
+    for (int i = 0; i < 3; i++) { free(cb[i]); free(cm[i]); }
+    for (int i = 0; i < 4; i++) free(ca[i]);
+    return ok;
+}
+
+/* The darkest neutral: for a press, what it prints when asked for black, and for the rest the darkest value there is */
+static void find_black(pgb_icc *f, const uint8_t *d, size_t len) {
+    double ink[4] = { 0.0 }, xyz[3];
+    if (f->n_in == 4) {
+        size_t sz = 0;
+        const uint8_t *const t = memcmp(d + 12, "prtr", 4) == 0 && memcmp(d + 20, "Lab ", 4) == 0 ? tag_find(d, len, "B2A0", &sz) : NULL;
+        if (!t || !ink_of_black(t, sz, ink)) for (int i = 0; i < 4; i++) ink[i] = 1.0;
+    }
+    icc_eval_xyz(f, ink, xyz);
+    f->black = pgb_clampd(xyz[1], 0.0, lab_inv((50.0 + 16.0) / 116.0));
 }
 
 void pgb_icc_matrix(const pgb_icc *f, const double *c, float rgb[3]) {
@@ -333,18 +441,6 @@ void pgb_icc_matrix(const pgb_icc *f, const double *c, float rgb[3]) {
     for (int i = 0; i < 3; i++) rgb[i] = srgb_curve(f->mat[i * 3] * r + f->mat[i * 3 + 1] * g + f->mat[i * 3 + 2] * b);
 }
 
-static const uint8_t *tag_find(const uint8_t *d, size_t len, const char *name, size_t *size) {
-    size_t n = be32(d + 128);
-    for (size_t i = 0; i < n && 132 + 12 * (i + 1) <= len; i++) {
-        const uint8_t *t = d + 132 + 12 * i;
-        const size_t off = be32(t + 4), sz = be32(t + 8);
-        if (memcmp(t, name, 4) != 0 || off > len || sz > len - off) continue;
-        *size = sz;
-        return d + off;
-    }
-    return NULL;
-}
-
 pgb_icc *pgb_icc_load_matrix(const uint8_t *d, size_t len, int n) {
     if (len < 132 || (n != 1 && n != 3) || memcmp(d + 16, n == 1 ? "GRAY" : "RGB ", 4) != 0) return NULL;
     pgb_icc *f = (pgb_icc *)calloc(1, sizeof(pgb_icc));
@@ -354,7 +450,8 @@ pgb_icc *pgb_icc_load_matrix(const uint8_t *d, size_t len, int n) {
     size_t sz = 0, used = 0;
     if (tag_find(d, len, "A2B1", &sz) || tag_find(d, len, "A2B0", &sz)) {
         ok = load_a2b_lut(f, d, len, n);
-        if (!ok) {
+        if (ok) find_black(f, d, len);
+        else {
             pgb_icc_free(f);
             f = (pgb_icc *)calloc(1, sizeof(pgb_icc));
             if (!f) return NULL;

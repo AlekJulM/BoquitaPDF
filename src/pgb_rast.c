@@ -8472,9 +8472,76 @@ static void fill_rows_task(int idx, int wid, void *v) {
                      c->smask, 1, y0, PGB_MIN(y0 + FILL_ROWS, c->y1), NULL, NULL);
 }
 
+/* The clip multiplies what a shape covers of a pixel, which is right if the edges of both have nothing to do with each other. But
+ * those of a rule go along those of the rectangle it was clipped to, and it would come out twice as thin. Stretching the axis so
+ * that what the clip leaves of each pixel fills it makes the product exact, for all that has only upright and level sides */
+static double axis_in_clip(double v, double lo, double hi) {
+    const double p = floor(v), a = fmax(p, lo), b = fmin(p + 1.0, hi);
+    if (!(b > a) || b - a >= 1.0) return v;
+    return p + pgb_clampd((v - a) / (b - a), 0.0, 1.0);
+}
+
+/* A shape with only upright and level sides within the clip: see axis_in_clip. False if it stays as it is */
+static bool path_in_clip(const float *edge, const pgb_path *path, pgb_mat ctm, pgb_path *out) {
+    enum { MOST = 1024 };
+    if (path->pts_len < 4 || path->pts_len > MOST || path->has_deferred_cubics || path->n_bends || path->keep_curves || path->n_ctl) return false;
+    if (!(ctm.b == 0.0 && ctm.c == 0.0) && !(ctm.a == 0.0 && ctm.d == 0.0)) return false;
+    bool changed = false;
+    for (size_t si = 0; si < path->subs_len; si++) {
+        const pgb_pt *const p = path->pts + path->subs[si].start;
+        const uint32_t n = path->subs[si].count;
+        for (uint32_t i = 0; i < n; i++) {
+            const pgb_pt *const q = &p[i + 1 < n ? i + 1 : 0];
+            if (p[i].x != q->x && p[i].y != q->y) return false;
+            double x, y;
+            pgb_mat_apply(ctm, p[i].x, p[i].y, &x, &y);
+            if (!isfinite(x) || !isfinite(y)) return false;
+            changed |= fabs(axis_in_clip(x, edge[0], edge[2]) - x) > 1e-5 || fabs(axis_in_clip(y, edge[1], edge[3]) - y) > 1e-5;
+        }
+    }
+    if (!changed) return false;
+    pgb_path_init(out);
+    for (size_t si = 0; si < path->subs_len; si++) {
+        for (uint32_t i = 0; i < path->subs[si].count; i++) {
+            const pgb_pt *const p = &path->pts[path->subs[si].start + i];
+            double x, y;
+            pgb_mat_apply(ctm, p->x, p->y, &x, &y);
+            x = axis_in_clip(x, edge[0], edge[2]);
+            y = axis_in_clip(y, edge[1], edge[3]);
+            if (i == 0) pgb_path_moveto(out, x, y); else pgb_path_lineto(out, x, y);
+        }
+        if (path->subs[si].count) pgb_path_close(out);
+    }
+    pgb_path_ensure_flat(out);
+    out->piled = path->piled && ctm.a * ctm.d - ctm.b * ctm.c > 0.0;
+    return true;
+}
+
+/* The same for a level or upright line that does not end round. It ends plain, longer or shorter */
+static void line_in_clip(const struct pgb_mask_ref *of, double *x0, double *y0, double *x1, double *y1, double *w, int *cap) {
+    const float *const edge = of && *cap != 1 && (*x0 == *x1) != (*y0 == *y1) ? pgb_mask_ref_edges(of) : NULL;
+    if (!edge) return;
+    const bool level = *y0 == *y1;
+    double *const at = level ? x0 : y0, *const to = level ? x1 : y1;
+    const double mid = level ? *y0 : *x0, more = *cap == 2 ? 0.5 * *w : 0.0;
+    const double a = fmin(*at, *to) - more, b = fmax(*at, *to) + more, c = mid - 0.5 * *w, d = mid + 0.5 * *w;
+    const int i = level ? 0 : 1, j = 1 - i;
+    const double a2 = axis_in_clip(a, edge[i], edge[i + 2]), b2 = axis_in_clip(b, edge[i], edge[i + 2]);
+    const double c2 = axis_in_clip(c, edge[j], edge[j + 2]), d2 = axis_in_clip(d, edge[j], edge[j + 2]);
+    if (!(b2 > a2) || !(d2 > c2) || fabs(a2 - a) + fabs(b2 - b) + fabs(c2 - c) + fabs(d2 - d) < 1e-5) return;
+    *at = a2; *to = b2;
+    *w = d2 - c2;
+    if (level) *y0 = *y1 = 0.5 * (c2 + d2); else *x0 = *x1 = 0.5 * (c2 + d2);
+    *cap = 0;
+}
+
 void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                      bool even_odd, float r, float g, float b, float alpha,
                      pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    const float *const edge = surf->clip_of ? pgb_mask_ref_edges(surf->clip_of) : NULL;
+    pgb_path mapped;
+    const bool maps = edge && path_in_clip(edge, path, ctm, &mapped);
+    if (maps) { path = &mapped; ctm = pgb_mat_ident(); }
     inside_all in;
     int box[4];
     bool rim = false;
@@ -8485,6 +8552,7 @@ void pgb_raster_fill(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     raster_fill_impl(surf, NULL, false, surf->w, surf->h, path, ctm, even_odd,
                      r, g, b, alpha, bm, smask, nthreads, 0, surf->h, NULL, NULL);
     if (rim) inside_give_all(&in, nthreads);
+    if (maps) pgb_path_free(&mapped);
 }
 
 pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, pgb_clip_state clip, const pgb_path *path, pgb_mat ctm, bool even_odd,
@@ -8494,7 +8562,12 @@ pgb_fill_plan *pgb_raster_fill_plan(pgb_surface *surf, pgb_clip_state clip, cons
     s_local.track_dirty = false;
     pgb_fill_plan made = {0};
     made.room = room;
-    raster_fill_impl(&s_local, NULL, false, s_local.w, s_local.h, path, ctm, even_odd, r, g, b, alpha, bm, smask, 1, 0, s_local.h, &made, NULL);
+    const float *const edge = clip.of ? pgb_mask_ref_edges(clip.of) : NULL;
+    pgb_path mapped;
+    const bool maps = edge && path_in_clip(edge, path, ctm, &mapped);
+    raster_fill_impl(&s_local, NULL, false, s_local.w, s_local.h, maps ? &mapped : path, maps ? pgb_mat_ident() : ctm, even_odd,
+                     r, g, b, alpha, bm, smask, 1, 0, s_local.h, &made, NULL);
+    if (maps) pgb_path_free(&mapped);
     if (made.need_exact) return NULL;
     made.c.surf = surf;
     made.clip = clip;
@@ -8924,6 +8997,7 @@ static void draw_segment_analytic(pgb_surface *surf,
                                   double wpx, int line_cap,
                                   float r, float g, float b, float alpha,
                                   pgb_blend_mode bm, const uint8_t *smask) {
+    line_in_clip(surf->clip_of, &x0, &y0, &x1, &y1, &wpx, &line_cap);
     draw_segment_analytic_rows(surf, x0, y0, x1, y1, wpx, line_cap, r, g, b, alpha, bm, smask, 0, surf->h);
 }
 
@@ -11729,7 +11803,9 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
             const double seen_periods = seen_len / total_p;
             const double seen_points = seen_periods * (d_cnt / 2) *
                                        (line_cap == 1 ? 2.0 * stroke_arc_steps(half_w, M_PI, tol_u, 8) : 4.0);
-            bool sub_use_moments = use_dash_moments &&
+            /* A few dashes in a clip that takes pixels in part are measured one by one: see line_in_clip */
+            const bool in_thin = !gather && nv == 2 && surf->clip_of && total_p * scale > 4.0 && seen_periods < 512.0 && pgb_mask_ref_edges(surf->clip_of);
+            bool sub_use_moments = use_dash_moments && !in_thin &&
                 ((nv == 2 && !sp->closed) || total_p * scale <= 4.0 || (sub_len / dm.T) > 1024.0 || !use_outline);
 
             if (sub_use_moments) {
@@ -12117,6 +12193,7 @@ pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, 
         pgb_mat_apply(ctm, vx_s[0], vy_s[0], &x0, &y0);
         pgb_mat_apply(ctm, vx_s[1], vy_s[1], &x1, &y1);
         if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) return NULL;
+        line_in_clip(clip.of, &x0, &y0, &x1, &y1, &wpx, &line_cap);
         double hw_px = 0.5 * fmin(wpx, (double)(surf->w + surf->h) * 2.0);
         double pad = (line_cap == 2 ? hw_px * M_SQRT2 : hw_px) + 1.5;
         double fy0 = fmin(y0, y1) - pad, fy1 = fmax(y0, y1) + pad;

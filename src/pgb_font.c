@@ -309,8 +309,37 @@ static inline int8_t mat_det_sign(pgb_mat m) {
     return det > 1e-18 ? 1 : (det < -1e-18 ? -1 : 0);
 }
 
+/* A line is filled in one go, and there two glyphs that turn opposite ways would erase each other where they meet: the one just added
+ * is turned like those before, that does not change its own shape. sign: how it turns, or 0 if not known */
+static int8_t turn_like_the_line(pgb_path *p, size_t first_sub, int8_t sign) {
+    int8_t turn = sign;
+    if (turn == 0) {
+        double area = 0.0;
+        for (size_t si = first_sub; si < p->subs_len; si++) {
+            const pgb_pt *const v = p->pts + p->subs[si].start;
+            for (uint32_t i = 2; i < p->subs[si].count; i++) {
+                area += ((double)v[i - 1].x - v[0].x) * ((double)v[i].y - v[0].y) - ((double)v[i].x - v[0].x) * ((double)v[i - 1].y - v[0].y);
+            }
+        }
+        turn = area > 0.0 ? 1 : area < 0.0 ? -1 : 0;
+    }
+    if (p->turn == 0) p->turn = turn;
+    if (turn == 0 || turn == p->turn || p->n_bends > 0 || p->n_ctl > 0 || p->has_deferred_cubics) return sign;
+    for (size_t si = first_sub; si < p->subs_len; si++) {
+        pgb_pt *const v = p->pts + p->subs[si].start;
+        for (uint32_t i = 0, k = p->subs[si].count; i + 1u < k; i++) {
+            const pgb_pt t = v[i];
+            v[i] = v[--k];
+            v[k] = t;
+        }
+    }
+    return (int8_t)-sign;
+}
+
 static inline void mark_glyph_piece(pgb_path *p, size_t first_sub, uint32_t *piece_id, int8_t dev_sign) {
-    if (dev_sign == 0 || first_sub >= p->subs_len || *piece_id >= 65535u) return;
+    if (first_sub >= p->subs_len) return;
+    dev_sign = turn_like_the_line(p, first_sub, dev_sign);
+    if (dev_sign == 0 || *piece_id >= 65535u) return;
     uint16_t pid = (uint16_t)(*piece_id)++;
     for (size_t si = first_sub; si < p->subs_len; si++) {
         p->subs[si].sign = dev_sign;
@@ -1282,7 +1311,9 @@ static bool ttf_init(ttf_font *tf, const uint8_t *data, size_t len) {
     ttf_find_table(data, len, "fpgm", &tf->fpgm_off, &tf->fpgm_len);
     ttf_find_table(data, len, "prep", &tf->prep_off, &tf->prep_len);
     ttf_find_table(data, len, "cvt ", &tf->cvt_off, &tf->cvt_len);
-    tf->needs_vm = ttf_scan_name_tricky(data, len);
+    /* A font that assembles its strokes carries a whole library for that: ten times the program of those that only fit to the grid */
+    enum { LIBRARY = 16384 };
+    tf->needs_vm = tf->fpgm_len >= LIBRARY || ttf_scan_name_tricky(data, len);
     ttf_find_table(data, len, "cmap", &tf->cmap_off, &tf->cmap_len);
     if (tf->cmap_len >= 4) {
         const uint8_t *cm = data + tf->cmap_off;
@@ -1600,6 +1631,45 @@ typedef struct ttf_pts_buf {
 
 static double ttf_advance_width(const ttf_font *tf, uint16_t gid);
 
+/* The flags and coordinates of the points of a glyph. False if there are flags for more points, or the data ends before them */
+static bool ttf_read_points(const uint8_t *p, const uint8_t *end, int npts, uint8_t *flags, double *xs, double *ys) {
+    for (int i = 0; i < npts;) {
+        if (p >= end) return false;
+        const uint8_t f = *p++;
+        int times = 1;
+        if (f & 0x08u) {
+            if (p >= end) return false;
+            times += *p++;
+        }
+        if (times > npts - i) return false;
+        while (times-- > 0) flags[i++] = f;
+    }
+    for (int axis = 0; axis < 2; axis++) {
+        const uint8_t is_byte = axis ? 0x04u : 0x02u, same = axis ? 0x20u : 0x10u; /* or positive, if it is a byte */
+        double *const out = axis ? ys : xs;
+        int32_t at = 0;
+        for (int i = 0; i < npts; i++) {
+            const uint8_t f = flags[i];
+            if (f & is_byte) {
+                if (p >= end) return false;
+                const int32_t d = *p++;
+                at += (f & same) ? d : -d;
+            } else if (!(f & same)) {
+                if (end - p < 2) return false;
+                at += rd_i16be(p); p += 2;
+            }
+            out[i] = (double)at;
+        }
+    }
+    return true;
+}
+
+/* The size that a glyph program runs for. It puts the strokes together at any size, but at the small ones it moves them to the
+ * grid too, and no other glyph is */
+static int ttf_program_size(const ttf_font *tf, pgb_mat m) {
+    return (int)llround(pgb_clampd(hypot(m.a, m.b) * (double)tf->units_per_em, 1024.0, 2048.0));
+}
+
 static bool ttf_pts_append_vm(const ttf_font *tf, pgb_ttvm *vm, int ppem, uint16_t gid,
                               pgb_mat cm, ttf_pts_buf *b, int depth, int *left) {
     const uint8_t *g, *gend;
@@ -1630,45 +1700,21 @@ static bool ttf_pts_append_vm(const ttf_font *tf, pgb_ttvm *vm, int ppem, uint16
         uint16_t end_stk[64];
         uint16_t *comp_end = ncontours <= 64 ? end_stk : (uint16_t *)malloc((size_t)ncontours * sizeof(uint16_t));
         if (!comp_end) return false;
+        bool sound = true;
         for (int i = 0; i < ncontours; i++) {
             uint16_t ep = rd_u16be(p);
             p += 2;
+            sound = sound && (i == 0 || ep > comp_end[i - 1]);
             comp_end[i] = ep;
             b->end_pts[b->ncont + i] = (uint16_t)(base_pt + ep);
         }
         uint16_t ilen = rd_u16be(p); p += 2;
-        if (p + ilen > gend) { if (comp_end != end_stk) free(comp_end); return false; }
+        if (!sound || p + ilen > gend) { if (comp_end != end_stk) free(comp_end); return false; }
         const uint8_t *ip = p;
         p += ilen;
         uint8_t *fl = b->flags + base_pt;
-        int fi = 0;
-        while (fi < npts && p < gend) {
-            uint8_t f = *p++;
-            fl[fi++] = f;
-            if (f & 0x08u) {
-                if (p >= gend) break;
-                int rep = *p++;
-                while (rep-- > 0 && fi < npts) fl[fi++] = f;
-            }
-        }
-        if (fi < npts) { if (comp_end != end_stk) free(comp_end); return false; }
         double *xs = b->xs + base_pt, *ys = b->ys + base_pt;
-        memset(xs, 0, (size_t)npts * sizeof(double));
-        memset(ys, 0, (size_t)npts * sizeof(double));
-        int32_t cx = 0;
-        for (int i = 0; i < npts; i++) {
-            uint8_t f = fl[i];
-            if (f & 0x02u) { if (p >= gend) break; int32_t dx = *p++; cx += (f & 0x10u) ? dx : -dx; }
-            else if (!(f & 0x10u)) { if (p + 2 > gend) break; cx += rd_i16be(p); p += 2; }
-            xs[i] = (double)cx;
-        }
-        int32_t cy = 0;
-        for (int i = 0; i < npts; i++) {
-            uint8_t f = fl[i];
-            if (f & 0x04u) { if (p >= gend) break; int32_t dy = *p++; cy += (f & 0x20u) ? dy : -dy; }
-            else if (!(f & 0x20u)) { if (p + 2 > gend) break; cy += rd_i16be(p); p += 2; }
-            ys[i] = (double)cy;
-        }
+        if (!ttf_read_points(p, gend, npts, fl, xs, ys)) { if (comp_end != end_stk) free(comp_end); return false; }
         /* Run this part's own instructions in its local design space before positioning it in the parent. */
         if (vm && ilen > 0) {
             double sub_lsb = ttf_left_shift(tf, gid, 0);
@@ -1796,57 +1842,23 @@ static bool ttf_glyph_part_vm(ttf_cache_slot *slot, const ttf_font *tf, uint16_t
         double *xs = room, *ys = xs + npts;
         uint16_t *end_pts = (uint16_t *)(ys + npts);
         uint8_t *flags = (uint8_t *)(end_pts + ncontours);
-        for (int i = 0; i < ncontours; i++) { end_pts[i] = rd_u16be(p); p += 2; }
-        uint16_t ilen = rd_u16be(p); p += 2;
-        if (p + ilen > gend) { if (room != few) free(room); return false; }
+        bool sound = true; /* a glyph with its contours out of order or cut short is damaged: no reader draws it */
+        for (int i = 0; i < ncontours; i++) {
+            end_pts[i] = rd_u16be(p); p += 2;
+            sound = sound && (i == 0 || end_pts[i] > end_pts[i - 1]);
+        }
+        const uint16_t ilen = rd_u16be(p); p += 2;
+        if (!sound || p + ilen > gend) { if (room != few) free(room); return false; }
         const uint8_t *ip = p;
         p += ilen;
 
-        int fi = 0;
-        while (fi < npts && p < gend) {
-            uint8_t fl = *p++;
-            flags[fi++] = fl;
-            if (fl & 0x08u) {
-                if (p >= gend) break;
-                int rep = *p++;
-                while (rep-- > 0 && fi < npts) flags[fi++] = fl;
-            }
-        }
-        if (fi < npts) { if (room != few) free(room); return false; }
-        memset(xs, 0, (size_t)npts * 2u * sizeof(double)); /* the font may end before they do */
-
-        int32_t cx = 0;
-        for (int i = 0; i < npts; i++) {
-            uint8_t fl = flags[i];
-            if (fl & 0x02u) {
-                if (p >= gend) break;
-                int32_t dx = *p++;
-                cx += (fl & 0x10u) ? dx : -dx;
-            } else if (!(fl & 0x10u)) {
-                if (p + 2 > gend) break;
-                cx += rd_i16be(p); p += 2;
-            }
-            xs[i] = (double)cx;
-        }
-        int32_t cy = 0;
-        for (int i = 0; i < npts; i++) {
-            uint8_t fl = flags[i];
-            if (fl & 0x04u) {
-                if (p >= gend) break;
-                int32_t dy = *p++;
-                cy += (fl & 0x20u) ? dy : -dy;
-            } else if (!(fl & 0x20u)) {
-                if (p + 2 > gend) break;
-                cy += rd_i16be(p); p += 2;
-            }
-            ys[i] = (double)cy;
-        }
+        if (!ttf_read_points(p, gend, npts, flags, xs, ys)) { if (room != few) free(room); return false; }
 
         if (depth == 0 && tf->needs_vm && ilen > 0) {
             bool vm_owned = false;
             pgb_ttvm *vm = ttf_get_vm(slot, tf, &vm_owned);
             if (vm) {
-                int ppem = (int)llround(pgb_clampd(hypot(m.a, m.b) * (double)tf->units_per_em, 8.0, 2048.0));
+                const int ppem = ttf_program_size(tf, m);
                 pgb_ttvm_run_glyph(vm, ppem, xs, ys, flags, npts, end_pts, ncontours,
                                    -lsb_shift, ttf_advance_width(tf, gid), ip, ilen);
                 if (vm_owned) pgb_ttvm_free(vm);
@@ -1862,7 +1874,7 @@ static bool ttf_glyph_part_vm(ttf_cache_slot *slot, const ttf_font *tf, uint16_t
             bool vm_owned = false;
             pgb_ttvm *vm = ttf_get_vm(slot, tf, &vm_owned);
             if (vm) {
-                int ppem = (int)llround(pgb_clampd(hypot(m.a, m.b) * (double)tf->units_per_em, 8.0, 2048.0));
+                const int ppem = ttf_program_size(tf, m);
                 ttf_pts_buf b;
                 memset(&b, 0, sizeof(b));
                 bool ok = ttf_pts_append_vm(tf, vm, ppem, gid, pgb_mat_ident(), &b, 0, left);
@@ -2067,9 +2079,7 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
             }
             if (dev_path->subs_len > first_sub) {
                 int sign = slot ? ttf_glyph_simple_sign(slot, tf, items[i].gid) : 0;
-                if (whole && sign != 0) {
-                    mark_glyph_piece(dev_path, first_sub, &piece_id, (int8_t)(sign * mat_det_sign(g2d)));
-                }
+                if (whole) mark_glyph_piece(dev_path, first_sub, &piece_id, (int8_t)(sign * mat_det_sign(g2d)));
                 if (apart) {
                     if (line_sign == 0) line_sign = sign;
                     apart = sign != 0 && sign == line_sign && !touch;
@@ -2085,6 +2095,7 @@ static bool ttf_run_path(ttf_cache_slot *slot, const ttf_font *tf, const glyph_r
                         dev_path->pts_len = dev_path->subs_len = 0;
                         dev_path->raw_len = 0;
                         dev_path->n_bends = 0;
+                        dev_path->turn = 0;
                         dev_path->has_cur = false;
                         return ttf_run_path(slot, tf, items, n_glyphs, scale, th, trise, t2d, true, false, dev_path, out_adv_x, out_adv_y);
                     }
@@ -6092,6 +6103,27 @@ typedef struct type0_sub_cache {
     } gl[256];
 } type0_sub_cache;
 
+/* Kana and wide signs drawn on a square, in a font that gives them less: a parenthesis has its ink in the half next to what it
+ * holds, and would fall on it. What is blank at both sides goes down alike, and the ink only when it does not fit by itself */
+static pgb_mat narrow_square(const sub_glyph *gl, double w) {
+    pgb_mat fit = pgb_mat_ident();
+    if (!(w > 0.0) || w > gl->width - 1.0) return fit;
+    double x0 = 1e30, x1 = -1e30;
+    for (size_t i = 0; i < gl->path->pts_len; i++) {
+        x0 = fmin(x0, gl->path->pts[i].x);
+        x1 = fmax(x1, gl->path->pts[i].x);
+    }
+    const double ink = x1 - x0, blank = gl->width - ink;
+    if (!(ink > 0.0)) return fit;
+    if (w >= ink) {
+        fit.e = blank > 0.0 ? x0 * ((w - ink) / blank - 1.0) : 0.0;
+    } else {
+        fit.a = w / ink;
+        fit.e = -x0 * fit.a;
+    }
+    return fit;
+}
+
 static void render_substitute_run(pgb_doc *doc, const pgb_obj *cidf, const pgb_obj *fd,
                                   type0_sub_cache *sc, const glyph_run_item *items, size_t ng,
                                   double font_size, double th, double trise, pgb_mat tm, pgb_mat ctm,
@@ -6157,6 +6189,8 @@ static void render_substitute_run(pgb_doc *doc, const pgb_obj *cidf, const pgb_o
             if (turned) g2t = pgb_mat_mul(turn, g2t);
             /* Ideographs and kana are square in every font: other widths only set them apart */
             const bool square = turned || (u >= 0x2E80 && !(u >= 0xFF61 && u <= 0xFFDC));
+            const bool kana = square && !items[i].vertical && ((u >= 0x3001 && u <= 0x30FF) || (u >= 0xFF01 && u <= 0xFF60));
+            if (kana) g2t = pgb_mat_mul(narrow_square(&gl, items[i].width), g2t);
             const size_t first_sub = dev_path.subs_len;
             sub_glyph_append(&dev_path, &gl, real ? STD14_HELV : sid, square ? 0.0 : items[i].width, g2t, t2d, render_mode == 0);
             if (dev_path.subs_len > first_sub) {
@@ -6448,6 +6482,35 @@ static void cmap_of_stream(pgb_doc *doc, pgb_cmap *cm, const pgb_obj *stm, int d
     if (own) pgb_obj_free(use);
 }
 
+/* What characters the codes of the font stand for: needed to draw them with another one */
+static void type0_read_text_maps(pgb_doc *doc, const pgb_obj *font_dict, const pgb_obj *cidf, type0_cache_slot *s) {
+    bool sio = false;
+    pgb_obj *const info = pgb_resolve_kept(doc, pgb_dict_get(cidf, "CIDSystemInfo"), &sio);
+    const pgb_obj *const ord = info && info->type == PGB_OBJ_DICT ? pgb_dict_val(doc, info, "Ordering") : NULL;
+    if (ord && ord->type == PGB_OBJ_STRING && ord->u.str.len < sizeof(s->ordering)) memcpy(s->ordering, ord->u.str.bytes, ord->u.str.len);
+    if (sio) pgb_obj_free(info);
+    bool tuo = false;
+    pgb_obj *tus = pgb_resolve_kept(doc, pgb_dict_get(font_dict, "ToUnicode"), &tuo);
+    uint8_t *td = NULL; size_t tl = 0;
+    if (tus && tus->type == PGB_OBJ_STREAM && pgb_decode_stream(doc, tus, 1, &td, &tl) == 0) {
+        if (memmem(td, tl, "beginbf", 7)) { /* CIDs are not text */
+            cmap_parse_stream(&s->tu, td, tl);
+            cmap_put_in_order(&s->tu);
+        }
+        free(td);
+    } else if (tus && tus->type == PGB_OBJ_NAME) {
+        s->codes_are_unicode = true; /* /Identity-H used as a ToUnicode map */
+    }
+    if (tuo) pgb_obj_free(tus);
+}
+
+static uint32_t type0_code_unicode(const type0_cache_slot *s, const pgb_obj *cidf, uint32_t code, uint8_t nb, uint32_t cid) {
+    uint32_t u = s->codes_are_unicode ? code : cmap_find(&s->tu, code, nb);
+    if (!u && s->ordering[0]) u = pgb_cid_unicode(s->ordering, cid);
+    if (!u && s->cm.is_identity) u = system_glyph_unicode(pgb_dict_get(cidf, "BaseFont"), cid);
+    return u;
+}
+
 static bool type0_init_slot(pgb_doc *doc, const pgb_obj *font_dict, const pgb_obj *cidf,
                             const pgb_obj *fd, const pgb_obj *w_arr, type0_cache_slot *s) {
     s->cm.is_identity = true;
@@ -6499,26 +6562,7 @@ static bool type0_init_slot(pgb_doc *doc, const pgb_obj *font_dict, const pgb_ob
     s->embedded = fd && fd->type == PGB_OBJ_DICT &&
                   (pgb_dict_get(fd, "FontFile2") || pgb_dict_get(fd, "FontFile3") || pgb_dict_get(fd, "FontFile"));
     s->codes_are_unicode = s->enc_is_unicode;
-    if (!s->embedded) {
-        bool sio = false;
-        pgb_obj *const info = pgb_resolve_kept(doc, pgb_dict_get(cidf, "CIDSystemInfo"), &sio);
-        const pgb_obj *const ord = info && info->type == PGB_OBJ_DICT ? pgb_dict_val(doc, info, "Ordering") : NULL;
-        if (ord && ord->type == PGB_OBJ_STRING && ord->u.str.len < sizeof(s->ordering)) memcpy(s->ordering, ord->u.str.bytes, ord->u.str.len);
-        if (sio) pgb_obj_free(info);
-        bool tuo = false;
-        pgb_obj *tus = pgb_resolve_kept(doc, pgb_dict_get(font_dict, "ToUnicode"), &tuo);
-        uint8_t *td = NULL; size_t tl = 0;
-        if (tus && tus->type == PGB_OBJ_STREAM && pgb_decode_stream(doc, tus, 1, &td, &tl) == 0) {
-            if (memmem(td, tl, "beginbf", 7)) { /* CIDs are not text */
-                cmap_parse_stream(&s->tu, td, tl);
-                cmap_put_in_order(&s->tu);
-            }
-            free(td);
-        } else if (tus && tus->type == PGB_OBJ_NAME) {
-            s->codes_are_unicode = true; /* /Identity-H used as a ToUnicode map */
-        }
-        if (tuo) pgb_obj_free(tus);
-    }
+    if (!s->embedded) type0_read_text_maps(doc, font_dict, cidf, s);
     s->tricky = ttf_pdf_font_tricky(doc, font_dict, cidf, fd);
     type0_build_w_cache(doc, w_arr, s);
     return true;
@@ -6624,11 +6668,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
             items[ng].vertical = slot->cm.wmode == 1;
             items[ng].width = w0 == slot->dw && !slot->has_dw ? 0.0 : w0; /* a width nobody wrote says nothing about the font */
             if (slot->enc_is_unicode) items[ng].uni = code;
-            if (!slot->embedded) {
-                items[ng].uni = slot->codes_are_unicode ? code : cmap_find(&slot->tu, code, nb);
-                if (!items[ng].uni && slot->ordering[0]) items[ng].uni = pgb_cid_unicode(slot->ordering, cid);
-                if (!items[ng].uni && slot->cm.is_identity) items[ng].uni = system_glyph_unicode(pgb_dict_get(cidf, "BaseFont"), cid);
-            }
+            if (!slot->embedded) items[ng].uni = type0_code_unicode(slot, cidf, code, nb, cid);
             if (slot->cm.wmode == 1) {
                 double w1y = slot->dw2_w1y, vx = 0.5 * w0, vy = slot->dw2_vy;
                 cid_lookup_w2(doc, w2_arr, cid, w0, slot->dw2_vy, slot->dw2_w1y, &w1y, &vx, &vy);
@@ -6712,6 +6752,19 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
                 }
             }
             if (ff3o) pgb_obj_free(ff3);
+        }
+    }
+
+    /* The font it brings is damaged: another draws the same characters, from now on */
+    if (!handled && slot->embedded && items && ng > 0) {
+        type0_read_text_maps(doc, font_dict, cidf, slot);
+        slot->embedded = false;
+        size_t pos = 0;
+        for (size_t i = 0; i < ng; i++) {
+            uint32_t cid = 0, code = 0;
+            uint8_t nb = 0;
+            if (!cmap_decode_next(&slot->cm, str, len, &pos, &cid, &nb, &code)) break;
+            items[i].uni = type0_code_unicode(slot, cidf, code, nb, cid);
         }
     }
 

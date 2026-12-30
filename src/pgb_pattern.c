@@ -485,7 +485,7 @@ static int pat_dag_load(pat_dag *dag, int obj_num, const pgb_obj *preloaded) {
             double v = 0;
             const uint8_t *np = pgb_fast_parse_double(p, end, &v);
             if (np == p) { p++; continue; } /* a sign or a point alone */
-            p = np;
+            p = pgb_number_rest(np, end);
             if (n_nums < 16) num_stk[n_nums++] = v;
             continue;
         }

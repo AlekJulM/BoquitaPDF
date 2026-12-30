@@ -714,6 +714,7 @@ static pgb_cs *cs_load(pgb_doc *doc, const pgb_obj *res, const pgb_obj *raw, int
             free(cs);
             cs = hit ? cs_load(doc, res, hit, depth + 1) : NULL;
             if (ro) pgb_obj_free(csd);
+            if (!hit && doc && doc->page_res && doc->page_res != res) cs = cs_load(doc, doc->page_res, o, depth); /* a form may leave it to its page */
             if (own) pgb_obj_free(o);
             return cs;
         }
