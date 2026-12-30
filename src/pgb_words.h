@@ -160,10 +160,10 @@ static PGB_ALWAYS_INLINE void put_places(uint16_t *out, uint64_t m, unsigned bas
     for (; PGB_UNLIKELY(i < count); i++, m &= m - 1) out[i] = (uint16_t)(base + (unsigned)__builtin_ctzll(m));
 }
 
-/* What to multiply by for so many bytes from the point to the end, with the point (0..15 positive, 16..31 negative) */
-static const double k_tenths[32] = {
-     1e-0,  1e-0,  1e-1,  1e-2,  1e-3,  1e-4,  1e-5,  1e-6,  1e-7,  1e-8,  1e-9,  1e-10,  1e-11,  1e-12,  1e-13,  1e-14,
-    -1e-0, -1e-0, -1e-1, -1e-2, -1e-3, -1e-4, -1e-5, -1e-6, -1e-7, -1e-8, -1e-9, -1e-10, -1e-11, -1e-12, -1e-13, -1e-14
+/* What to divide by for so many bytes from the point to the end, with the point (0..15 positive, 16..31 negative) */
+static const double k_tens[32] = {
+     1e0,  1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10,  1e11,  1e12,  1e13,  1e14,
+    -1e0, -1e0, -1e1, -1e2, -1e3, -1e4, -1e5, -1e6, -1e7, -1e8, -1e9, -1e10, -1e11, -1e12, -1e13, -1e14
 };
 
 /* Compile-time shuffle tables [bytes from point to end][length] to right-align digits without runtime init */
@@ -252,9 +252,9 @@ static int words_numbers(pgb_words *t, const uint8_t *end, int n) {
         const float64x2_t val = vfmaq_n_f64(vcvtq_f64_u64(vmovl_u32(lo6)), vcvtq_f64_u64(vmovl_u32(hi6)), 1e6);
         const unsigned sa = (ea & 15u) | ((unsigned)(from[a] == '-') << 4);
         const unsigned sb = (eb & 15u) | ((unsigned)(from[b] == '-') << 4);
-        float64x2_t sc = vld1q_dup_f64(&k_tenths[sa]);
-        sc = vld1q_lane_f64(&k_tenths[sb], sc, 1);
-        vst1q_f64(v + i, vmulq_f64(val, sc));
+        float64x2_t sc = vld1q_dup_f64(&k_tens[sa]);
+        sc = vld1q_lane_f64(&k_tens[sb], sc, 1);
+        vst1q_f64(v + i, vdivq_f64(val, sc));
     }
 #elif PGB_ARM64
     const uint8x16_t zero = vdupq_n_u8('0'), tens = vreinterpretq_u8_u16(vdupq_n_u16(0x010A));
@@ -278,9 +278,9 @@ static int words_numbers(pgb_words *t, const uint8_t *end, int n) {
                                             vcvtq_f64_u64(vtrn1q_u64(fa64, fb64)), 1e8);
         const unsigned sa = (ea & 15u) | ((unsigned)(from[a] == '-') << 4);
         const unsigned sb = (eb & 15u) | ((unsigned)(from[b] == '-') << 4);
-        float64x2_t sc = vld1q_dup_f64(&k_tenths[sa]);
-        sc = vld1q_lane_f64(&k_tenths[sb], sc, 1);
-        vst1q_f64(v + i, vmulq_f64(val, sc));
+        float64x2_t sc = vld1q_dup_f64(&k_tens[sa]);
+        sc = vld1q_lane_f64(&k_tens[sb], sc, 1);
+        vst1q_f64(v + i, vdivq_f64(val, sc));
     }
 #else
     const __m256i zero = _mm256_set1_epi8('0'), minus = _mm256_set1_epi8('-');
@@ -303,7 +303,7 @@ static int words_numbers(pgb_words *t, const uint8_t *end, int n) {
         const __m128d f = _mm_add_pd(_mm_mul_pd(_mm_cvtepi32_pd(halves), _mm_set1_pd(1e8)), _mm_cvtepi32_pd(_mm_unpackhi_epi64(halves, halves)));
         const __m256i neg = _mm256_slli_epi64(_mm256_cmpeq_epi8(s, minus), 63);
         const __m128d sign = _mm_castsi128_pd(_mm_unpacklo_epi64(_mm256_castsi256_si128(neg), _mm256_extracti128_si256(neg, 1)));
-        _mm_storeu_pd(v + i, _mm_xor_pd(sign, _mm_mul_pd(f, _mm_loadh_pd(_mm_load_sd(&k_tenths[ea & 15]), &k_tenths[eb & 15]))));
+        _mm_storeu_pd(v + i, _mm_xor_pd(sign, _mm_div_pd(f, _mm_loadh_pd(_mm_load_sd(&k_tens[ea & 15]), &k_tens[eb & 15]))));
     }
 #endif
     if (PGB_UNLIKELY(most > 15u)) { /* some are longer */

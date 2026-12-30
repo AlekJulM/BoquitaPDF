@@ -659,6 +659,12 @@ for n, (ordering, cid) in enumerate(((b'Japan1', 272), (b'GB1', 854), (b'CNS1', 
       {5: b'<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H/DescendantFonts[6 0 R]>>',
        6: b'<</Type/Font/Subtype/CIDFontType2/BaseFont/X/FontDescriptor 7 0 R/CIDSystemInfo<</Registry(Adobe)/Ordering(%s)/Supplement 2>>/DW 500>>' % ordering,
        7: b'<</Type/FontDescriptor/FontName/X/Flags 4/FontBBox[0 -200 1000 900]/StemV 87/ItalicAngle 0/CapHeight 700/Ascent 860/Descent -140>>'})
+# A number is the double nearest to what is written, wherever it is: the one in the page and the one in the function are the same
+_vals = [b'0.7', b'.57', b'0.8427', b'.319', b'0.78370521453', b'.0973316']
+t('numbers_nearest', [(40 + 70 * i, 250, B0) for i in range(len(_vals))],
+  b'\n'.join(b'/N%d cs %s scn %d 200 40 100 re f' % (i, v, 20 + 70 * i) for i, v in enumerate(_vals)),
+  b'/ColorSpace<<' + b''.join(b'/N%d[/Separation/T%d/DeviceGray %d 0 R]' % (i, i, 5 + i) for i in range(len(_vals))) + b'>>',
+  {5 + i: S(b'{%s eq{0}{1}ifelse}' % v, b'/FunctionType 4/Domain[0 1]/Range[0 1]') for i, v in enumerate(_vals)})
 # The same clip set again: what is painted within it covers what was painted before, up to its border
 _cut = b'q 10.4 10.4 479.2 479.2 re W n '
 t('clip_set_again', [(10, 250, W3), (250, 10, W3), (489, 250, W3), (250, 489, W3)], _cut + b'0 0 .3 rg ' + F + b' Q ' + _cut + b'1 g ' + F + b' Q')

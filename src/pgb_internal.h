@@ -1566,6 +1566,12 @@ int pgb_render_form_xobject(pgb_doc *doc, int form_obj_num, const pgb_obj *form_
 /* Any decimal number, with long mantissas and exponents: the uncommon part of pgb_fast_parse_double */
 const uint8_t *pgb_parse_double_slow(const uint8_t *p, const uint8_t *end, double *out);
 
+/* The powers of ten that a double holds exactly. Digits that it holds too, divided by one of them, give the double nearest to the
+ * number that is written; multiplied by a tenth, which it does not hold, often the one next to it */
+static const double k_pow10[23] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
 /* Decimal numbers of up to 15 digits, which are nearly all: small, and always inlined in the loops that read them */
 /* With vectors where that is faster: the server ARM cores take longer to bring the result back than to go digit by digit */
 #ifndef PGB_VECTOR_NUMBERS
@@ -1573,9 +1579,6 @@ const uint8_t *pgb_parse_double_slow(const uint8_t *p, const uint8_t *end, doubl
 #endif
 #if PGB_VECTOR_NUMBERS && (PGB_AVX2 || PGB_ARM64)
 static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out) {
-    static const double k_pow10_neg[16] = {
-        1e-0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15
-    };
     static const uint8_t k_iota[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
     const uint8_t *start = p;
     if (PGB_UNLIKELY(end - p < 20)) return pgb_parse_double_slow(start, end, out);
@@ -1622,15 +1625,12 @@ static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, 
     const uint64_t halves = (uint64_t)_mm_cvtsi128_si64(t);
     const uint64_t digits = (halves & 0xFFFFFFFFu) * 100000000u + (halves >> 32);
 #endif
-    const double v = (double)(int64_t)digits * k_pow10_neg[frac];
+    const double v = (double)(int64_t)digits / k_pow10[frac];
     *out = neg ? -v : v;
     return p + n;
 }
 #else
 static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, const uint8_t *end, double *out) {
-    static const double k_pow10_neg[16] = {
-        1e-0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15
-    };
     const uint8_t *start = p;
     if (PGB_UNLIKELY(end - p < 20)) return pgb_parse_double_slow(start, end, out);
     bool neg = *p == '-';
@@ -1648,7 +1648,7 @@ static PGB_ALWAYS_INLINE const uint8_t *pgb_fast_parse_double(const uint8_t *p, 
     if (PGB_UNLIKELY(digits + fdig == 0 || (unsigned)*p - '0' < 10u || (*p | 32) == 'e'))
         return pgb_parse_double_slow(start, end, out);
     double v = (double)mant;
-    if (fdig) v *= k_pow10_neg[fdig];
+    if (fdig) v /= k_pow10[fdig];
     *out = neg ? -v : v;
     return p;
 }
