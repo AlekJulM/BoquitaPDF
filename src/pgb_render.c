@@ -1026,6 +1026,7 @@ typedef struct render_ctx {
     double *arr_nums;       /* grows on demand, see arr_push */
     int n_arr_nums, arr_cap;
     bool in_array;
+    pgb_mat arr_tm;         /* tm where the array starts */
     char prev_name[64];
     char last_name[256];
     uint8_t str_buf[4096];
@@ -1876,6 +1877,7 @@ static inline void gs_cleanup(gs_state *g) {
 
 /* Points the context at its built-in stack; call it right after zeroing the context */
 static inline void gs_stack_init(render_ctx *rc) {
+    rc->tm = rc->tlm = pgb_mat_ident(); /* text may come with no BT */
     rc->stk = rc->stk_small;
     rc->stk_cap = (int)(sizeof(rc->stk_small) / sizeof(rc->stk_small[0]));
 }
@@ -9428,6 +9430,7 @@ static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
     rc->in_array = false;
     rc->has_str = false;
     rc->str_len = 0;
+    rc->tm = rc->tlm = pgb_mat_ident();
 
     run_content_stream_obj(rc, form_obj);
     exec_content_end(rc);
@@ -9834,6 +9837,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             if (nn >= 1) {
                 static const double solid[1];
                 gs_set_dash(rc->doc, g, rc->n_arr_nums > 0 ? rc->arr_nums : solid, rc->n_arr_nums, N[nn - 1]);
+                if (rc->n_arr_nums > 0) rc->tm = rc->arr_tm; /* these numbers moved no text */
                 rc->n_arr_nums = 0;
             }
             break;
@@ -10268,7 +10272,7 @@ static inline void begin_string(render_ctx *rc) {
     if (!rc->in_array) {
         rc->str_len = 0;
         rc->n_tj = 0;
-    } else if (rc->in_text && rc->has_str && rc->str_len > sizeof(rc->str_buf) / 2u) {
+    } else if (rc->has_str && rc->str_len > sizeof(rc->str_buf) / 2u) {
         dispatch_op(rc, (const uint8_t *)"TJ", 2);
     }
 }
@@ -11081,7 +11085,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                 if (PGB_UNLIKELY(np == p)) break;
                 if (PGB_UNLIKELY(rc->in_array)) {
                     arr_push(rc, v);
-                    if (rc->in_text) tj_push(rc, v);
+                    tj_push(rc, v);
                 } else {
                     if (rc->n_nums < 64) rc->nums[rc->n_nums++] = v;
                 }
@@ -11101,6 +11105,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
 
         if (c == '[') {
             rc->in_array = true;
+            rc->arr_tm = rc->tm;
             rc->n_arr_nums = 0;
             rc->n_tj = 0;
             rc->str_len = 0;
@@ -11208,6 +11213,14 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
             p++;
         }
         size_t olen = (size_t)(p - os);
+        if (PGB_UNLIKELY(rc->in_array)) {
+            /* The state of text is not set in the middle of a TJ: the word goes out with its number. Any other means that `]` is missing */
+            if (olen == 2 && os[0] == 'T' && memchr("cwzLrs", os[1], 6)) {
+                if (rc->n_tj > 0 && rc->tj[rc->n_tj - 1].offset == rc->str_len) rc->n_tj--;
+                continue;
+            }
+            rc->in_array = false;
+        }
         if (PGB_UNLIKELY(rc->later_waits) && !op_lets_wait(os, olen)) later_settle(rc);
         if (olen == 1) {
             uint8_t oc = os[0];
@@ -15307,7 +15320,14 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
                                 pgb_obj *ap = pgb_resolve(doc, pgb_dict_get(ann, "AP"), &apo);
                                 const double box[4] = { rx0, ry0, rx1, ry1 };
                                 const bool has_ap = ap && ap->type == PGB_OBJ_DICT && pgb_dict_get(ap, "N");
-                                rc.page_to_dev = page_to_dev;
+                                /* NoRotate: it stays upright where the page is turned, held by its upper left corner */
+                                const double turn_s = rot == 90 ? 1.0 : rot == 270 ? -1.0 : 0.0, turn_c = rot == 0 ? 1.0 : rot == 180 ? -1.0 : 0.0;
+                                const pgb_mat upright = { turn_c, turn_s, -turn_s, turn_c,
+                                                          rx0 - rx0 * turn_c + ry1 * turn_s, ry1 - rx0 * turn_s - ry1 * turn_c };
+                                const pgb_obj *const kind = pgb_dict_val(doc, ann, "Subtype");
+                                const bool note = kind && kind->type == PGB_OBJ_NAME && strcmp(kind->u.name, "Text") == 0; /* always so (12.5.6.4) */
+                                const pgb_mat ann_to_dev = (note || (aflags & 16) != 0) && rot != 0 ? pgb_mat_mul(upright, page_to_dev) : page_to_dev;
+                                rc.page_to_dev = ann_to_dev;
                                 if (draw_form_field(&rc, ann, box, has_ap)) {
                                     /* done: a field drawn from its value */
                                 } else if (!has_ap) {
@@ -15358,7 +15378,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
                                             double sx = (rx1 - rx0) / abw;
                                             double sy = (ry1 - ry0) / abh;
                                             pgb_mat a_mat = { sx, 0.0, 0.0, sy, rx0 - bx0 * sx, ry0 - by0 * sy };
-                                            pgb_mat ann_ctm = pgb_mat_mul(a_mat, page_to_dev);
+                                            pgb_mat ann_ctm = pgb_mat_mul(a_mat, ann_to_dev);
                                             render_form_xobject_ex(doc, ap_num, ap_stm, ann_ctm, &surf, NULL,
                                                                    1.0, PGB_BM_NORMAL, NULL, rc.nthreads, 0, false, NULL);
                                         }

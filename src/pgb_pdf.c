@@ -4034,28 +4034,30 @@ static void pgb_init_crypt(pgb_doc *doc, const pgb_trailer_crypt *tc) {
             c->active = true;
         }
     } else if (v == 5 && (r == 5 || r == 6)) {
-        /* ISO 32000-2 §7.6.4.3.3/4 (V=5 R=5/6 AES-256-CBC unwrap of /UE with zero IV) */
-        pgb_obj *u_obj = pgb_dict_get(ed, "U");
-        pgb_obj *ue_obj = pgb_dict_get(ed, "UE");
-        if (u_obj && u_obj->type == PGB_OBJ_STRING && u_obj->u.str.len >= 48 &&
-            ue_obj && ue_obj->type == PGB_OBJ_STRING && ue_obj->u.str.len >= 32) {
+        /* ISO 32000-2 7.6.4.3.3: no password, as that of the user and then as that of the owner */
+        const pgb_obj *const u = pgb_dict_get(ed, "U");
+        const bool has_u = u && u->type == PGB_OBJ_STRING && u->u.str.len >= 48;
+        for (int owner = 0; owner < 2 && has_u && !c->active; owner++) {
+            const pgb_obj *const h = owner ? pgb_dict_get(ed, "O") : u, *const e = pgb_dict_get(ed, owner ? "OE" : "UE");
+            if (!h || h->type != PGB_OBJ_STRING || h->u.str.len < 48 || !e || e->type != PGB_OBJ_STRING || e->u.str.len < 32) continue;
+            const uint8_t *const also = owner ? u->u.str.bytes : NULL;
             uint8_t val_hash[32], key_hash[32];
-            if (r == 5) {
-                pgb_sha256_ctx sc;
-                pgb_sha256_init(&sc);
-                pgb_sha256_update(&sc, u_obj->u.str.bytes + 32, 8);
-                pgb_sha256_final(&sc, val_hash);
-                pgb_sha256_init(&sc);
-                pgb_sha256_update(&sc, u_obj->u.str.bytes + 40, 8);
-                pgb_sha256_final(&sc, key_hash);
-            } else {
-                pdf_r6_hash(NULL, 0, u_obj->u.str.bytes + 32, NULL, 0, val_hash);
-                pdf_r6_hash(NULL, 0, u_obj->u.str.bytes + 40, NULL, 0, key_hash);
+            for (int k = 0; k < 2; k++) {
+                const uint8_t *const salt = h->u.str.bytes + 32 + 8 * k;
+                uint8_t *const out = k ? key_hash : val_hash;
+                if (r == 6) {
+                    pdf_r6_hash(NULL, 0, salt, also, owner ? 48 : 0, out);
+                } else {
+                    pgb_sha256_ctx sc;
+                    pgb_sha256_init(&sc);
+                    pgb_sha256_update(&sc, salt, 8);
+                    if (also) pgb_sha256_update(&sc, also, 48);
+                    pgb_sha256_final(&sc, out);
+                }
             }
-            if (memcmp(val_hash, u_obj->u.str.bytes, 32) == 0) {
-                uint8_t zero_iv[16];
-                memset(zero_iv, 0, sizeof(zero_iv));
-                aes_cbc_decrypt_raw(key_hash, 32, zero_iv, ue_obj->u.str.bytes, c->file_key, 32);
+            if (memcmp(val_hash, h->u.str.bytes, 32) == 0) {
+                const uint8_t zero_iv[16] = { 0 };
+                aes_cbc_decrypt_raw(key_hash, 32, zero_iv, e->u.str.bytes, c->file_key, 32);
                 c->active = true;
             }
         }

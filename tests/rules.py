@@ -579,6 +579,25 @@ t('clip_rule_fill', [(250, 249, (178, 178, 178)), (250, 250, (140, 140, 140))], 
 # A clip that goes on past the left of the page, and starts in a row of which it takes next to nothing
 t('clip_past_left', [(1, 250, GRN), (250, 250, GRN), (250, 90, W3), (450, 250, W3)], b'q -50 100 m 400 100 l 400 400.001 l -50 400.001 l h W n q 500 0 0 500 0 0 cm /I Do Q Q', b'/XObject<</I 5 0 R>>', {
     5: S(b'\0\xff\0' * 4, b'/Subtype/Image/Width 2/Height 2/BitsPerComponent 8/ColorSpace/DeviceRGB')})
+# Text with no BT, and in a form that has none; numbers of a dash move no text
+t('no_bt', [(110, 390, B0), (110, 200, B0), (230, 390, W3)], b'/F 500 Tf 50 50 Td [-1000 1000] 0 d (H) Tj', b'/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>')
+t('no_bt_form', [(110, 390, B0), (110, 200, B0), (230, 390, W3)], b'BT /F 500 Tf 300 300 Td ET /X Do', b'/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>/XObject<</X 5 0 R>>', {
+    5: S(b'/F 500 Tf 50 50 Td (H) Tj', b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<</Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>>>')})
+# The state of text within a TJ is left out, and a missing bracket ends where the operator is
+t3('tj_state', [(150, 350, B0), (250, 350, W3), (350, 350, B0)], b'1000 0 d0 0 0 1000 1000 re f', b'.001 0 0 .001 0 0', b'BT /F 100 Tf 100 100 Td [(a) 0.0 Tc -1000.0 (a) 400 Tw ] TJ ET')
+t3('tj_open', [(150, 350, B0), (350, 350, GRN)], b'1000 0 d0 0 0 1000 1000 re f', b'.001 0 0 .001 0 0', b'BT /F 100 Tf 100 100 Td [(a) TJ ET 0 1 0 rg 300 100 100 100 re f')
+# Hexadecimal data is over at the first character that is not
+t('ahx_wrong', [(100, 250, GRN), (400, 250, W3)], b'/X Do', b'/XObject<</X 5 0 R>>', {
+    5: S((b'0 1 0 rg 0 0 250 500 re f '.hex() + 'x' + b' 250 0 250 500 re f '.hex() + '>').encode(), b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Filter/ASCIIHexDecode')})
+# The password of the user is one and that of the owner is none
+t('owner_none', RG, b'', b'', {4: S(bytes.fromhex('30313233343536373839616263646566756a8ba3e8b19bccc7428650b8a03ef8a3e09ecbcb77fede0994084b9aefa08c')),
+    9: b'<</Filter/Standard/V 5/R 5/Length 256/P -4/O<46ea1ac0184a01cacc7ca50f6a1889ea2eb08922fc9b9d587a3cdf565ed76de938373635343332316867666564636261>/U<8a35e0ef6b995a3af7a084c7b39f3f9aa96f4ce6b961d27d5ee084a779b93ec331323334353637386162636465666768>/OE<fd650f13a34833b5de638d4f56fba60d94757552f44ea9a4653fcbb2ffca3e17>/UE<6b9358f8a8bfc1b8348fef7f5ee0a36a32a6f4e7225e94eba64e6ebbb05112f7>/CF<</StdCF<</CFM/AESV3/Length 32/AuthEvent/DocOpen>>>>/StmF/StdCF/StrF/StdCF>>'},
+    trail=b'/Encrypt 9 0 R')
+# What does not turn with the page is held by its upper left corner, and a note never does
+for turn, flags, kind, at in ((90, 20, b'Square', (300, 230)), (180, 20, b'Square', (320, 270)), (270, 20, b'Square', (270, 320)), (90, 4, b'Text', (300, 230)), (90, 4, b'Square', (255, 210))):
+    t('upright_%d_%s_%d' % (turn, kind.decode(), flags), [(at[0], at[1], GRN), (500 - at[0], 500 - at[1], W3)] if flags & 16 or kind == b'Text' else [(*at, GRN), (330, 230, W3)], b'', b'', {
+        3: b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 500 500]/Rotate %d/Contents 4 0 R/Annots[5 0 R]>>' % turn,
+        5: b'<</Type/Annot/Subtype/%s/Rect[200 230 300 270]/F %d/AP<</N 6 0 R>>>>' % (kind, flags), 6: S(b'0 1 0 rg 0 0 100 40 re f', b'/Type/XObject/Subtype/Form/BBox[0 0 100 40]')})
 # Names that a form does not have are those of its page
 t('form_names', [(250, 250, (127, 127, 255))], b'/X Do', b'/ExtGState<</H<</ca .5>>>>/XObject<</X 5 0 R>>', {
     5: S(b'/H gs 0 0 1 rg ' + F, b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<<>>')})

@@ -131,7 +131,10 @@ int pgb_decode_asciihex(const uint8_t *src, size_t len, uint8_t **out_data, size
     for (size_t i = 0; i < len && src[i] != '>'; i++) {
         const uint8_t c = src[i], l = (uint8_t)(c | 32u);
         const int d = c >= '0' && c <= '9' ? c - '0' : l >= 'a' && l <= 'f' ? l - 'a' + 10 : -1;
-        if (d < 0) continue;
+        if (d < 0) {
+            if (c <= ' ') continue;
+            break; /* which digits go together past a wrong one can not be told */
+        }
         if (hi < 0) hi = d;
         else { out[o++] = (uint8_t)(hi << 4 | d); hi = -1; }
     }
