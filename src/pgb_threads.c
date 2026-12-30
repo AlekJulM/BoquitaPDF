@@ -5,11 +5,40 @@
 #if PGB_APPLE
 #include <sys/sysctl.h>
 #endif
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 double pgb_now_s(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+/* Where the stack of this thread ends, below which it must not go */
+static uintptr_t stack_floor(void) {
+#if defined(_WIN32)
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    return (uintptr_t)lo;
+#elif PGB_APPLE
+    return (uintptr_t)pthread_get_stackaddr_np(pthread_self()) - pthread_get_stacksize_np(pthread_self());
+#elif defined(__linux__)
+    pthread_attr_t a;
+    void *lo = NULL;
+    size_t size = 0;
+    if (pthread_getattr_np(pthread_self(), &a) != 0) return 0;
+    pthread_attr_getstack(&a, &lo, &size);
+    pthread_attr_destroy(&a);
+    return (uintptr_t)lo;
+#else
+    return 0;
+#endif
+}
+bool pgb_stack_is_short(void) {
+    static _Thread_local uintptr_t lo;
+    if (!lo) lo = stack_floor();
+    return lo && (uintptr_t)__builtin_frame_address(0) < lo + 384u * 1024u;
 }
 
 int pgb_num_cpus(void) {
@@ -272,10 +301,10 @@ static void pgb_pool_init(void) {
     int nw = pgb_num_cpus() - 1;
     if (nw > PGB_POOL_MAX_WORKERS) nw = PGB_POOL_MAX_WORKERS;
 
-    /* 2 MB of stack for the workers: the default may be as little as 128 KB (musl) */
+    /* As much stack as a main thread has: the default may be as little as 128 KB (musl). It is taken as it is used */
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+    pthread_attr_setstacksize(&attr, sizeof(void *) < 8 ? 2 * 1024 * 1024 : 8 * 1024 * 1024);
     int created = 0;
     while (created < nw && pthread_create(&g_pool.tids[created], &attr, pgb_pool_worker_main, NULL) == 0) {
         pthread_detach(g_pool.tids[created]);

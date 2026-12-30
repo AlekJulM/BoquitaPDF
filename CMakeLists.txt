@@ -27,6 +27,8 @@ set(PGB_SOURCES
     src/pgb_font.c
     src/pgb_std_fonts.c
     src/pgb_cjk_tables.c
+    src/pgb_cmap_tables.c
+    src/pgb_cmaps.c
     src/pgb_render.c
     src/pgb_api.c
 )

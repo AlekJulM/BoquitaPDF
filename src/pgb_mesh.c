@@ -868,7 +868,8 @@ static uint32_t mb_sample(sh_color *col, int i) {
     double t = col->t0 + ((double)i / SH_RAMP_N) * (col->t1 - col->t0);
     double out[PGB_FN_MAX_OUT] = {0};
     float rgb[3];
-    pgb_fn_eval(col->fn, &t, 1, out);
+    if (col->fn) pgb_fn_eval(col->fn, &t, 1, out);
+    else out[0] = t;
     pgb_cs_to_rgb(col->cs, out, rgb);
     return sh_pack(rgb);
 }
@@ -931,9 +932,12 @@ static bool sh_parse_common(int threads, pgb_doc *doc, const pgb_obj *sh_obj,
     col->cs = pgb_cs_load(doc, NULL, pgb_dict_get(sh_obj, "ColorSpace"));
     if (!col->cs || pgb_cs_components(col->cs) < 1) { sh_color_free(doc, col); return false; }
     col->ncomp = pgb_cs_components(col->cs);
-    if (pgb_dict_get(sh_obj, "Function")) {
-        col->fn = pgb_fn_load(doc, pgb_dict_get(sh_obj, "Function"));
-        if (!col->fn || pgb_fn_inputs(col->fn) != 1 || pgb_fn_outputs(col->fn) < col->ncomp ||
+    /* A tint is interpolated as such, and only then it is a colour (8.7.4.5.5) */
+    const bool tint = col->ncomp == 1 && pgb_cs_get_kind(col->cs) != PGB_CS_GRAY;
+    const bool has_fn = pgb_dict_get(sh_obj, "Function") != NULL;
+    if (has_fn || tint) {
+        if (has_fn) col->fn = pgb_fn_load(doc, pgb_dict_get(sh_obj, "Function"));
+        if ((has_fn && (!col->fn || pgb_fn_inputs(col->fn) != 1 || pgb_fn_outputs(col->fn) < col->ncomp)) ||
             !(col->ramp = (uint32_t *)malloc((SH_RAMP_N + 1) * sizeof(uint32_t)))) {
             sh_color_free(doc, col);
             return false;
@@ -944,7 +948,7 @@ static bool sh_parse_common(int threads, pgb_doc *doc, const pgb_obj *sh_obj,
         mb_table t = {.col = col};
         bool owner = false;
         pgb_obj *func = pgb_resolve(doc, pgb_dict_get(sh_obj, "Function"), &owner);
-        if (threads > 0) t.n = mb_pieces(doc, func, &t);
+        if (threads > 0 && func) t.n = mb_pieces(doc, func, &t);
         if (owner) pgb_obj_free(func);
         pgb_parallel_for(64, threads > 0 ? threads : 1, mb_make_ramp, &t);
     }
@@ -1804,7 +1808,7 @@ static int mb_records(mb_job *s, sh_bitr *br, int type, int flagbits, int coord,
     mb_pt a[16] = {0};
     sh_vtx c[4] = {0};
     int np = type == 7 ? 16 : 12;
-    for (int i = 0; i < 100000; i++) {
+    for (size_t i = 0;; i++) {
         uint32_t f;
         if (!sh_read_bits(br, flagbits, &f)) break;
         if (f > 3 || (!i && f)) break;

@@ -829,6 +829,81 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
 }
 #undef PGB_INFLATE_FAIL
 
+ptrdiff_t pgb_inflate_end(const uint8_t *src, size_t len, pgb_data_end *st) {
+    pthread_once(&g_fixed_once, init_fixed_tables);
+    if (!st->at) {
+        if (len < 6) return 0;
+        const ptrdiff_t head = skip_zlib_header(src, len);
+        if (head <= 0) return -1; /* with no header, any byte could be the beginning of one */
+        st->at = (uint64_t)head * 8u;
+    }
+    pgb_huff *own = NULL;
+    ptrdiff_t end = 0;
+    /* A block that is not whole is read again from its beginning: they are short */
+    for (;;) {
+        pgb_bitr br;
+        bitr_init(&br, src, len, st->at);
+        const uint32_t head = bitr_read(&br, 3), type = head >> 1;
+        if (br.bits < 0) break;
+        if (type == 0) {
+            bitr_align_byte(&br);
+            const uint32_t n = bitr_read(&br, 16), inv = bitr_read(&br, 16);
+            if (br.bits < 0) break;
+            if ((n ^ inv) != 0xFFFFu) { end = -1; break; }
+            const uint64_t next = bitr_pos(&br) + 8u * (uint64_t)n;
+            if (next > 8u * (uint64_t)len) break;
+            st->at = next;
+        } else if (type == 3) {
+            end = -1;
+            break;
+        } else {
+            const pgb_huff *hl = &g_fixed_lit, *hd = &g_fixed_dist;
+            if (type == 2) {
+                if (!own) own = (pgb_huff *)malloc(2 * sizeof(pgb_huff));
+                if (!own) { end = -1; break; }
+                if (!read_dynamic_tables(&br, own, own + 1)) { /* also when they are not whole */
+                    end = 8u * (uint64_t)len - st->at < 4600u ? 0 : -1;
+                    break;
+                }
+                hl = own;
+                hd = own + 1;
+            }
+            bool done = false, bad = false;
+            while (!done && !bad) {
+                bitr_refill(&br);
+                uint32_t e = hl->table[br.buf & ((1u << PGB_FAST_BITS) - 1u)];
+                if (e & HUFF_SUB_FLAG) {
+                    br.buf >>= PGB_FAST_BITS; br.bits -= PGB_FAST_BITS;
+                    e = hl->table[((e >> 8) & 0xFFFFu) + (br.buf & ((1u << (e & 0xFFu)) - 1u))];
+                }
+                const int n = (int)(e & 0xFFu) + ((int32_t)e < 0 ? 0 : (int)((e >> 24) & 0xFu));
+                if ((bad = (e & HUFF_BAD_FLAG) != 0)) break;
+                br.buf >>= e & HUFF_EOB_FLAG ? (int)(e & 0xFFu) : n;
+                br.bits -= e & HUFF_EOB_FLAG ? (int)(e & 0xFFu) : n;
+                if ((done = (e & HUFF_EOB_FLAG) != 0) || br.bits < 0) break;
+                if ((int32_t)e < 0) continue;
+                bitr_refill(&br);
+                uint32_t f = hd->table[br.buf & PGB_DIST_MASK];
+                if (f & HUFF_SUB_FLAG) {
+                    br.buf >>= PGB_DIST_BITS; br.bits -= PGB_DIST_BITS;
+                    f = hd->table[((f >> 8) & 0xFFFFu) + (br.buf & ((1u << (f & 0xFFu)) - 1u))];
+                }
+                if ((bad = (f & HUFF_BAD_FLAG) != 0)) break;
+                const int far = (int)(f & 0xFFu) + (int)((f >> 24) & 0xFu);
+                br.buf >>= far;
+                br.bits -= far;
+                if (br.bits < 0) break;
+            }
+            if (br.bits < 0) break;
+            if (bad) { end = (size_t)(br.end - br.p) < 8u && br.bits < 48 ? 0 : -1; break; }
+            st->at = bitr_pos(&br);
+        }
+        if (head & 1u) { end = (ptrdiff_t)((st->at + 7u) >> 3); break; }
+    }
+    free(own);
+    return end;
+}
+
 int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
                      uint8_t **out_data, size_t *out_len, size_t size_hint) {
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
@@ -905,6 +980,14 @@ ptrdiff_t pgb_inflate_zlib_into(const uint8_t *src, size_t src_len,
     uint8_t *buf = dst;
     size_t cap = dst_cap;
     return inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, false, NULL);
+}
+
+size_t pgb_inflate_first(const uint8_t *src, size_t src_len, uint8_t *dst, size_t cap) {
+    const ptrdiff_t off = skip_zlib_header(src, src_len);
+    if (off < 0) return 0;
+    size_t got = 0; /* where it stops for lack of room */
+    const ptrdiff_t n = inflate_raw_core(src + off, src_len - (size_t)off, &dst, &cap, false, &got);
+    return n >= 0 ? (size_t)n : got;
 }
 
 /* ============================================================================

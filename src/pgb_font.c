@@ -66,7 +66,7 @@ static pgb_font_buf *kept_program_get(pgb_doc *doc, const pgb_obj *stm) {
     }
     uint8_t *raw = NULL;
     size_t len = 0;
-    if (pgb_decode_stream(doc, stm, 1, &raw, &len) != 0) return NULL;
+    if (pgb_decode_font(doc, stm, &raw, &len) != 0) return NULL;
     pgb_font_buf *b = (pgb_font_buf *)malloc(sizeof(*b));
     if (!b) { free(raw); return NULL; }
     atomic_init(&b->refs, 1);
@@ -3334,6 +3334,13 @@ static void cs2_escape(cs2_ctx *c, uint8_t op) {
     c->sp = 0;
 }
 
+/* An outline of a single point is none: whatever comes next takes its place */
+static inline void cs2_close(cs2_ctx *c) {
+    const pgb_path *const p = c->path;
+    const bool lone = p->defer_flatten ? p->raw_len > 0 && p->raw[p->raw_len - 1].kind == 0 : p->subs_len > 0 && p->subs[p->subs_len - 1].count == 1u;
+    if (!lone) pgb_path_close(c->path);
+}
+
 static void cs2_exec(cs2_ctx *c, const uint8_t *p, size_t len, int depth);
 
 static void cs2_seac_part(cs2_ctx *c, int code, double x, double y) {
@@ -3405,7 +3412,7 @@ static void cs2_exec(cs2_ctx *c, const uint8_t *p, size_t len, int depth) {
         } else if (b0 == 21) {
             i0 = cs2_take_width(c, c->sp > 2);
             if (c->sp - i0 >= 2) {
-                if (c->open) pgb_path_close(c->path);
+                if (c->open) cs2_close(c);
                 c->cx += c->stk[c->sp - 2]; c->cy += c->stk[c->sp - 1];
                 pgb_path_moveto(c->path, c->cx, c->cy);
                 c->open = true;
@@ -3414,7 +3421,7 @@ static void cs2_exec(cs2_ctx *c, const uint8_t *p, size_t len, int depth) {
         } else if (b0 == 22 || b0 == 4) {
             i0 = cs2_take_width(c, c->sp > 1);
             if (c->sp - i0 >= 1) {
-                if (c->open) pgb_path_close(c->path);
+                if (c->open) cs2_close(c);
                 if (b0 == 22) c->cx += c->stk[c->sp - 1]; else c->cy += c->stk[c->sp - 1];
                 pgb_path_moveto(c->path, c->cx, c->cy);
                 c->open = true;
@@ -3509,7 +3516,7 @@ static void cs2_exec(cs2_ctx *c, const uint8_t *p, size_t len, int depth) {
             c->sp = 0;
         } else if (b0 == 14) {
             cs2_take_width(c, c->sp == 1 || c->sp == 5);
-            if (c->open) { pgb_path_close(c->path); c->open = false; }
+            if (c->open) { cs2_close(c); c->open = false; }
             if (c->sp >= 4 && c->cs_ix && c->seac_depth == 0) {
                 double adx = c->stk[c->sp - 4], ady = c->stk[c->sp - 3];
                 int bchar = (int)c->stk[c->sp - 2], achar = (int)c->stk[c->sp - 1];
@@ -5604,6 +5611,9 @@ typedef struct pgb_cmap {
     int n_cs;
     pgb_cid_range *ranges;
     size_t n_ranges, cap_ranges;
+    bool in_order;          /* the ranges, and no two have the same code */
+    bool has_wmode;
+    const pgb_predef *base; /* or NULL: where the codes that are not in the ranges are */
 } pgb_cmap;
 
 static void cmap_free(pgb_cmap *cm) {
@@ -5690,12 +5700,60 @@ static bool cmap_read_utf16(const uint8_t **pp, const uint8_t *end, uint32_t *un
     return true;
 }
 
+static int cid_range_cmp(const void *a, const void *b) {
+    const pgb_cid_range *const x = (const pgb_cid_range *)a, *const y = (const pgb_cid_range *)b;
+    if (x->nbytes != y->nbytes) return x->nbytes < y->nbytes ? -1 : 1;
+    return x->lo < y->lo ? -1 : x->lo > y->lo;
+}
+/* Once read. Those that overlap stay as they came: the first one counts */
+static void cmap_put_in_order(pgb_cmap *cm) {
+    if (cm->n_ranges < 8) return;
+    pgb_cid_range *const by = (pgb_cid_range *)malloc(cm->n_ranges * sizeof(*by));
+    if (!by) return;
+    memcpy(by, cm->ranges, cm->n_ranges * sizeof(*by));
+    qsort(by, cm->n_ranges, sizeof(*by), cid_range_cmp);
+    bool apart = true;
+    for (size_t i = 1; i < cm->n_ranges && apart; i++) apart = by[i].nbytes != by[i - 1].nbytes || by[i].lo > by[i - 1].hi;
+    if (!apart) {
+        free(by);
+        return;
+    }
+    free(cm->ranges);
+    cm->ranges = by;
+    cm->cap_ranges = cm->n_ranges;
+    cm->in_order = true;
+}
+
 static uint32_t cmap_find(const pgb_cmap *cm, uint32_t code, uint8_t nb) {
-    for (size_t i = 0; i < cm->n_ranges; i++) {
+    if (cm->in_order) {
+        size_t a = 0, b = cm->n_ranges;
+        while (a < b) {
+            const size_t m = (a + b) / 2;
+            const pgb_cid_range *const r = &cm->ranges[m];
+            if (r->nbytes < nb || (r->nbytes == nb && r->hi < code)) a = m + 1;
+            else b = m;
+        }
+        if (a < cm->n_ranges && cm->ranges[a].nbytes == nb && cm->ranges[a].lo <= code) return cm->ranges[a].start_cid + (code - cm->ranges[a].lo);
+    }
+    for (size_t i = 0; !cm->in_order && i < cm->n_ranges; i++) {
         const pgb_cid_range *r = &cm->ranges[i];
         if (r->nbytes == nb && code >= r->lo && code <= r->hi) return r->start_cid + (code - r->lo);
     }
-    return 0;
+    return cm->base ? pgb_predef_cid(cm->base, code, nb) : 0;
+}
+
+/* What it does not say is as in that one */
+static void cmap_start_from(pgb_cmap *cm, const pgb_predef *base) {
+    if (!base || cm->base) return;
+    const pgb_cmap_entry *const e = pgb_predef_entry(base);
+    cm->base = base;
+    if (!cm->has_wmode) cm->wmode = e->wmode;
+    for (int i = 0; i < e->n_space && cm->n_cs < 256; i++) {
+        pgb_cs_range *const r = &cm->cs[cm->n_cs++];
+        memcpy(r->lo, e->space[i].lo, 4);
+        memcpy(r->hi, e->space[i].hi, 4);
+        r->nbytes = e->space[i].n;
+    }
 }
 
 static bool cmap_read_uint(const uint8_t **pp, const uint8_t *end, uint32_t *val_out) {
@@ -5717,6 +5775,7 @@ static void cmap_parse_stream(pgb_cmap *cm, const uint8_t *data, size_t len) {
     if (len > max_scan) len = max_scan;
     const uint8_t *p = data;
     const uint8_t *end = data + len;
+    char named[64] = ""; /* the last name */
 
     while (p < end) {
         p = cmap_skip_ws(p, end);
@@ -5726,9 +5785,13 @@ static void cmap_parse_stream(pgb_cmap *cm, const uint8_t *data, size_t len) {
             const uint8_t *ns = p;
             while (p < end && *p > ' ' && *p != '/' && *p != '<' && *p != '>' && *p != '[' && *p != ']') p++;
             size_t nlen = (size_t)(p - ns);
+            snprintf(named, sizeof(named), "%.*s", (int)PGB_MIN(nlen, sizeof(named) - 1u), (const char *)ns);
             if (nlen == 5 && memcmp(ns, "WMode", 5) == 0) {
                 uint32_t wm = 0;
-                if (cmap_read_uint(&p, end, &wm)) cm->wmode = (wm == 1u) ? 1 : 0;
+                if (cmap_read_uint(&p, end, &wm) && !cm->has_wmode) {
+                    cm->wmode = (wm == 1u) ? 1 : 0;
+                    cm->has_wmode = true;
+                }
             }
             continue;
         }
@@ -5740,7 +5803,9 @@ static void cmap_parse_stream(pgb_cmap *cm, const uint8_t *data, size_t len) {
         while (p < end && *p > ' ' && *p != '/' && *p != '<' && *p != '>' && *p != '[' && *p != ']') p++;
         size_t tlen = (size_t)(p - ts);
 
-        if (tlen == 19 && memcmp(ts, "begincodespacerange", 19) == 0) {
+        if (tlen == 7 && memcmp(ts, "usecmap", 7) == 0) {
+            cmap_start_from(cm, pgb_predef_cmap(named));
+        } else if (tlen == 19 && memcmp(ts, "begincodespacerange", 19) == 0) {
             while (p < end) {
                 const uint8_t *q = cmap_skip_ws(p, end);
                 if (q >= end || *q != '<') break;
@@ -5861,7 +5926,7 @@ static int cjk_next(int set, const uint8_t *s, size_t n, uint32_t *uni) {
 static bool cmap_decode_next(const pgb_cmap *cm, const uint8_t *str, size_t len, size_t *pos,
                              uint32_t *out_cid, uint8_t *out_nbytes, uint32_t *out_code) {
     if (*pos >= len) return false;
-    if (cm->charset) {
+    if (cm->charset && !cm->base) {
         *out_nbytes = (uint8_t)cjk_next(cm->charset, str + *pos, len - *pos, out_code);
         *pos += *out_nbytes;
         *out_cid = *out_code;
@@ -5914,18 +5979,12 @@ static bool cmap_decode_next(const pgb_cmap *cm, const uint8_t *str, size_t len,
     for (uint8_t k = 0; k < matched_nb; k++) {
         code = (code << 8) | (uint32_t)str[*pos + k];
     }
+    *out_cid = cmap_find(cm, code, matched_nb); /* 0 is .notdef */
+    if (cm->charset) cjk_next(cm->charset, str + *pos, matched_nb, &code); /* these codes, as text */
+    else if (cm->base && matched_nb == 4 && code >> 26 == 0x36 && (code & 0xFC00u) == 0xDC00u) code = 0x10000u + (((code >> 16) & 0x3FFu) << 10) + (code & 0x3FFu);
     *pos += matched_nb;
     *out_nbytes = matched_nb;
     *out_code = code;
-
-    for (size_t i = 0; i < cm->n_ranges; i++) {
-        const pgb_cid_range *r = &cm->ranges[i];
-        if (r->nbytes == matched_nb && code >= r->lo && code <= r->hi) {
-            *out_cid = r->start_cid + (code - r->lo);
-            return true;
-        }
-    }
-    *out_cid = 0; /* .notdef */
     return true;
 }
 
@@ -6222,6 +6281,7 @@ typedef struct type0_cache_slot {
     bool has_dw;
     double dw2_vy, dw2_w1y;
     bool has_w;
+    char ordering[8];       /* of its CIDs, if it is not embedded */
     bool w_fallback;
     double *w_fast;
     uint8_t *w_fast_ok;
@@ -6370,6 +6430,24 @@ static inline double type0_lookup_w(pgb_doc *doc, const type0_cache_slot *s, con
     return s->dw;
 }
 
+/* Of a CMap that comes in the file, and of those it starts from: what is read first counts */
+static void cmap_of_stream(pgb_doc *doc, pgb_cmap *cm, const pgb_obj *stm, int depth) {
+    int64_t wm = 0;
+    if (!cm->has_wmode && pgb_obj_as_int(pgb_dict_val(doc, stm, "WMode"), &wm)) {
+        cm->wmode = wm == 1;
+        cm->has_wmode = wm == 1; /* a 0 may only be there because nobody looked */
+    }
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (pgb_decode_stream(doc, stm, 1, &data, &len) == 0) cmap_parse_stream(cm, data, len);
+    free(data);
+    bool own = false;
+    pgb_obj *const use = pgb_resolve_kept(doc, pgb_dict_get(stm, "UseCMap"), &own);
+    if (use && use->type == PGB_OBJ_NAME) cmap_start_from(cm, pgb_predef_cmap(use->u.name));
+    else if (use && use->type == PGB_OBJ_STREAM && depth < 8) cmap_of_stream(doc, cm, use, depth + 1);
+    if (own) pgb_obj_free(use);
+}
+
 static bool type0_init_slot(pgb_doc *doc, const pgb_obj *font_dict, const pgb_obj *cidf,
                             const pgb_obj *fd, const pgb_obj *w_arr, type0_cache_slot *s) {
     s->cm.is_identity = true;
@@ -6388,15 +6466,14 @@ static bool type0_init_slot(pgb_doc *doc, const pgb_obj *font_dict, const pgb_ob
             (enlen >= 2 && enc->u.name[enlen - 2] == '-' && enc->u.name[enlen - 1] == 'V')) {
             s->cm.wmode = 1;
         }
+        const int wmode = s->cm.wmode;
+        cmap_start_from(&s->cm, pgb_predef_cmap(enc->u.name));
+        s->cm.wmode = wmode;
+        if (s->cm.base) s->cm.is_identity = false;
     } else if (enc && enc->type == PGB_OBJ_STREAM) {
         s->cm.is_identity = false;
-        int64_t wm_dict = 0;
-        if (pgb_obj_as_int(pgb_dict_val(doc, enc, "WMode"), &wm_dict) && wm_dict == 1) s->cm.wmode = 1;
-        uint8_t *cm_data = NULL; size_t cm_len = 0;
-        if (pgb_decode_stream(doc, enc, 1, &cm_data, &cm_len) == 0) {
-            cmap_parse_stream(&s->cm, cm_data, cm_len);
-            free(cm_data);
-        }
+        cmap_of_stream(doc, &s->cm, enc, 0);
+        cmap_put_in_order(&s->cm);
     }
     if (enc_o) pgb_obj_free(enc);
 
@@ -6423,11 +6500,19 @@ static bool type0_init_slot(pgb_doc *doc, const pgb_obj *font_dict, const pgb_ob
                   (pgb_dict_get(fd, "FontFile2") || pgb_dict_get(fd, "FontFile3") || pgb_dict_get(fd, "FontFile"));
     s->codes_are_unicode = s->enc_is_unicode;
     if (!s->embedded) {
+        bool sio = false;
+        pgb_obj *const info = pgb_resolve_kept(doc, pgb_dict_get(cidf, "CIDSystemInfo"), &sio);
+        const pgb_obj *const ord = info && info->type == PGB_OBJ_DICT ? pgb_dict_val(doc, info, "Ordering") : NULL;
+        if (ord && ord->type == PGB_OBJ_STRING && ord->u.str.len < sizeof(s->ordering)) memcpy(s->ordering, ord->u.str.bytes, ord->u.str.len);
+        if (sio) pgb_obj_free(info);
         bool tuo = false;
         pgb_obj *tus = pgb_resolve_kept(doc, pgb_dict_get(font_dict, "ToUnicode"), &tuo);
         uint8_t *td = NULL; size_t tl = 0;
         if (tus && tus->type == PGB_OBJ_STREAM && pgb_decode_stream(doc, tus, 1, &td, &tl) == 0) {
-            if (memmem(td, tl, "beginbf", 7)) cmap_parse_stream(&s->tu, td, tl); /* CIDs are not text */
+            if (memmem(td, tl, "beginbf", 7)) { /* CIDs are not text */
+                cmap_parse_stream(&s->tu, td, tl);
+                cmap_put_in_order(&s->tu);
+            }
             free(td);
         } else if (tus && tus->type == PGB_OBJ_NAME) {
             s->codes_are_unicode = true; /* /Identity-H used as a ToUnicode map */
@@ -6529,7 +6614,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
                 if ((size_t)cid * 2u + 2u <= c2g_len) gid = rd_u16be(c2g + (size_t)cid * 2u);
                 else gid = 0;
             }
-            if (slot->enc_is_unicode && code >= 0x20 && code <= 0x7E) cid = slot->ascii_cid + code - 0x20u;
+            if (slot->enc_is_unicode && !slot->cm.base && code >= 0x20 && code <= 0x7E) cid = slot->ascii_cid + code - 0x20u;
             double w0 = type0_lookup_w(doc, slot, w_arr, cid);
             bool is_sp = (nb == 1 && code == 0x20u); /* ISO §9.3.3: Tw applies ONLY to 1-byte 0x20 */
             double shift = tj_take(&tj, pos);
@@ -6541,6 +6626,7 @@ static bool render_type0_text(pgb_doc *doc, const pgb_obj *font_dict,
             if (slot->enc_is_unicode) items[ng].uni = code;
             if (!slot->embedded) {
                 items[ng].uni = slot->codes_are_unicode ? code : cmap_find(&slot->tu, code, nb);
+                if (!items[ng].uni && slot->ordering[0]) items[ng].uni = pgb_cid_unicode(slot->ordering, cid);
                 if (!items[ng].uni && slot->cm.is_identity) items[ng].uni = system_glyph_unicode(pgb_dict_get(cidf, "BaseFont"), cid);
             }
             if (slot->cm.wmode == 1) {

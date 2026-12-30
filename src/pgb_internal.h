@@ -123,6 +123,7 @@ void pgb_parallel_for_all_cpus_work(int count, uint64_t work, pgb_parallel_fn fn
 
 double pgb_now_s(void); /* clock for lapses of time */
 
+bool pgb_stack_is_short(void); /* what this thread has left of it: too little to go deeper */
 bool pgb_in_parallel(void); /* inside a task: what it shares out it does alone */
 
 /* Work for the cores that the caller leaves idle meanwhile. Set the first four and leave the rest at zero;
@@ -238,6 +239,18 @@ int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
 /* Inflate into caller-provided fixed buffer (returns decompressed bytes or -1). */
 ptrdiff_t pgb_inflate_zlib_into(const uint8_t *src, size_t src_len,
                                 uint8_t *dst, size_t dst_cap);
+
+/* The first bytes of what is inflated, `want` or more if there are that many, and no more than `cap`, which has to be
+ * PGB_INFLATE_SPARE more than `want`. Gives how many */
+#define PGB_INFLATE_SPARE 66000u
+size_t pgb_inflate_first(const uint8_t *src, size_t src_len, uint8_t *dst, size_t cap);
+
+/* Where the data of a stream end, told by its filter, without decoding them. 0 if there are not enough yet: `at` keeps how far
+ * it got, to go on from there with more. -1 if they are broken */
+typedef struct pgb_data_end { uint64_t at; uint32_t codes; } pgb_data_end;
+ptrdiff_t pgb_inflate_end(const uint8_t *src, size_t len, pgb_data_end *st);
+/* The same for any filter an inline image may have. -2 if it is not known how to */
+ptrdiff_t pgb_filter_end(const char *filter, int early_change, const uint8_t *src, size_t len, pgb_data_end *st);
 
 /* Parallel single-stream DEFLATE with ordered streaming chunk callback.
  * Called in strict byte-offset order with completely resolved bytes!
@@ -381,6 +394,7 @@ typedef struct pgb_objstm_cache_slot {
     uint8_t *data;
     size_t data_len;
     uint64_t last_used;
+    bool cut; /* `data` is only the first part of what it holds */
 } pgb_objstm_cache_slot;
 
 /* Compact attribute side-table for /Pages nodes that override MediaBox/CropBox/Rotate/Resources */
@@ -421,6 +435,8 @@ typedef struct pgb_tex_cache_entry {
     uint32_t use_count;
     uint8_t *rgba; /* premultiplied RGBA8 (4 bytes/px, NULL until Theorem 9 reuse threshold reached) */
     uint8_t *drawn; /* see pgb_surface; made when it is first used again */
+    bool has_ink;   /* the same */
+    int ink[4];
     uint16_t *rgba16; /* optional premultiplied RGBA16 [0..65535] for isolated transparency groups */
 } pgb_tex_cache_entry;
 
@@ -482,7 +498,7 @@ struct pgb_doc {
     int nested_cells;
     uint64_t nested_area; /* pixels of the patterns within patterns */
     size_t ve_work;       /* spent on the visibility expressions of this page */
-    int forms_open[40];           /* forms being drawn, one inside another */
+    int forms_open[1024];         /* forms being drawn, one inside another */
     int n_forms_open;
     int window_groups;            /* groups drawn only in the part that is seen, on this page */
     uint64_t inline_work;         /* what forms drawn in place have cost, on this page */
@@ -490,6 +506,9 @@ struct pgb_doc {
     uint64_t shape_work, shape_live; /* additional group evaluations needed by knockout ancestors */
     uint64_t lattice_work;          /* bounded extra image decodes, in sample bytes */
     bool shape_failed;
+    uint32_t planes_drawn;          /* groups that needed a plane of their own, on this page */
+    uint32_t forms_cut;             /* forms not drawn because they reach themselves, or for lack of stack */
+    struct pgb_kept_planes *kept_planes; /* or NULL. Some of those, on this page: see kept_plane */
     struct pgb_reach *reach;
     bool reach_enabled;
     struct { int num; uint32_t page_seq; uint16_t uses; bool plain; } group_memo[128]; /* see dissolve_group */
@@ -669,6 +688,23 @@ bool pgb_image_self_described(pgb_doc *doc, const pgb_obj *stm_obj); /* last fil
 int pgb_decode_ascii85(const uint8_t *src, size_t len, int nthreads, uint8_t **out_data, size_t *out_len);
 int pgb_decode_asciihex(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len);
 extern const uint16_t pgb_cjk_unicode[4][126 * 191];
+
+/* Predefined CMaps (ISO 32000-1, Table 118) */
+typedef struct pgb_cmap_entry {
+    const char *name, *ordering;
+    int16_t parent;        /* the one it starts from, or -1 */
+    uint8_t wmode, n_space;
+    struct { uint8_t lo[4], hi[4], n; } space[6];
+    const uint8_t *packed;
+    int packed_len, raw_len, n; /* n ranges */
+} pgb_cmap_entry;
+extern const pgb_cmap_entry pgb_cmap_entries[];
+extern const int pgb_cmap_entries_len;
+typedef struct pgb_predef pgb_predef;
+const pgb_predef *pgb_predef_cmap(const char *name); /* NULL if there is none */
+const pgb_cmap_entry *pgb_predef_entry(const pgb_predef *t);
+uint32_t pgb_predef_cid(const pgb_predef *t, uint32_t code, int n);
+uint32_t pgb_cid_unicode(const char *ordering, uint32_t cid); /* 0 if it is not known */
 int pgb_decode_brotli(const uint8_t *src, size_t len, uint8_t **out_data, size_t *out_len);
 extern const uint8_t pgb_brotli_utf8_ctx[512], pgb_brotli_affixes[217], pgb_brotli_transforms[363], pgb_brotli_words[122784];
 int pgb_decode_lzw(const uint8_t *src, size_t len, int early_change,
@@ -678,7 +714,7 @@ int pgb_decode_lzw(const uint8_t *src, size_t len, int early_change,
 typedef struct pgb_ccitt_params {
     int k;                  /* < 0 Group 4, 0 Group 3 1-D, > 0 Group 3 2-D */
     int columns;
-    bool byte_align, end_of_block;
+    bool byte_align, end_of_block, end_of_line;
 } pgb_ccitt_params;
 int pgb_ccitt_lines(const uint8_t *src, size_t len, const pgb_ccitt_params *p,
                     uint8_t *out, size_t stride, int rows, size_t *consumed);
@@ -692,6 +728,8 @@ int pgb_decode_jpx(const uint8_t *src, size_t len, bool raw_index, int nthreads,
                    uint8_t **out_data, size_t *out_len);
 bool pgb_ocg_is_hidden(const pgb_doc *doc, int ocg_num);
 bool pgb_oc_dict_is_hidden(pgb_doc *doc, const pgb_obj *oc_obj);
+/* pgb_decode_stream for a font program: what may come after the last table of a TrueType one is left out */
+int pgb_decode_font(pgb_doc *doc, const pgb_obj *stm_obj, uint8_t **out_data, size_t *out_len);
 bool pgb_stream_is_flate(pgb_doc *doc, const pgb_obj *stm_obj, int *predictor, int *colors, int *bpc, int *columns);
 
 /* The deflated bytes of a stream whose last filter is Flate, to be inflated a piece at a time however much comes out: in the
@@ -785,6 +823,7 @@ typedef struct pgb_surface {
     bool by_area;    /* an image that is a stencil: it covers in part the pixels that it takes in part, as a filled shape does */
     uint8_t joins;   /* which sides of it, from the first row on and with the clock, go on in another drawn before: no seam is left there */
     const uint8_t *drawn; /* or NULL. For each row, whether each block of PGB_DRAWN_PX pixels has any drawn */
+    const int *ink;       /* or NULL. The box x0, y0, x1, y1 out of which there is nothing drawn */
     uint16_t *rgba16; /* optional premultiplied RGBA16 [0..65535] (8 bytes/px) */
     uint8_t hi_state; /* 0 = no rgba16, 1 = rgba16 authoritative, 2 = rgba8 authoritative */
     bool clip_bounded; /* when true and clip != NULL, clip covers [clip_x0..+clip_w) x [clip_y0..+clip_h) */
@@ -922,6 +961,7 @@ static inline const uint8_t *pgb_surf_clip_row(const pgb_surface *s, int y, int 
 enum { PGB_DRAWN_PX = 16 };
 uint8_t *pgb_surface_drawn_map(const uint8_t *rgba, int w, int h);
 uint8_t *pgb_surface_drawn_map16(const uint16_t *rgba16, int w, int h);
+void pgb_surface_ink(const uint8_t *rgba, const uint16_t *rgba16, int w, int h, int box[4]);
 
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba);
 void pgb_surface_free(pgb_surface *s);
@@ -1071,6 +1111,7 @@ static inline void pgb_path_reset(pgb_path *p) {
 
 static inline void pgb_path_moveto(pgb_path *p, double x, double y) {
     if (PGB_UNLIKELY(!p->raw_overflow)) {
+        if (p->raw_len > 0 && p->raw[p->raw_len - 1].kind == 0) p->raw_len--; /* one takes the place of another right before it */
         if (p->raw_len < 64) p->raw[p->raw_len++] = (pgb_raw_seg){ 0, x, y, 0, 0, 0, 0, 0, 0 };
         else {
             if (p->defer_flatten) { pgb_path_ensure_flat(p); p->defer_flatten = false; }
@@ -1078,6 +1119,11 @@ static inline void pgb_path_moveto(pgb_path *p, double x, double y) {
         }
     }
     if (!p->defer_flatten) {
+        if (p->subs_len > 0 && p->subs[p->subs_len - 1].count == 1u && !p->subs[p->subs_len - 1].closed &&
+            p->subs[p->subs_len - 1].start + 1u == p->pts_len) {
+            p->subs_len--;
+            p->pts_len--;
+        }
         if (PGB_UNLIKELY(p->subs_len >= p->subs_cap)) pgb_path_grow_subs(p);
         if (PGB_UNLIKELY(p->pts_len >= p->pts_cap)) pgb_path_grow_pts(p, p->pts_len + 1);
         p->subs[p->subs_len++] = (pgb_subpath){ (uint32_t)p->pts_len, 1u, false, 0, 0 };

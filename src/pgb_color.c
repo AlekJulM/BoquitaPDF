@@ -19,6 +19,7 @@ struct pgb_fn {
     double enc[FN_MAX_IN * 2];
     double dec[FN_MAX_OUT * 2];
     float *samples;         /* normalised to 0..1 */
+    struct fn_seen *seen;    /* of one between so many corners that they are worth keeping */
     /* Type 2 */
     double c0[FN_MAX_OUT], c1[FN_MAX_OUT], N;
     /* Type 3 and arrays */
@@ -117,6 +118,13 @@ static int read_nums(pgb_doc *doc, const pgb_obj *dict, const char *key, double 
  * ============================================================================ */
 static pgb_fn *fn_load(pgb_doc *doc, const pgb_obj *raw, int depth);
 
+/* What came out for the inputs seen last, for tables with so many inputs that it is worth keeping */
+enum { SEEN = 1024 };
+struct fn_seen {
+    pthread_mutex_t mu;
+    struct { bool used; double x[FN_MAX_IN], out[FN_MAX_OUT]; } at[SEEN];
+};
+
 static void fn_destroy(pgb_doc *doc, pgb_fn *f) {
     if (!f) return;
     for (int i = 0; i < f->n_subs; i++) pgb_fn_free(doc, f->subs[i]);
@@ -124,6 +132,10 @@ static void fn_destroy(pgb_doc *doc, pgb_fn *f) {
     free(f->bounds);
     free(f->sub_enc);
     free(f->samples);
+    if (f->seen) {
+        pthread_mutex_destroy(&f->seen->mu);
+        free(f->seen);
+    }
     if (f->ps) pgb_ps_free(f->ps);
     free(f);
 }
@@ -167,6 +179,7 @@ static bool fn_load_sampled(pgb_doc *doc, const pgb_obj *o, pgb_fn *f) {
         }
     }
     free(data);
+    if (f->samples && f->n_in > 8 && (f->seen = (struct fn_seen *)calloc(1, sizeof(struct fn_seen))) != NULL) pthread_mutex_init(&f->seen->mu, NULL);
     return f->samples != NULL;
 }
 
@@ -273,8 +286,35 @@ pgb_fn *pgb_fn_load(pgb_doc *doc, const pgb_obj *raw) { return fn_load(doc, raw,
 int pgb_fn_inputs(const pgb_fn *f) { return f->n_in; }
 int pgb_fn_outputs(const pgb_fn *f) { return f->n_out; }
 
+/* Between 2^n corners, those of half of the inputs for each of the other half: the weights of each are worked out once */
+static void many_corners(const pgb_fn *f, size_t base, const size_t *step, const double *fr, const int *live, int n_live, double *acc) {
+    double w[2][256];
+    size_t at[2][256];
+    const int half[3] = { 0, n_live / 2, n_live };
+    for (int h = 0; h < 2; h++) {
+        w[h][0] = 1.0;
+        at[h][0] = 0;
+        for (int k = half[h], n = 1; k < half[h + 1]; k++, n *= 2) {
+            for (int c = 0; c < n; c++) {
+                w[h][n + c] = w[h][c] * fr[live[k]];
+                at[h][n + c] = at[h][c] + step[live[k]];
+                w[h][c] *= 1.0 - fr[live[k]];
+            }
+        }
+    }
+    const int n = f->n_out, lo = 1 << half[1], hi = 1 << (n_live - half[1]);
+    for (int a = 0; a < hi; a++) {
+        double part[FN_MAX_OUT] = { 0 };
+        for (int b = 0; b < lo; b++) {
+            const float *const s = f->samples + (base + at[1][a] + at[0][b]) * (size_t)n;
+            for (int j = 0; j < n; j++) part[j] += w[0][b] * (double)s[j];
+        }
+        for (int j = 0; j < n; j++) acc[j] += w[1][a] * part[j];
+    }
+}
+
 /* Multilinear interpolation in the sample table (§7.10.2) */
-static void fn_eval_sampled(const pgb_fn *f, const double *x, double *out) {
+static void fn_between_samples(const pgb_fn *f, const double *x, double *out) {
     int m = f->n_in;
     size_t i0[FN_MAX_IN], step[FN_MAX_IN];
     double fr[FN_MAX_IN];
@@ -293,7 +333,8 @@ static void fn_eval_sampled(const pgb_fn *f, const double *x, double *out) {
     }
     int n = f->n_out;
     double acc[FN_MAX_OUT] = {0};
-    for (uint32_t c = 0; c < (1u << n_live); c++) {
+    if (n_live > 8) many_corners(f, base, step, fr, live, n_live, acc);
+    else for (uint32_t c = 0; c < (1u << n_live); c++) {
         double w = 1.0;
         size_t at = base;
         for (int k = 0; k < n_live; k++) {
@@ -305,6 +346,33 @@ static void fn_eval_sampled(const pgb_fn *f, const double *x, double *out) {
         for (int j = 0; j < n; j++) acc[j] += w * (double)s[j];
     }
     for (int j = 0; j < n; j++) out[j] = f->dec[j * 2] + acc[j] * (f->dec[j * 2 + 1] - f->dec[j * 2]);
+}
+
+static void fn_eval_sampled(const pgb_fn *f, const double *x, double *out) {
+    struct fn_seen *seen = f->n_in > 8 ? f->seen : NULL;
+    if (!seen) {
+        fn_between_samples(f, x, out);
+        return;
+    }
+    uint64_t h = 14695981039346656037ull;
+    for (int i = 0; i < f->n_in; i++) {
+        uint64_t v;
+        memcpy(&v, &x[i], 8);
+        h = (h ^ v) * 1099511628211ull;
+        h ^= h >> 29;
+    }
+    const size_t k = (size_t)(h % SEEN), nx = (size_t)f->n_in * sizeof(double), no = (size_t)f->n_out * sizeof(double);
+    pthread_mutex_lock(&seen->mu);
+    const bool hit = seen->at[k].used && memcmp(seen->at[k].x, x, nx) == 0;
+    if (hit) memcpy(out, seen->at[k].out, no);
+    pthread_mutex_unlock(&seen->mu);
+    if (hit) return;
+    fn_between_samples(f, x, out);
+    pthread_mutex_lock(&seen->mu);
+    seen->at[k].used = true;
+    memcpy(seen->at[k].x, x, nx);
+    memcpy(seen->at[k].out, out, no);
+    pthread_mutex_unlock(&seen->mu);
 }
 
 void pgb_fn_eval(const pgb_fn *f, const double *in, int n_in, double *out) {

@@ -2,12 +2,13 @@
  * over its footprint. Compose at points BEFORE integrating over that pixel.
  * A field is the action x -> b + (1 - b.a) x, in normalized premultiplied
  * coordinates. No intermediate byte canvas for the individual paints. */
-enum { FIELD_LIMIT=256, FIELD_BANDS=8, FIELD_LONG=65536 };
+enum { FIELD_LIMIT=256, FIELD_BANDS=8, FIELD_LONG=65536, FIELD_FLAT=1<<20 };
 typedef struct pgb_field {
     pgb_surface *surface;
     field_rect single, *many;
     int n, capacity;
     int nb, bands[FIELD_BANDS];
+    bool flat; /* all of one opaque colour: they are their union, no matter how many */
 } pgb_field;
 typedef struct field_event { double x; int id; bool end; } field_event;
 typedef struct field_plan {
@@ -313,7 +314,23 @@ bool pgb_field_draw(pgb_surface *s,const field_rect *r,int n,int nt) {
     return true;
 }
 static const field_rect *field_rects(const pgb_field *f) { return f->n==1?&f->single:f->many; }
+/* The union of rectangles of one colour, as a path of the surface */
+static bool field_union(const pgb_field *f,pgb_path *out) {
+    const field_rect *const r=field_rects(f);
+    for (int i=0;i<f->n;i++) pgb_path_rect(out,r[i].l,r[i].t,r[i].r-r[i].l,r[i].b-r[i].t);
+    return out->subs_len==(size_t)f->n;
+}
 static bool field_render(pgb_field *f,int nt) {
+    if (f->flat && f->n>FIELD_LIMIT) {
+        const field_ink ink=f->many[0].ink;
+        pgb_path all;
+        pgb_path_init(&all);
+        const bool ok=field_union(f,&all);
+        if (ok) pgb_raster_fill(f->surface,&all,pgb_mat_ident(),false,(float)ink.c[0],(float)ink.c[1],(float)ink.c[2],1.f,PGB_BM_NORMAL,NULL,nt);
+        pgb_path_free(&all);
+        f->n=0;
+        return ok;
+    }
     if (f->n && !pgb_field_draw(f->surface,field_rects(f),f->n,nt)) return false;
     f->n=0;
     return true;
@@ -352,13 +369,18 @@ static bool field_record(pgb_field *f,const pgb_path *path,pgb_mat mat,
                   PGB_MIN(f->surface->w,PGB_MAX(x[0],x[2])),PGB_MIN(f->surface->h,PGB_MAX(y[0],y[2])),
                   {{r*a,g*a,b*a,a}}};
     if (q.l>=q.r || q.t>=q.b || a==0) return true;
-    if (!f->n) { f->single=q; f->n=1; return true; }
+    if (!f->n) { f->single=q; f->n=1; f->flat=a==1; return true; }
     field_rect *last=f->n==1?&f->single:&f->many[f->n-1];
+    const bool flat=f->flat && !memcmp(&q.ink,&last->ink,sizeof(q.ink));
+    if (f->flat && !flat && f->n>FIELD_LIMIT) return false;
     if (q.l==last->l && q.t==last->t && q.r==last->r && q.b==last->b) {
         last->ink=field_over(last->ink,q.ink);
+        f->flat=flat || (f->n==1 && a==1);
         return true;
     }
-    if (f->n>=FIELD_LIMIT) {
+    if (flat) {
+        if (f->n>=FIELD_FLAT) return false;
+    } else if (f->n>=FIELD_LIMIT) {
         if (f->n>=FIELD_LONG) return false;
         if (f->n==FIELD_LIMIT) {
             f->nb=0;
@@ -374,5 +396,6 @@ static bool field_record(pgb_field *f,const pgb_path *path,pgb_mat mat,
     }
     if (f->n==1) f->many[0]=f->single;
     f->many[f->n++]=q;
+    f->flat=flat;
     return true;
 }

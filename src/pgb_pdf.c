@@ -1877,12 +1877,32 @@ static pgb_obj *load_uncompressed_obj(pgb_doc *doc, size_t off, int expected_num
     return o;
 }
 
-static pgb_obj *load_from_objstm(pgb_doc *doc, int stm_num, int obj_idx) {
+/* The first part of a long object stream, where its first objects are: what follows them may be thousands of times longer.
+ * False if it is not long, or it has to be read whole; then nothing is given */
+static bool objstm_first_part(pgb_doc *doc, const pgb_obj *stm, int64_t first, uint8_t **data, size_t *len) {
+    enum { LONG = 128 << 10, OBJECTS = 256 << 10 };
+    int pred = 1, colors = 1, bpc = 8, cols = 1;
+    if (stm->u.stm.data_len < LONG || stm->u.stm.mem || first < 0 || first > 64 * OBJECTS || (doc->crypt && doc->crypt->active) ||
+        !pgb_stream_is_flate(doc, stm, &pred, &colors, &bpc, &cols) || pred > 1) return false;
+    const size_t want = (size_t)first + OBJECTS;
+    uint8_t *const p = (uint8_t *)malloc(want + PGB_INFLATE_SPARE);
+    const size_t n = p ? pgb_inflate_first(doc->map + stm->u.stm.data_off, stm->u.stm.data_len, p, want + PGB_INFLATE_SPARE) : 0;
+    if (n < want) {
+        free(p);
+        return false;
+    }
+    *data = p;
+    *len = n;
+    return true;
+}
+
+/* `*again` if only the first part of the stream was looked at and the object is not in it: `whole` is to be asked for */
+static pgb_obj *load_from_objstm_part(pgb_doc *doc, int stm_num, int obj_idx, bool whole, bool *again) {
     pthread_mutex_lock(&doc->cache_mu);
     int hit = -1, lru = 0;
     uint64_t oldest = UINT64_MAX;
     for (int i = 0; i < PGB_OBJSTM_CACHE_SIZE; i++) {
-        if (doc->objstm_cache[i].stm_num == stm_num && doc->objstm_cache[i].data) {
+        if (doc->objstm_cache[i].stm_num == stm_num && doc->objstm_cache[i].data && !(whole && doc->objstm_cache[i].cut)) {
             hit = i;
             break;
         }
@@ -1901,7 +1921,8 @@ static pgb_obj *load_from_objstm(pgb_doc *doc, int stm_num, int obj_idx) {
         pgb_obj_as_int(pgb_dict_get(stm, "First"), &first);
         uint8_t *data = NULL;
         size_t dlen = 0;
-        int rc = pgb_decode_stream(doc, stm, 1, &data, &dlen);
+        const bool cut = !whole && objstm_first_part(doc, stm, first, &data, &dlen);
+        int rc = cut ? 0 : pgb_decode_stream(doc, stm, 1, &data, &dlen);
         pgb_obj_free(stm);
         if (rc != 0 || n_objs <= 0 || n_objs > 2000000 || first < 0 || (size_t)first > dlen ||
             (size_t)n_objs > (size_t)first) {
@@ -1942,6 +1963,7 @@ static pgb_obj *load_from_objstm(pgb_doc *doc, int stm_num, int obj_idx) {
         doc->objstm_cache[lru].obj_offs = offs;
         doc->objstm_cache[lru].data = data;
         doc->objstm_cache[lru].data_len = dlen;
+        doc->objstm_cache[lru].cut = cut;
         hit = lru;
     }
 
@@ -1953,9 +1975,21 @@ static pgb_obj *load_from_objstm(pgb_doc *doc, int stm_num, int obj_idx) {
         if (pos < slot->data_len) {
             res = pgb_parse_obj_at(slot->data, slot->data_len, &pos);
         }
+        enum { NEXT = 64 }; /* what may have been looked at after its end */
+        if (slot->cut && (!res || pos + NEXT > slot->data_len)) {
+            pgb_obj_free(res);
+            res = NULL;
+            *again = true;
+        }
     }
     pthread_mutex_unlock(&doc->cache_mu);
     return res;
+}
+
+static pgb_obj *load_from_objstm(pgb_doc *doc, int stm_num, int obj_idx) {
+    bool again = false;
+    pgb_obj *o = load_from_objstm_part(doc, stm_num, obj_idx, false, &again);
+    return again ? load_from_objstm_part(doc, stm_num, obj_idx, true, &again) : o;
 }
 
 pgb_obj *pgb_load_obj(pgb_doc *doc, int obj_num) {
@@ -2422,6 +2456,61 @@ int pgb_decode_stream(pgb_doc *doc, const pgb_obj *stm_obj,
     return pgb_decode_image(doc, stm_obj, nthreads, NULL, out_data, out_len);
 }
 
+/* Where the last table of a TrueType or OpenType font ends, of those that end within `most`. 0 if it is not one, or if its first
+ * `len` bytes do not say it */
+static size_t sfnt_end(const uint8_t *p, size_t len, uint64_t most) {
+    enum { HEAD = 12, ENTRY = 16, MOST_TABLES = 256 };
+    if (len < HEAD || (memcmp(p, "\0\1\0\0", 4) && memcmp(p, "true", 4) && memcmp(p, "OTTO", 4))) return 0;
+    const size_t n = (size_t)p[4] << 8 | p[5];
+    if (n == 0 || n > MOST_TABLES || HEAD + n * ENTRY > len) return 0;
+    uint64_t end = HEAD + n * ENTRY;
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *const e = p + HEAD + i * ENTRY + 8;
+        const uint64_t at = (uint64_t)e[0] << 24 | (uint64_t)e[1] << 16 | (uint64_t)e[2] << 8 | e[3];
+        const uint64_t size = (uint64_t)e[4] << 24 | (uint64_t)e[5] << 16 | (uint64_t)e[6] << 8 | e[7];
+        if (at + size <= most && at + size > end) end = at + size;
+    }
+    return (size_t)end;
+}
+
+int pgb_decode_font(pgb_doc *doc, const pgb_obj *stm_obj, uint8_t **out_data, size_t *out_len) {
+    enum { SMALL = 32 << 10, TABLES = 8 << 10, TAIL = 4 << 10 };
+    if (!stm_obj || stm_obj->type != PGB_OBJ_STREAM) return -1;
+    const size_t raw_len = stm_obj->u.stm.data_len;
+    int pred = 1, colors = 1, bpc = 8, cols = 1;
+    if (raw_len >= SMALL && !(doc->crypt && doc->crypt->active) && pgb_stream_is_flate(doc, stm_obj, &pred, &colors, &bpc, &cols) && pred <= 1) {
+        const uint8_t *const raw = stm_obj->u.stm.mem ? stm_obj->u.stm.mem : doc->map + stm_obj->u.stm.data_off;
+        uint8_t *p = (uint8_t *)malloc(TABLES + PGB_INFLATE_SPARE);
+        const size_t head = p ? pgb_inflate_first(raw, raw_len, p, TABLES + PGB_INFLATE_SPARE) : 0;
+        const size_t end = sfnt_end(p, head, UINT32_MAX);
+        int64_t says = 0;
+        pgb_obj_as_int(pgb_dict_val(doc, stm_obj, "Length1"), &says);
+        /* A font takes less room deflated: when it does not, or it says so, there is something else after it */
+        if (end && end <= PGB_FILTER_MAX_OUT && (end < raw_len || says / 2 > (int64_t)end)) {
+            uint8_t *const all = (uint8_t *)realloc(p, end + PGB_INFLATE_SPARE);
+            if (all) {
+                p = all;
+                const size_t n = pgb_inflate_first(raw, raw_len, p, end + PGB_INFLATE_SPARE);
+                if (n >= end) {
+                    *out_data = p;
+                    *out_len = PGB_MIN(n, end + TAIL);
+                    return 0;
+                }
+            }
+        }
+        free(p);
+    }
+    const int rc = pgb_decode_stream(doc, stm_obj, 1, out_data, out_len);
+    if (rc != 0) return rc;
+    const size_t end = sfnt_end(*out_data, *out_len, *out_len);
+    if (end && *out_len / 2 > end + TAIL) {
+        uint8_t *const less = (uint8_t *)realloc(*out_data, end + TAIL + 16u);
+        if (less) *out_data = less;
+        *out_len = end + TAIL;
+    }
+    return 0;
+}
+
 static int inflate_to_limit(const uint8_t *src, size_t n, size_t cap, uint8_t **dst, size_t *len) {
     uint8_t *p = (uint8_t *)malloc(cap + 16);
     if (!p) return -1;
@@ -2606,7 +2695,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             free(cur); cur = nxt; cur_len = o;
         } else if (strcmp(fn, "CCITTFaxDecode") == 0 || strcmp(fn, "CCF") == 0) {
             int64_t kv = 0, cols = 1728, rows = 0;
-            pgb_ccitt_params cp = { 0, 1728, false, true };
+            pgb_ccitt_params cp = { 0, 1728, false, true, false };
             bool black_is_1 = false;
             if (dp) {
                 pgb_obj_as_int(pgb_dict_val(doc, dp, "K"), &kv);
@@ -2616,6 +2705,8 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                 if (b1 && b1->type == PGB_OBJ_BOOL) black_is_1 = b1->u.b;
                 b1 = pgb_dict_get(dp, "EncodedByteAlign");
                 if (b1 && b1->type == PGB_OBJ_BOOL) cp.byte_align = b1->u.b;
+                b1 = pgb_dict_get(dp, "EndOfLine");
+                if (b1 && b1->type == PGB_OBJ_BOOL) cp.end_of_line = b1->u.b;
                 b1 = pgb_dict_get(dp, "EndOfBlock");
                 if (b1 && b1->type == PGB_OBJ_BOOL) cp.end_of_block = b1->u.b;
             }

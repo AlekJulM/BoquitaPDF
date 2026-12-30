@@ -505,11 +505,12 @@ static void group_plane_free(pgb_group_plane *gp) {
 
 /* Commit an atomic object rendered over [ox0,ox0+w)x[oy0,oy0+h) (at alpha=1, BM_NORMAL, no smask) into gp.
  * If clip_surf has an active clip, modulates shape f_j by its clip value at (gx, gy).
- * If const_rgb is true, uses (cr, cg, cb) as unpremultiplied C_s and obj_surf alpha as shape f_j. */
+ * If const_rgb is true, uses (cr, cg, cb) as unpremultiplied C_s and obj_surf alpha as shape f_j.
+ * `shape`, if not NULL, has f_j in its alpha, and obj_surf has there the opacity too */
 static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_surf,
                                     int ox0, int oy0, const pgb_surface *clip_surf,
                                     bool const_rgb, float cr, float cg, float cb,
-                                    float q_const, pgb_blend_mode bm, const uint8_t *smask) {
+                                    float q_const, pgb_blend_mode bm, const uint8_t *smask, const pgb_surface *shape) {
     if (!gp || !obj_surf || !obj_surf->rgba) return;
     int ow = obj_surf->w, oh = obj_surf->h;
     int y0 = (oy0 < 0) ? -oy0 : 0;
@@ -539,27 +540,27 @@ static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_
         int rx0 = gp->w, rx1 = 0;
         for (int x = sx0; x < sx1; x++) {
             size_t oi = orow + (size_t)x;
-            uint8_t oa = obj_surf->rgba[oi * 4u + 3u];
-            if (oa == 0) continue;
+            const uint8_t oa = obj_surf->rgba[oi * 4u + 3u], fa = shape ? PGB_MAX(oa, shape->rgba[oi * 4u + 3u]) : oa;
+            if (fa == 0) continue;
             int gx = ox0 + x;
             uint8_t cv = crow ? crow[gx - rcx0] : 255u;
             if (cv == 0) continue;
             if (gx < rx0) rx0 = gx;
             if (gx + 1 > rx1) rx1 = gx + 1;
             size_t i = grow + (size_t)gx;
-            float f = (float)oa * (1.0f / 255.0f);
+            float f = (float)fa * (1.0f / 255.0f);
             if (cv < 255u) f *= (float)cv * (1.0f / 255.0f);
             float sr, sg, sb;
             if (const_rgb) {
                 sr = cr; sg = cg; sb = cb;
             } else {
-                float inv = 1.0f / (float)oa;
+                float inv = 1.0f / (float)PGB_MAX(oa, 1);
                 sr = pgb_clampf((float)obj_surf->rgba[oi * 4u + 0u] * inv, 0.0f, 1.0f);
                 sg = pgb_clampf((float)obj_surf->rgba[oi * 4u + 1u] * inv, 0.0f, 1.0f);
                 sb = pgb_clampf((float)obj_surf->rgba[oi * 4u + 2u] * inv, 0.0f, 1.0f);
             }
             if (gp->gray) sr = sg = sb = gray_of(sr, sg, sb);
-            float q = q_const;
+            float q = shape ? q_const * (float)oa / (float)fa : q_const;
             if (smask) q *= (float)smask[i] * (1.0f / 255.0f);
             float a = f * q;
 
@@ -620,7 +621,7 @@ static void group_commit_object_box(pgb_group_plane *gp, const pgb_surface *obj_
 static void group_commit_object(pgb_group_plane *gp, const pgb_surface *obj_surf,
                                 bool const_rgb, float cr, float cg, float cb,
                                 float q_const, pgb_blend_mode bm, const uint8_t *smask) {
-    group_commit_object_box(gp, obj_surf, 0, 0, NULL, const_rgb, cr, cg, cb, q_const, bm, smask);
+    group_commit_object_box(gp, obj_surf, 0, 0, NULL, const_rgb, cr, cg, cb, q_const, bm, smask, NULL);
 }
 
 typedef struct group_exit_ctx {
@@ -879,6 +880,7 @@ typedef struct gs_state {
     pgb_mask_ref *smask_ref;      /* owned CoW refcounted smask (NULL if borrowed from cache or none) */
     pgb_mask_ref *saved_clip_ref; /* O(1) CoW refcounted clip saved on `q` */
     bool lt_saved_clip;           /* true when `q` deferred lt materialization */
+    uint32_t again;               /* how many more times it was saved, as it was */
     bool clip_is_rect;    /* true when surf->clip is an exact axis-aligned rectangle [clip_x0..clip_x1]x[clip_y0..clip_y1] */
     float clip_x0, clip_y0, clip_x1, clip_y1;
 } gs_state;
@@ -934,6 +936,7 @@ typedef struct render_ctx {
     int lost_q;             /* `q` that did not fit: their `Q` must not pop anything */
     int sp_floor, oc_floor; /* in a form drawn in place, what Q and EMC cannot take from whoever draws it */
     gs_state stk_small[6];
+    bool as_shape;          /* what is painted is wanted, not how opaque it is */
     bool uncolored;         /* PaintType 2 cells and d1 glyphs ignore colour operators (§8.7.3.3) */
 
     pgb_mask_ref *clip_ref; /* owned CoW clip mask (surf->clip == clip_ref ? clip_ref->data : ext_clip.clip) */
@@ -1049,6 +1052,7 @@ typedef struct render_ctx {
     /* Inline image whose end has not come yet, from after its BI: the data may span chunks, slices or /Contents */
     uint8_t *bi_buf;
     size_t bi_len, bi_cap;
+    pgb_data_end bi_end; /* how far its end has been looked for */
     size_t tail_len;
 } render_ctx;
 
@@ -1497,8 +1501,17 @@ static void field_close(render_ctx *rc) {
     pgb_field *const f=rc->field;
     if (!f || !f->n) return;
     if (rc->later && !rc->grp && !rc->surf->rgba16 && f->n<=FIELD_LIMIT && f->surface==rc->surf &&
-        pgb_later_field(rc->later,rc->surf,field_rects(f),f->n)) f->n=0;
-    else later_settle(rc);
+        pgb_later_field(rc->later,rc->surf,field_rects(f),f->n)) { f->n=0; return; }
+    if (rc->later && !rc->grp && !rc->surf->rgba16 && f->flat && f->n>FIELD_LIMIT && f->surface==rc->surf) {
+        const field_ink ink=f->many[0].ink;
+        pgb_path all;
+        pgb_path_init(&all);
+        const bool waits=field_union(f,&all) &&
+            pgb_later_fill(rc->later,rc->surf,rc->clip_ref,&all,pgb_mat_ident(),false,(float)ink.c[0],(float)ink.c[1],(float)ink.c[2],1.f,PGB_BM_NORMAL,NULL,NULL);
+        pgb_path_free(&all);
+        if (waits) { f->n=0; return; }
+    }
+    later_settle(rc);
 }
 
 static void flush_dot_batch(render_ctx *rc) {
@@ -1834,6 +1847,7 @@ static inline void gs_copy(gs_state *dst, const gs_state *src) {
     *dst = *src;
     dst->saved_clip_ref = NULL;
     dst->lt_saved_clip = false;
+    dst->again = 0;
     dst->smask_ref = mask_ref_retain(src->smask_ref);
     dst->smask = dst->smask_ref ? dst->smask_ref->data : src->smask;
 }
@@ -1851,6 +1865,34 @@ static inline void gs_cleanup(gs_state *g) {
 static inline void gs_stack_init(render_ctx *rc) {
     rc->stk = rc->stk_small;
     rc->stk_cap = (int)(sizeof(rc->stk_small) / sizeof(rc->stk_small[0]));
+}
+/* A context is too large for the stack of what nests */
+static render_ctx *ctx_new(void) {
+    render_ctx *rc = (render_ctx *)calloc(1, sizeof(render_ctx));
+    if (rc) gs_stack_init(rc);
+    return rc;
+}
+/* The standard sets no limit to how many forms are one within another: what this thread can take does */
+static bool too_deep(pgb_doc *doc, int depth) {
+    const bool deep = depth > 1000 || (depth > 12 && pgb_stack_is_short());
+    if (deep) doc->forms_cut++;
+    return deep;
+}
+/* The same for those that need a surface of their own at each level, of w by h */
+static bool too_deep_for(pgb_doc *doc, int depth, const pgb_surface *on) {
+    const uint64_t PER_PIXEL = 8, MOST = 3ull << 30;
+    const bool deep = depth > 32 && (uint64_t)depth * (uint64_t)on->w * (uint64_t)on->h * PER_PIXEL > MOST;
+    if (deep) doc->forms_cut++;
+    return deep || too_deep(doc, depth);
+}
+/* Notes that form `num` is being drawn; doc->n_forms_open goes back to what it was when it ends. False if it already was: a form
+ * within itself never ends */
+static bool form_opens(pgb_doc *doc, int num) {
+    bool again = false;
+    for (int i = 0; i < doc->n_forms_open; i++) again |= num > 0 && doc->forms_open[i] == num;
+    doc->forms_cut += again;
+    if (num > 0 && doc->n_forms_open < (int)(sizeof(doc->forms_open) / sizeof(doc->forms_open[0]))) doc->forms_open[doc->n_forms_open++] = num;
+    return !again;
 }
 static void def_drop(render_ctx *rc) {
     for (int i = 0; i < 3; i++) if (rc->def[i]) { pgb_cs_free(rc->doc, rc->def[i]); rc->def[i] = NULL; }
@@ -1915,6 +1957,20 @@ static bool gs_push_room(render_ctx *rc) {
     rc->stk = n;
     rc->stk_cap = cap;
     return true;
+}
+
+/* Whether nothing has changed since the last q, when there are many already */
+static bool gs_is_as_saved(const render_ctx *rc) {
+    enum { MANY = 256 };
+    if (rc->sp < MANY || rc->sp <= rc->sp_floor || pgb_clip_lt_is_active(rc->lt)) return false;
+    const gs_state *const g = &rc->stk[rc->sp], *const was = g - 1;
+    if (g->lt_saved_clip || g->saved_clip_ref != rc->clip_ref || rc->font_size != was->saved_font_size ||
+        strcmp(rc->font_name, was->saved_font) != 0 || g->again == UINT32_MAX) return false;
+    gs_state v = *was;
+    v.saved_clip_ref = g->saved_clip_ref;
+    v.lt_saved_clip = false;
+    v.again = g->again;
+    return memcmp(&v, g, sizeof(v)) == 0;
 }
 
 /* ============================================================================
@@ -4356,7 +4412,7 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             if (obj.rgba) {
                 pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)ix0, -(double)iy0 };
                 pgb_composite_surface(&obj, &src, pgb_mat_mul(src_to_dst, shift), 1.0, PGB_BM_NORMAL, NULL, rc->nthreads);
-                group_commit_object_box(rc->grp, &obj, ix0, iy0, rc->surf, false, 0, 0, 0, g->ca, g->bm, g->smask);
+                group_commit_object_box(rc->grp, &obj, ix0, iy0, rc->surf, false, 0, 0, 0, g->ca, g->bm, g->smask, NULL);
                 pgb_surface_free(&obj);
             }
         }
@@ -5119,7 +5175,7 @@ static bool form_is_blank(pgb_doc *doc, const pgb_obj *form, int nthreads) {
     uint8_t *code = NULL;
     size_t n = 0;
     if (form->u.stm.data_len > 64 || pgb_decode_stream(doc, form, nthreads, &code, &n) != 0) return false;
-    bool blank = true;
+    bool blank = n > 0;
     for (size_t i = 0; i < n && blank; i++) blank = strchr("qQ \r\n\t\f", code[i]) != NULL;
     free(code);
     return blank;
@@ -5363,9 +5419,13 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
                                     pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)gx0, -(double)gy0 };
                                     pgb_mat sm_ctm = (gx0 == 0 && gy0 == 0) ? st->ctm : pgb_mat_mul(st->ctm, shift);
                                     /* Per ISO §11.6.5.2, /G is ALWAYS rendered as an isolated group! */
-                                    render_form_xobject_ex(rc->doc, gnum, gform, sm_ctm, &msurf, NULL,
-                                                           1.0, PGB_BM_NORMAL, NULL, rc->nthreads,
-                                                           rc->depth + 1, true, NULL);
+                                    const int open_was = rc->doc->n_forms_open;
+                                    if (form_opens(rc->doc, gnum)) {
+                                        render_form_xobject_ex(rc->doc, gnum, gform, sm_ctm, &msurf, NULL,
+                                                               1.0, PGB_BM_NORMAL, NULL, rc->nthreads,
+                                                               rc->depth + 1, true, NULL);
+                                    }
+                                    rc->doc->n_forms_open = open_was;
                                     smask_extract_ctx ectx = { msurf.rgba, mbuf, W, gx0, gy0, gw, gh, is_lum, has_tr, tr_lut };
                                     int nb = (gh + 31) / 32;
                                     pgb_parallel_for_work(nb, rc->nthreads, (uint64_t)gw * (uint64_t)gh * 2u, smask_extract_task, &ectx);
@@ -5409,6 +5469,13 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
         }
         if (!touched && !pgb_dict_get(gs, "D") && !pgb_dict_get(gs, "Font")) {
             cache_neutral_gs_name(rc, gs_name);
+        }
+        if (rc->as_shape) {
+            mask_ref_release(st->smask_ref);
+            st->smask_ref = NULL;
+            st->smask = NULL;
+            st->ca = st->CA = 1.0f;
+            st->bm = PGB_BM_NORMAL;
         }
     }
     if (g_owned) pgb_obj_free(gs);
@@ -5867,6 +5934,23 @@ static inline double text_scale2(pgb_mat tm, pgb_mat ctm, double tz) {
     return x2 > y2 ? x2 : y2;
 }
 
+/* Whether all the letters of a Type 3 font are the same drawing. It says nothing to who looks at it: programs that read
+ * scanned pages put such a font under them, invisible, so that their text can be found */
+static bool type3_says_nothing(pgb_doc *doc, const pgb_obj *font) {
+    const pgb_obj *const enc = pgb_dict_val(doc, font, "Encoding");
+    const pgb_obj *const diff = enc && enc->type == PGB_OBJ_DICT ? pgb_dict_val(doc, enc, "Differences") : NULL;
+    const char *one = NULL;
+    int letters = 0;
+    for (size_t i = 0; diff && diff->type == PGB_OBJ_ARRAY && i < diff->u.arr.len; i++) {
+        const pgb_obj *const o = pgb_val(doc, diff->u.arr.items[i]);
+        if (!o || o->type != PGB_OBJ_NAME) continue;
+        if (one && strcmp(one, o->u.name) != 0) return false;
+        one = o->u.name;
+        letters++;
+    }
+    return letters > 1;
+}
+
 /* Text under a third of a pixel both ways is not drawn. In a Type 3 font it is /FontMatrix that sets the scale, so
  * its size alone says nothing */
 static bool text_is_tiny(render_ctx *rc) {
@@ -5921,6 +6005,34 @@ static void cut_form_box(render_ctx *sub, const double bbox[4], pgb_mat m) {
     pgb_path_free(&box);
 }
 
+/* Whether the box is turned, so that the pixels of the surface it needs have more than it */
+static bool box_is_turned(pgb_mat m) {
+    return !(fabs(m.b) < 1e-6 && fabs(m.c) < 1e-6) && !(fabs(m.a) < 1e-6 && fabs(m.d) < 1e-6);
+}
+
+/* Takes from a finished group what is out of its box. If there is nothing, its marks end where the box does: their edge
+ * already is that of the box, and cutting it again would thin it */
+static void group_plane_cut(pgb_group_plane *gp, const double bbox[4], pgb_mat m) {
+    const size_t n = (size_t)gp->w * (size_t)gp->h;
+    uint8_t *const in = (uint8_t *)malloc(n);
+    if (!in) return;
+    pgb_path box;
+    pgb_path_init(&box);
+    pgb_path_rect(&box, bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
+    pgb_raster_clip_mask(&box, m, false, gp->w, gp->h, in, false);
+    pgb_path_free(&box);
+    bool beyond = false;
+    for (size_t i = 0; i < n && !beyond; i++) beyond = in[i] == 0 && (gp->A[i] > 0.0f || (gp->F && gp->F[i] > 0.0f));
+    for (size_t i = 0; beyond && i < n; i++) {
+        if (in[i] == 255) continue;
+        const float c = (float)in[i] * (1.0f / 255.0f);
+        for (int k = 0; k < 3; k++) gp->R[i * 3u + (size_t)k] *= c;
+        gp->A[i] *= c;
+        if (gp->F) gp->F[i] *= c;
+    }
+    free(in);
+}
+
 static void form_inherits(render_ctx *sub, const render_ctx *from, pgb_mat was, pgb_mat to) {
     gs_state *g = &sub->stk[0];
     gs_init_default(g, to);
@@ -5937,6 +6049,7 @@ static void form_inherits(render_ctx *sub, const render_ctx *from, pgb_mat was, 
     snprintf(g->fill_cs_name, sizeof(g->fill_cs_name), "%s", o->fill_cs_name);
     snprintf(g->stroke_cs_name, sizeof(g->stroke_cs_name), "%s", o->stroke_cs_name);
     sub->uncolored = from->uncolored;
+    sub->as_shape = from->as_shape;
     sub->font_size = from->font_size;
     snprintf(sub->font_name, sizeof(sub->font_name), "%s", from->font_name);
     pgb_mat back;
@@ -6063,11 +6176,119 @@ static void cut_side(pgb_surface *t, bool across_x, bool low, double at) {
 
 #include "pgb_tree.inc"
 
+/* What the planes of a page's groups had when they were finished. The same group drawn again over the same comes out the
+ * same, and groups that draw others many times would otherwise multiply. Of each, only the box it touched is kept, with
+ * what there was below: no pixel depends on another's. Pages with few groups do not keep any */
+enum { PLANES_MANY = 64, PLANES_KEPT = 128, PLANES_ROOM = 64 * 1024 * 1024 };
+typedef struct plane_key {
+    pgb_mat ctm;
+    uint64_t look;
+    int num, box[4], nesting;
+    bool isolated, knockout, observed, gray, has_shape;
+} plane_key;
+typedef struct pgb_kept_planes {
+    struct { plane_key key; pgb_group_plane *plane; float *below; size_t bytes; uint32_t used; } at[PLANES_KEPT];
+    uint32_t clock;
+    size_t bytes;
+} pgb_kept_planes;
+
+static void kept_plane_drop(pgb_kept_planes *k, int i) {
+    group_plane_free(k->at[i].plane);
+    free(k->at[i].below);
+    k->bytes -= k->at[i].bytes;
+    memset(&k->at[i], 0, sizeof(k->at[i]));
+}
+static void kept_planes_free(pgb_doc *doc) {
+    for (int i = 0; doc->kept_planes && i < PLANES_KEPT; i++) kept_plane_drop(doc->kept_planes, i);
+    free(doc->kept_planes);
+    doc->kept_planes = NULL;
+}
+
+/* The one that was drawn over what is now below `over`, of which only its place counts; or NULL */
+static const pgb_group_plane *kept_plane(pgb_doc *doc, const plane_key *key, const pgb_group_plane *over) {
+    pgb_kept_planes *const k = doc->kept_planes;
+    for (int i = 0; k && i < PLANES_KEPT; i++) {
+        const pgb_group_plane *const was = k->at[i].plane;
+        if (!was || memcmp(&k->at[i].key, key, sizeof(*key)) != 0) continue;
+        bool same = true;
+        const float *b = k->at[i].below;
+        for (int y = 0; same && b && y < was->h; y++) {
+            for (int x = 0; same && x < was->w; x++, b += 4) {
+                float v[4];
+                group_plane_backdrop(over, was->x0 - over->x0 + x, was->y0 - over->y0 + y, &v[0], &v[1], &v[2], &v[3]);
+                same = v[0] == b[0] && v[1] == b[1] && v[2] == b[2] && v[3] == b[3];
+            }
+        }
+        if (!same) continue;
+        k->at[i].used = ++k->clock;
+        return was;
+    }
+    return NULL;
+}
+
+static void keep_plane(pgb_doc *doc, const plane_key *key, const pgb_group_plane *gp) {
+    if (!doc->kept_planes) doc->kept_planes = (pgb_kept_planes *)calloc(1, sizeof(pgb_kept_planes));
+    pgb_kept_planes *const k = doc->kept_planes;
+    int x0 = gp->w, y0 = gp->h, x1 = 0, y1 = 0;
+    for (int y = 0; y < gp->h; y++) {
+        if (gp->row_x0[y] >= gp->row_x1[y]) continue;
+        x0 = PGB_MIN(x0, gp->row_x0[y]);
+        x1 = PGB_MAX(x1, gp->row_x1[y]);
+        y0 = PGB_MIN(y0, y);
+        y1 = y + 1;
+    }
+    if (x0 >= x1) x0 = y0 = 0, x1 = y1 = 1; /* it drew nothing, which is worth knowing too */
+    const int w = x1 - x0, h = y1 - y0;
+    const size_t n = (size_t)w * (size_t)h, bytes = n * 9u * sizeof(float);
+    if (!k || bytes > PLANES_ROOM / 4) return;
+    pgb_group_plane *const own = group_plane_create(gp->x0 + x0, gp->y0 + y0, w, h, true, gp->knockout, NULL, NULL);
+    float *const below = gp->isolated ? NULL : (float *)malloc(n * 4u * sizeof(float));
+    if (own && gp->F) own->F = (float *)malloc(n * sizeof(float));
+    if (!own || (!below && !gp->isolated) || (gp->F && !own->F)) {
+        group_plane_free(own);
+        free(below);
+        return;
+    }
+    own->shape_observed = gp->shape_observed;
+    own->gray = gp->gray;
+    for (int y = 0; y < h; y++) {
+        const size_t from = (size_t)(y0 + y) * (size_t)gp->w + (size_t)x0, to = (size_t)y * (size_t)w;
+        memcpy(own->R + to * 3u, gp->R + from * 3u, (size_t)w * 3u * sizeof(float));
+        memcpy(own->A + to, gp->A + from, (size_t)w * sizeof(float));
+        if (gp->F) memcpy(own->F + to, gp->F + from, (size_t)w * sizeof(float));
+        if (gp->row_x0[y0 + y] < gp->row_x1[y0 + y]) {
+            own->row_x0[y] = gp->row_x0[y0 + y] - x0;
+            own->row_x1[y] = gp->row_x1[y0 + y] - x0;
+        }
+        for (int x = 0; below && x < w; x++) {
+            float *const b = below + (to + (size_t)x) * 4u;
+            group_plane_backdrop(gp, x0 + x, y0 + y, &b[0], &b[1], &b[2], &b[3]);
+        }
+    }
+    int slot;
+    for (;;) { /* those used longest ago leave room */
+        int old = -1;
+        slot = -1;
+        for (int i = 0; i < PLANES_KEPT; i++) {
+            if (!k->at[i].plane) slot = i;
+            else if (old < 0 || k->at[i].used < k->at[old].used) old = i;
+        }
+        if (slot >= 0 && k->bytes + bytes <= PLANES_ROOM) break;
+        kept_plane_drop(k, old);
+    }
+    k->at[slot].key = *key;
+    k->at[slot].plane = own;
+    k->at[slot].below = below;
+    k->at[slot].bytes = bytes;
+    k->at[slot].used = ++k->clock;
+    k->bytes += bytes;
+}
+
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
                                   pgb_mat ctm, pgb_surface *dst, pgb_group_plane *parent_grp,
                                   double alpha, pgb_blend_mode bm, const uint8_t *smask,
                                   int nthreads, int depth, bool force_isolated, const render_ctx *from) {
-    if (!form_obj || form_obj->type != PGB_OBJ_STREAM || depth > 64) return -1;
+    if (!form_obj || form_obj->type != PGB_OBJ_STREAM || too_deep_for(doc, depth, dst)) return -1;
 
     double bbox[4];
     pgb_mat fmat;
@@ -6138,6 +6359,28 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
          * storage and fan-out, including tiny repeated groups. A page which
          * exhausts this allowance must not be reported as rendered. */
         const uint64_t area = (uint64_t)gw * (uint64_t)gh;
+        plane_key key;
+        bool keep = false;
+        if (++doc->planes_drawn > PLANES_MANY && form_obj_num > 0 && !pgb_in_parallel() && !(from && from->as_shape)) {
+            memset(&key, 0, sizeof(key)); /* it is compared whole */
+            key.look = form_look(doc, from, &keep);
+        }
+        if (keep) {
+            key.ctm = full_ctm;
+            key.num = form_obj_num;
+            key.box[0] = gx0; key.box[1] = gy0; key.box[2] = gw; key.box[3] = gh;
+            key.nesting = doc->tex_nesting;
+            key.isolated = grp_isolated; key.knockout = grp_knockout; key.gray = grp_gray;
+            key.has_shape = parent_grp != NULL; key.observed = needs_shape;
+            const pgb_group_plane over = { .x0 = gx0, .y0 = gy0, .w = gw, .h = gh, .isolated = grp_isolated, .bg_grp = parent_grp,
+                                           .bg_dst = parent_grp ? NULL : dst, .bg_dst_hi = !parent_grp && dst->rgba16 && dst->hi_state == 1 };
+            const pgb_group_plane *const was = kept_plane(doc, &key, &over);
+            if (was) {
+                group_plane_composite_exit(was, dst, parent_grp, (float)alpha, bm, smask, nthreads);
+                return 0;
+            }
+        }
+        const uint32_t cut_was = doc->forms_cut;
         if (shape_plane) {
             const uint64_t work = area + 20000u;
             if (area + doc->shape_live > (UINT64_C(1) << 27) ||
@@ -6164,38 +6407,39 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         pgb_obj *res = form_resources(doc, form_obj, &r_owned);
 
         uint8_t *code = NULL; size_t clen = 0;
-        if (form_text(doc, form_obj, nthreads, &code, &clen)) {
-            render_ctx sub;
-            memset(&sub, 0, sizeof(sub));
-            gs_stack_init(&sub);
-            sub.doc = doc; sub.surf = &sub_surf; sub.resources = res;
-            sub.page_to_dev = sub_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
-            sub.grp = gp;
-            form_inherits(&sub, from, full_ctm, sub_ctm);
-            pgb_path_init(&sub.path);
-            pgb_path_init(&sub.text_clip_path);
-            exec_form_text(&sub, form_obj, code, clen);
-            exec_content_end(&sub);
-            flush_stroke_batch(&sub);
-            free_ir_pool(&sub);
-            free(sub.dot_mask);
-            free(sub.hair_room.p);
-            free(sub.specks);
-            free(sub.speck_tab);
-            free(sub.stroke_batch);
-            free(sub.md_flushed);
-            free(sub.ink_fine);
-            gs_stack_free(&sub);
-            mask_ref_release(sub.clip_ref);
-            clear_cached_font(&sub);
-            pgb_path_free(&sub.path);
-            pgb_path_free(&sub.text_clip_path);
-            pgb_surface_free(&sub.t3_obj);
+        render_ctx *const sub = ctx_new();
+        if (sub && form_text(doc, form_obj, nthreads, &code, &clen)) {
+            sub->doc = doc; sub->surf = &sub_surf; sub->resources = res;
+            sub->page_to_dev = sub_ctm; sub->nthreads = nthreads; sub->depth = depth + 1;
+            sub->grp = gp;
+            form_inherits(sub, from, full_ctm, sub_ctm);
+            pgb_path_init(&sub->path);
+            pgb_path_init(&sub->text_clip_path);
+            exec_form_text(sub, form_obj, code, clen);
+            exec_content_end(sub);
+            flush_stroke_batch(sub);
+            free_ir_pool(sub);
+            free(sub->dot_mask);
+            free(sub->hair_room.p);
+            free(sub->specks);
+            free(sub->speck_tab);
+            free(sub->stroke_batch);
+            free(sub->md_flushed);
+            free(sub->ink_fine);
+            gs_stack_free(sub);
+            mask_ref_release(sub->clip_ref);
+            clear_cached_font(sub);
+            pgb_path_free(&sub->path);
+            pgb_path_free(&sub->text_clip_path);
+            pgb_surface_free(&sub->t3_obj);
             free(code);
         } else if (shape_plane) {
             doc->shape_failed = true;
         }
+        free(sub);
         if (r_owned) pgb_obj_free(res);
+        if (box_is_turned(sub_ctm)) group_plane_cut(gp, bbox, sub_ctm);
+        if (keep && !doc->shape_failed && doc->forms_cut == cut_was) keep_plane(doc, &key, gp);
 
         group_plane_composite_exit(gp, dst, parent_grp, (float)alpha, bm, smask, nthreads);
         group_plane_free(gp);
@@ -6304,39 +6548,42 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         }
         bool r_owned = false;
         pgb_obj *res = form_resources(doc, form_obj, &r_owned);
-        render_ctx sub;
-        memset(&sub, 0, sizeof(sub));
-    gs_stack_init(&sub);
+        render_ctx *const sub = ctx_new();
+        if (!sub) {
+            if (r_owned) pgb_obj_free(res);
+            return -1;
+        }
         const pgb_clip_state dst_clip = pgb_surf_save_clip(dst);
-        sub.doc = doc; sub.surf = dst; sub.resources = res;
-        sub.ext_clip = pgb_surf_save_clip(dst);
-        sub.page_to_dev = full_ctm; sub.nthreads = nthreads; sub.depth = depth + 1;
+        sub->doc = doc; sub->surf = dst; sub->resources = res;
+        sub->ext_clip = pgb_surf_save_clip(dst);
+        sub->page_to_dev = full_ctm; sub->nthreads = nthreads; sub->depth = depth + 1;
         if (nthreads > 1 && !pgb_in_parallel() && !dst->rgba16 && form_obj->u.stm.data_len >= 1024)
-            sub.later = pgb_later_new(dst, nthreads);
-        form_inherits(&sub, from, full_ctm, full_ctm);
-        if (!bbox_covers_dst) cut_form_box(&sub, bbox, full_ctm);
-        pgb_path_init(&sub.path);
-        pgb_path_init(&sub.text_clip_path);
-        run_content_stream_obj(&sub, form_obj);
-        exec_content_end(&sub);
-        flush_stroke_batch(&sub);
-        later_settle(&sub);
-        pgb_later_free(sub.later);
-        free_ir_pool(&sub);
-        free(sub.dot_mask);
-        free(sub.hair_room.p);
-        free(sub.specks);
-        free(sub.speck_tab);
-        free(sub.stroke_batch);
-        free(sub.md_flushed);
-        free(sub.ink_fine);
-        gs_stack_free(&sub);
-        mask_ref_release(sub.clip_ref);
-        clear_cached_font(&sub);
+            sub->later = pgb_later_new(dst, nthreads);
+        form_inherits(sub, from, full_ctm, full_ctm);
+        if (!bbox_covers_dst) cut_form_box(sub, bbox, full_ctm);
+        pgb_path_init(&sub->path);
+        pgb_path_init(&sub->text_clip_path);
+        run_content_stream_obj(sub, form_obj);
+        exec_content_end(sub);
+        flush_stroke_batch(sub);
+        later_settle(sub);
+        pgb_later_free(sub->later);
+        free_ir_pool(sub);
+        free(sub->dot_mask);
+        free(sub->hair_room.p);
+        free(sub->specks);
+        free(sub->speck_tab);
+        free(sub->stroke_batch);
+        free(sub->md_flushed);
+        free(sub->ink_fine);
+        gs_stack_free(sub);
+        mask_ref_release(sub->clip_ref);
+        clear_cached_font(sub);
         pgb_surf_restore_clip(dst, dst_clip);
-        pgb_path_free(&sub.path);
-        pgb_path_free(&sub.text_clip_path);
-        pgb_surface_free(&sub.t3_obj);
+        pgb_path_free(&sub->path);
+        pgb_path_free(&sub->text_clip_path);
+        pgb_surface_free(&sub->t3_obj);
+        free(sub);
         if (r_owned) pgb_obj_free(res);
         return 0;
     }
@@ -6350,7 +6597,11 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             ce->drawn = ce->rgba16 ? pgb_surface_drawn_map16(ce->rgba16, cw, ch)
                                    : pgb_surface_drawn_map(ce->rgba, cw, ch);
         }
-        tex = (pgb_surface){ .w = cw, .h = ch, .rgba = ce->rgba, .drawn = ce->drawn, .rgba16 = ce->rgba16, .hi_state = ce->rgba16 ? 1u : 0u };
+        if (!ce->has_ink) {
+            pgb_surface_ink(ce->rgba, ce->rgba16, cw, ch, ce->ink);
+            ce->has_ink = true;
+        }
+        tex = (pgb_surface){ .w = cw, .h = ch, .rgba = ce->rgba, .drawn = ce->drawn, .ink = ce->ink, .rgba16 = ce->rgba16, .hi_state = ce->rgba16 ? 1u : 0u };
     } else {
         bool r_owned = false;
         pgb_obj *res = form_resources(doc, form_obj, &r_owned);
@@ -6393,54 +6644,53 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         pgb_inside_begin(&tex);
 
         uint8_t *code = NULL; size_t clen = 0;
-        if ((tex.rgba || tex.rgba16) && form_text(doc, form_obj, nthreads, &code, &clen)) {
-            render_ctx sub;
-            memset(&sub, 0, sizeof(sub));
-            gs_stack_init(&sub);
-            sub.doc = doc; sub.surf = &tex; sub.resources = res;
-            sub.ext_clip = pgb_surf_save_clip(&tex);
-            sub.page_to_dev = form_to_tex; sub.nthreads = nthreads; sub.depth = depth + 1;
+        render_ctx *const sub = ctx_new();
+        if (sub && (tex.rgba || tex.rgba16) && form_text(doc, form_obj, nthreads, &code, &clen)) {
+            sub->doc = doc; sub->surf = &tex; sub->resources = res;
+            sub->ext_clip = pgb_surf_save_clip(&tex);
+            sub->page_to_dev = form_to_tex; sub->nthreads = nthreads; sub->depth = depth + 1;
             if (nthreads > 1 && !pgb_in_parallel() && !tex.rgba16 && (!code || clen >= 2048) && (uint64_t)cw * (uint64_t)ch >= 32768ULL)
-                sub.later = pgb_later_new(&tex, nthreads);
-            form_inherits(&sub, from, full_ctm, form_to_tex);
-            if (window && !cut_sides) cut_form_box(&sub, bbox, form_to_tex);
-            pgb_path_init(&sub.path);
-            pgb_path_init(&sub.text_clip_path);
+                sub->later = pgb_later_new(&tex, nthreads);
+            form_inherits(sub, from, full_ctm, form_to_tex);
+            if (window && !cut_sides) cut_form_box(sub, bbox, form_to_tex);
+            pgb_path_init(&sub->path);
+            pgb_path_init(&sub->text_clip_path);
             if (is_group && !window && depth == 1 && (uint64_t)cw * (uint64_t)ch <= 4194304ULL) {
-                sub.lt = pgb_clip_lt_create(cw, ch, 0x00000000u, nthreads);
-                sub.lt_run_need = LT_RUN_NEED;
-                sub.surf_is_uniform = true;
+                sub->lt = pgb_clip_lt_create(cw, ch, 0x00000000u, nthreads);
+                sub->lt_run_need = LT_RUN_NEED;
+                sub->surf_is_uniform = true;
             }
             const bool placed = window && kept_as != look;
             doc->tex_nesting += !window;
             doc->window_nesting += window;
             doc->placed_nesting += placed;
-            exec_form_text(&sub, form_obj, code, clen);
-            exec_content_end(&sub);
-            materialize_lt_if_active(&sub, false);
-            flush_stroke_batch(&sub);
-            later_settle(&sub);
-            pgb_later_free(sub.later);
+            exec_form_text(sub, form_obj, code, clen);
+            exec_content_end(sub);
+            materialize_lt_if_active(sub, false);
+            flush_stroke_batch(sub);
+            later_settle(sub);
+            pgb_later_free(sub->later);
             doc->tex_nesting -= !window;
             doc->window_nesting -= window;
             doc->placed_nesting -= placed;
-            pgb_clip_lt_free(sub.lt);
-            free_ir_pool(&sub);
-            free(sub.dot_mask);
-            free(sub.hair_room.p);
-            free(sub.specks);
-            free(sub.speck_tab);
-            free(sub.stroke_batch);
-            free(sub.md_flushed);
-            free(sub.ink_fine);
-            gs_stack_free(&sub);
-            mask_ref_release(sub.clip_ref);
-            clear_cached_font(&sub);
-            pgb_path_free(&sub.path);
-            pgb_path_free(&sub.text_clip_path);
-            pgb_surface_free(&sub.t3_obj);
+            pgb_clip_lt_free(sub->lt);
+            free_ir_pool(sub);
+            free(sub->dot_mask);
+            free(sub->hair_room.p);
+            free(sub->specks);
+            free(sub->speck_tab);
+            free(sub->stroke_batch);
+            free(sub->md_flushed);
+            free(sub->ink_fine);
+            gs_stack_free(sub);
+            mask_ref_release(sub->clip_ref);
+            clear_cached_font(sub);
+            pgb_path_free(&sub->path);
+            pgb_path_free(&sub->text_clip_path);
+            pgb_surface_free(&sub->t3_obj);
             free(code);
         }
+        free(sub);
         pgb_surf_clear_clip(&tex);
         pgb_inside_end(&tex);
         if (r_owned) pgb_obj_free(res);
@@ -6549,7 +6799,7 @@ static _Thread_local const t3_gs_snap *g_t3_gs, *g_t3_text_gs;
 static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
                       const uint8_t *code, size_t clen, pgb_mat glyph_to_dev,
                       pgb_surface *surf, float r, float g, float b, float alpha,
-                      pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth, bool uncolored) {
+                      pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth, bool uncolored, bool as_shape) {
     if (!code || clen == 0 || depth > 16) return;
     render_ctx sub;
     memset(&sub, 0, sizeof(sub));
@@ -6562,6 +6812,7 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     sub.nthreads = nthreads;
     sub.depth = depth + 1;
     sub.uncolored = uncolored;
+    sub.as_shape = as_shape;
     gs_init_default(&sub.stk[0], glyph_to_dev);
     sub.stk[0].fr = sub.stk[0].sr = r;
     sub.stk[0].fg = sub.stk[0].sg = g;
@@ -6609,7 +6860,7 @@ void pgb_exec_glyph_stream(pgb_doc *doc, const pgb_obj *resources,
                            pgb_surface *surf, float r, float g, float b, float alpha,
                            pgb_blend_mode bm, const uint8_t *smask, int nthreads, int depth) {
     g_t3_gs = g_t3_text_gs;
-    exec_cell(doc, resources, code, clen, glyph_to_dev, surf, r, g, b, alpha, bm, smask, nthreads, depth, false);
+    exec_cell(doc, resources, code, clen, glyph_to_dev, surf, r, g, b, alpha, bm, smask, nthreads, depth, false, false);
 }
 
 /* ============================================================================
@@ -7141,7 +7392,7 @@ static void tile_cell_draw(const tile_cell *t, pgb_surface *surf, pgb_mat m, uin
         pgb_surf_set_clip_full(surf, clip_buf);
     }
     exec_cell(t->rc->doc, t->res, t->code, t->clen, m, surf, t->r, t->g, t->b, 1.0f, PGB_BM_NORMAL, NULL,
-              t->rc->nthreads, t->rc->depth, t->uncolored);
+              t->rc->nthreads, t->rc->depth, t->uncolored, t->rc->as_shape);
     pgb_surf_clear_clip(surf);
 }
 
@@ -7479,6 +7730,26 @@ static void tile_sample_task(int band, int wid, void *v) {
     }
 }
 
+/* Each fx x fy pixels become one, their average */
+static void shrink_whole(pgb_surface *s, int fx, int fy) {
+    if (fx * fy == 1 || !s->rgba) return;
+    const int w = s->w / fx, h = s->h / fy;
+    const uint32_t n = (uint32_t)(fx * fy);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            uint32_t sum[4] = { n / 2u, n / 2u, n / 2u, n / 2u };
+            for (int j = 0; j < fy; j++) {
+                const uint8_t *p = s->rgba + ((size_t)(y * fy + j) * (size_t)s->w + (size_t)(x * fx)) * 4u;
+                for (int i = 0; i < fx; i++, p += 4) for (int k = 0; k < 4; k++) sum[k] += p[k];
+            }
+            uint8_t *const out = s->rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u; /* never past what is read next */
+            for (int k = 0; k < 4; k++) out[k] = (uint8_t)(sum[k] / n);
+        }
+    }
+    s->w = w;
+    s->h = h;
+}
+
 /* Tiling pattern whose cell needs the whole interpreter (text, images, shadings, clips...).
  * When direct_dst is non-NULL and the tiled texture path is chosen, composites directly onto direct_dst
  * through mask (avoiding a full-page intermediate surface) and returns true. */
@@ -7562,8 +7833,10 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
         bool hit=keep && rc->period_num==num && rc->period_off==po->u.stm.data_off &&
                  rc->period.w==tw && rc->period.h==th && rc->period.rgba;
         if (!hit && keep) { pgb_surface_free(&rc->period); rc->period_num=0; }
-        pgb_surface tex = hit ? rc->period : pgb_surface_create(tw, th, 0);
-        uint8_t *clip = hit ? NULL : (uint8_t *)malloc((size_t)tw * (size_t)th);
+        /* So few texels do not tell where the marks are in it: drawn finer, and then reduced */
+        const int fine_x = tw < 8 ? (31 + tw) / tw : 1, fine_y = th < 8 ? (31 + th) / th : 1;
+        pgb_surface tex = hit ? rc->period : pgb_surface_create(tw * fine_x, th * fine_y, 0);
+        uint8_t *clip = hit ? NULL : (uint8_t *)malloc((size_t)tex.w * (size_t)tex.h);
         if (tex.rgba && (hit || clip)) {
             pgb_mat to_tex = { tw / t.xs, 0, 0, th / t.ys, 0, 0 };
             double kx0 = floor(-t.bbox[2] / t.xs) + 1, kx1 = ceil((t.xs - t.bbox[0]) / t.xs) - 1;
@@ -7586,12 +7859,14 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
                 else if (ky <= side) kx = floor(most / ky);
                 else kx = ky = side;
             }
+            const pgb_mat to_fine = { to_tex.a * fine_x, 0, 0, to_tex.d * fine_y, 0, 0 };
             for (int j = 0; !hit && j < ky; j++) {
                 for (int i = 0; i < kx; i++) {
                     pgb_mat shift = { 1, 0, 0, 1, (kx0 + i) * t.xs, (ky0 + j) * t.ys };
-                    tile_cell_draw(&t, &tex, pgb_mat_mul(shift, to_tex), clip);
+                    tile_cell_draw(&t, &tex, pgb_mat_mul(shift, to_fine), clip);
                 }
             }
+            if (!hit) shrink_whole(&tex, fine_x, fine_y);
             uint32_t au8 = (uint32_t)pgb_f2u8(direct_alpha);
             pgb_mat d2t = pgb_mat_mul(d2p, to_tex);
             tile_x_tap x_taps_stk[1024];
@@ -7656,6 +7931,18 @@ static bool shading_background(render_ctx *rc, const pgb_obj *sh, float rgb[3]) 
     return ok;
 }
 
+static void mask_px(uint8_t *px, const uint8_t *mask, size_t n) {
+    for (size_t i = 0; i < n; i++, px += 4) {
+        const uint32_t a = mask[i];
+        if (a == 255u) continue;
+        if (a == 0u) { px[0] = px[1] = px[2] = px[3] = 0u; continue; }
+        for (int k = 0; k < 4; k++) {
+            const uint32_t t = (uint32_t)px[k] * a + 128u;
+            px[k] = (uint8_t)((t + (t >> 8)) >> 8);
+        }
+    }
+}
+
 /* Paints the current fill or stroke pattern through `mask` (mw x mh coverage at (mx0, my0), already combined with clip) */
 static void paint_pattern_mask_box(render_ctx *rc, const pgb_obj *po, int num, bool stroke,
                                    uint8_t *mask, int mx0, int my0, int mw, int mh) {
@@ -7694,7 +7981,7 @@ static void paint_pattern_mask_box(render_ctx *rc, const pgb_obj *po, int num, b
                                      stroke ? g->sb : g->fb, NULL, surf, alpha)) {
         /* Composited directly onto surf through mask without intermediate surface */
     } else if (sh || ptype == 1) {
-        pgb_surface obj = pgb_surface_create(mw, mh, 0);
+        pgb_surface obj = pgb_surface_create(mw, mh, 0), shape = { 0 };
         if (obj.rgba) {
             size_t box_px = (size_t)mw * (size_t)mh;
             pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)mx0, -(double)my0 };
@@ -7718,19 +8005,19 @@ static void paint_pattern_mask_box(render_ctx *rc, const pgb_obj *po, int num, b
                 render_tiling_general(rc, po, num, base_box, mask, 0, 0, mw, mh,
                                       stroke ? g->sr : g->fr, stroke ? g->sg : g->fg,
                                       stroke ? g->sb : g->fb, &obj, NULL, 1.0f);
-            }
-            for (size_t i = 0; i < box_px; i++) {
-                uint32_t a = mask[i];
-                if (a == 255u) continue;
-                uint8_t *px = obj.rgba + i * 4u;
-                if (a == 0u) { px[0] = px[1] = px[2] = px[3] = 0u; continue; }
-                for (int k = 0; k < 4; k++) {
-                    uint32_t t = (uint32_t)px[k] * a + 128u;
-                    px[k] = (uint8_t)((t + (t >> 8)) >> 8);
+                /* What is below a knockout goes where the cells paint, no matter how opaque they are */
+                if (rc->grp && !rc->as_shape && (rc->grp->knockout || rc->grp->shape_observed) &&
+                    extgstate_dict_has_transparency(rc->doc, pgb_dict_val(rc->doc, po, "Resources"))) {
+                    shape = pgb_surface_create(mw, mh, 0);
+                    rc->as_shape = true;
+                    if (shape.rgba) render_tiling_general(rc, po, num, base_box, mask, 0, 0, mw, mh, 0, 0, 0, &shape, NULL, 1.0f);
+                    rc->as_shape = false;
                 }
             }
+            mask_px(obj.rgba, mask, box_px);
+            if (shape.rgba) mask_px(shape.rgba, mask, box_px);
             if (rc->grp) {
-                group_commit_object_box(rc->grp, &obj, mx0, my0, NULL, false, 0, 0, 0, alpha, g->bm, g->smask);
+                group_commit_object_box(rc->grp, &obj, mx0, my0, NULL, false, 0, 0, 0, alpha, g->bm, g->smask, shape.rgba ? &shape : NULL);
             } else {
                 pgb_clip_state old = pgb_surf_save_clip(surf);
                 pgb_surf_clear_clip(surf);
@@ -7740,6 +8027,7 @@ static void paint_pattern_mask_box(render_ctx *rc, const pgb_obj *po, int num, b
             }
         }
         pgb_surface_free(&obj);
+        pgb_surface_free(&shape);
     }
     if (sh_o) pgb_obj_free(sh);
 }
@@ -8316,7 +8604,7 @@ static void paint_fill(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, b
                 pgb_raster_fill(&obj, path, pgb_mat_mul(path_mat, shift), eo,
                                 g->fr, g->fg, g->fb, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
                 group_commit_object_box(rc->grp, &obj, box[0], box[1], rc->surf,
-                                        true, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
+                                        true, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask, NULL);
                 pgb_surface_free(&obj);
             }
         }
@@ -8439,7 +8727,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
                                       1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
                 }
                 group_commit_object_box(rc->grp, &obj, box[0], box[1], rc->surf,
-                                        true, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask);
+                                        true, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, NULL);
                 pgb_surface_free(&obj);
             }
         }
@@ -8651,7 +8939,7 @@ static bool show_type3_text(render_ctx *rc, const pgb_obj *font, bool paints, do
     if (ok && pat) {
         paint_alpha_with_pattern_box(rc, &obj, ox, oy, false, NULL);
     } else if (ok && apart) {
-        if (bounded) group_commit_object_box(rc->grp, &obj, ox, oy, NULL, false, 0, 0, 0, g->ca, g->bm, g->smask);
+        if (bounded) group_commit_object_box(rc->grp, &obj, ox, oy, NULL, false, 0, 0, 0, g->ca, g->bm, g->smask, NULL);
         else group_commit_object(rc->grp, &obj, false, 0, 0, 0, g->ca, g->bm, g->smask);
     }
     if (apart && !bounded && !rc->t3_obj.rgba && obj.rgba) {
@@ -8904,7 +9192,7 @@ static bool gs_is_untouched(const gs_state *g) {
 static bool form_goes_in_place(render_ctx *rc, const pgb_obj *form_obj) {
     enum { ROOM = 2000000000 };
     const uint64_t work = (uint64_t)rc->surf->w * (uint64_t)rc->surf->h + 64u * (uint64_t)form_obj->u.stm.data_len + 20000u;
-    if (rc->depth > 24 || rc->doc->inline_work + work > ROOM) return false;
+    if (rc->doc->inline_work + work > ROOM) return false;
     rc->doc->inline_work += work;
     return true;
 }
@@ -9041,7 +9329,7 @@ static bool show_kept_form(render_ctx *rc, int num, const pgb_obj *form_obj, con
 /* Inline a non-group Form XObject directly onto caller's render_ctx (preserves rc->lt & CoW clip!) */
 static void inline_form_xobject(render_ctx *rc, const pgb_obj *form_obj,
                                 const double bbox[4], pgb_mat full_ctm, bool bbox_covers_dst) {
-    if (rc->depth > 64) return;
+    if (too_deep(rc->doc, rc->depth)) return;
     /* Save outer streaming tail & state */
     uint8_t *saved_tail = rc->tail;
     size_t saved_tail_len = rc->tail_len, saved_tail_cap = rc->tail_cap;
@@ -9416,7 +9704,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
             /* CoW frame push: NEVER eagerly materialize rc->lt or memcpy(W*H)! */
             rc->lt_run = 0;
             flush_before_state_change(rc);
-            if (gs_push_room(rc)) {
+            if (gs_is_as_saved(rc)) {
+                rc->stk[rc->sp].again++;
+            } else if (gs_push_room(rc)) {
                 g = &rc->stk[rc->sp];
                 snprintf(g->saved_font, sizeof(g->saved_font), "%s", rc->font_name);
                 g->saved_font_size = rc->font_size;
@@ -9458,11 +9748,18 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     g->saved_clip_ref = NULL;
                     rc_apply_clip(rc);
                 }
+                const uint32_t again = g->again;
                 gs_cleanup(g);
                 rc->sp--;
                 g = &rc->stk[rc->sp];
                 snprintf(rc->font_name, sizeof(rc->font_name), "%s", g->saved_font);
                 rc->font_size = g->saved_font_size;
+                if (again > 0) { /* and saves it again: there is room */
+                    gs_copy(&rc->stk[rc->sp + 1], g);
+                    rc->stk[rc->sp + 1].lt_saved_clip = pgb_clip_lt_is_active(rc->lt);
+                    rc->stk[rc->sp + 1].saved_clip_ref = pgb_clip_lt_is_active(rc->lt) ? NULL : mask_ref_retain(rc->clip_ref);
+                    rc->stk[++rc->sp].again = again - 1;
+                }
             }
             break;
         case 'm':
@@ -9591,13 +9888,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                         if (!xoc || !pgb_oc_dict_is_hidden(rc->doc, xoc)) {
                             pgb_obj *st = pgb_dict_val(rc->doc, xo, "Subtype");
                             if (st && st->type == PGB_OBJ_NAME) {
-                                bool again = false; /* a form within itself never ends: it is not drawn */
-                                for (int i = 0; i < rc->doc->n_forms_open; i++) again |= xnum > 0 && rc->doc->forms_open[i] == xnum;
                                 const int open_was = rc->doc->n_forms_open;
-                                if (xnum > 0 && open_was < (int)(sizeof(rc->doc->forms_open) / sizeof(rc->doc->forms_open[0]))) {
-                                    rc->doc->forms_open[rc->doc->n_forms_open++] = xnum;
-                                }
-                                if (again) {
+                                if (!form_opens(rc->doc, xnum)) {
                                 } else if (rc->tree) {
                                     tree_take_layer(rc, xnum, xo);
                                 } else if (strcmp(st->u.name, "Form") == 0 && xo->u.stm.data_len == 0) {
@@ -9747,7 +10039,11 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         } else if ((memcmp(os, "Tj", 2) == 0 || memcmp(os, "TJ", 2) == 0) && rc->has_str) {
             {
                 pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
+                bool is_type3 = false;
                 int trm = g->text_render_mode;
+                const pgb_obj *const shown = trm ? resolve_cached_font(rc, &is_type3) : NULL;
+                /* No mode has an effect on a Type 3 font (ISO 32000-1 9.3.6) */
+                if (is_type3 && !(trm == 3 && type3_says_nothing(rc->doc, shown))) trm = 0;
                 /* not drawn, but what follows starts where it ends */
                 if (rc->oc_hidden_depth > 0) trm = trm < 4 ? 3 : 7;
                 else if (trm < 4 && text_is_tiny(rc)) trm = 3;
@@ -9760,10 +10056,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                         rc->surf_is_uniform = false;
                     }
                     /* Resolve font_dict from /Resources /Font via per-context O(1) cache */
-                    bool is_type3 = false;
                     pgb_obj *font_obj = resolve_cached_font(rc, &is_type3);
-                    /* ISO 32000-1 §9.3.6: Type 3 glyphs do not contribute a text clipping path */
-                    if (trm >= 4 && !is_type3) rc->has_text_clip = true;
+                    if (trm >= 4) rc->has_text_clip = true;
 
                     pgb_kv miss_items[2];
                     pgb_obj miss_type, miss_name, miss;
@@ -10475,7 +10769,28 @@ static pgb_obj *parse_inline_image(render_ctx *rc, const uint8_t *buf, size_t pa
             if (q + 2 <= end && q[0] == 'E' && q[1] == 'I') { stop = data + need; p = q + 2; sized = true; }
         }
     }
-    for (const uint8_t *q = data; !stop && q + 2 <= end; q++) {
+    /* With them, the first one says it: an EI may be among the data */
+    const pgb_obj *flt = pgb_dict_val(rc->doc, dict, "Filter"), *parms = pgb_dict_val(rc->doc, dict, "DecodeParms");
+    if (flt && flt->type == PGB_OBJ_ARRAY) flt = flt->u.arr.len ? pgb_val(rc->doc, flt->u.arr.items[0]) : NULL;
+    if (parms && parms->type == PGB_OBJ_ARRAY) parms = parms->u.arr.len ? pgb_val(rc->doc, parms->u.arr.items[0]) : NULL;
+    const uint8_t *from = data;
+    if (flt && flt->type == PGB_OBJ_NAME) {
+        int64_t early = 1;
+        if (parms && parms->type == PGB_OBJ_DICT) pgb_obj_as_int(pgb_dict_val(rc->doc, parms, "EarlyChange"), &early);
+        const ptrdiff_t n = pgb_filter_end(flt->u.name, early != 0, data, (size_t)(end - data), &rc->bi_end);
+        if (n == 0 && more) {
+            pgb_obj_free(img);
+            return NULL;
+        }
+        rc->bi_end = (pgb_data_end){ 0 };
+        if (n > 0) {
+            from = data + n;
+            const uint8_t *q = from + (end - from > 4 && (!strcmp(flt->u.name, "FlateDecode") || !strcmp(flt->u.name, "Fl")) ? 4 : 0); /* past the checksum */
+            while (q < end && *q <= ' ') q++;
+            if (q + 2 <= end && q[0] == 'E' && q[1] == 'I') { stop = q; p = q + 2; sized = true; }
+        }
+    }
+    for (const uint8_t *q = from; !stop && q + 2 <= end; q++) {
         /* EI stands alone and what follows reads as content, not as binary data */
         if (q[0] != 'E' || q[1] != 'I' || (q > data && q[-1] > ' ') || (q + 2 < end && q[2] > ' ')) continue;
         bool text = true;
@@ -10486,6 +10801,7 @@ static pgb_obj *parse_inline_image(render_ctx *rc, const uint8_t *buf, size_t pa
         stop = q > data ? q - 1 : q;
         p = q + 2;
     }
+    if (!more) rc->bi_end = (pgb_data_end){ 0 };
     if (more && (!stop || (!sized && end - p < 14))) { /* the rest is still to come, or what tells a real EI is */
         pgb_obj_free(img);
         return NULL;
@@ -10684,6 +11000,16 @@ static const uint8_t *skip_inline_dict(const uint8_t *p, const uint8_t *most) {
     return NULL;
 }
 
+/* Past the blanks that start at p, eight at a time: some files are filled with megabytes of them */
+static const uint8_t *past_blanks(const uint8_t *p, const uint8_t *end) {
+    for (uint64_t v; end - p >= 8; p += 8) {
+        memcpy(&v, p, 8);
+        if ((v | ((v & 0x7F7F7F7F7F7F7F7Full) + 0x5F5F5F5F5F5F5F5Full)) & 0x8080808080808080ull) break; /* one is above 0x20 */
+    }
+    while (p < end && *p <= ' ') p++;
+    return p;
+}
+
 static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t stop_at, bool is_final) {
     if (!buf || len == 0) return 0;
     const uint8_t *p = buf;
@@ -10695,7 +11021,11 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
 
     while (p < stop) {
         uint8_t c = *p;
-        if (c <= ' ') { p++; continue; }
+        if (c <= ' ') {
+            p++;
+            if (PGB_UNLIKELY(p < stop && *p <= ' ')) p = past_blanks(p, stop);
+            continue;
+        }
         if (c == '%') {
             p++;
             while (p < end && *p != '\n' && *p != '\r') p++;
@@ -14334,7 +14664,18 @@ static void draw_bare_annotation(render_ctx *rc, const pgb_obj *ann, const doubl
             bool lo = false;
             pgb_obj *list = pgb_resolve(doc, pgb_dict_get(ann, "InkList"), &lo);
             txt_add(&b, "1 J 1 j\n");
-            for (size_t i = 0; list && list->type == PGB_OBJ_ARRAY && i < list->u.arr.len; i++) {
+            const size_t n_strokes = list && list->type == PGB_OBJ_ARRAY ? list->u.arr.len : 0;
+            size_t slots = 16;
+            while (slots < 2u * n_strokes) slots *= 2u;
+            int *const seen = n_strokes > 1 ? (int *)calloc(slots, sizeof(int)) : NULL; /* numbers of objects */
+            for (size_t i = 0; i < n_strokes; i++) {
+                const pgb_obj *const raw = list->u.arr.items[i];
+                if (seen && raw && raw->type == PGB_OBJ_REF && raw->u.ref.num > 0) { /* the ink of a line twice is that of once */
+                    size_t at = (size_t)raw->u.ref.num * 2654435761u & (slots - 1u);
+                    while (seen[at] && seen[at] != raw->u.ref.num) at = (at + 1u) & (slots - 1u);
+                    if (seen[at]) continue;
+                    seen[at] = raw->u.ref.num;
+                }
                 bool so = false;
                 pgb_obj *s = pgb_resolve(doc, list->u.arr.items[i], &so);
                 int n = 0;
@@ -14344,6 +14685,7 @@ static void draw_bare_annotation(render_ctx *rc, const pgb_obj *ann, const doubl
                 annot_polyline(&b, v, n);
                 if (so) pgb_obj_free(s);
             }
+            free(seen);
             txt_add(&b, "%s", op);
             if (lo) pgb_obj_free(list);
         } else {
@@ -14353,7 +14695,7 @@ static void draw_bare_annotation(render_ctx *rc, const pgb_obj *ann, const doubl
     }
     if (b.len) {
         exec_cell(doc, NULL, (const uint8_t *)b.s, b.len, rc->page_to_dev, rc->surf, 0, 0, 0,
-                  (float)pgb_clampd(alpha, 0.0, 1.0), bm, NULL, rc->nthreads, 0, false);
+                  (float)pgb_clampd(alpha, 0.0, 1.0), bm, NULL, rc->nthreads, 0, false, false);
     }
     free(b.s);
     free(v);
@@ -14707,7 +15049,7 @@ static bool draw_form_field(render_ctx *rc, const pgb_obj *ann, const double rec
     }
     if (b.len) {
         exec_cell(doc, f.dr, (const uint8_t *)b.s, b.len, rc->page_to_dev, rc->surf, 0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL,
-                  rc->nthreads, 0, false);
+                  rc->nthreads, 0, false, false);
     }
     free(b.s);
     if (bso) pgb_obj_free(bs);
@@ -14798,6 +15140,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     doc->dissolved_work = 0;
     doc->tree_work = 0;
     doc->shape_work = doc->shape_live = 0;
+    doc->planes_drawn = 0;
     doc->lattice_work = 0;
     doc->shape_failed = false;
     doc->page_surf = &surf;
@@ -14951,7 +15294,8 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
                                         if (vo) pgb_obj_free(v);
                                         if (aso) pgb_obj_free(as_obj);
                                     }
-                                    if (ap_stm && ap_stm->type == PGB_OBJ_STREAM) {
+                                    pgb_obj *ap_oc = ap_stm && ap_stm->type == PGB_OBJ_STREAM ? pgb_dict_get(ap_stm, "OC") : NULL;
+                                    if (ap_stm && ap_stm->type == PGB_OBJ_STREAM && (!ap_oc || !pgb_oc_dict_is_hidden(doc, ap_oc))) {
                                         double bbox[4];
                                         pgb_mat fmat;
                                         parse_form_bbox_matrix(doc, ap_stm, bbox, &fmat);
@@ -14996,6 +15340,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     pgb_paper_free(rc.paper);
     free_ir_pool(&rc);
     pgb_inside_end(&surf);
+    kept_planes_free(doc);
     pgb_clip_lt_free(rc.lt);
     free(rc.dot_mask);
     free(rc.hair_room.p);

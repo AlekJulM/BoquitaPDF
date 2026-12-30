@@ -126,4 +126,4 @@ En la suite de CI (macOS arm64, Ubuntu x86_64 y Ubuntu arm64, generando semillas
 
 ## Licencia
 
-MIT. Los contornos de las fuentes estándar vienen de PDFium (BSD de 3 cláusulas) y el diccionario de Brotli es el del propio formato; sus licencias están en [licenses/](licenses/).
+MIT. Los contornos de las fuentes estándar vienen de PDFium (BSD de 3 cláusulas), el diccionario de Brotli es el del propio formato y los CMap predefinidos son los de Adobe (BSD de 3 cláusulas); sus licencias están en [licenses/](licenses/).

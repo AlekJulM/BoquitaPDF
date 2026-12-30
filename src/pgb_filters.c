@@ -1130,6 +1130,8 @@ static void jpeg_prog_row_task(int my, int wid, void *v) {
     free(p.mem);
 }
 
+#define JPEG_MOST 400000000u /* bytes of an image as it comes out */
+
 int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, int nthreads,
                    pgb_image_info *info, uint8_t **out_data, size_t *out_len) {
     if (len < 4 || src[0] != 0xFF || src[1] != 0xD8) return -1;
@@ -1194,7 +1196,7 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, int nthr
             w = (mp[3] << 8) | mp[4];
             ncomp = mp[5];
             mp += 6;
-            if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > 100000000ULL || ncomp < 1 || ncomp > 4) goto fail;
+            if (w <= 0 || h <= 0 || ncomp < 1 || ncomp > 4) goto fail;
             if (mp + ncomp * 3 > mend) goto fail;
             max_h = 1; max_v = 1;
             for (int i = 0; i < ncomp; i++) {
@@ -1413,12 +1415,15 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, int nthr
         else if (w >= info->want_w * 2 && h >= info->want_h * 2 && w >= 64 && h >= 64) scale = 2;
         while (info->whole_blocks && scale > 1 && (w % scale || h % scale)) scale /= 2;
     }
+    /* What counts is what comes out: one that is too large as it is may be read smaller */
+    while (info && !info->raw_index && scale < 4 && (uint64_t)w * (uint64_t)h / (uint64_t)(scale * scale) * (uint64_t)ncomp > JPEG_MOST) scale *= 2;
     int out_w = (w + scale - 1) / scale;
     int out_h = (h + scale - 1) / scale;
     int blk_dim = 8 / scale;
     int out_mcu_w = max_h * blk_dim;
     int out_mcu_h = max_v * blk_dim;
 
+    if ((uint64_t)out_w * (uint64_t)out_h * (uint64_t)ncomp > JPEG_MOST) goto fail;
     const bool rgba = info && info->want_rgba && (ncomp == 1 || ncomp == 3) && (int64_t)out_w * out_h < 4000000;
     size_t out_sz = (size_t)out_w * (size_t)out_h * (size_t)(rgba ? 4 : ncomp);
     uint8_t *out = (uint8_t *)calloc(out_sz, 1);
@@ -1521,4 +1526,68 @@ int pgb_decode_dct(const uint8_t *src, size_t len, int color_transform, int nthr
 fail:
     for (int c = 0; c < 4; c++) free(coeffs[c]);
     return -1;
+}
+
+/* ============================================================================
+ * Where the data end
+ * ============================================================================ */
+static ptrdiff_t lzw_end(const uint8_t *src, size_t len, int early, pgb_data_end *st) {
+    for (;;) {
+        const uint32_t next = PGB_MIN(258u + (st->codes ? st->codes - 1u : 0u), 4096u) + (early ? 1u : 0u);
+        const uint32_t bits = next >= 2048 ? 12 : next >= 1024 ? 11 : next >= 512 ? 10 : 9;
+        const size_t i = (size_t)(st->at >> 3);
+        if (st->at + bits > 8u * (uint64_t)len) return 0;
+        const uint32_t word = (uint32_t)src[i] << 16 | (i + 1 < len ? (uint32_t)src[i + 1] << 8 : 0u) | (i + 2 < len ? src[i + 2] : 0u);
+        const uint32_t code = (word >> (24u - bits - (uint32_t)(st->at & 7u))) & ((1u << bits) - 1u);
+        st->at += bits;
+        if (code == 257) return (ptrdiff_t)((st->at + 7u) >> 3);
+        if (code == 256) st->codes = 0;
+        else if (st->codes < 8192) st->codes++;
+    }
+}
+static ptrdiff_t run_length_end(const uint8_t *src, size_t len, pgb_data_end *st) {
+    while (st->at < len) {
+        const uint8_t n = src[st->at];
+        if (n == 128) return (ptrdiff_t)st->at + 1;
+        st->at += n < 128 ? n + 2u : 2u;
+    }
+    return 0;
+}
+static ptrdiff_t jpeg_end(const uint8_t *src, size_t len, pgb_data_end *st) {
+    if (len < 2) return 0;
+    if (src[0] != 0xFF || src[1] != 0xD8) return -1;
+    if (!st->at) st->at = 2;
+    while (st->at + 1 < len) { /* `codes` is 1 among the data of a scan */
+        const uint8_t *const p = src + st->at;
+        if (p[0] != 0xFF) {
+            if (!st->codes) return -1;
+            const uint8_t *const m = (const uint8_t *)memchr(p, 0xFF, len - st->at);
+            st->at = m ? (uint64_t)(m - src) : len;
+        } else if (p[1] == 0xD9) {
+            return (ptrdiff_t)st->at + 2;
+        } else if (p[1] == 0xFF) {
+            st->at++;
+        } else if (p[1] == 0 || (p[1] >= 0xD0 && p[1] <= 0xD8) || p[1] == 1) {
+            st->at += 2;
+        } else {
+            if (st->at + 3 >= len) return 0;
+            st->codes = p[1] == 0xDA;
+            st->at += 2u + ((uint32_t)p[2] << 8 | p[3]);
+        }
+    }
+    return 0;
+}
+ptrdiff_t pgb_filter_end(const char *filter, int early_change, const uint8_t *src, size_t len, pgb_data_end *st) {
+    if (!strcmp(filter, "FlateDecode") || !strcmp(filter, "Fl")) return pgb_inflate_end(src, len, st);
+    if (!strcmp(filter, "LZWDecode") || !strcmp(filter, "LZW")) return lzw_end(src, len, early_change, st);
+    if (!strcmp(filter, "RunLengthDecode") || !strcmp(filter, "RL")) return run_length_end(src, len, st);
+    if (!strcmp(filter, "DCTDecode") || !strcmp(filter, "DCT")) return jpeg_end(src, len, st);
+    const bool a85 = !strcmp(filter, "ASCII85Decode") || !strcmp(filter, "A85");
+    if (a85 || !strcmp(filter, "ASCIIHexDecode") || !strcmp(filter, "AHx")) {
+        const uint8_t *const m = st->at < len ? (const uint8_t *)memchr(src + st->at, a85 ? '~' : '>', len - (size_t)st->at) : NULL;
+        if (m) return m - src + 1 + (a85 && m + 1 < src + len && m[1] == '>');
+        st->at = len;
+        return 0;
+    }
+    return -2;
 }
