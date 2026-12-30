@@ -4,7 +4,7 @@
     broken.py READER [PAGES [SEED]]     READER takes FILE SIDE PREFIX PAGE
 
 Best with a build with -fsanitize=address,undefined,float-cast-overflow. What fails is left in ./broken."""
-import os, random, re, struct, subprocess, sys, tempfile
+import os, random, re, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 exe, pages, seed = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 300, int(sys.argv[3]) if len(sys.argv) > 3 else 1
@@ -269,6 +269,16 @@ _wave_chunk = (b"0 0 1 rg 10 10 20 20 re f "
                b"q 8 0 0 8 30 30 cm BI /W 2 /H 2 /BPC 8 /CS /G ID f S \nEI Q\n")
 CASES["inline-img-hex-wave"] = pdf(_wave_chunk * 2000,
     b"/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>")
+# Little that gives a lot: 4 GB of blanks between two squares: both are to be drawn
+_z = __import__('zlib').compressobj(9, 8, -15)
+_blank = [_z.compress(x) + _z.flush(3) for x in (b"0 0 1 rg 0 0 250 500 re f " + b" " * (1 << 24), b" " * (1 << 24))]
+CASES["blanks-of-4-gb"] = pdf(b"").replace(b"<</Length 0>>stream\n\n", b"%b" % stream(b"\x78\x9c" + _blank[0] + _blank[1] * 255 +
+    _z.compress(b" 1 0 0 rg 250 0 250 500 re f") + _z.flush() + b"\0" * 4, b"/Filter/FlateDecode").replace(b"endstream", b""))
+ENDS = {"blanks-of-4-gb": [(0, 0, 255), (255, 0, 0)]}  # the colours halfway down, at a quarter and three quarters across
+# Many rectangles of one colour, and then a clip away from them: it is not theirs
+CASES["rectangles-then-clip"] = pdf(b"1 0 0 rg " + b"".join(b"%d 0 1 500 re f " % x for x in range(500)) +
+    b"q 0 0 9 9 re W n 0 0 1 rg BT /F 5 Tf (A) Tj ET Q", b"/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>")
+ENDS["rectangles-then-clip"] = [(255, 0, 0)] * 2
 for i in range(pages): CASES["extreme-%d-%d" % (seed, i)] = extreme()
 
 tmp = tempfile.mkdtemp()
@@ -283,13 +293,17 @@ def run(item):
         p = subprocess.run([exe, at, "1040", os.path.join(tmp, name), "1"], capture_output=True, timeout=30, env=env)
         said = [l for l in p.stderr.decode("latin1").split("\n") if "runtime error" in l or "SUMMARY" in l]
         why = said[0] if said else "ended with %d" % p.returncode if p.returncode < 0 else None
+        if not why and name in ENDS:
+            with open(os.path.join(tmp, name + "_p1.ppm"), "rb") as f: px = f.read()[-3 * 1040 * 1040:]
+            got = [tuple(px[3 * (520 * 1040 + x):][:3]) for x in (260, 780)]
+            if got != ENDS[name]: why = "drew %s" % got
     except subprocess.TimeoutExpired:
         why = "does not end"
     for f in os.listdir(tmp):
         if f.startswith(name + "_p"): os.remove(os.path.join(tmp, f))
     if why:
         os.makedirs("broken", exist_ok=True)
-        os.replace(at, os.path.join("broken", name + ".pdf"))
+        shutil.move(at, os.path.join("broken", name + ".pdf"))
     else: os.remove(at)
     return name, why
 

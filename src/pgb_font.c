@@ -304,36 +304,75 @@ static void append_path_subpaths(pgb_path *dst, const pgb_path *src) {
 /* Glyph outlines are built in pixels. The chord stays within 0.4 of this, under half a level of ink in 255 */
 #define GLYPH_PX_TOL 0.01
 
+enum { GLYPH_PARTS = 64 };
+
 static inline int8_t mat_det_sign(pgb_mat m) {
     double det = m.a * m.d - m.b * m.c;
     return det > 1e-18 ? 1 : (det < -1e-18 ? -1 : 0);
 }
 
+static double outline_area(const pgb_path *p, size_t sub) { /* twice, with its sign */
+    const pgb_pt *const v = p->pts + p->subs[sub].start;
+    double area = 0.0;
+    for (uint32_t i = 2; i < p->subs[sub].count; i++) {
+        area += ((double)v[i - 1].x - v[0].x) * ((double)v[i].y - v[0].y) - ((double)v[i].x - v[0].x) * ((double)v[i - 1].y - v[0].y);
+    }
+    return area;
+}
+
+static void outline_turn(pgb_path *p, size_t sub) {
+    pgb_pt *const v = p->pts + p->subs[sub].start;
+    for (uint32_t i = 0, k = p->subs[sub].count; i + 1u < k; i++) {
+        const pgb_pt t = v[i];
+        v[i] = v[--k];
+        v[k] = t;
+    }
+}
+
+/* Which outlines of a glyph go together: those whose boxes meet. The rest have nothing to do with each other */
+static void outlines_part(const pgb_path *p, size_t first_sub, int n, uint8_t *part) {
+    float box[GLYPH_PARTS][4];
+    for (int i = 0; i < n; i++) {
+        const pgb_subpath *const s = &p->subs[first_sub + (size_t)i];
+        const pgb_pt *const v = p->pts + s->start;
+        float *const b = box[i];
+        b[0] = b[1] = INFINITY;
+        b[2] = b[3] = -INFINITY;
+        for (uint32_t k = 0; k < s->count; k++) {
+            b[0] = fminf(b[0], v[k].x); b[1] = fminf(b[1], v[k].y);
+            b[2] = fmaxf(b[2], v[k].x); b[3] = fmaxf(b[3], v[k].y);
+        }
+        part[i] = (uint8_t)i;
+        for (int j = 0; j < i; j++) {
+            const float *const c = box[j];
+            const uint8_t from = part[j], to = part[i];
+            if (from == to || !(b[0] < c[2] && c[0] < b[2] && b[1] < c[3] && c[1] < b[3])) continue;
+            for (int k = 0; k <= i; k++) if (part[k] == from) part[k] = to;
+        }
+    }
+}
+
 /* A line is filled in one go, and there two glyphs that turn opposite ways would erase each other where they meet: the one just added
- * is turned like those before, that does not change its own shape. sign: how it turns, or 0 if not known */
+ * is turned like those before, each part of it by its own, that does not change its shape. sign: how it turns, or 0 if not known */
 static int8_t turn_like_the_line(pgb_path *p, size_t first_sub, int8_t sign) {
-    int8_t turn = sign;
-    if (turn == 0) {
-        double area = 0.0;
-        for (size_t si = first_sub; si < p->subs_len; si++) {
-            const pgb_pt *const v = p->pts + p->subs[si].start;
-            for (uint32_t i = 2; i < p->subs[si].count; i++) {
-                area += ((double)v[i - 1].x - v[0].x) * ((double)v[i].y - v[0].y) - ((double)v[i].x - v[0].x) * ((double)v[i - 1].y - v[0].y);
-            }
+    const size_t n = p->subs_len - first_sub;
+    const bool still = p->n_bends > 0 || p->n_ctl > 0 || p->has_deferred_cubics;
+    uint8_t part[GLYPH_PARTS] = { 0 };
+    if (sign == 0 && n > 1 && n <= GLYPH_PARTS) outlines_part(p, first_sub, (int)n, part);
+    for (int k = 0; k < (n <= GLYPH_PARTS ? (int)n : 1); k++) {
+        double area = sign;
+#define OF_PART(i) (n > GLYPH_PARTS || part[i] == k)
+        if (sign == 0) for (size_t i = 0; i < n; i++) if (OF_PART(i)) area += outline_area(p, first_sub + i);
+        const int8_t turn = area > 0.0 ? 1 : area < 0.0 ? -1 : 0;
+        if (p->turn == 0) p->turn = turn;
+        if (turn != 0 && turn != p->turn && !still) {
+            for (size_t i = 0; i < n; i++) if (OF_PART(i)) outline_turn(p, first_sub + i);
+            if (sign != 0) return (int8_t)-sign;
         }
-        turn = area > 0.0 ? 1 : area < 0.0 ? -1 : 0;
+        if (sign != 0) break;
+#undef OF_PART
     }
-    if (p->turn == 0) p->turn = turn;
-    if (turn == 0 || turn == p->turn || p->n_bends > 0 || p->n_ctl > 0 || p->has_deferred_cubics) return sign;
-    for (size_t si = first_sub; si < p->subs_len; si++) {
-        pgb_pt *const v = p->pts + p->subs[si].start;
-        for (uint32_t i = 0, k = p->subs[si].count; i + 1u < k; i++) {
-            const pgb_pt t = v[i];
-            v[i] = v[--k];
-            v[k] = t;
-        }
-    }
-    return (int8_t)-sign;
+    return sign;
 }
 
 static inline void mark_glyph_piece(pgb_path *p, size_t first_sub, uint32_t *piece_id, int8_t dev_sign) {

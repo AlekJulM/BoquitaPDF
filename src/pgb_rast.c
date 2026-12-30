@@ -4915,14 +4915,22 @@ static inline bool cubic_is_far(double a, double b, double c, double d) {
            (a < -PGB_FAR && b < -PGB_FAR && c < -PGB_FAR && d < -PGB_FAR);
 }
 
+/* From a control point to the chord, times its length: to the nearest end if it lies past it, as when the curve comes back */
+static inline double chord_far(double x, double y, double dx, double dy, double len2) {
+    const double t = x * dx + y * dy; /* from the start */
+    if (t < 0.0) return sqrt((x * x + y * y) * (len2 + 1e-6));
+    if (t > len2) return sqrt(((x - dx) * (x - dx) + (y - dy) * (y - dy)) * (len2 + 1e-6));
+    return len2 > 0.0 ? fabs(x * dy - y * dx) : sqrt((x * x + y * y) * 1e-6);
+}
+
 static void flatten_cubic(pgb_path *p,
                           double x0, double y0, double x1, double y1,
                           double x2, double y2, double x3, double y3,
                           double tol2, int depth) {
     double dx = x3 - x0, dy = y3 - y0;
-    double d1 = fabs((x1 - x3) * dy - (y1 - y3) * dx);
-    double d2 = fabs((x2 - x3) * dy - (y2 - y3) * dx);
     double len2 = dx * dx + dy * dy;
+    double d1 = chord_far(x1 - x0, y1 - y0, dx, dy, len2);
+    double d2 = chord_far(x2 - x0, y2 - y0, dx, dy, len2);
     if (depth >= 9 || (d1 + d2) * (d1 + d2) <= tol2 * (len2 + 1e-6) ||
         (p->px_tol != 0.0 && (cubic_is_far(x0, x1, x2, x3) || cubic_is_far(y0, y1, y2, y3)))) { /* px_tol: it is in pixels */
         pgb_path_lineto(p, x3, y3);

@@ -983,10 +983,13 @@ static void field_close(render_ctx *rc) {
         pgb_later_field(rc->later,rc->surf,field_rects(f),f->n,NULL)) { f->n=0; return; }
     if (rc->later && !rc->grp && !rc->surf->rgba16 && f->flat && f->n>FIELD_LIMIT && f->surface==rc->surf) {
         const field_ink ink=f->many[0].ink;
+        const pgb_clip_state clip=pgb_surf_save_clip(rc->surf); /* set after them, as in field_render */
         pgb_path all;
         pgb_path_init(&all);
+        pgb_surf_clear_clip(rc->surf);
         const bool waits=field_union(f,&all) &&
-            pgb_later_fill(rc->later,rc->surf,rc->clip_ref,&all,pgb_mat_ident(),false,(float)ink.c[0],(float)ink.c[1],(float)ink.c[2],1.f,PGB_BM_NORMAL,NULL,NULL,NULL);
+            pgb_later_fill(rc->later,rc->surf,NULL,&all,pgb_mat_ident(),false,(float)ink.c[0],(float)ink.c[1],(float)ink.c[2],1.f,PGB_BM_NORMAL,NULL,NULL,NULL);
+        pgb_surf_restore_clip(rc->surf,clip);
         pgb_path_free(&all);
         if (waits) { f->n=0; return; }
     }

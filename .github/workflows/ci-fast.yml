@@ -131,6 +131,12 @@ jobs:
       - name: Shapes that share a side, and pictures in pieces
         run: /tmp/venv/bin/python3 tests/shared_sides.py /tmp/boquita-bin/boquitapdf
 
+      - name: Fonts and text against what they must draw
+        run: /tmp/venv/bin/python3 tests/fonts.py /tmp/boquita-bin/boquitapdf
+
+      - name: A clip is not for what was painted before it
+        run: /tmp/venv/bin/python3 tests/waiting.py /tmp/boquita-bin/boquitapdf
+
       - name: Paths filled and stroked at once
         run: /tmp/venv/bin/python3 tests/both.py /tmp/boquita-bin/boquitapdf
 

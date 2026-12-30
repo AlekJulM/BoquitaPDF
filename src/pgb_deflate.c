@@ -671,8 +671,22 @@ static ptrdiff_t skip_zlib_header(const uint8_t *src, size_t len) {
  * ============================================================================ */
 /* What came out before the error is good, so it is counted in before_error */
 #define PGB_INFLATE_FAIL do { if (before_error) *before_error = pos; return -1; } while (0)
+/* Room for `need` bytes in all, twice what there was if that is not over `most`. The caller frees it, also after an error */
+static bool inflate_grow(uint8_t **buf, size_t *cap, size_t need, size_t most) {
+    if (need > most) return false;
+    size_t n = *cap ? *cap : 65536;
+    while (n < need) n *= 2;
+    n = PGB_MIN(n, most);
+    uint8_t *const nb = (uint8_t *)realloc(*buf, n);
+    if (!nb) return false;
+    *buf = nb;
+    *cap = n;
+    return true;
+}
+
+/* `most`: how long the buffer may get, 0 if it is as long as it can be */
 static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
-                                  uint8_t **buf_ptr, size_t *cap_ptr, bool growable, size_t *before_error) {
+                                  uint8_t **buf_ptr, size_t *cap_ptr, size_t most, size_t *before_error) {
     pthread_once(&g_fixed_once, init_fixed_tables);
     pgb_bitr br;
     bitr_init(&br, src, src_len, 0);
@@ -704,14 +718,8 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
             if ((uint16_t)(len ^ 0xFFFFu) != nlen) PGB_INFLATE_FAIL;
             if (br.p + len > br.end) PGB_INFLATE_FAIL;
             if (pos + len > cap) {
-                if (!growable) PGB_INFLATE_FAIL;
-                if (pos + len > 512ULL * 1024ULL * 1024ULL) PGB_INFLATE_FAIL;
-                size_t ncap = cap ? cap * 2 : 65536;
-                while (ncap < pos + len + 64) ncap *= 2;
-                if (ncap > 512ULL * 1024ULL * 1024ULL + 65536ULL) ncap = 512ULL * 1024ULL * 1024ULL + 65536ULL;
-                uint8_t *nb = (uint8_t *)realloc(out, ncap);
-                if (!nb) PGB_INFLATE_FAIL;
-                *buf_ptr = out = nb; *cap_ptr = cap = ncap; /* the caller frees it, also after an error */
+                if (!inflate_grow(buf_ptr, cap_ptr, pos + len, most)) PGB_INFLATE_FAIL;
+                out = *buf_ptr; cap = *cap_ptr;
             }
             memcpy(out + pos, br.p, len);
             br.p += len;
@@ -732,18 +740,10 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
 
             for (;;) {
                 if (PGB_UNLIKELY(pos + 320 > cap)) {
-                    if (!growable) {
-                        /* Only fail if we actually overflow cap */
-                        if (pos >= cap) PGB_INFLATE_FAIL;
-                    } else {
-                        if (pos + 320 > 512ULL * 1024ULL * 1024ULL) PGB_INFLATE_FAIL;
-                        size_t ncap = cap ? cap * 2 : 65536;
-                        while (ncap < pos + 65536) ncap *= 2;
-                        if (ncap > 512ULL * 1024ULL * 1024ULL + 65536ULL) ncap = 512ULL * 1024ULL * 1024ULL + 65536ULL;
-                        uint8_t *nb = (uint8_t *)realloc(out, ncap);
-                        if (!nb) PGB_INFLATE_FAIL;
-                        *buf_ptr = out = nb; *cap_ptr = cap = ncap; /* the caller frees it, also after an error */
-                    }
+                    /* What is as long as it can be only fails when it runs over */
+                    if (pos + 320 <= most && !inflate_grow(buf_ptr, cap_ptr, pos + 320, most)) PGB_INFLATE_FAIL;
+                    out = *buf_ptr; cap = *cap_ptr;
+                    if (pos >= cap) PGB_INFLATE_FAIL;
                 }
 
                 if (PGB_LIKELY(br.p + 16 <= br.end && pos + FAST_ROOM <= cap)) {
@@ -806,12 +806,8 @@ static ptrdiff_t inflate_raw_core(const uint8_t *src, size_t src_len,
                 }
                 if (dist == 0 || dist > pos) PGB_INFLATE_FAIL;
                 if (pos + mlen > cap) {
-                    if (!growable) PGB_INFLATE_FAIL;
-                    size_t ncap = cap ? cap * 2 : 65536;
-                    while (ncap < pos + mlen + 64) ncap *= 2;
-                    uint8_t *nb = (uint8_t *)realloc(out, ncap);
-                    if (!nb) PGB_INFLATE_FAIL;
-                    *buf_ptr = out = nb; *cap_ptr = cap = ncap; /* the caller frees it, also after an error */
+                    if (!inflate_grow(buf_ptr, cap_ptr, pos + mlen, most)) PGB_INFLATE_FAIL;
+                    out = *buf_ptr; cap = *cap_ptr;
                 }
                 for (size_t i = 0; i < mlen; i++) out[pos + i] = out[pos + i - dist];
                 pos += mlen;
@@ -904,8 +900,12 @@ ptrdiff_t pgb_inflate_end(const uint8_t *src, size_t len, pgb_data_end *st) {
     return end;
 }
 
-int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
-                     uint8_t **out_data, size_t *out_len, size_t size_hint) {
+#define INFLATE_WHOLE_MOST ((size_t)1 << 30)  /* of what is wanted whole */
+#define INFLATE_HOLD_MOST  ((size_t)256 << 20) /* and of what could also go through a bit at a time */
+
+/* `*over` if there is more than `most`: then nothing is given if it is asked for, and otherwise what fits */
+static int inflate_zlib_most(const uint8_t *src, size_t src_len, uint8_t **out_data, size_t *out_len, size_t size_hint,
+                             size_t most, bool *over) {
 #if PGB_APPLE && defined(PGB_HAVE_ZLIB)
     /* On Apple Silicon macOS, use OS-built-in hand-assembled ARM64 libz for single-stream inflate */
     if (src_len >= 2) {
@@ -923,10 +923,9 @@ int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
                 int zrc = Z_OK;
                 bool capped = false;
                 while (zrc == Z_OK) {
-                    if (total > 512u * 1024u * 1024u) { capped = true; zrc = Z_MEM_ERROR; break; }
+                    if (total + 16384 > most) { capped = true; zrc = Z_MEM_ERROR; break; }
                     if (total + 16384 > cap) {
-                        size_t nc = cap * 2;
-                        if (nc > 512u * 1024u * 1024u + 65536u) nc = 512u * 1024u * 1024u + 65536u;
+                        const size_t nc = PGB_MIN(cap * 2, most);
                         uint8_t *nb = (uint8_t *)realloc(buf, nc);
                         if (!nb) { zrc = Z_MEM_ERROR; break; }
                         buf = nb; cap = nc;
@@ -944,9 +943,15 @@ int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
                     *out_len = total;
                     return 0;
                 }
-                if (capped) {
+                if (capped && (over || total == 0)) {
                     free(buf);
+                    if (over) *over = true;
                     return -1;
+                }
+                if (capped) {
+                    *out_data = buf;
+                    *out_len = total;
+                    return 0;
                 }
             }
             free(buf);
@@ -961,7 +966,12 @@ int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) return -1;
     size_t before_error = 0;
-    ptrdiff_t n = inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, true, &before_error);
+    ptrdiff_t n = inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, most, &before_error);
+    if (n < 0 && over && before_error + 65536u > most) {
+        free(buf);
+        *over = true;
+        return -1;
+    }
     /* Cut short or damaged further on: the good part is worth more than nothing */
     if (n < 0 && before_error > 0) n = (ptrdiff_t)before_error;
     if (n < 0) {
@@ -973,20 +983,25 @@ int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
     return 0;
 }
 
+int pgb_inflate_zlib(const uint8_t *src, size_t src_len,
+                     uint8_t **out_data, size_t *out_len, size_t size_hint) {
+    return inflate_zlib_most(src, src_len, out_data, out_len, size_hint, INFLATE_WHOLE_MOST, NULL);
+}
+
 ptrdiff_t pgb_inflate_zlib_into(const uint8_t *src, size_t src_len,
                                 uint8_t *dst, size_t dst_cap) {
     ptrdiff_t off = skip_zlib_header(src, src_len);
     if (off < 0) return -1;
     uint8_t *buf = dst;
     size_t cap = dst_cap;
-    return inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, false, NULL);
+    return inflate_raw_core(src + off, src_len - (size_t)off, &buf, &cap, 0, NULL);
 }
 
 size_t pgb_inflate_first(const uint8_t *src, size_t src_len, uint8_t *dst, size_t cap) {
     const ptrdiff_t off = skip_zlib_header(src, src_len);
     if (off < 0) return 0;
     size_t got = 0; /* where it stops for lack of room */
-    const ptrdiff_t n = inflate_raw_core(src + off, src_len - (size_t)off, &dst, &cap, false, &got);
+    const ptrdiff_t n = inflate_raw_core(src + off, src_len - (size_t)off, &dst, &cap, 0, &got);
     return n >= 0 ? (size_t)n : got;
 }
 
@@ -3482,6 +3497,20 @@ cleanup:
 
 /* Smaller than this, a stream is inflated in one go. With one thread too the big ones go in waves: whole they may
  * not fit in memory */
+/* A short stream at once, from memory or from the file. 1 if what comes out is too long to hold: it is to go through in waves */
+static int inflate_short(const uint8_t *src, int fd, size_t file_off, size_t src_len, uint8_t **data, size_t *len) {
+    uint8_t *raw = NULL;
+    if (!src) {
+        raw = (uint8_t *)malloc(src_len);
+        if (!raw || !pread_full(fd, raw, src_len, (off_t)file_off)) { free(raw); return -1; }
+        src = raw;
+    }
+    bool over = false;
+    const int rc = inflate_zlib_most(src, src_len, data, len, 0, INFLATE_HOLD_MOST, &over);
+    free(raw);
+    return over ? 1 : rc;
+}
+
 #define SMALL_STREAM    (1536u * 1024u)
 #define SMALL_STREAM_1T (16u * 1024u * 1024u)
 /* Contents, from here on in waves: there the other cores have nothing else to do before the text comes */
@@ -3496,10 +3525,13 @@ int pgb_inflate_zlib_parallel_stream(const uint8_t *src, size_t src_len,
     if (src_len < (nt > 1 ? SMALL_STREAM : SMALL_STREAM_1T)) {
         uint8_t *data = NULL;
         size_t len = 0;
-        if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
-        int rc = cb(data, len, 0, ctx);
-        free(data);
-        return rc;
+        int rc = inflate_short(src, -1, 0, src_len, &data, &len);
+        if (rc < 0) return -1;
+        if (rc == 0) {
+            rc = cb(data, len, 0, ctx);
+            free(data);
+            return rc;
+        }
     }
     ptrdiff_t hdr = skip_zlib_header(src, src_len);
     if (hdr < 0) return -1;
@@ -3513,17 +3545,15 @@ int pgb_inflate_zlib_parallel_stream_fd(int fd, size_t file_off, size_t src_len,
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
     if (fd < 0 || src_len < 16) return -1;
     if (src_len < (nt > 1 ? SMALL_STREAM : SMALL_STREAM_1T)) {
-        uint8_t *raw = (uint8_t *)malloc(src_len);
-        if (!raw) return -1;
-        if (!pread_full(fd, raw, src_len, (off_t)file_off)) { free(raw); return -1; }
         uint8_t *data = NULL;
         size_t len = 0;
-        int rc = pgb_inflate_zlib(raw, src_len, &data, &len, 0);
-        free(raw);
-        if (rc != 0) return -1;
-        rc = cb(data, len, 0, ctx);
-        free(data);
-        return rc;
+        int rc = inflate_short(NULL, fd, file_off, src_len, &data, &len);
+        if (rc < 0) return -1;
+        if (rc == 0) {
+            rc = cb(data, len, 0, ctx);
+            free(data);
+            return rc;
+        }
     }
     uint8_t hdr_buf[16];
     if (!pread_full(fd, hdr_buf, 16, (off_t)file_off)) return -1;
@@ -3540,10 +3570,13 @@ int pgb_inflate_zlib_parallel_stream_par(const uint8_t *src, size_t src_len,
     if (src_len < (nt > 1 ? SMALL_STREAM : SMALL_STREAM_1T)) {
         uint8_t *data = NULL;
         size_t len = 0;
-        if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
-        int rc = par_cb(data, len, 0, 0, ctx);
-        free(data);
-        return rc;
+        int rc = inflate_short(src, -1, 0, src_len, &data, &len);
+        if (rc < 0) return -1;
+        if (rc == 0) {
+            rc = par_cb(data, len, 0, 0, ctx);
+            free(data);
+            return rc;
+        }
     }
     ptrdiff_t hdr = skip_zlib_header(src, src_len);
     if (hdr < 0) return -1;
@@ -3557,17 +3590,15 @@ int pgb_inflate_zlib_parallel_stream_fd_par(int fd, size_t file_off, size_t src_
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
     if (fd < 0 || src_len < 16) return -1;
     if (src_len < (nt > 1 ? SMALL_STREAM : SMALL_STREAM_1T)) {
-        uint8_t *raw = (uint8_t *)malloc(src_len);
-        if (!raw) return -1;
-        if (!pread_full(fd, raw, src_len, (off_t)file_off)) { free(raw); return -1; }
         uint8_t *data = NULL;
         size_t len = 0;
-        int rc = pgb_inflate_zlib(raw, src_len, &data, &len, 0);
-        free(raw);
-        if (rc != 0) return -1;
-        rc = par_cb(data, len, 0, 0, ctx);
-        free(data);
-        return rc;
+        int rc = inflate_short(NULL, fd, file_off, src_len, &data, &len);
+        if (rc < 0) return -1;
+        if (rc == 0) {
+            rc = par_cb(data, len, 0, 0, ctx);
+            free(data);
+            return rc;
+        }
     }
     uint8_t hdr_buf[16];
     if (!pread_full(fd, hdr_buf, 16, (off_t)file_off)) return -1;
@@ -3584,11 +3615,14 @@ int pgb_inflate_zlib_parallel_stream_wave(const uint8_t *src, size_t src_len,
     if (src_len < small_content(nt)) {
         uint8_t *data = NULL;
         size_t len = 0;
-        if (pgb_inflate_zlib(src, src_len, &data, &len, 0) != 0) return -1;
-        const uint8_t *bp = data;
-        int rc = wave_cb(&bp, &len, 1, NULL, NULL, ctx);
-        free(data);
-        return rc;
+        int rc = inflate_short(src, -1, 0, src_len, &data, &len);
+        if (rc < 0) return -1;
+        if (rc == 0) {
+            const uint8_t *bp = data;
+            rc = wave_cb(&bp, &len, 1, NULL, NULL, ctx);
+            free(data);
+            return rc;
+        }
     }
     ptrdiff_t hdr = skip_zlib_header(src, src_len);
     if (hdr < 0) return -1;
@@ -3602,18 +3636,16 @@ int pgb_inflate_zlib_parallel_stream_fd_wave(int fd, size_t file_off, size_t src
     int nt = nthreads > 0 ? nthreads : pgb_num_cpus();
     if (fd < 0 || src_len < 16) return -1;
     if (src_len < small_content(nt)) {
-        uint8_t *raw = (uint8_t *)malloc(src_len);
-        if (!raw) return -1;
-        if (!pread_full(fd, raw, src_len, (off_t)file_off)) { free(raw); return -1; }
         uint8_t *data = NULL;
         size_t len = 0;
-        int rc = pgb_inflate_zlib(raw, src_len, &data, &len, 0);
-        free(raw);
-        if (rc != 0) return -1;
-        const uint8_t *bp = data;
-        rc = wave_cb(&bp, &len, 1, NULL, NULL, ctx);
-        free(data);
-        return rc;
+        int rc = inflate_short(NULL, fd, file_off, src_len, &data, &len);
+        if (rc < 0) return -1;
+        if (rc == 0) {
+            const uint8_t *bp = data;
+            rc = wave_cb(&bp, &len, 1, NULL, NULL, ctx);
+            free(data);
+            return rc;
+        }
     }
     uint8_t hdr_buf[16];
     if (!pread_full(fd, hdr_buf, 16, (off_t)file_off)) return -1;

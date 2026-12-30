@@ -368,7 +368,10 @@ static bool run_add_field(render_ctx *rc) {
     struct fill_run *const r = run_next(rc, 0, (size_t)f->n);
     if (!r || !run_room((void **)&r->rects, &r->cap_rects, r->n_rects + (size_t)f->n, sizeof(*r->rects))) return false;
     memcpy(r->rects + r->n_rects, q, (size_t)f->n * sizeof(*q));
+    const pgb_clip_state clip = pgb_surf_save_clip(rc->surf); /* it may be set after them: they were written without any */
+    pgb_surf_clear_clip(rc->surf);
     r->fill[r->n++] = (run_fill){ .pts = r->n_pts, .subs = r->n_subs, .rects = r->n_rects, .n_rects = (size_t)f->n, .clip = pgb_surf_save_clip(rc->surf) };
+    pgb_surf_restore_clip(rc->surf, clip);
     r->n_rects += (size_t)f->n;
     f->n = 0;
     run_match_all(r);

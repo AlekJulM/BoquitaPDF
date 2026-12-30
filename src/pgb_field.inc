@@ -324,10 +324,13 @@ static bool field_union(const pgb_field *f,pgb_path *out) {
 static bool field_render(pgb_field *f,int nt) {
     if (f->flat && f->n>FIELD_LIMIT) {
         const field_ink ink=f->many[0].ink;
+        const pgb_clip_state clip=pgb_surf_save_clip(f->surface); /* set after them: they were written without any */
         pgb_path all;
         pgb_path_init(&all);
         const bool ok=field_union(f,&all);
+        pgb_surf_clear_clip(f->surface);
         if (ok) pgb_raster_fill(f->surface,&all,pgb_mat_ident(),false,(float)ink.c[0],(float)ink.c[1],(float)ink.c[2],1.f,PGB_BM_NORMAL,NULL,nt);
+        pgb_surf_restore_clip(f->surface,clip);
         pgb_path_free(&all);
         f->n=0;
         return ok;
