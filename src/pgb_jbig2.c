@@ -277,7 +277,7 @@ static bool mmr_region(jb_dec *j, const uint8_t *d, size_t len, int64_t w, int64
     size_t stride = ((size_t)w + 7u) / 8u;
     uint8_t *rows = (uint8_t *)calloc(stride, (size_t)h);
     if (!rows) { bm_free(out); return false; }
-    pgb_ccitt_params p = { -1, (int)w, false, true };
+    pgb_ccitt_params p = { -1, (int)w, false, true, false };
     pgb_ccitt_lines(d, len, &p, rows, stride, (int)h, used);
     for (int64_t y = 0; y < h; y++) {
         for (int64_t x = 0; x < w; x++) out->d[y * w + x] = (rows[(size_t)y * stride + (size_t)(x >> 3)] >> (7 - (x & 7))) & 1;

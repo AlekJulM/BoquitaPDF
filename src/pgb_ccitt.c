@@ -172,7 +172,14 @@ int pgb_ccitt_lines(const uint8_t *src, size_t len, const pgb_ccitt_params *p,
         bool two_d = p->k < 0;
         /* Fill bits and end-of-line codes in front of the line */
         int eols = 0;
-        for (;;) {
+        bool line_here = false;
+        if (p->byte_align && !p->end_of_line) {
+            /* What fills the byte and the zeros that a code may start with look like the end of a line when they are taken together */
+            const int zeros = p->k < 0 ? 5 : 7;
+            const fax_bits next = { src, (b.pos + 7u) & ~(uint64_t)7u, b.end };
+            line_here = next.pos < b.end && fax_peek(&next, zeros + 1) != 0u;
+        }
+        while (!line_here) {
             uint64_t save = b.pos;
             while (p->k >= 0 && b.pos < b.end && fax_peek(&b, 12) == 0u) b.pos++;
             if (fax_peek(&b, 12) != 1u || b.pos >= b.end) {

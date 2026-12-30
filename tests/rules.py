@@ -40,7 +40,8 @@ def t3(name,exp,proc,fm,txt,extra={}):
 W3=(255,255,255)
 t3('t3_d1',[(150,350,(0,0,255))],b'1000 0 0 0 1000 1000 d1 1 0 0 rg 0 0 1000 1000 re f',b'.001 0 0 .001 0 0',b'0 0 1 rg BT /F 100 Tf 100 100 Td (a) Tj ET')
 t3('t3_rot',[(50,450,(0,0,255)),(150,450,W3),(50,350,(0,0,255)),(150,350,W3)],b'1000 0 d0 0 0 500 1000 re f',b'0 .001 -.001 0 0 0',b'0 0 1 rg BT /F 100 Tf 100 0 Td 0 1 -1 0 100 25 Tm (a) Tj ET'.replace(b'0 1 -1 0 100 25 Tm',b'1 0 0 1 100 25 Tm')+b' 0 0 1 rg 25 100 50 100 re f')
-t3('t3_tr3',[(150,350,W3)],b'1000 0 d0 0 0 1000 1000 re f',b'.001 0 0 .001 0 0',b'0 0 1 rg BT 3 Tr /F 100 Tf 100 100 Td (a) Tj ET')
+# No mode has an effect on Type 3, but a font where all the letters are one drawing is the invisible text of a scanned page
+t3('t3_tr3',[(150,350,(0,0,255))],b'1000 0 d0 0 0 1000 1000 re f',b'.001 0 0 .001 0 0',b'0 0 1 rg BT 3 Tr /F 100 Tf 100 100 Td (a) Tj ET')
 # nested forms, 28 levels
 o={5+i:S(b'/X Do' if i<27 else b'0 1 0 rg '+F,b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<<%s>>'%(b'/XObject<</X %d 0 R>>'%(6+i) if i<27 else b'')) for i in range(28)}
 t('form28',[(250,250,(0,255,0))],b'/X Do',b'/XObject<</X 5 0 R>>',o)
@@ -448,6 +449,125 @@ t('cff_expert_cs',[(250,250,(0,255,0))],b'0 1 0 rg BT /F 500 Tf 0 0 Td (!) Tj ET
   {5:b'<</Type/Font/Subtype/Type1/BaseFont/ExpTest/FirstChar 33/LastChar 33/Widths[1000]/FontDescriptor 6 0 R>>',
    6:b'<</Type/FontDescriptor/FontName/ExpTest/Flags 4/FontBBox[0 0 1000 1000]/FontFile3 7 0 R>>',
    7:S(cff_bin,b'/Subtype/Type1C')})
+
+
+def flate(d): return zlib.compress(d, 9)
+RG = [(250, 250, (0, 255, 0))]
+o3 = b'<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[.001 0 0 .001 0 0]/FirstChar 97/LastChar 99/Widths[1000 1000 1000]/Encoding<</Differences[97/a/a/a]>>/CharProcs<</a 6 0 R>>/Resources<<>>>>'
+t('t3_placeholder', [(150, 350, W3)], b'0 0 1 rg BT 3 Tr /F 100 Tf 100 100 Td (a) Tj ET', b'/Font<</F 5 0 R>>', {5: o3, 6: S(b'1000 0 d0 0 0 1000 1000 re f')})
+# An image thinner than a pixel is seen; tiny rectangles of one colour that touch leave no seams
+t('thin_image', [(250, 250, (0, 0, 0))], b'q .02 0 0 500 250.2 0 cm /I Do Q', b'/XObject<</I 5 0 R>>', {5: S(bytes(3), b'/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceRGB')})
+t('tiny_boxes', [(100, 400, (0, 0, 0)), (103, 397, (0, 0, 0))], b'0 g ' + b''.join(b'%.2f %.2f .3 .3 re ' % (99 + .3 * i, 95 + .3 * j) for i in range(30) for j in range(30)) + b'f')
+t('tiny_boxes_each', [(100, 400, (0, 0, 0)), (103, 397, (0, 0, 0))], b'0 g ' + b''.join(b'%.2f %.2f .3 .3 re f ' % (99 + .3 * i, 95 + .3 * j) for i in range(30) for j in range(30)))
+t('many_q', RG, b'0 1 0 rg ' + b'q ' * 70000 + b'1 0 0 rg ' + b'Q ' * 70000 + F)
+# A group with nothing in it, as a luminosity mask, hides everything
+t('empty_mask', [(250, 250, W3)], b'/G gs 1 0 0 rg ' + F, b'/ExtGState<</G<</SMask<</S/Luminosity/G 5 0 R>>>>>>', {5: S(b'', b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/CS/DeviceGray>>')})
+# 300 forms, each within the one before
+o = {5 + i: S(b'/X Do' if i < 299 else b'0 1 0 rg ' + F, b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<<%s>>' % (b'/XObject<</X %d 0 R>>' % (6 + i) if i < 299 else b'')) for i in range(300)}
+t('form300', RG, b'/X Do', b'/XObject<</X 5 0 R>>', o)
+# An inline image ends where its filter does, whatever its bytes look like
+raw = b'\x00\xff\x00' * 4 + b' EI Q 1 0 0 rg 0 0 500 500 re f ' * 3
+stored = b'\x78\x01\x01' + struct.pack('<HH', len(raw), 65535 - len(raw)) + raw + struct.pack('>I', zlib.adler32(raw))
+t('inline_ei', RG, b'q 500 0 0 500 0 0 cm BI /W 2 /H 2 /BPC 8 /CS /RGB /F /Fl ID ' + stored + b'\nEI Q')
+t('inline_ei_a85', RG, b'q 500 0 0 500 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID 00FF00>\nEI Q')
+# What is out of the box of a turned group is not seen, within a knockout one too
+t('turned_group', [(250, 250, (0, 255, 0)), (120, 120, W3), (380, 380, W3)], b'/K Do', b'/XObject<</K 5 0 R>>', {
+    5: S(b'/T Do', b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/K true>>/Resources<</XObject<</T 6 0 R>>>>'),
+    6: S(b'0 1 0 rg -500 -500 1500 1500 re f', b'/Type/XObject/Subtype/Form/BBox[-100 -100 100 100]/Matrix[.7071 .7071 -.7071 .7071 250 250]/Group<</S/Transparency>>')})
+# A mesh in a tint space without /Function: the tint is interpolated, not its colours
+v2 = b''.join(bytes([0]) + struct.pack('>HH', x, y) + bytes([c]) for x, y, c in ((0, 0, 0), (65535, 0, 255), (0, 65535, 0), (65535, 0, 255), (0, 65535, 0), (65535, 65535, 255)))
+t('mesh_tint', [(125, 250, (255, 0, 0)), (375, 250, (0, 0, 255))], b'/S sh', b'/Shading<</S 5 0 R>>', {
+    5: S(v2, b'/ShadingType 4/ColorSpace[/Separation/X/DeviceRGB 9 0 R]/BitsPerCoordinate 16/BitsPerComponent 8/BitsPerFlag 8/Decode[0 500 0 500 0 1]'), 9: sep(b'{.5 lt {1 0 0}{0 0 1} ifelse}', 1)})
+# CMaps: those of Table 118, and those that start from another one. The font has a square at the CID that is asked for
+def cid_font(name, enc, cid, code, more={}):
+    g = struct.pack('>BhBh', 28, 0, 28, 0) + b'\x15' + struct.pack('>BhBhBh', 28, 1000, 28, 1000, 28, -1000) + b'\x06\x0e'
+    i5 = lambda x: b'\x1d' + struct.pack('>i', x)
+    names, strings = cff_idx([b'T']), cff_idx([b'Adobe', b'Japan1'])
+    def top(cs, ch, fa, fs): return (struct.pack('>BhBh', 28, 391, 28, 392) + i5(0) + b'\x0c\x1e' + i5(ch) + b'\x0f' + i5(fa) + b'\x0c\x24' + i5(fs) + b'\x0c\x25' + i5(cs) + b'\x11')
+    size = 4 + len(names) + len(cff_idx([top(0, 0, 0, 0)])) + len(strings) + len(cff_idx([]))
+    charset = b'\x00' + struct.pack('>H', cid)
+    fds = b'\x00\x00\x00'
+    chars = cff_idx([b'\x0e', g])
+    fda = cff_idx([i5(0) + i5(0) + b'\x12'])
+    a = size; b = a + len(charset); c = b + len(fds); d = c + len(chars)
+    font = b'\x01\x00\x04\x04' + names + cff_idx([top(c, a, d, b)]) + strings + cff_idx([]) + charset + fds + chars + fda
+    objs = {5: b'<</Type/Font/Subtype/Type0/BaseFont/T/Encoding %s/DescendantFonts[6 0 R]>>' % enc,
+            6: b'<</Type/Font/Subtype/CIDFontType0/BaseFont/T/CIDSystemInfo<</Registry(Adobe)/Ordering(Japan1)/Supplement 0>>/FontDescriptor 7 0 R/DW 1000>>',
+            7: b'<</Type/FontDescriptor/FontName/T/Flags 4/FontBBox[0 0 1000 1000]/FontFile3 8 0 R>>', 8: S(font, b'/Subtype/CIDFontType0C')}
+    objs.update(more)
+    t(name, RG, b'0 1 0 rg BT /F 500 Tf 0 0 Td <%s> Tj ET' % code, b'/Font<</F 5 0 R>>', objs)
+cid_font('cmap_sjis', b'/90ms-RKSJ-H', 1200, b'88EA')
+cid_font('cmap_utf16', b'/UniJIS-UTF16-H', 1200, b'4E00')
+own = b'1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange <0001> <0001> 1200 endcidrange'
+cid_font('cmap_parent', b'9 0 R', 1200, b'0001', {9: S(b'', b'/Type/CMap/CMapName/Q/UseCMap 10 0 R'), 10: S(own, b'/Type/CMap/CMapName/P')})
+cid_font('cmap_usecmap', b'9 0 R', 1200, b'88EA', {9: S(b'/90ms-RKSJ-H usecmap 1 begincidrange <0001> <0001> 7 endcidrange', b'/Type/CMap/CMapName/Q')})
+cid_font('cmap_own_first', b'9 0 R', 7, b'88EA', {9: S(b'1 begincidrange <88EA> <88EA> 7 endcidrange', b'/Type/CMap/CMapName/Q/UseCMap/90ms-RKSJ-H')})
+
+# The same thing said very many times over, or something small and then megabytes of nothing: no slower than saying it once
+GRN = (0, 255, 0)
+t('clip_repeated', [(250, 250, GRN), (50, 250, W3)], b'100 100 m ' + b'400 100 l 400 400 l 100 400 l 100 100 l ' * 80000 + b'W n 0 1 0 rg ' + F)
+t('clip_repeated_eo', [(250, 250, W3), (150, 250, GRN), (50, 250, W3)], b'100 100 m ' + b'400 100 l 400 400 l 100 400 l 100 100 l ' * 80001 +
+  b'200 200 m ' + b'300 200 l 300 300 l 200 300 l 200 200 l ' * 40001 + b'W* n 0 1 0 rg ' + F)
+t('ink_repeated', [(250, 250, GRN), (250, 100, W3)], b'', b'', {
+    3: b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 500 500]/Contents 4 0 R/Annots[5 0 R]>>',
+    5: b'<</Subtype/Ink/Rect[0 0 500 500]/F 4/C[0 1 0]/BS<</W 20>>/InkList[%s]>>' % (b'6 0 R ' * 30000), 6: b'[%s]' % (b'100 250 400 250 ' * 5000)})
+six = lambda i: b'/XObject<</X %d 0 R>>' % (6 + i) if i < 7 else b''
+t('groups_repeated', [(250, 250, GRN), (50, 50, W3)], b'/X Do ' * 6, b'/XObject<</X 5 0 R>>', {
+    5 + i: S(b'/X Do ' * 6 if i < 7 else b'/M gs 0 1 0 rg 100 100 300 300 re f',
+             b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency>>/Resources<<%s/ExtGState<</M<</BM/Multiply>>>>>>' % six(i)) for i in range(8)})
+tile = lambda i: S(b'/Pattern cs /P scn ' + F + b' /P scn ' + F if i < 23 else b'0 1 0 rg 100 100 300 300 re f',
+                   b'/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 500 500]/XStep 500/YStep 500/Resources<<%s>>' % (b'/Pattern<</P %d 0 R>>' % (6 + i) if i < 23 else b''))
+t('tiles_repeated', [(250, 250, GRN), (50, 50, W3)], b'/Pattern cs /P scn ' + F, b'/Pattern<</P 5 0 R>>', {5 + i: tile(i) for i in range(24)})
+t('inks_sampled', [(250, 250, (0, 128, 0))], b'/CS cs ' + b''.join(b'%s scn %d 0 .5 500 re f ' % (b'.%03d ' % (i % 997) + b'.5 ' * 15, i // 2 % 500) for i in range(20000)) + b'.5 ' * 16 + b'scn ' + F,
+  b'/ColorSpace<</CS[/DeviceN[%s]/DeviceRGB 9 0 R]>>' % b''.join(b'/C%d' % i for i in range(16)),
+  {9: S(b'\0\0\0\0\xff\0' * 32768, b'/FunctionType 0/Domain[%s]/Range[0 1 0 1 0 1]/BitsPerSample 8/Size[%s]' % (b'0 1 ' * 16, b'2 ' * 16))})
+t('mask_itself', RG, b'q /G gs 1 0 0 rg ' + F + b' Q 0 1 0 rg ' + F, b'/ExtGState<</G 5 0 R>>', {
+    5: b'<</SMask<</S/Luminosity/G 6 0 R>>>>',
+    6: S(b'/G gs 1 g ' + F, b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/CS/DeviceGray>>/Resources<</ExtGState<</G 5 0 R>>>>')})
+padded = _mini_ttf([(1, 0, _cmap0({65: 2}))])
+padded += bytes(96 << 20)
+o = {}
+for i in range(40):
+    o[5 + 2 * i] = b'<</Type/Font/Subtype/TrueType/BaseFont/Q%d/FirstChar 65/LastChar 65/Widths[1000]/FontDescriptor<</Type/FontDescriptor/FontName/Q%d/Flags 4/FontFile2 %d 0 R>>>>' % (i, i, 6 + 2 * i)
+fd = flate(padded)
+o.update({6 + 2 * i: S(fd, b'/Filter/FlateDecode/Length1 %d' % len(padded)) for i in range(40)})
+t('font_padded', [(200, 300, GRN)], b'0 1 0 rg BT ' + b''.join(b'/F%d 500 Tf 0 0 Td (A) Tj ' % i for i in range(40)) + b'ET',
+  b'/Font<<%s>>' % b''.join(b'/F%d %d 0 R ' % (i, 5 + 2 * i) for i in range(40)), o)
+def padded_objstm(name):
+    """Two objects of one object stream, the second after 160 MB of blanks, and twenty more with the first one alone"""
+    pad = b' ' * (160 << 20)
+    def objs(L, tail=b''):
+        head, body = b'', b''
+        for n, v in L:
+            head += b'%d %d ' % (n, len(body))
+            body += v
+        return S(flate(head + body + tail), b'/Type/ObjStm/N %d/First %d/Filter/FlateDecode' % (len(L), len(head)))
+    many = objs([(30, b'<<>>')], pad).split(b'stream\n', 1)
+    o, off = b'%PDF-1.7\n', {}
+    put = {1: b'<</Type/Catalog/Pages 2 0 R>>', 2: b'<</Type/Pages/Kids[3 0 R]/Count 1>>', 4: S(b''.join(b'/G%d gs ' % i for i in range(20)) + b'/A gs /B gs 0 1 0 rg ' + F),
+           3: b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 500 500]/Contents 4 0 R/Resources<</ExtGState<</A 28 0 R/B 29 0 R%s>>>>>>' % b''.join(b'/G%d %d 0 R' % (i, 30 + i) for i in range(20)),
+           5: objs([(28, b'<<>>' + pad), (29, b'<</ca .5>>')])}
+    put.update({6 + i: many[0] + b'stream\n' + many[1] for i in range(20)})
+    for n, v in put.items():
+        off[n] = len(o)
+        o += b'%d 0 obj\n' % n + v + b'\nendobj\n'
+    x = off[50] = len(o)
+    rows = [(1, off[n], 0) if n in off else (2, 5, n - 28) if n in (28, 29) else (2, 6 + n - 30, 0) if 30 <= n < 50 else (0, 0, 0) for n in range(51)]
+    o += b'50 0 obj\n' + S(b''.join(struct.pack('>BIB', *r) for r in rows), b'/Type/XRef/Size 51/W[1 4 1]/Root 1 0 R') + b'\nendobj\nstartxref\n%d\n%%%%EOF\n' % x
+    open(os.path.join(D, name + '.pdf'), 'wb').write(o)
+    E[name] = [(250, 250, (127, 255, 127))]
+padded_objstm('objstm_padded')
+# White fax lines that fill their bytes with zeros, and start with seven more: that is no end of line
+t('fax_byte_align', [(x, y, (255, 255, 255)) for x in (60, 250, 440) for y in (60, 250, 440)], b'0 1 0 rg ' + F + b' 500 0 0 500 0 0 cm /I Do', b'/XObject<</I 5 0 R>>',
+  {5: S(b'\x01\xf3\x50' * 64, b'/Subtype/Image/Width 2560/Height 64/BitsPerComponent 1/ColorSpace/DeviceGray/Filter/CCITTFaxDecode/DecodeParms<</K 0/Columns 2560/Rows 64/EncodedByteAlign true/EndOfBlock false>>')})
+# Strokes with more vertices than are resolved at once: half the ink stays half, whatever goes over it again, dashed or not
+rows = b' '.join(b'%d %d l' % (450 if i % 4 in (1, 2) else 50, 50 + i // 2 % 400) for i in range(600000))
+half = b'/ExtGState<</H<</CA .5>>>>'
+t('stroke_long', [(250, 250, (127, 127, 255)), (101, 301, (127, 127, 255)), (20, 250, (255, 255, 255))], b'/H gs 0 0 1 RG 2 w 50 50 m ' + rows + b' S', half)
+t('stroke_long_dashed', [(250, 250, (127, 127, 255)), (101, 301, (127, 127, 255)), (20, 250, (255, 255, 255))],
+  b'/H gs 0 0 1 RG 2 w [501 1] 0 d 50 50 m ' + rows[:len(rows) // 6].rsplit(b' ', 3)[0] + b' S', half)
+# Hairlines by the thousand on top of one another: together they cover no more than one
+t('hairs_repeated', [(250, 250, (242, 242, 255)), (250, 252, (255, 255, 255))], b'0 0 1 RG .05 w ' + b'50 249.5 m 450 249.5 l ' * 40000 + b'S')
 
 
 def pixels(path):
