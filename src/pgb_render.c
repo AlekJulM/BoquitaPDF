@@ -5631,12 +5631,40 @@ static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, do
     }
 }
 
+/* Any name but those of the device spaces */
+static bool names_resources(const uint8_t *code, size_t len) {
+    for (const uint8_t *p = code, *end = code + len; p < end && (p = (const uint8_t *)memchr(p, '/', (size_t)(end - p))); p++) {
+        if (end - p < 11 || memcmp(p, "/Device", 7) != 0) return true;
+    }
+    return false;
+}
+
 static pgb_obj *form_resources(pgb_doc *doc, const pgb_obj *obj, bool *owned);
+
+/* The resources that a form may use: those of its page only if its content names any. A long one is not read to know it: with an empty
+ * dictionary it has said that it uses none */
+static pgb_obj *form_resources_named(pgb_doc *doc, const pgb_obj *obj, bool *owned) {
+    pgb_obj *const res = form_resources(doc, obj, owned);
+    if (!res || res != doc->page_res || obj->type != PGB_OBJ_STREAM) return res;
+    if (content_is_long(obj)) return pgb_dict_get(obj, "Resources") ? NULL : res;
+    const int num = obj->u.stm.obj_num;
+    const unsigned slot = (unsigned)num % (sizeof(doc->names_memo) / sizeof(doc->names_memo[0]));
+    if (num > 0 && doc->names_memo[slot].num == num) return doc->names_memo[slot].names ? res : NULL;
+    uint8_t *code = NULL;
+    size_t len = 0;
+    const bool names = pgb_decode_stream(doc, obj, 1, &code, &len) != 0 || names_resources(code, len);
+    free(code);
+    if (num > 0) {
+        doc->names_memo[slot].num = num;
+        doc->names_memo[slot].names = names;
+    }
+    return names ? res : NULL;
+}
 
 /* Does it draw other transparency groups? What they paint is resampled to the pixels of this one */
 static bool form_nests_groups(pgb_doc *doc, const pgb_obj *form_obj) {
     bool ro = false, xo = false, found = false;
-    pgb_obj *res = form_resources(doc, form_obj, &ro);
+    pgb_obj *res = form_resources_named(doc, form_obj, &ro);
     pgb_obj *xod = res && res->type == PGB_OBJ_DICT ? pgb_resolve(doc, pgb_dict_get(res, "XObject"), &xo) : NULL;
     if (xod && xod->type == PGB_OBJ_DICT) {
         for (size_t i = 0; i < xod->u.dict.len && i < 64 && !found; i++) {
@@ -5726,7 +5754,7 @@ static bool form_may_use_backdrop_rec(pgb_doc *doc, const pgb_obj *form_obj,
                                       int *visited, int *n_vis, int depth, bool deep) {
     if (depth > 24) return true;
     bool ro = false;
-    pgb_obj *res = form_resources(doc, form_obj, &ro);
+    pgb_obj *res = form_resources_named(doc, form_obj, &ro);
     if (!res || res->type != PGB_OBJ_DICT) {
         if (ro) pgb_obj_free(res);
         return false;
@@ -9251,14 +9279,6 @@ static bool form_look_of(render_ctx *rc, pgb_form_look *k) {
     snprintf(k->fill_cs, sizeof(k->fill_cs), "%s", g->fill_cs_name);
     snprintf(k->stroke_cs, sizeof(k->stroke_cs), "%s", g->stroke_cs_name);
     return true;
-}
-
-/* Any name but those of the device spaces */
-static bool names_resources(const uint8_t *code, size_t len) {
-    for (const uint8_t *p = code, *end = code + len; p < end && (p = (const uint8_t *)memchr(p, '/', (size_t)(end - p))); p++) {
-        if (end - p < 11 || memcmp(p, "/Device", 7) != 0) return true;
-    }
-    return false;
 }
 
 /* Draws the form alone, on nothing. False if it is not to be kept */

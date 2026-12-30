@@ -603,6 +603,13 @@ t('form_names', [(250, 250, (127, 127, 255))], b'/X Do', b'/ExtGState<</H<</ca .
     5: S(b'/H gs 0 0 1 rg ' + F, b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<<>>')})
 t('form_names_part', [(250, 250, (127, 127, 255))], b'/X Do', b'/ExtGState<</H<</ca .5>>>>/XObject<</X 5 0 R>>', {
     5: S(b'/H gs 0 0 1 rg ' + F, b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<</ProcSet[/PDF]>>')})
+# Within a group: a form that names a blend mode of its page, and one that names nothing and is not to cost as if it did
+bm = b'/ExtGState<</M<</BM/Multiply>>>>/XObject<</X 5 0 R>>'
+for kind, own in (('empty', b'/Resources<<>>'), ('none', b'')):
+    t('group_names_' + kind, [(250, 250, (0, 127, 0))], b'0 .5 0 rg ' + F + b' /X Do', bm, {
+        5: S(b'/M gs .5 1 .5 rg ' + F, b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency>>' + own)})
+    t('group_many_' + kind, RG, b'/X Do', bm, {
+        5: S(flate(b'1 0 0 rg 0 0 m 500 0 l 500 500 l 0 500 l 9 9 l f\n' * 30000 + b'0 1 0 rg ' + F), b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency>>/Filter/FlateDecode' + own)})
 # A scanned page: ink of a few samples through a stencil of very many
 t('mask_large', [(100, 250, W3), (400, 250, GRN)], b'q 500 0 0 500 0 0 cm /I Do Q', b'/XObject<</I 5 0 R>>', {
     5: S(b'\0\xff\0' * 4, b'/Subtype/Image/Width 2/Height 2/BitsPerComponent 8/ColorSpace/DeviceRGB/Mask 6 0 R'),

@@ -513,6 +513,7 @@ struct pgb_doc {
     bool reach_enabled;
     struct { int num; uint32_t page_seq; uint16_t uses; bool plain; } group_memo[128]; /* see dissolve_group */
     struct { int num; uint32_t page_seq; bool uses; } backdrop_memo[128]; /* see form_may_use_backdrop */
+    struct { int num; bool names; } names_memo[64]; /* whether the content of a form names any resource */
     struct { int num; uint32_t page_seq; uint16_t uses; uint64_t place, look; } window_memo[128]; /* see group_in_place */
     int window_nesting;           /* groups being drawn in place, one inside another */
     const pgb_obj *page_res;      /* resources of the page being drawn */
