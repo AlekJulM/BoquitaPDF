@@ -1466,6 +1466,10 @@ typedef struct pgb_tj_adj {
 /* Adjustments for the next pgb_render_font_text*() call made by this thread (sorted by offset). The call
  * consumes them, so a Type 3 glyph procedure that shows text of its own never sees them. */
 void pgb_font_set_tj(const pgb_tj_adj *adj, int n);
+/* The next call shows only the first code of its string. How many bytes it took is told after it */
+void pgb_font_set_one_code(bool one);
+size_t pgb_font_code_bytes(void);
+bool pgb_font_is_vertical(pgb_doc *doc, const pgb_obj *font);
 void pgb_font_cache_drop_doc(uint64_t doc_uid);
 
 bool pgb_render_font_text(pgb_doc *doc, const pgb_obj *resources, const pgb_obj *font,

@@ -7199,7 +7199,7 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
     for (size_t si = 0; si < ns; si++) {
         const pgb_pt c = op[si][0];
         double a2 = 0.0;
-        int w = 0;
+        int w = 0, held = 0;
         for (size_t sj = 0; sj < ns; sj++) {
             if (sj != si) {
                 if (!(c.x >= cx0[sj] && c.x <= cx1[sj] && c.y >= cy0[sj] && c.y <= cy1[sj])) continue;
@@ -7218,11 +7218,13 @@ static void outlines_sign(const pgb_path *p, const uint32_t *subs, size_t n_subs
             }
             if (wj != 0) join_roots(up, (uint32_t)si, (uint32_t)sj);
             w += wj;
+            held += wj < 0 ? -wj : wj;
         }
         int d = a2 > 0.0 ? 1 : -1;
         /* One that meets another is partly out of it, and has its own sign there */
         const bool out = w == 0 || bad[si];
-        if (w != 0 && (w * w != 1 || d != -w)) {
+        /* and what is around this point may not be around the rest: two that make up for each other here hide it */
+        if ((w != 0 && (w * w != 1 || d != -w)) || (bad[si] && held > 1)) {
             bad[si] = true;
             overlap_add(over, COMMON_BOX(si, si));
         }

@@ -322,6 +322,7 @@ typedef struct gs_state {
     double dash_phase;
     pgb_blend_mode bm;
     int text_render_mode; /* ISO 32000-1 §9.3.6 Tr: 0..7, default 0 */
+    bool letters_add_up;  /* /TK false (§9.3.8): each glyph is an object, seen through those that lie on it */
     double tc, tw, tz, tl, trise;
     bool fill_is_pat, stroke_is_pat;
     bool fill_none, stroke_none; /* with *_is_pat: a space whose colorants are all /None, which leaves no mark */
@@ -479,10 +480,12 @@ typedef struct render_ctx {
     char prev_name[64];
     char last_name[256];
     uint8_t str_buf[4096];
-    size_t str_len;
+    uint8_t *str_more;      /* the string instead, once one did not fit */
+    size_t str_len, str_cap;
     bool has_str;
     pgb_tj_adj tj[512];   /* numeric elements of the current TJ array */
     int n_tj;
+    bool by_letter;       /* only the first letter of the string is shown now */
 
     /* Deferred stroke batch for parallel band rasterization (guiones + abismo!) */
     pgb_stroke_seg *stroke_batch;
@@ -4661,7 +4664,7 @@ static bool extgstate_dict_is_neutral(const pgb_obj *gs) {
         pgb_dict_get(gs, "BM") || pgb_dict_get(gs, "SMask") ||
         pgb_dict_get(gs, "LW") || pgb_dict_get(gs, "LC") ||
         pgb_dict_get(gs, "LJ") || pgb_dict_get(gs, "ML") ||
-        pgb_dict_get(gs, "D")  || pgb_dict_get(gs, "Font")) {
+        pgb_dict_get(gs, "D")  || pgb_dict_get(gs, "Font") || pgb_dict_get(gs, "TK")) {
         return false;
     }
     return true;
@@ -4851,6 +4854,8 @@ static void apply_extgstate(render_ctx *rc, const char *gs_name) {
         if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "LC"), &v)) { st->line_cap = pgb_itrunc(v); touched = true; }
         if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "LJ"), &v)) { st->line_join = pgb_itrunc(v); touched = true; }
         if (pgb_obj_as_num(pgb_dict_val(rc->doc, gs, "ML"), &v) && v >= 1.0) { st->miter_limit = v; touched = true; }
+        const pgb_obj *const tk = pgb_dict_val(rc->doc, gs, "TK");
+        if (tk && tk->type == PGB_OBJ_BOOL) { st->letters_add_up = !tk->u.b; touched = true; }
         extgstate_dash_and_font(rc, gs);
         bool bm_owned = false;
         pgb_obj *bm = pgb_resolve(rc->doc, pgb_dict_get(gs, "BM"), &bm_owned);
@@ -5680,6 +5685,7 @@ static void form_inherits(render_ctx *sub, const render_ctx *from, pgb_mat was, 
     g->fill_none = o->fill_none; g->stroke_none = o->stroke_none;
     snprintf(g->fill_cs_name, sizeof(g->fill_cs_name), "%s", o->fill_cs_name);
     snprintf(g->stroke_cs_name, sizeof(g->stroke_cs_name), "%s", o->stroke_cs_name);
+    g->letters_add_up = o->letters_add_up;
     sub->uncolored = from->uncolored;
     sub->as_shape = from->as_shape;
     sub->font_size = from->font_size;
@@ -5704,8 +5710,8 @@ static uint64_t form_look(const pgb_doc *doc, const render_ctx *from, bool *own)
     *own = !o->fill_is_pat && !o->stroke_is_pat;
     const double nums[] = { o->fr, o->fg, o->fb, o->sr, o->sg, o->sb, o->lw, o->line_cap, o->line_join, o->miter_limit, o->dash_len,
                             o->dash_len ? o->dash_phase : 0.0, o->text_render_mode, o->tc, o->tw, o->tz, o->tl, o->trise,
-                            from->uncolored, o->fill_none, o->stroke_none };
-    static const double unset[] = { 0, 0, 0, 0, 0, 0, 1.0, 0, 0, 10.0, 0, 0, 0, 0, 0, 100.0, 0, 0, 0, 0, 0 };
+                            from->uncolored, o->fill_none, o->stroke_none, o->letters_add_up };
+    static const double unset[] = { 0, 0, 0, 0, 0, 0, 1.0, 0, 0, 10.0, 0, 0, 0, 0, 0, 100.0, 0, 0, 0, 0, 0, 0 };
     _Static_assert(sizeof(nums) == sizeof(unset), "one for each");
     bool same = !o->fill_cs_name[0] && !o->stroke_cs_name[0] && !from->font_name[0];
     uint64_t h = 14695981039346656037ull;
@@ -6131,6 +6137,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             free(sub->specks_in);
             free(sub->speck_tab);
             free(sub->stroke_batch);
+            free(sub->str_more);
             free(sub->md_flushed);
             free(sub->ink_fine);
             gs_stack_free(sub);
@@ -6291,6 +6298,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         free(sub->specks_in);
         free(sub->speck_tab);
         free(sub->stroke_batch);
+        free(sub->str_more);
         free(sub->md_flushed);
         free(sub->ink_fine);
         gs_stack_free(sub);
@@ -6398,6 +6406,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             free(sub->specks_in);
             free(sub->speck_tab);
             free(sub->stroke_batch);
+            free(sub->str_more);
             free(sub->md_flushed);
             free(sub->ink_fine);
             gs_stack_free(sub);
@@ -6575,6 +6584,7 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     free(sub.specks_in);
     free(sub.speck_tab);
     free(sub.stroke_batch);
+    free(sub.str_more);
     free(sub.md_flushed);
     free(sub.ink_fine);
     gs_stack_free(&sub);
@@ -8658,6 +8668,25 @@ static void path_append(pgb_path *dst, const pgb_path *src) {
     }
 }
 
+static inline const uint8_t *str_bytes(const render_ctx *rc) { return rc->str_more ? rc->str_more : rc->str_buf; }
+
+static void str_put_more(render_ctx *rc, uint8_t c) {
+    if (rc->str_len >= rc->str_cap) {
+        const size_t cap = PGB_MAX(rc->str_len, sizeof(rc->str_buf)) * 2u;
+        uint8_t *const more = (uint8_t *)realloc(rc->str_more, cap);
+        if (!more) return;
+        if (!rc->str_more) memcpy(more, rc->str_buf, rc->str_len);
+        rc->str_more = more;
+        rc->str_cap = cap;
+    }
+    rc->str_more[rc->str_len++] = c;
+}
+
+static PGB_ALWAYS_INLINE void str_put(render_ctx *rc, uint8_t c) {
+    if (PGB_LIKELY(rc->str_len < sizeof(rc->str_buf) && !rc->str_more)) rc->str_buf[rc->str_len++] = c;
+    else str_put_more(rc, c);
+}
+
 /* Type 3 text: directly, or on its own surface when a group or a pattern has to take it as one object */
 static bool show_type3_text(render_ctx *rc, const pgb_obj *font, bool paints, double *adv_x, double *adv_y) {
     gs_state *g = &rc->stk[rc->sp];
@@ -8670,7 +8699,7 @@ static bool show_type3_text(render_ctx *rc, const pgb_obj *font, bool paints, do
         int cx0, cy0, cx1, cy1;
         pgb_surf_clip_bounds(rc->surf, &cx0, &cy0, &cx1, &cy1);
         if (cx1 <= cx0 || cy1 <= cy0) {
-            return pgb_render_font_text(rc->doc, rc->resources, font, rc->str_buf, rc->str_len,
+            return pgb_render_font_text(rc->doc, rc->resources, font, str_bytes(rc), rc->str_len,
                                         rc->font_size, g->tc, g->tw, g->tz, g->trise, rc->tm, g->ctm,
                                         rc->surf, g->fr, g->fg, g->fb, g->ca, g->bm, g->smask,
                                         3, adv_x, adv_y, rc->nthreads, rc->depth);
@@ -8706,7 +8735,7 @@ static bool show_type3_text(render_ctx *rc, const pgb_obj *font, bool paints, do
     if (snap.dash_len > 0) memcpy(snap.dash, gs_dash(g), (size_t)snap.dash_len * sizeof(double));
     const t3_gs_snap *outer = g_t3_text_gs;
     g_t3_text_gs = &snap;
-    bool ok = pgb_render_font_text(rc->doc, rc->resources, font, rc->str_buf, rc->str_len,
+    bool ok = pgb_render_font_text(rc->doc, rc->resources, font, str_bytes(rc), rc->str_len,
                                    rc->font_size, g->tc, g->tw, g->tz, g->trise, rc->tm, use_ctm,
                                    apart ? &obj : rc->surf, g->fr, g->fg, g->fb, apart ? 1.0f : g->ca,
                                    apart ? PGB_BM_NORMAL : g->bm, apart ? NULL : g->smask,
@@ -9072,6 +9101,7 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     free(sub.specks_in);
     free(sub.speck_tab);
     free(sub.stroke_batch);
+    free(sub.str_more);
     free(sub.md_flushed);
     free(sub.ink_fine);
     gs_stack_free(&sub);
@@ -9487,6 +9517,38 @@ static bool support_draw(render_ctx *rc,int num,const pgb_obj *xo,bool repeated)
     return true;
 }
 
+static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen);
+
+/* Where glyphs that lie one on another are not to be painted as a single shape, and it would be seen */
+static bool letters_show_through(const render_ctx *rc) {
+    const gs_state *g = &rc->stk[rc->sp];
+    return g->letters_add_up && !rc->by_letter && rc->str_len > 1 && (g->ca < 0.999f || g->CA < 0.999f || g->bm != PGB_BM_NORMAL || g->smask);
+}
+
+static void show_letter_by_letter(render_ctx *rc) {
+    uint8_t few[sizeof(rc->str_buf)], *const more = rc->str_more, *const str = more ? more : few;
+    pgb_tj_adj tj[sizeof(rc->tj) / sizeof(rc->tj[0])];
+    const size_t n = rc->str_len;
+    const int n_tj = rc->n_tj;
+    if (!more) memcpy(few, rc->str_buf, n);
+    rc->str_more = NULL;
+    memcpy(tj, rc->tj, (size_t)n_tj * sizeof(tj[0]));
+    rc->by_letter = true;
+    int k = 0;
+    for (size_t at = 0; at < n;) {
+        rc->str_len = PGB_MIN(n - at, (size_t)4); /* no code is longer */
+        memcpy(rc->str_buf, str + at, rc->str_len);
+        rc->n_tj = 0;
+        for (int i = k; i < n_tj && tj[i].offset <= at + rc->str_len; i++) rc->tj[rc->n_tj++] = (pgb_tj_adj){ tj[i].offset - (uint32_t)at, tj[i].value };
+        rc->has_str = true;
+        dispatch_op(rc, (const uint8_t *)"Tj", 2);
+        at += PGB_MAX(pgb_font_code_bytes(), (size_t)1);
+        while (k < n_tj && tj[k].offset <= at) k++;
+    }
+    rc->str_more = more;
+    rc->by_letter = false;
+}
+
 static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
     gs_state *g = &rc->stk[rc->sp];
     double *N = rc->nums;
@@ -9849,6 +9911,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
         } else if (memcmp(os, "Tm", 2) == 0 && nn >= 6) {
             rc->tm = (pgb_mat){ N[nn-6], N[nn-5], N[nn-4], N[nn-3], N[nn-2], N[nn-1] };
             rc->tlm = rc->tm;
+        } else if (os[0] == 'T' && (os[1] == 'j' || os[1] == 'J') && rc->has_str && letters_show_through(rc)) {
+            show_letter_by_letter(rc);
         } else if ((memcmp(os, "Tj", 2) == 0 || memcmp(os, "TJ", 2) == 0) && rc->has_str) {
             {
                 pgb_mat t2d = pgb_mat_mul(rc->tm, g->ctm);
@@ -9880,6 +9944,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                     bool handled = false;
                     bool text_fills = (trm == 0 || trm == 2 || trm == 4 || trm == 6);
                     pgb_font_set_tj(rc->tj, rc->n_tj);
+                    pgb_font_set_one_code(rc->by_letter);
                     const bool can_wait = rc->later && !rc->grp && trm == 0 && font_obj && !is_type3 && !g->fill_is_pat;
                     bool text_strokes = (trm == 1 || trm == 2 || trm == 5 || trm == 6);
                     /* Text that is not seen, or whose outlines are painted as paths, which wait or not by themselves */
@@ -9897,7 +9962,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                         /* Outlines in device space, painted like any other path */
                         pgb_path glyphs;
                         pgb_path_init(&glyphs);
-                        handled = pgb_render_font_text_ex(rc->doc, font_obj, rc->str_buf, rc->str_len,
+                        handled = pgb_render_font_text_ex(rc->doc, font_obj, str_bytes(rc), rc->str_len,
                                                           rc->font_size, g->tc, g->tw, g->tz, g->trise,
                                                           rc->tm, g->ctm, rc->surf,
                                                           g->fr, g->fg, g->fb, g->ca, g->bm, g->smask,
@@ -9915,7 +9980,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                         if (rc->grp && paints && !is_type3 && (trm == 0 || trm == 4)) {
                             pgb_path glyphs;
                             pgb_path_init(&glyphs);
-                            handled = pgb_render_font_text_ex(rc->doc, font_obj, rc->str_buf, rc->str_len,
+                            handled = pgb_render_font_text_ex(rc->doc, font_obj, str_bytes(rc), rc->str_len,
                                                               rc->font_size, g->tc, g->tw, g->tz, g->trise,
                                                               rc->tm, g->ctm, rc->surf,
                                                               g->fr, g->fg, g->fb, g->ca, g->bm, g->smask,
@@ -9930,7 +9995,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                             pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
                             if (obj.rgba) {
                                 pgb_surf_restore_clip(&obj, pgb_surf_save_clip(rc->surf));
-                                handled = pgb_render_font_text_ex(rc->doc, font_obj, rc->str_buf, rc->str_len,
+                                handled = pgb_render_font_text_ex(rc->doc, font_obj, str_bytes(rc), rc->str_len,
                                                                   rc->font_size, g->tc, g->tw, g->tz, g->trise,
                                                                   rc->tm, g->ctm, &obj,
                                                                   g->fr, g->fg, g->fb, 1.0f, PGB_BM_NORMAL, NULL,
@@ -9950,7 +10015,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                                 pgb_font_set_later(rc->later);
                                 pgb_font_set_later_refs(rc->later, rc->clip_ref, g->smask_ref);
                             }
-                            handled = pgb_render_font_text_ex(rc->doc, font_obj, rc->str_buf, rc->str_len,
+                            handled = pgb_render_font_text_ex(rc->doc, font_obj, str_bytes(rc), rc->str_len,
                                                               rc->font_size, g->tc, g->tw, g->tz, g->trise,
                                                               rc->tm, g->ctm, rc->surf,
                                                               g->fr, g->fg, g->fb, g->ca, g->bm, g->smask,
@@ -9970,7 +10035,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                             pgb_surface obj = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
                             if (obj.rgba) {
                                 pgb_surf_restore_clip(&obj, pgb_surf_save_clip(rc->surf));
-                                pgb_raster_text(&obj, rc->str_buf, rc->str_len, t2d, rc->font_size,
+                                pgb_raster_text(&obj, str_bytes(rc), rc->str_len, t2d, rc->font_size,
                                                 g->fr, g->fg, g->fb, 1.0f, PGB_BM_NORMAL, NULL);
                                 pgb_surf_clear_clip(&obj);
                                 group_commit_object(rc->grp, &obj, true, g->fr, g->fg, g->fb,
@@ -9979,7 +10044,7 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                             }
                         } else {
                             pgb_surface_begin_u8_write(rc->surf);
-                            pgb_raster_text(rc->surf, rc->str_buf, rc->str_len, t2d, rc->font_size,
+                            pgb_raster_text(rc->surf, str_bytes(rc), rc->str_len, t2d, rc->font_size,
                                             g->fr, g->fg, g->fb, g->ca, g->bm, g->smask);
                         }
                     }
@@ -10024,7 +10089,13 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
 /* TJ numbers that come before any shown byte (or with no string at all) just move the text matrix. */
 static void tj_apply_leading(render_ctx *rc, double value) {
     const gs_state *g = &rc->stk[rc->sp];
-    double tx = -0.001 * value * rc->font_size * g->tz * 0.01;
+    const double t = -0.001 * value * rc->font_size, tx = t * g->tz * 0.01;
+    bool type3;
+    if (pgb_font_is_vertical(rc->doc, resolve_cached_font(rc, &type3))) { /* down, and not stretched */
+        rc->tm.e += t * rc->tm.c;
+        rc->tm.f += t * rc->tm.d;
+        return;
+    }
     rc->tm.e += tx * rc->tm.a;
     rc->tm.f += tx * rc->tm.b;
 }
@@ -10940,7 +11011,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                     parens--;
                     if (parens == 0) break;
                 }
-                if (rc->str_len + 1 < sizeof(rc->str_buf)) rc->str_buf[rc->str_len++] = ch;
+                str_put(rc, ch);
             }
             if (PGB_UNLIKELY(parens > 0) && !cut && !is_final) {
                 rc->str_len = before;
@@ -10967,7 +11038,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                 if (hv < 0) continue;
                 if (hi < 0) hi = hv;
                 else {
-                    if (rc->str_len + 1 < sizeof(rc->str_buf)) rc->str_buf[rc->str_len++] = (uint8_t)((hi << 4) | hv);
+                    str_put(rc, (uint8_t)((hi << 4) | hv));
                     hi = -1;
                 }
             }
@@ -10975,7 +11046,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                 rc->str_len = before;
                 return (size_t)(from - buf);
             }
-            if (hi >= 0 && rc->str_len + 1 < sizeof(rc->str_buf)) rc->str_buf[rc->str_len++] = (uint8_t)(hi << 4);
+            if (hi >= 0) str_put(rc, (uint8_t)(hi << 4));
             if (p < end && *p == '>') p++;
             rc->has_str = true;
             continue;
@@ -15227,6 +15298,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     free(rc.specks_in);
     free(rc.speck_tab);
     free(rc.stroke_batch);
+    free(rc.str_more);
     free(rc.md_flushed);
     free(rc.ink_fine);
     pgb_surface_free(&rc.t3_obj);
