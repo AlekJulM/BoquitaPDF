@@ -662,6 +662,19 @@ for n, (ordering, cid) in enumerate(((b'Japan1', 272), (b'GB1', 854), (b'CNS1', 
 # The same clip set again: what is painted within it covers what was painted before, up to its border
 _cut = b'q 10.4 10.4 479.2 479.2 re W n '
 t('clip_set_again', [(10, 250, W3), (250, 10, W3), (489, 250, W3), (250, 489, W3)], _cut + b'0 0 .3 rg ' + F + b' Q ' + _cut + b'1 g ' + F + b' Q')
+# An image that comes again: finer than its colours in its mask, larger than before, a stencil in another colour, and with other default spaces
+_im = lambda w, h, data, more=b'/BitsPerComponent 8/ColorSpace/DeviceRGB': S(data, b'/Type/XObject/Subtype/Image/Width %d/Height %d' % (w, h) + more)
+_at = lambda *q: b' '.join(b'q %d 0 0 %d %d %d cm /I Do Q' % (c, c, x, y) for c, x, y in q)
+t('again_fine_mask', [(x, y, c) for x, y in ((50, 50), (300, 50), (50, 300), (300, 300)) for x, c in ((x, (255, 0, 0)), (x + 150, W3))],
+  _at((250, 0, 0), (250, 250, 0), (250, 0, 250), (250, 250, 250)), b'/XObject<</I 5 0 R>>',
+  {5: _im(1, 1, bytes([255, 0, 0]), b'/BitsPerComponent 8/ColorSpace/DeviceRGB/SMask 6 0 R'), 6: _im(40, 40, (bytes([255] * 20) + bytes(20)) * 40, b'/BitsPerComponent 8/ColorSpace/DeviceGray')})
+t('again_larger', [(5 + 10 * i, 250, W3 if i % 2 else B0) for i in (3, 12, 25, 40)], _at((5, 0, 0), (5, 9, 0), (5, 20, 0), (500, 0, 0)),
+  b'/XObject<</I 5 0 R>>', {5: _im(500, 500, (bytes(10) + bytes([255] * 10)) * 25 * 500, b'/BitsPerComponent 8/ColorSpace/DeviceGray')})
+t('again_other_ink', [(60, 440, (255, 0, 0)), (440, 60, (0, 0, 255))], b'1 0 0 rg ' + _at((120, 0, 0), (120, 0, 200), (120, 200, 0)) + b' 0 0 1 rg ' + _at((120, 380, 380)),
+  b'/XObject<</I 5 0 R>>', {5: _im(8, 8, bytes(8), b'/ImageMask true/BitsPerComponent 1')})
+t('again_other_default', [(60, 440, (90, 90, 90)), (440, 60, (255, 0, 0))], _at((120, 0, 0), (120, 0, 200), (120, 200, 0)) + b' /X Do', b'/XObject<</I 5 0 R/X 6 0 R>>',
+  {5: _im(2, 2, bytes([90] * 4), b'/BitsPerComponent 8/ColorSpace/DeviceGray'), 8: dn(1), 9: sep(b'{pop 1 0 0}', 1),
+   6: S(_at((120, 380, 380)), b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Resources<</ColorSpace<</DefaultGray 8 0 R>>/XObject<</I 5 0 R>>>>')})
 # After so many forms that they are no longer given the look of the page, what is painted still goes over what waits
 t('order_after_many_forms', [(250, 250, (63, 191, 127)), (450, 250, (127, 127, 255)), (30, 470, (255, 0, 0))],
   b'.9 g ' + b'\n'.join(b'q %s2 0 0 2 %g %g cm /T Do Q' % (b'.%d g ' % i if i > 29900 else b'', i % 30 * 2, i // 30 % 30 * 2) for i in range(30000)) +

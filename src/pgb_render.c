@@ -3391,6 +3391,102 @@ static uint8_t image_joins(render_ctx *rc, pgb_mat ctm, bool by_area) {
     return joins;
 }
 
+/* ============================================================================
+ * Images that come again. The first time one is seen it is drawn as it comes. The second time in a page it is left ready to be laid,
+ * with more points than are needed for that, and from then on that is what is laid: nothing is decoded again. One that was in an
+ * earlier page is kept just as it was drawn, for another where it is seen at the same size. So a page comes out the same whatever
+ * was drawn before it
+ * ============================================================================ */
+enum { KEPT_IMAGE_MOST = 64 << 20, KEPT_IMAGES_ROOM = 160 << 20 };
+
+typedef struct image_use {
+    int num; /* 0: nothing of it is kept */
+    uint32_t color;
+    bool blocks, again, keeps;
+    double seen_w, seen_h;
+} image_use;
+
+static bool sees_no_resources(const pgb_obj *cs) {
+    static const char *const own[] = { "DeviceGray", "DeviceRGB", "DeviceCMYK" };
+    if (!cs || cs->type != PGB_OBJ_NAME) return true;
+    for (int i = 0; i < 3; i++) if (strcmp(cs->u.name, own[i]) == 0) return true;
+    return false;
+}
+
+static image_use image_seen(render_ctx *rc, const pgb_obj *img, bool stencil, double seen_w, double seen_h) {
+    pgb_doc *const doc = rc->doc;
+    const int num = img->type == PGB_OBJ_STREAM ? img->u.stm.obj_num : 0;
+    image_use u = { .seen_w = seen_w, .seen_h = seen_h };
+    if (num <= 0 || pgb_in_parallel() || !(seen_w > 0.0 && seen_h > 0.0 && seen_w < 1e6 && seen_h < 1e6)) return u;
+    if (!stencil) {
+        pgb_cs *const *const def = def_spaces(rc);
+        if (def[0] || def[1] || def[2] || !sees_no_resources(pgb_dict_val(doc, img, "ColorSpace"))) return u;
+    }
+    const unsigned slot = (unsigned)num % (sizeof(doc->image_uses) / sizeof(doc->image_uses[0]));
+    if (doc->image_uses[slot].num != num) {
+        memset(&doc->image_uses[slot], 0, sizeof(doc->image_uses[slot]));
+        doc->image_uses[slot].num = num;
+        doc->image_uses[slot].page_seq = doc->page_seq;
+    } else if (doc->image_uses[slot].page_seq != doc->page_seq) {
+        doc->image_uses[slot].page_seq = doc->page_seq;
+        doc->image_uses[slot].here = 0;
+        doc->image_uses[slot].before = true;
+    }
+    const gs_state *const g = &rc->stk[rc->sp];
+    u.num = num;
+    u.blocks = doc->placed_nesting > 0;
+    u.color = stencil ? (uint32_t)pgb_f2u8(g->fr) << 16 | (uint32_t)pgb_f2u8(g->fg) << 8 | pgb_f2u8(g->fb) : 0u;
+    u.again = ++doc->image_uses[slot].here > 1;
+    u.keeps = u.again || doc->image_uses[slot].before;
+    return u;
+}
+
+static pgb_kept_image *image_kept(pgb_doc *doc, const image_use *u) {
+    for (int i = 0; u->num > 0 && u->keeps && i < PGB_KEPT_IMAGES; i++) {
+        pgb_kept_image *const k = &doc->kept_images[i];
+        if (k->num != u->num || k->color != u->color || k->blocks != u->blocks || k->again != u->again) continue;
+        if (u->again ? k->page_seq != doc->page_seq : k->seen_w != u->seen_w || k->seen_h != u->seen_h) continue;
+        if (u->again && !k->all && (u->seen_w > 2.0 * k->seen_w || u->seen_h > 2.0 * k->seen_h)) continue;
+        k->last = ++doc->kept_images_now;
+        return k;
+    }
+    return NULL;
+}
+
+static void kept_image_drop(pgb_doc *doc, pgb_kept_image *k) {
+    free(k->rgba);
+    doc->kept_images_bytes -= k->num ? (size_t)k->w * (size_t)k->h * 4u : 0u;
+    memset(k, 0, sizeof(*k));
+}
+
+/* Takes the pixels of s, or false: it is still of the caller */
+static bool image_keep(pgb_doc *doc, const image_use *u, pgb_surface *s, bool all) {
+    const size_t bytes = (size_t)s->w * (size_t)s->h * 4u;
+    if (bytes > KEPT_IMAGE_MOST) return false;
+    pgb_kept_image *to = NULL;
+    for (int i = 0; i < PGB_KEPT_IMAGES; i++) {
+        pgb_kept_image *const k = &doc->kept_images[i];
+        if (k->num == u->num && k->color == u->color && k->blocks == u->blocks && k->again == u->again) kept_image_drop(doc, k);
+    }
+    while (!to || doc->kept_images_bytes + bytes > KEPT_IMAGES_ROOM) {
+        pgb_kept_image *oldest = NULL;
+        to = NULL;
+        for (int i = 0; i < PGB_KEPT_IMAGES; i++) {
+            pgb_kept_image *const k = &doc->kept_images[i];
+            if (!k->num) to = k;
+            else if (!oldest || k->last < oldest->last) oldest = k;
+        }
+        if (to && doc->kept_images_bytes + bytes <= KEPT_IMAGES_ROOM) break;
+        kept_image_drop(doc, oldest);
+    }
+    *to = (pgb_kept_image){ .num = u->num, .color = u->color, .page_seq = doc->page_seq, .blocks = u->blocks, .again = u->again, .all = all,
+                            .w = s->w, .h = s->h, .seen_w = u->seen_w, .seen_h = u->seen_h, .rgba = s->rgba, .last = ++doc->kept_images_now };
+    doc->kept_images_bytes += bytes;
+    return true;
+}
+
+static int lay_image(render_ctx *rc, const pgb_obj *img_obj, pgb_surface src, bool owned, bool is_image_mask, const double seen_box[4]);
+
 static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int64_t iw = 0, ih = 0, bpc = 8;
     pgb_obj_as_int(pgb_dict_val(rc->doc, img_obj, "Width"), &iw);
@@ -3437,7 +3533,26 @@ static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         }
     }
 
-    const double seen_w = hypot(ctm.a, ctm.b), seen_h = hypot(ctm.c, ctm.d);
+    double seen_w = hypot(ctm.a, ctm.b), seen_h = hypot(ctm.c, ctm.d);
+    const double seen_box[4] = { bx0, by0, bx1, by1 };
+    const image_use use = long_axis ? (image_use){ 0 } : image_seen(rc, img_obj, is_image_mask, seen_w, seen_h);
+    const pgb_kept_image *const was = image_kept(rc->doc, &use);
+    if (was) return lay_image(rc, img_obj, (pgb_surface){ .w = was->w, .h = was->h, .rgba = was->rgba }, false, is_image_mask, seen_box);
+    /* All the samples it has, or those of its mask if they are more. It is left with enough of them for twice the size */
+    int64_t all_w = iw, all_h = ih;
+    static const char *const masks[] = { "SMask", "Mask" };
+    for (int i = 0; i < 2 && use.keeps; i++) {
+        const pgb_obj *const m = pgb_dict_val(rc->doc, img_obj, masks[i]);
+        int64_t mw = 0, mh = 0;
+        if (!m || m->type != PGB_OBJ_STREAM) continue;
+        pgb_obj_as_int(pgb_dict_val(rc->doc, m, "Width"), &mw);
+        pgb_obj_as_int(pgb_dict_val(rc->doc, m, "Height"), &mh);
+        all_w = PGB_MAX(all_w, mw);
+        all_h = PGB_MAX(all_h, mh);
+    }
+    const double enough = (double)samples_enough(all_w, 2.0 * seen_w) * (double)samples_enough(all_h, 2.0 * seen_h);
+    const bool again = use.again && enough * 4.0 <= KEPT_IMAGE_MOST;
+    if (again) { seen_w *= 2.0; seen_h *= 2.0; }
 
     /* JPEG and JPEG 2000 data carry their own geometry, which wins over the dictionary's */
     uint8_t *dec = NULL; size_t dlen = 0;
@@ -3544,11 +3659,13 @@ static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     /* General axis-aligned streaming giant image path: supports ALL 8 dihedral orientations
      * (0/90/180/270 + flip), arbitrary margins/positions, linear /Decode, and viewport/clip row skip! */
     double x0, y0, x1, y1;
-    pgb_mat_apply(ctm, 0.0, 0.0, &x0, &y0);
-    pgb_mat_apply(ctm, 1.0, 1.0, &x1, &y1);
-    bool aa_norm = (fabs(ctm.b) < 1e-4 && fabs(ctm.c) < 1e-4);
-    bool aa_swap = (!aa_norm && fabs(ctm.a) < 1e-4 && fabs(ctm.d) < 1e-4);
-    bool axis_aligned = ctm_is_upright(ctm);
+    int64_t few_w = samples_enough(iw, seen_w), few_h = samples_enough(ih, seen_h);
+    const pgb_mat to = again ? (pgb_mat){ (double)few_w, 0.0, 0.0, -(double)few_h, 0.0, (double)few_h } : ctm; /* one to be kept, onto pixels of its own */
+    pgb_mat_apply(to, 0.0, 0.0, &x0, &y0);
+    pgb_mat_apply(to, 1.0, 1.0, &x1, &y1);
+    bool aa_norm = (fabs(to.b) < 1e-4 && fabs(to.c) < 1e-4);
+    bool aa_swap = (!aa_norm && fabs(to.a) < 1e-4 && fabs(to.d) < 1e-4);
+    const bool axis_aligned = ctm_is_upright(ctm);
     uint64_t total_px = (uint64_t)iw * (uint64_t)ih;
     double rx0 = fmin(x0, x1), rx1 = fmax(x0, x1);
     double ry0 = fmin(y0, y1), ry1 = fmax(y0, y1);
@@ -3556,12 +3673,15 @@ static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int oy0 = pgb_ifloor(ry0 + 1e-6), oy1 = pgb_iceil(ry1 - 1e-6);
     int dw = ox1 - ox0, dh = oy1 - oy0;
 
-    if (!rc->grp && bpc == 8 && cs_simple && !has_img_mask && axis_aligned && total_px >= 4000000ULL &&
+    if ((again || (!rc->grp && axis_aligned)) && bpc == 8 && cs_simple && !has_img_mask && total_px >= 4000000ULL &&
         dw >= 1 && dh >= 1 && dw <= 16384 && dh <= 16384) {
+        pgb_surface own = again ? pgb_surface_create((int)few_w, (int)few_h, 0) : (pgb_surface){ 0 };
+        pgb_surface *const onto = again ? &own : rc->surf;
+        if (!onto->rgba && !onto->rgba16) { free(dec); free(info.alpha); pgb_cs_free(rc->doc, cs); return -1; }
         const pgb_icc *icc = cs ? pgb_cs_profile(cs) : NULL; /* it outlives the space */
         pgb_cs_free(rc->doc, cs);
         free(info.alpha);
-        if (ox1 <= 0 || ox0 >= rc->surf->w || oy1 <= 0 || oy0 >= rc->surf->h) { free(dec); return 0; }
+        if (ox1 <= 0 || ox0 >= onto->w || oy1 <= 0 || oy0 >= onto->h) { free(dec); return 0; }
         giant_img_ctx gi;
         memset(&gi, 0, sizeof(gi));
         gi.src_w = (int)iw;
@@ -3577,23 +3697,23 @@ static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         gi.icc = icc;
         gi.src_row_bytes = (size_t)iw * (size_t)ncomp;
         if (!aa_swap) {
-            gi.flip_x = (ctm.a < 0.0);
-            gi.flip_y = (ctm.d > 0.0);
+            gi.flip_x = (to.a < 0.0);
+            gi.flip_y = (to.d > 0.0);
         } else {
-            gi.flip_x = (ctm.b < 0.0);
-            gi.flip_y = (ctm.c > 0.0);
+            gi.flip_x = (to.b < 0.0);
+            gi.flip_y = (to.c > 0.0);
         }
         gi.has_decode = !decode_identity;
         for (int i = 0; i < 8; i++) gi.dec[i] = dec_bounds[i];
-        gi.dst = rc->surf;
-        gi.alpha = g->ca;
-        gi.bm = g->bm;
-        gi.smask = g->smask;
+        gi.dst = onto;
+        gi.alpha = again ? 1.0 : g->ca;
+        gi.bm = again ? PGB_BM_NORMAL : g->bm;
+        gi.smask = again ? NULL : g->smask;
 
         /* Compute visible dy range [vis_dy0, vis_dy1) against viewport & optional rect clip */
         int v_lo = 0, v_hi = gi.bin_y_cnt;
-        int clip_lo_px = 0, clip_hi_px = aa_swap ? rc->surf->w : rc->surf->h;
-        if (rc->surf->clip && g->clip_is_rect) {
+        int clip_lo_px = 0, clip_hi_px = aa_swap ? onto->w : onto->h;
+        if (onto->clip && g->clip_is_rect) {
             int clo = pgb_ifloorf(aa_swap ? g->clip_x0 : g->clip_y0);
             int chi = pgb_iceilf(aa_swap ? g->clip_x1 : g->clip_y1);
             if (clo > clip_lo_px) clip_lo_px = clo;
@@ -3627,10 +3747,11 @@ static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
             free(gi.edge_x); free(gi.edge_y); free(gi.cov_x); free(gi.cov_y);
             pthread_mutex_destroy(&gi.mu);
             free(dec);
+            pgb_surface_free(&own);
             return -1;
         }
 
-        pgb_surface_begin_u8_write(rc->surf);
+        pgb_surface_begin_u8_write(onto);
         pgb_surface_mark_dirty_full(gi.dst);
         pgb_flate_src f = { .fd = -1 };
         const bool flate = !dec && pgb_flate_open(rc->doc, img_obj, rc->nthreads, &f);
@@ -3661,11 +3782,12 @@ static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
         pthread_mutex_destroy(&gi.mu);
         free(gi.edge_x); free(gi.edge_y);
         free(gi.cov_x); free(gi.cov_y);
-        return 0;
+        if (!again) return 0;
+        const bool stays = image_keep(rc->doc, &use, &own, few_w == all_w && few_h == all_h);
+        return lay_image(rc, img_obj, own, !stays, is_image_mask, seen_box);
     }
 
     /* General small image, ImageMask, Color-Key Mask, & Image /SMask path */
-    int64_t few_w = samples_enough(iw, seen_w), few_h = samples_enough(ih, seen_h);
     const size_t packed_row = ((size_t)iw * (size_t)ncomp * (size_t)bpc + 7u) / 8u;
     pgb_obj *own_mask = pgb_dict_val(rc->doc, img_obj, "Mask"), *own_smask = pgb_dict_val(rc->doc, img_obj, "SMask");
     const bool shrinks = (total_px >= 4000000ULL || !axis_aligned) && (uint64_t)few_w * (uint64_t)few_h * 4u <= total_px && !info.alpha &&
@@ -4012,6 +4134,29 @@ static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     if (mk_owned) pgb_obj_free(img_mk);
     pgb_cs_free(rc->doc, cs);
 
+    if (again) {
+        const int w = (int)samples_enough(iw, seen_w), h = (int)samples_enough(ih, seen_h);
+        pgb_surface less = { 0 };
+        if ((uint64_t)w * (uint64_t)h * 2u <= (uint64_t)iw * (uint64_t)ih) less = pgb_surface_create(w, h, 0);
+        if (less.rgba) {
+            src.is_image = true;
+            pgb_composite_surface(&less, &src, (pgb_mat){ (double)w / (double)iw, 0.0, 0.0, (double)h / (double)ih, 0.0, 0.0 }, 1.0, PGB_BM_NORMAL,
+                                  NULL, rc->nthreads);
+            pgb_surface_free(&src);
+            src = less;
+        }
+    }
+    const bool stays = use.keeps && (again || !use.again) && image_keep(rc->doc, &use, &src, src.w >= all_w && src.h >= all_h);
+    return lay_image(rc, img_obj, src, !stays, is_image_mask, seen_box);
+}
+
+/* Lays the samples of an image, `owned` if they are to be freed, within the box it is seen in */
+static int lay_image(render_ctx *rc, const pgb_obj *img_obj, pgb_surface src, bool owned, bool is_image_mask, const double seen_box[4]) {
+    const gs_state *const g = &rc->stk[rc->sp];
+    const pgb_mat ctm = g->ctm;
+    const double bx0 = seen_box[0], by0 = seen_box[1], bx1 = seen_box[2], by1 = seen_box[3];
+    int64_t iw = src.w, ih = src.h;
+
     /* Enlarged samples are flat boxes unless /Interpolate asks for smoothing (§8.9.5.3): axis-aligned
      * images are sampled directly by exact box area in comp_surf_task with zero temporary allocation. */
     pgb_obj *ip = pgb_dict_val(rc->doc, img_obj, "Interpolate");
@@ -4034,8 +4179,9 @@ static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
                         for (int64_t x = 0; x < iw; x++, s += 4) for (int k = 0; k < rx; k++, p += 4) memcpy(p, s, 4);
                         for (int k = 1; k < ry; k++) memcpy(d + (size_t)k * row, d, row);
                     }
-                    pgb_surface_free(&src);
+                    if (owned) pgb_surface_free(&src);
                     src = big;
+                    owned = true;
                     iw = big.w;
                     ih = big.h;
                 }
@@ -4089,7 +4235,7 @@ static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     } else {
         pgb_composite_surface(rc->surf, &src, src_to_dst, g->ca, g->bm, g->smask, rc->nthreads);
     }
-    pgb_surface_free(&src);
+    if (owned) pgb_surface_free(&src);
     return 0;
 }
 

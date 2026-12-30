@@ -4245,11 +4245,15 @@ static void reset_document_tables(pgb_doc *doc) {
     }
     doc->tex_cache_len = 0;
     for (int i = 0; i < doc->small_masks_len; i++) free(doc->small_masks[i].data);
+    for (int i = 0; i < PGB_KEPT_IMAGES; i++) free(doc->kept_images[i].rgba);
     for (int i = 0; i < PGB_KEPT_FORMS; i++) {
         free(doc->kept_forms[i].rgba);
         free(doc->kept_forms[i].drawn);
     }
     memset(doc->kept_forms, 0, sizeof(doc->kept_forms));
+    memset(doc->kept_images, 0, sizeof(doc->kept_images));
+    memset(doc->image_uses, 0, sizeof(doc->image_uses));
+    doc->kept_images_bytes = 0;
     doc->small_masks_len = 0;
     for (int i = 0; i < doc->smask_cache_len; i++) free(doc->smask_cache[i].mask);
     doc->smask_cache_len = 0;
@@ -4726,11 +4730,15 @@ void pgb_close(pgb_doc *doc) {
         free(doc->smask_cache[i].mask);
     }
     for (int i = 0; i < doc->small_masks_len; i++) free(doc->small_masks[i].data);
+    for (int i = 0; i < PGB_KEPT_IMAGES; i++) free(doc->kept_images[i].rgba);
     for (int i = 0; i < PGB_KEPT_FORMS; i++) {
         free(doc->kept_forms[i].rgba);
         free(doc->kept_forms[i].drawn);
     }
     memset(doc->kept_forms, 0, sizeof(doc->kept_forms));
+    memset(doc->kept_images, 0, sizeof(doc->kept_images));
+    memset(doc->image_uses, 0, sizeof(doc->image_uses));
+    doc->kept_images_bytes = 0;
     pgb_obj_free(doc->last_res_inline);
     kept_clear(doc);
     for (int i = 0; i < doc->fast_slabs_len; i++) free(doc->fast_slabs[i]);

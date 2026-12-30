@@ -449,6 +449,19 @@ typedef struct pgb_form_look {
     int w, h, line_cap, line_join;
     char fill_cs[64], stroke_cs[64];
 } pgb_form_look;
+/* An image with its mask and its colours, at the size it was left with to be laid */
+enum { PGB_KEPT_IMAGES = 64 };
+typedef struct pgb_kept_image {
+    int num;               /* 0: there is none */
+    uint32_t color, page_seq;
+    bool blocks, again;    /* again: with points enough to be seen up to twice as large, for the rest of the page */
+    bool all;              /* it has every sample */
+    int w, h;
+    double seen_w, seen_h;
+    uint8_t *rgba;
+    uint64_t last;
+} pgb_kept_image;
+
 typedef struct pgb_kept_form {
     int obj_num;
     bool never; /* it depends on what is under it, or on the page */
@@ -596,6 +609,11 @@ struct pgb_doc {
     /* Masks of images, reduced to about the size they are seen at */
     struct { int num, w, h; uint8_t *data; } small_masks[8];
     int small_masks_len;
+    /* Images that come again, ready to be laid: see image_kept */
+    pgb_kept_image kept_images[PGB_KEPT_IMAGES];
+    size_t kept_images_bytes;
+    uint64_t kept_images_now;
+    struct { int num; uint32_t page_seq, here; bool before; } image_uses[256];
     pgb_kept_form kept_forms[PGB_KEPT_FORMS];
     int kept_forms_next;
 
