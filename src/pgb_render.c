@@ -6020,7 +6020,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     const bool shape_plane = is_group && needs_shape && !intrinsic_plane;
     const bool needs_far_group = intrinsic_plane || shape_plane;
     /* What the content before it left for later must be on the page before anything reads or writes it here */
-#define SETTLE_DST() do { if (from && from->surf == dst) later_settle(from); } while (0)
+    render_ctx *const caller = from; /* whose waiting list goes first, whatever look the form is given */
+#define SETTLE_DST() do { if (caller && caller->surf == dst) later_settle(caller); } while (0)
     if (needs_far_group) {
         if (doc->shape_failed) return -1;
         SETTLE_DST();
@@ -6450,13 +6451,13 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             pgb_surface_free(&obj);
         }
     } else {
-        if (from && from->surf == dst && from->later && !from->clip_pending) {
-            const gs_state *const g = &from->stk[from->sp];
+        if (caller && caller->surf == dst && caller->later && !caller->clip_pending) {
+            const gs_state *const g = &caller->stk[caller->sp];
             free(tex.clip);
             tex.clip = NULL;
-            field_close(from);
-            if (pgb_later_laid(from->later, dst, from->clip_ref, &tex, owned_tex, tex_to_dst, alpha, bm, smask, smask == g->smask ? g->smask_ref : NULL)) {
-                from->later_waits = true;
+            field_close(caller);
+            if (pgb_later_laid(caller->later, dst, caller->clip_ref, &tex, owned_tex, tex_to_dst, alpha, bm, smask, smask == g->smask ? g->smask_ref : NULL)) {
+                caller->later_waits = true;
                 return 0;
             }
         }

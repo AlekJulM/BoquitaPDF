@@ -653,6 +653,13 @@ t('image_mask_overrides', [(100, 100, (255, 0, 0)), (100, 400, (255, 0, 0)), (35
 # A line of no length with round ends is a dot, translucent too, and by itself or closed
 t('dots_translucent', [(100, 400, (255, 128, 128)), (300, 400, (255, 128, 128)), (100, 200, W3), (300, 200, (255, 128, 128))],
   b'/A gs 1 J 4 w 1 0 0 RG 101 99 m 101 99 l S 301 99 m h S 101 299 m S 301 299 m 301 299 l 301 299 l S', b'/ExtGState<</A<</CA .5>>>>')
+# After so many forms that they are no longer given the look of the page, what is painted still goes over what waits
+t('order_after_many_forms', [(250, 250, (63, 191, 127)), (450, 250, (127, 127, 255)), (30, 470, (255, 0, 0))],
+  b'.9 g ' + b'\n'.join(b'q %s2 0 0 2 %g %g cm /T Do Q' % (b'.%d g ' % i if i > 29900 else b'', i % 30 * 2, i // 30 % 30 * 2) for i in range(30000)) +
+  b' /A gs 0 0 1 rg 100 100 380 300 re f /G Do',
+  b'/ExtGState<</A<</ca .5>>>>/XObject<</T 5 0 R/G 6 0 R>>',
+  {5: S(b'1 0 0 rg -9 -9 18 18 re f', b'/Type/XObject/Subtype/Form/BBox[0 0 1.2 1.2]/Resources<<>>'),
+   6: S(b'0 1 0 rg 200 200 100 100 re f', b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/I true>>/Resources<<>>')})
 # Blanks after the keyword of a stream are not data, unless no line ends there
 for i, sep in enumerate((b' \r\n', b' \n', b'\t \r\n')):
     c = flate(b'1 0 0 rg 0 0 500 500 re f')
