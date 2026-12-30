@@ -94,22 +94,34 @@ static uint32_t from_utf16(uint32_t code, int n) {
     return n == 4 ? 0x10000u + (((code >> 16) - 0xD800u) << 10) + ((code & 0xFFFFu) - 0xDC00u) : code;
 }
 
-enum { ORDERINGS = 4, CIDS = 32768 };
-static const char *const k_ordering[ORDERINGS][2] = {
-    { "GB1", "UniGB-UTF16-H" }, { "CNS1", "UniCNS-UTF16-H" }, { "Japan1", "UniJIS-UTF16-H" }, { "Korea1", "UniKS-UTF16-H" },
+enum { ORDERINGS = 4, CIDS = 32768, TEXT_MAPS = 5 };
+/* The map that says what the CIDs are, and those for what it leaves out: vertical forms, and the letters of half a width,
+ * which some collections give only to the codes of one byte */
+static const char *const k_ordering[ORDERINGS][1 + TEXT_MAPS] = {
+    { "GB1", "UniGB-UTF16-H", "UniGB-UCS2-H", "GBK-EUC-H", "UniGB-UTF16-V" },
+    { "CNS1", "UniCNS-UTF16-H", "UniCNS-UCS2-H", "ETen-B5-H", "UniCNS-UTF16-V" },
+    { "Japan1", "UniJIS-UTF16-H", "UniJIS-UCS2-HW-H", "UniJIS2004-UTF16-H", "90ms-RKSJ-H", "UniJIS-UTF16-V" },
+    { "Korea1", "UniKS-UTF16-H", "UniKS-UCS2-H", "KSCms-UHC-HW-H", "UniKS-UTF16-V" },
 };
 static uint32_t *g_text[ORDERINGS];
 static pthread_once_t g_text_once[ORDERINGS] = { PTHREAD_ONCE_INIT, PTHREAD_ONCE_INIT, PTHREAD_ONCE_INIT, PTHREAD_ONCE_INIT };
 
 /* Of the characters with the same CID, the first that is not a radical, which look like the ideograph */
 static void text_of(int k) {
-    const pgb_predef *const t = pgb_predef_cmap(k_ordering[k][1]);
-    uint32_t *const text = t ? (uint32_t *)calloc(CIDS, sizeof(uint32_t)) : NULL;
-    for (int i = 0; text && i < t->len; i++) {
-        const cmap_span *const s = &t->span[i];
-        for (uint32_t j = 0; j <= s->hi - s->lo && s->cid + j < CIDS; j++) {
-            uint32_t *const out = &text[s->cid + j];
-            if (!*out || (*out >= 0x2E80 && *out <= 0x2FDF)) *out = from_utf16(s->lo + j, s->n);
+    uint32_t *const text = (uint32_t *)calloc(CIDS, sizeof(uint32_t));
+    for (int m = 1; text && m <= TEXT_MAPS && k_ordering[k][m]; m++) {
+        const pgb_predef *const t = pgb_predef_cmap(k_ordering[k][m]);
+        const bool unicode = strncmp(k_ordering[k][m], "Uni", 3) == 0;
+        for (int i = 0; t && i < t->len; i++) {
+            const cmap_span *const s = &t->span[i];
+            if (!unicode && s->n != 1) continue;
+            for (uint32_t j = 0; j <= s->hi - s->lo && s->cid + j < CIDS; j++) {
+                uint32_t *const out = &text[s->cid + j], code = s->lo + j;
+                if (s->cid + j == 0 || (*out && !(m == 1 && *out >= 0x2E80 && *out <= 0x2FDF))) continue;
+                if (unicode) *out = from_utf16(code, s->n);
+                else if (code < 0x7F) *out = code;
+                else if (code > 0xA0 && code < 0xE0 && k == 2) *out = 0xFF61u + (code - 0xA1u); /* katakana */
+            }
         }
     }
     g_text[k] = text;

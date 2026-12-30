@@ -653,6 +653,12 @@ t('image_mask_overrides', [(100, 100, (255, 0, 0)), (100, 400, (255, 0, 0)), (35
 # A line of no length with round ends is a dot, translucent too, and by itself or closed
 t('dots_translucent', [(100, 400, (255, 128, 128)), (300, 400, (255, 128, 128)), (100, 200, W3), (300, 200, (255, 128, 128))],
   b'/A gs 1 J 4 w 1 0 0 RG 101 99 m 101 99 l S 301 99 m h S 101 299 m S 301 299 m 301 299 l 301 299 l S', b'/ExtGState<</A<</CA .5>>>>')
+# A font that is not in the file, by the CIDs of its letters of half a width: an I in each of the four collections
+for n, (ordering, cid) in enumerate(((b'Japan1', 272), (b'GB1', 854), (b'CNS1', 13689), (b'Korea1', 8135))):
+    t('half_width_%d' % n, [(x, 260, B0) for x in (100,)] + [(30, 260, W3), (300, 260, W3)], b'BT /F 400 Tf 1 0 0 1 0 100 Tm <%04X> Tj ET' % cid, b'/Font<</F 5 0 R>>',
+      {5: b'<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H/DescendantFonts[6 0 R]>>',
+       6: b'<</Type/Font/Subtype/CIDFontType2/BaseFont/X/FontDescriptor 7 0 R/CIDSystemInfo<</Registry(Adobe)/Ordering(%s)/Supplement 2>>/DW 500>>' % ordering,
+       7: b'<</Type/FontDescriptor/FontName/X/Flags 4/FontBBox[0 -200 1000 900]/StemV 87/ItalicAngle 0/CapHeight 700/Ascent 860/Descent -140>>'})
 # After so many forms that they are no longer given the look of the page, what is painted still goes over what waits
 t('order_after_many_forms', [(250, 250, (63, 191, 127)), (450, 250, (127, 127, 255)), (30, 470, (255, 0, 0))],
   b'.9 g ' + b'\n'.join(b'q %s2 0 0 2 %g %g cm /T Do Q' % (b'.%d g ' % i if i > 29900 else b'', i % 30 * 2, i // 30 % 30 * 2) for i in range(30000)) +
