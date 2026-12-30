@@ -137,6 +137,9 @@ jobs:
       - name: A clip is not for what was painted before it
         run: /tmp/venv/bin/python3 tests/waiting.py /tmp/boquita-bin/boquitapdf
 
+      - name: Curves with cusps, loops and ends that meet
+        run: /tmp/venv/bin/python3 tests/curves.py /tmp/boquita-bin/boquitapdf
+
       - name: Paths filled and stroked at once
         run: /tmp/venv/bin/python3 tests/both.py /tmp/boquita-bin/boquitapdf
 
