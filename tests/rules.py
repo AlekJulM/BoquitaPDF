@@ -659,6 +659,9 @@ for n, (ordering, cid) in enumerate(((b'Japan1', 272), (b'GB1', 854), (b'CNS1', 
       {5: b'<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H/DescendantFonts[6 0 R]>>',
        6: b'<</Type/Font/Subtype/CIDFontType2/BaseFont/X/FontDescriptor 7 0 R/CIDSystemInfo<</Registry(Adobe)/Ordering(%s)/Supplement 2>>/DW 500>>' % ordering,
        7: b'<</Type/FontDescriptor/FontName/X/Flags 4/FontBBox[0 -200 1000 900]/StemV 87/ItalicAngle 0/CapHeight 700/Ascent 860/Descent -140>>'})
+# The same clip set again: what is painted within it covers what was painted before, up to its border
+_cut = b'q 10.4 10.4 479.2 479.2 re W n '
+t('clip_set_again', [(10, 250, W3), (250, 10, W3), (489, 250, W3), (250, 489, W3)], _cut + b'0 0 .3 rg ' + F + b' Q ' + _cut + b'1 g ' + F + b' Q')
 # After so many forms that they are no longer given the look of the page, what is painted still goes over what waits
 t('order_after_many_forms', [(250, 250, (63, 191, 127)), (450, 250, (127, 127, 255)), (30, 470, (255, 0, 0))],
   b'.9 g ' + b'\n'.join(b'q %s2 0 0 2 %g %g cm /T Do Q' % (b'.%d g ' % i if i > 29900 else b'', i % 30 * 2, i // 30 % 30 * 2) for i in range(30000)) +

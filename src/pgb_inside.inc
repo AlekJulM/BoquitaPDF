@@ -253,6 +253,28 @@ void pgb_inside_set(pgb_surface *s, const uint8_t color[4]) {
     }
 }
 
+/* The same of a clip that is a rectangle and is no longer there */
+void pgb_inside_set_box(pgb_surface *s, uint32_t id, const float box[4], const uint8_t color[4]) {
+    if (!s->inside || !s->rgba || s->rgba16) return;
+    const int x0 = PGB_MAX(pgb_ifloorf(box[0]), 0), x1 = PGB_MIN(pgb_iceilf(box[2]), s->w);
+    const int y0 = PGB_MAX(pgb_ifloorf(box[1]), 0), y1 = PGB_MIN(pgb_iceilf(box[3]), s->h);
+    const bool part[4] = { box[0] > (float)x0, box[1] > (float)y0, box[2] < (float)x1, box[3] < (float)y1 };
+    for (int y = y0; y < y1; y++) {
+        const bool all = (y == y0 && part[1]) || (y == y1 - 1 && part[3]);
+        for (int x = x0; x < x1; x++) {
+            if (!all && !(x == x0 && part[0]) && !(x == x1 - 1 && part[2])) {
+                if (x < x1 - 2) x = x1 - 2; /* nothing until the other side */
+                continue;
+            }
+            inside_px *const p = inside_at(s->inside, x, y);
+            if (!p) return;
+            p->clip = id;
+            memcpy(&p->seen, s->rgba + ((size_t)y * (size_t)s->w + (size_t)x) * 4u, 4);
+            for (int k = 0; k < 4; k++) p->q[k] = (int16_t)(color[k] * INSIDE_ONE);
+        }
+    }
+}
+
 /* What is inside of a pixel, as far as it is known, premultiplied; and what it is from now on, for the bytes the page has */
 bool pgb_inside_get(const pgb_surface *s, int x, int y, float q[4]) {
     uint32_t page;

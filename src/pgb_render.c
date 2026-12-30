@@ -164,12 +164,25 @@ static void rim_free(pgb_rim *rim) {
 
 const float *pgb_mask_ref_edges(const pgb_mask_ref *m) { return m->thin ? m->edge : NULL; }
 
+/* The same rectangle is the same clip, however it came to be: what is known of the inside of its pixels goes on */
+static uint32_t rect_id(const float e[4]) {
+    uint64_t v = 0x9E3779B97F4A7C15ULL;
+    for (int k = 0; k < 4; k++) {
+        uint32_t bits;
+        memcpy(&bits, &e[k], sizeof(bits));
+        v = (v ^ bits) * 0x9FB21C651E98DF25ULL;
+        v ^= v >> 32;
+    }
+    return (uint32_t)v ? (uint32_t)v : 1u;
+}
+
 /* What the mask is now: a rectangle that ends there, or something else */
 static void mask_is_rect(pgb_mask_ref *m, bool rect, float x0, float y0, float x1, float y1) {
     const float e[4] = { x0, y0, x1, y1 };
     m->thin = false;
     memcpy(m->edge, e, sizeof(e));
     for (int k = 0; k < 4; k++) m->thin |= rect && fabsf(e[k] - rintf(e[k])) > 1.0f / 512.0f;
+    if (m->thin && !atomic_load_explicit(&m->rim, memory_order_relaxed)) m->id = rect_id(e);
 }
 
 pgb_rim *pgb_mask_ref_rim(pgb_mask_ref *m) {
@@ -1356,10 +1369,11 @@ static inline void materialize_lt_if_active(render_ctx *rc, bool need_clip_mask)
         } else {
             const pgb_lt_mask want = { lt_mask_room, &rc->clip_ref };
             uint8_t color[4];
-            const bool known = need_clip_mask && pgb_clip_lt_color(rc->lt, color);
+            const bool known = (need_clip_mask || (ink && rc->lt_is_box)) && pgb_clip_lt_color(rc->lt, color);
             pgb_clip_lt_materialize(rc->lt, rc->surf, need_clip_mask ? &want : NULL);
             if (need_clip_mask) rc_apply_clip(rc);
-            if (known) pgb_inside_set(rc->surf, color);
+            if (known && need_clip_mask) pgb_inside_set(rc->surf, color);
+            else if (known) pgb_inside_set_box(rc->surf, rect_id(rc->lt_box), rc->lt_box, color); /* it may be set again */
         }
         if (need_clip_mask && rc->lt_is_box) {
             for (int k = rc->lt_base_sp; k <= rc->sp; k++) {
