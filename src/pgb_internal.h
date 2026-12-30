@@ -1001,6 +1001,7 @@ static inline void pgb_surface_begin_u8_write(pgb_surface *s) {
     }
 }
 
+void pgb_blend_row(uint8_t *dst, const uint8_t *src, int n, pgb_blend_mode bm); /* premultiplied, as pgb_composite_pixel_premul */
 void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa,
                                 pgb_blend_mode bm);
 /* Groups that only lay other groups, blended at points: see pgb_points.inc. Matrices go between unit squares, y down */

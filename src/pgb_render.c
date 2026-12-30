@@ -4398,175 +4398,7 @@ static bool shading_is_plain(render_ctx *rc, const pgb_obj *sh, const pdf_func_t
     return ok;
 }
 
-typedef struct radial_sh_ctx {
-    pgb_surface *surf;
-    pgb_mat inv_ctm;
-    double x0, y0, r0, x1, y1, r1, dx, dy, dr, A;
-    bool ext0, ext1, concentric;
-    pdf_func_t2 f2;
-    float ca;
-    pgb_blend_mode bm;
-    bool fast_opaque;
-    const uint8_t *smask;
-    const shading_lut *lut; /* any other function or colour space */
-    px_box box;
-} radial_sh_ctx;
-
-static void radial_sh_band_task(int tile_idx, int wid, void *v) {
-    (void)wid;
-    radial_sh_ctx *c = (radial_sh_ctx *)v;
-    int rows = 16;
-    int ty0 = c->box.y0 + tile_idx * rows;
-    int ty1 = ty0 + rows;
-    if (ty1 > c->box.y1) ty1 = c->box.y1;
-    int W = c->surf->w;
-    bool n_is_15 = (fabs(c->f2.N - 1.5) < 1e-9);
-    bool n_is_1  = (fabs(c->f2.N - 1.0) < 1e-9);
-    pgb_mat m = c->inv_ctm;
-    double inv_dr = c->concentric ? (1.0 / c->dr) : 0.0;
-
-    for (int y = ty0; y < ty1; y++) {
-        uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
-        int rcx0 = 0, rcx1 = W;
-        const uint8_t *crow = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
-        if (c->surf->clip && !crow) continue;
-        int sx0 = crow ? PGB_MAX(c->box.x0, rcx0) : c->box.x0;
-        int sx1 = crow ? PGB_MIN(c->box.x1, rcx1) : c->box.x1;
-        if (sx0 >= sx1) continue;
-        const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
-        double py = (double)y + 0.5;
-        double bx = m.c * py + m.e + m.a * ((double)sx0 + 0.5);
-        double by = m.d * py + m.f + m.b * ((double)sx0 + 0.5);
-        for (int x = sx0; x < sx1; x++, bx += m.a, by += m.b) {
-            double ox = bx - c->x0, oy = by - c->y0;
-            double t = -1.0;
-            bool valid = false;
-            if (c->concentric) {
-                double d = sqrt(ox * ox + oy * oy);
-                t = (d - c->r0) * inv_dr;
-                valid = true;
-            } else {
-                double B = 2.0 * (ox * c->dx + oy * c->dy + c->r0 * c->dr);
-                double C = ox * ox + oy * oy - c->r0 * c->r0;
-                double disc = B * B - 4.0 * c->A * C;
-                if (disc >= 0.0) {
-                    double sd = sqrt(disc);
-                    double t_hi = fabs(c->A) > 1e-12 ? ((B + sd) / (2.0 * c->A)) : (C / (B + 1e-12));
-                    double t_lo = fabs(c->A) > 1e-12 ? ((B - sd) / (2.0 * c->A)) : t_hi;
-                    if (t_hi < t_lo) { double tmp = t_hi; t_hi = t_lo; t_lo = tmp; }
-                    if (c->r0 + t_hi * c->dr >= 0.0 && ((t_hi >= 0.0 && t_hi <= 1.0) || (t_hi > 1.0 && c->ext1) || (t_hi < 0.0 && c->ext0))) {
-                        t = t_hi; valid = true;
-                    } else if (c->r0 + t_lo * c->dr >= 0.0 && ((t_lo >= 0.0 && t_lo <= 1.0) || (t_lo > 1.0 && c->ext1) || (t_lo < 0.0 && c->ext0))) {
-                        t = t_lo; valid = true;
-                    }
-                }
-            }
-            if (!valid) continue;
-            if (t < 0.0) { if (!c->ext0) continue; t = 0.0; }
-            if (t > 1.0) { if (!c->ext1) continue; t = 1.0; }
-            float r, gr, b;
-            if (c->lut) {
-                const float *lc = c->lut->c[(int)(t * c->lut->n + 0.5)];
-                r = lc[0]; gr = lc[1]; b = lc[2];
-            } else {
-                double s = n_is_1 ? t : (n_is_15 ? (t * sqrt(t)) : pow(t, c->f2.N));
-                r = (float)(c->f2.c0[0] + s * (c->f2.c1[0] - c->f2.c0[0]));
-                gr = c->f2.n_out >= 3 ? (float)(c->f2.c0[1] + s * (c->f2.c1[1] - c->f2.c0[1])) : r;
-                b = c->f2.n_out >= 3 ? (float)(c->f2.c0[2] + s * (c->f2.c1[2] - c->f2.c0[2])) : r;
-            }
-            if (c->fast_opaque) {
-                drow[x * 4 + 0] = pgb_f2u8(r);
-                drow[x * 4 + 1] = pgb_f2u8(gr);
-                drow[x * 4 + 2] = pgb_f2u8(b);
-                drow[x * 4 + 3] = 255;
-            } else {
-                float eff = c->ca;
-                if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
-                if (srow) eff *= srow[x] * (1.0f / 255.0f);
-                uint8_t sa = pgb_f2u8(eff);
-                if (sa > 0) {
-                    pgb_composite_pixel_premul(drow + x * 4,
-                                               pgb_f2u8(r * eff), pgb_f2u8(gr * eff),
-                                               pgb_f2u8(b * eff), sa, c->bm);
-                }
-            }
-        }
-    }
-}
-
-typedef struct axial_sh_ctx {
-    pgb_surface *surf;
-    pgb_mat inv_ctm;
-    double x0, y0, dx, dy, inv_len2;
-    double dom0, dom1;
-    bool ext0, ext1;
-    pdf_func_t2 f2;
-    float ca;
-    pgb_blend_mode bm;
-    const uint8_t *smask;
-    bool fast_opaque;
-    const shading_lut *lut;
-    px_box box;
-} axial_sh_ctx;
-
-static void axial_sh_band_task(int tile_idx, int wid, void *v) {
-    (void)wid;
-    axial_sh_ctx *c = (axial_sh_ctx *)v;
-    int rows = 16;
-    int ty0 = c->box.y0 + tile_idx * rows;
-    int ty1 = ty0 + rows;
-    if (ty1 > c->box.y1) ty1 = c->box.y1;
-    int W = c->surf->w;
-    bool n_is_1 = (fabs(c->f2.N - 1.0) < 1e-9);
-    pgb_mat m = c->inv_ctm;
-
-    for (int y = ty0; y < ty1; y++) {
-        uint8_t *drow = c->surf->rgba + (size_t)y * (size_t)W * 4u;
-        int rcx0 = 0, rcx1 = W;
-        const uint8_t *crow = pgb_surf_clip_row(c->surf, y, &rcx0, &rcx1);
-        if (c->surf->clip && !crow) continue;
-        int sx0 = crow ? PGB_MAX(c->box.x0, rcx0) : c->box.x0;
-        int sx1 = crow ? PGB_MIN(c->box.x1, rcx1) : c->box.x1;
-        if (sx0 >= sx1) continue;
-        const uint8_t *srow = c->smask ? (c->smask + (size_t)y * (size_t)W) : NULL;
-        double py = (double)y + 0.5;
-        double bx = m.c * py + m.e + m.a * ((double)sx0 + 0.5);
-        double by = m.d * py + m.f + m.b * ((double)sx0 + 0.5);
-        for (int x = sx0; x < sx1; x++, bx += m.a, by += m.b) {
-            double u = ((bx - c->x0) * c->dx + (by - c->y0) * c->dy) * c->inv_len2;
-            if (u < 0.0) { if (!c->ext0) continue; u = 0.0; }
-            else if (u > 1.0) { if (!c->ext1) continue; u = 1.0; }
-            double t = c->dom0 + u * (c->dom1 - c->dom0);
-            double fn_t = pgb_clampd(t, c->f2.d0, c->f2.d1);
-            float r, gr, b;
-            if (c->lut) {
-                const float *lc = c->lut->c[(int)(u * c->lut->n + 0.5)];
-                r = lc[0]; gr = lc[1]; b = lc[2];
-            } else {
-                double s = n_is_1 ? fn_t : pow(fn_t, c->f2.N);
-                r = (float)(c->f2.c0[0] + s * (c->f2.c1[0] - c->f2.c0[0]));
-                gr = c->f2.n_out >= 3 ? (float)(c->f2.c0[1] + s * (c->f2.c1[1] - c->f2.c0[1])) : r;
-                b = c->f2.n_out >= 3 ? (float)(c->f2.c0[2] + s * (c->f2.c1[2] - c->f2.c0[2])) : r;
-            }
-            if (c->fast_opaque) {
-                drow[x * 4 + 0] = pgb_f2u8(r);
-                drow[x * 4 + 1] = pgb_f2u8(gr);
-                drow[x * 4 + 2] = pgb_f2u8(b);
-                drow[x * 4 + 3] = 255;
-            } else {
-                float eff = c->ca;
-                if (crow) eff *= crow[x - rcx0] * (1.0f / 255.0f);
-                if (srow) eff *= srow[x] * (1.0f / 255.0f);
-                uint8_t sa = pgb_f2u8(eff);
-                if (sa > 0) {
-                    pgb_composite_pixel_premul(drow + x * 4,
-                                               pgb_f2u8(r * eff), pgb_f2u8(gr * eff),
-                                               pgb_f2u8(b * eff), sa, c->bm);
-                }
-            }
-        }
-    }
-}
+#include "pgb_shade.inc"
 
 /* Type 1 shading with any function and colour space, evaluated at pixel centres */
 typedef struct fn_plane_ctx {
@@ -4844,14 +4676,12 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                 lut = shading_lut_build(rc, sh, dom[0], dom[1], 1.0 / (du + 1e-12), u_lo, u_hi);
                 if (!lut) return -1;
             }
-            axial_sh_ctx actx = {
-                rc->surf, inv_ctm, coords[0], coords[1], dx, dy, 1.0 / len2,
-                dom[0], dom[1], ext0, ext1, f2, g->ca, g->bm, g->smask,
-                (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip && !g->smask), lut, box
+            shade_ctx c = {
+                .surf = rc->surf, .smask = g->smask, .box = box, .m = inv_ctm, .ext0 = ext0, .ext1 = ext1,
+                .x0 = coords[0], .y0 = coords[1], .dx = dx, .dy = dy, .inv_len2 = 1.0 / len2,
+                .ink = { .lut = lut, .f2 = f2, .dom0 = dom[0], .dom1 = dom[1], .ca = g->ca, .bm = g->bm }
             };
-            int ntasks = (box.y1 - box.y0 + 15) / 16;
-            const uint64_t sh_work = (uint64_t)(box.x1 - box.x0) * (uint64_t)(box.y1 - box.y0) * (lut ? 8u : 6u);
-            pgb_parallel_for_work(ntasks, rc->nthreads, sh_work, axial_sh_band_task, &actx);
+            shade_box(&c, rc->nthreads);
             free(lut);
         }
     } else if (sh_type == 3) {
@@ -4876,17 +4706,12 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                 if (!lut) return -1;
             }
             double dx = coords[3] - coords[0], dy = coords[4] - coords[1], dr = coords[5] - coords[2];
-            radial_sh_ctx rctx = {
-                rc->surf, inv_ctm,
-                coords[0], coords[1], coords[2], coords[3], coords[4], coords[5],
-                dx, dy, dr, dx * dx + dy * dy - dr * dr,
-                ext0, ext1, (fabs(dx) < 1e-9 && fabs(dy) < 1e-9 && fabs(dr) > 1e-9),
-                f2, g->ca, g->bm, (g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !rc->surf->clip && !g->smask),
-                g->smask, lut, box
+            shade_ctx c = {
+                .surf = rc->surf, .smask = g->smask, .box = box, .m = inv_ctm, .radial = true, .ext0 = ext0, .ext1 = ext1,
+                .x0 = coords[0], .y0 = coords[1], .dx = dx, .dy = dy, .r0 = coords[2], .dr = dr, .A = dx * dx + dy * dy - dr * dr,
+                .ink = { .lut = lut, .f2 = f2, .dom1 = 1.0, .ca = g->ca, .bm = g->bm }
             };
-            int ntasks = (box.y1 - box.y0 + 15) / 16;
-            const uint64_t sh_work = (uint64_t)(box.x1 - box.x0) * (uint64_t)(box.y1 - box.y0) * 12u;
-            pgb_parallel_for_work(ntasks, rc->nthreads, sh_work, radial_sh_band_task, &rctx);
+            shade_box(&c, rc->nthreads);
             free(lut);
         }
     }
@@ -6200,6 +6025,40 @@ static void keep_plane(pgb_doc *doc, const plane_key *key, const pgb_group_plane
     k->bytes += bytes;
 }
 
+/* Whether all it does is to lay shadings, that have no edge of their own */
+static bool form_only_shades(pgb_doc *doc, const pgb_obj *form_obj) {
+    static const char *const ops[] = { "q", "Q", "cm", "gs", "sh", "ri", "i" };
+    uint8_t *text = NULL;
+    size_t n = 0;
+    if (form_obj->type != PGB_OBJ_STREAM || form_obj->u.stm.data_len > 512 || pgb_decode_stream(doc, form_obj, 1, &text, &n) != 0 || !text) {
+        free(text);
+        return false;
+    }
+    bool shades = false, only = n <= 4096;
+    for (size_t i = 0; only && i < n;) {
+        if ((text[i] <= ' ')) { i++; continue; }
+        const size_t from = i;
+        while (i < n && !(text[i] <= ' ') && (i == from || text[i] != '/')) i++;
+        if (text[from] == '/' || text[from] == '-' || text[from] == '+' || text[from] == '.' || (text[from] >= '0' && text[from] <= '9')) continue;
+        only = false;
+        for (size_t k = 0; k < sizeof(ops) / sizeof(ops[0]) && !only; k++) only = strlen(ops[k]) == i - from && memcmp(ops[k], text + from, i - from) == 0;
+        shades |= only && i - from == 2 && memcmp(text + from, "sh", 2) == 0;
+    }
+    free(text);
+    if (!only || !shades) return false;
+    bool ro = false;
+    pgb_obj *const res = form_resources_named(doc, form_obj, &ro);
+    const pgb_obj *const all = res && res->type == PGB_OBJ_DICT ? pgb_dict_val(doc, res, "Shading") : NULL;
+    for (size_t i = 0; only && all && all->type == PGB_OBJ_DICT && i < all->u.dict.len; i++) {
+        const pgb_obj *const sh = pgb_val(doc, all->u.dict.items[i].val);
+        int64_t type = 0;
+        only = sh && (sh->type == PGB_OBJ_DICT || sh->type == PGB_OBJ_STREAM) && !pgb_dict_get(sh, "BBox") &&
+               pgb_obj_as_int(pgb_dict_val(doc, sh, "ShadingType"), &type) && type >= 1 && type <= 3;
+    }
+    if (ro) pgb_obj_free(res);
+    return only;
+}
+
 /* Whether a side of a box is between two pixels, or out of the `n` there are */
 static bool whole_side(double at, int n) { return at <= 0.0 || at >= n || fabs(at - rint(at)) < 1.0 / 512.0; }
 
@@ -6451,10 +6310,11 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     bool sees_page = !is_group && !parent_grp && !force_isolated && bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask &&
                      depth <= 2 && form_may_use_backdrop(doc, form_obj);
     /* The group of a soft mask, on its own surface. If it only lays one thing over another, that is the same as laying them there. Not if
-     * its box splits a pixel: what ends right at it would lose that edge twice */
-    const bool as_laid = force_isolated && whole_side(bminx, dst->w) && whole_side(bminy, dst->h) && whole_side(bmaxx, dst->w) &&
-                         whole_side(bmaxy, dst->h) && !mat_turns(full_ctm) && !parent_grp && bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask && !dst->rgba16 && !has_cached &&
-                         !grp_knockout && !form_nests_groups(doc, form_obj) && !form_may_use_backdrop(doc, form_obj);
+     * its box splits a pixel and something may end right at it: it would lose that edge twice */
+    const bool as_laid = force_isolated && !parent_grp && bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask && !dst->rgba16 && !has_cached &&
+                         !grp_knockout && !form_nests_groups(doc, form_obj) && !form_may_use_backdrop(doc, form_obj) &&
+                         ((!mat_turns(full_ctm) && whole_side(bminx, dst->w) && whole_side(bminy, dst->h) && whole_side(bmaxx, dst->w) &&
+                           whole_side(bmaxy, dst->h)) || form_only_shades(doc, form_obj));
     bool direct_ok = sees_page || as_laid || (!is_group && !parent_grp && !force_isolated &&
                       bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask &&
                       !has_cached &&

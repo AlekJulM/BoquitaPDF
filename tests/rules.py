@@ -659,6 +659,16 @@ for n, (ordering, cid) in enumerate(((b'Japan1', 272), (b'GB1', 854), (b'CNS1', 
       {5: b'<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H/DescendantFonts[6 0 R]>>',
        6: b'<</Type/Font/Subtype/CIDFontType2/BaseFont/X/FontDescriptor 7 0 R/CIDSystemInfo<</Registry(Adobe)/Ordering(%s)/Supplement 2>>/DW 500>>' % ordering,
        7: b'<</Type/FontDescriptor/FontName/X/Flags 4/FontBBox[0 -200 1000 900]/StemV 87/ItalicAngle 0/CapHeight 700/Ascent 860/Descent -140>>'})
+# A soft mask that is only a gradient, turned: half of the ink at its middle, a tenth near its start, and nothing out of its box
+_turn = lambda u, v: (int(200 + 2.6 * u - 1.5 * v), 500 - int(20 + 1.5 * u + 2.6 * v))
+_ramp = lambda n: b'<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 100 0]/Extend[true true]/Function<</FunctionType 2/Domain[0 1]/C0[0]/C1[1]/N %s>>>>' % n
+for n, at in ((b'1', (128, 230)), (b'2', (191, 252)), (b'1.3', (151, 242))):
+    t('mask_of_gradient_%s' % n.decode(), [(*_turn(50, 50), (at[0],) * 3), (*_turn(10, 50), (at[1],) * 3), (*_turn(50, -8), W3), (*_turn(108, 50), W3)],
+      b'2.6 1.5 -1.5 2.6 200 20 cm /G gs 0 g -50 -50 200 200 re f', b'/ExtGState<</G<</SMask<</S/Luminosity/G 5 0 R>>>>>>',
+      {5: S(b'/S sh', b'/Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceGray>>/Resources<</Shading<</S %s>>>>' % _ramp(n))})
+# A gradient between two circles that ends where they end, under a clip and with a curve that is read from a table
+t('gradient_of_circles', [(250, 250, (64, 64, 64)), (250, 150, (125, 125, 125)), (250, 20, W3), (30, 250, W3)], b'q 60 0 380 500 re W n /S sh Q',
+  b'/Shading<</S<</ShadingType 3/ColorSpace/DeviceGray/Coords[250 250 0 250 250 200]/Function<</FunctionType 2/Domain[0 1]/C0[.25]/C1[1]/N 1.6>>>>>>')
 # A number is the double nearest to what is written, wherever it is: the one in the page and the one in the function are the same
 _vals = [b'0.7', b'.57', b'0.8427', b'.319', b'0.78370521453', b'.0973316']
 t('numbers_nearest', [(40 + 70 * i, 250, B0) for i in range(len(_vals))],

@@ -34,7 +34,7 @@ pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba) {
     s.w = w;
     s.h = h;
     size_t n = (size_t)w * (size_t)h;
-    /* calloc knows when the memory is new and already clear, and then what is never drawn is never touched */
+    /* calloc knows when the memory is new and already clear, and then what is never drawn is never touched. */
     s.rgba = bg_rgba == 0 ? (uint8_t *)calloc(n, 4u) : (uint8_t *)malloc(n * 4u);
     if (!s.rgba) return s;
     if (bg_rgba == 0xFFFFFFFFu) {
@@ -759,6 +759,8 @@ static void blend_row(uint8_t *dst, const uint8_t *src, const uint8_t *m0, const
         i += m;
     }
 }
+
+void pgb_blend_row(uint8_t *dst, const uint8_t *src, int n, pgb_blend_mode bm) { blend_row(dst, src, NULL, NULL, 255u, n, bm); }
 
 static inline box_span box_span_at_mode(double mid, double half, int n, bool clamp) {
     box_span s = { 0, -1, 0.0f, 0.0f, 0.0f };
@@ -1595,6 +1597,49 @@ static inline void comp_surf_put_u32(uint8_t *dst_px, uint32_t rgba_u32, bool no
     else pgb_composite_pixel_premul(dst_px, (uint8_t)sr, (uint8_t)sg, (uint8_t)sb, (uint8_t)sa, bm);
 }
 
+#if defined(__SSE2__) || PGB_ARM64
+/* `n` pixels of a texture, from fx, fy on, each the mean of n2 points of it (1, 4, 9 or 16) that lie wholly within: the same as
+ * sample_bilinear gives, one after the other */
+static void sample_row(const uint8_t *src, int sw, int64_t fx, int64_t fy, int64_t fdx, int64_t fdy,
+                       const int64_t *ss_x, const int64_t *ss_y, int n2, int n, uint32_t *out) {
+#if defined(__SSE2__)
+    /* With 32768 less, what goes in 16 bits is signed: 256 times that, for each point, is given back at the end */
+    const __m128i zero = _mm_setzero_si128(), top = _mm_set1_epi16((short)0x8000), back = _mm_set1_epi32(n2 * (32768 * 256 + 32768));
+#endif
+    const size_t line = (size_t)sw * 4u;
+    for (int i = 0; i < n; i++, fx += fdx, fy += fdy) {
+#if defined(__SSE2__)
+        __m128i sum = back;
+        for (int k = 0; k < n2; k++) {
+            const int64_t x = fx + ss_x[k], y = fy + ss_y[k];
+            const uint8_t *const p = src + (size_t)(y >> 16) * line + (size_t)(x >> 16) * 4u;
+            const int tx = (int)((x >> 8) & 255), ty = (int)((y >> 8) & 255);
+            const __m128i a = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)p), zero);
+            const __m128i b = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(p + line)), zero);
+            const __m128i v = _mm_xor_si128(_mm_add_epi16(_mm_mullo_epi16(a, _mm_set1_epi16((short)(256 - ty))),
+                                                          _mm_mullo_epi16(b, _mm_set1_epi16((short)ty))), top);
+            sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_unpacklo_epi16(v, _mm_srli_si128(v, 8)), _mm_set1_epi32((tx << 16) | (256 - tx))));
+        }
+        __m128i t = _mm_packs_epi32(_mm_srli_epi32(sum, 16), zero);
+        t = n2 == 4 ? _mm_srli_epi16(t, 2) : n2 == 9 ? _mm_mulhi_epu16(t, _mm_set1_epi16(7282)) : n2 == 16 ? _mm_srli_epi16(t, 4) : t;
+        out[i] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(t, zero));
+#else
+        uint32x4_t sum = vdupq_n_u32((uint32_t)n2 * 32768u);
+        for (int k = 0; k < n2; k++) {
+            const int64_t x = fx + ss_x[k], y = fy + ss_y[k];
+            const uint8_t *const p = src + (size_t)(y >> 16) * line + (size_t)(x >> 16) * 4u;
+            const uint32_t tx = (uint32_t)((x >> 8) & 255), ty = (uint32_t)((y >> 8) & 255);
+            const uint16x8_t v = vmlaq_n_u16(vmulq_n_u16(vmovl_u8(vld1_u8(p)), (uint16_t)(256u - ty)), vmovl_u8(vld1_u8(p + line)), (uint16_t)ty);
+            sum = vmlal_n_u16(vmlal_n_u16(sum, vget_low_u16(v), (uint16_t)(256u - tx)), vget_high_u16(v), (uint16_t)tx);
+        }
+        uint16x4_t t = vshrn_n_u32(sum, 16);
+        t = n2 == 4 ? vshr_n_u16(t, 2) : n2 == 9 ? vshrn_n_u32(vmull_n_u16(t, 7282), 16) : n2 == 16 ? vshr_n_u16(t, 4) : t;
+        out[i] = vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(t, t))), 0);
+#endif
+    }
+}
+#endif
+
 /* Bilinear edge fallback for boundary columns [xa..xb) outside strict interior [0..sw-2]. */
 static void comp_surf_bilerp_edge_span(uint8_t *drow, const uint8_t *srgba, int sw, int sh, bool image,
                                        int xa, int xb, int64_t fx_cur, int64_t fdx, int64_t fy_cur,
@@ -2234,7 +2279,21 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
 
         int64_t fx_cur = fx_base + (int64_t)(xa - c->x0) * fdx;
         int64_t fy_cur = fy_base + (int64_t)(xa - c->x0) * fdy;
+        int in0 = xi0, in1 = xi1; /* those whose points are all between four samples */
+        clip_linear_range(fx_base, fdx, c->x0, -min_sx, ((int64_t)(sw - 1) << 16) - 1 - max_sx, &in0, &in1);
+        clip_linear_range(fy_base, fdy, c->x0, -min_sy, ((int64_t)(sh - 1) << 16) - 1 - max_sy, &in0, &in1);
         for (int x = xa; x < xb; x++, fx_cur += fdx, fy_cur += fdy) {
+#if defined(__SSE2__) || PGB_ARM64
+            if (x == in0 && in1 - in0 >= 4) {
+                for (int n; x < in1; x += n, fx_cur += n * fdx, fy_cur += n * fdy) {
+                    uint32_t part[256];
+                    n = PGB_MIN(in1 - x, 256);
+                    sample_row(srgba, sw, fx_cur, fy_cur, fdx, fdy, ss_x, ss_y, n2, n, part);
+                    blend_row(drow + (size_t)x * 4u, (const uint8_t *)part, crow ? crow + (x - rcx0) : NULL, mrow ? mrow + x : NULL, alpha_u8, n, bm);
+                }
+                if (x >= xb) break;
+            }
+#endif
             if (crow && crow[x - rcx0] == 0u) continue;
             if (mrow && mrow[x] == 0u) continue;
             uint32_t px[4];
