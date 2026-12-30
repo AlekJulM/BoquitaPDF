@@ -20,15 +20,41 @@ typedef struct pgb_group_plane {
     float *block;     /* all of it: room pixels, `each` floats for each */
     size_t room;
     int each;
+    bool fresh;       /* memory never used before */
 } pgb_group_plane;
 
-/* Blocks that groups of this page are done with, their px and F all zero again */
+/* Blocks that groups of this page are done with, their px and F all zero again. Together with those in use they take no more
+ * than PLANE_POOL_MOST, or than there have been in use at once: to keep them never makes a page need more than it did */
 typedef struct pgb_plane_pool {
     struct { float *block; size_t room; } at[8];
-    size_t bytes;
+    size_t bytes, used, most;
 } pgb_plane_pool;
 enum { PLANE_EACH = 9 };
 #define PLANE_POOL_MOST ((size_t)128 << 20)
+#define PLANE_BYTES(room) ((room) * PLANE_EACH * sizeof(float))
+
+static pgb_plane_pool *plane_pool_of(pgb_doc *doc) {
+    if (!doc || pgb_in_parallel()) return NULL;
+    if (!doc->plane_pool) {
+        doc->plane_pool = (pgb_plane_pool *)calloc(1, sizeof(pgb_plane_pool));
+        if (doc->plane_pool) doc->plane_pool->most = PLANE_POOL_MOST;
+    }
+    return doc->plane_pool;
+}
+
+/* Lets go of the smallest one. False if there is none */
+static bool plane_pool_drop(pgb_plane_pool *p) {
+    int least = -1;
+    for (int i = 0; i < (int)(sizeof(p->at) / sizeof(p->at[0])); i++) {
+        if (p->at[i].block && (least < 0 || p->at[i].room < p->at[least].room)) least = i;
+    }
+    if (least < 0) return false;
+    free(p->at[least].block);
+    p->bytes -= PLANE_BYTES(p->at[least].room);
+    p->at[least].block = NULL;
+    p->at[least].room = 0;
+    return true;
+}
 
 static void plane_pool_free(pgb_doc *doc) {
     pgb_plane_pool *const p = doc->plane_pool;
@@ -37,47 +63,52 @@ static void plane_pool_free(pgb_doc *doc) {
     doc->plane_pool = NULL;
 }
 
-static float *plane_block_take(pgb_doc *doc, size_t n, size_t *room) {
-    pgb_plane_pool *const p = pgb_in_parallel() ? NULL : doc->plane_pool;
+static float *plane_block_take(pgb_doc *doc, size_t n, size_t *room, bool *fresh) {
+    pgb_plane_pool *const p = plane_pool_of(doc);
     int best = -1;
     for (int i = 0; p && i < (int)(sizeof(p->at) / sizeof(p->at[0])); i++) {
         if (p->at[i].block && p->at[i].room >= n && (best < 0 || p->at[i].room < p->at[best].room)) best = i;
     }
+    float *b;
     if (best >= 0) {
-        float *const b = p->at[best].block;
+        b = p->at[best].block;
         *room = p->at[best].room;
-        p->bytes -= *room * PLANE_EACH * sizeof(float);
+        p->bytes -= PLANE_BYTES(*room);
         p->at[best].block = NULL;
         p->at[best].room = 0;
-        return b;
+    } else {
+        *room = n + n / 8u;
+        *fresh = true;
+        while (p && p->bytes + p->used + PLANE_BYTES(*room) > p->most && plane_pool_drop(p)) {}
+        b = (float *)pgb_large_pages(calloc(*room, PLANE_EACH * sizeof(float)), PLANE_BYTES(*room));
     }
-    *room = n + n / 8u;
-    return (float *)calloc(*room, PLANE_EACH * sizeof(float));
+    if (p && b) {
+        p->used += PLANE_BYTES(*room);
+        p->most = PGB_MAX(p->most, p->used);
+    }
+    return b;
 }
 
 /* True if the pool keeps it. Of what does not fit, the larger ones stay */
 static bool plane_block_give(pgb_doc *doc, float *block, size_t room) {
-    const size_t bytes = room * PLANE_EACH * sizeof(float);
-    if (!doc || pgb_in_parallel() || bytes > PLANE_POOL_MOST) return false;
-    if (!doc->plane_pool && !(doc->plane_pool = (pgb_plane_pool *)calloc(1, sizeof(pgb_plane_pool)))) return false;
-    pgb_plane_pool *const p = doc->plane_pool;
+    pgb_plane_pool *const p = plane_pool_of(doc);
+    if (!p) return false;
+    const size_t bytes = PLANE_BYTES(room);
+    p->used -= PGB_MIN(p->used, bytes);
     for (;;) {
         int least = -1, empty = -1;
         for (int i = 0; i < (int)(sizeof(p->at) / sizeof(p->at[0])); i++) {
             if (!p->at[i].block) empty = i;
             else if (least < 0 || p->at[i].room < p->at[least].room) least = i;
         }
-        if (empty >= 0 && p->bytes + bytes <= PLANE_POOL_MOST) {
+        if (empty >= 0 && p->bytes + p->used + bytes <= p->most) {
             p->at[empty].block = block;
             p->at[empty].room = room;
             p->bytes += bytes;
             return true;
         }
         if (least < 0 || p->at[least].room >= room) return false;
-        free(p->at[least].block);
-        p->bytes -= p->at[least].room * PLANE_EACH * sizeof(float);
-        p->at[least].block = NULL;
-        p->at[least].room = 0;
+        plane_pool_drop(p);
     }
 }
 
@@ -195,7 +226,7 @@ static pgb_group_plane *group_plane_create(pgb_doc *doc, int x0, int y0, int w, 
         gp->bg_dst_hi = (gp->bg_dst && gp->bg_dst->rgba16 && gp->bg_dst->hi_state == 1);
     }
     gp->each = PLANE_EACH;
-    gp->block = plane_block_take(doc, (size_t)w * (size_t)h, &gp->room);
+    gp->block = plane_block_take(doc, (size_t)w * (size_t)h, &gp->room, &gp->fresh);
     if (!gp->block || !plane_rows(gp)) {
         free(gp->block);
         free(gp);
@@ -240,60 +271,9 @@ static pgb_group_plane *plane_copy(const pgb_group_plane *gp, int x0, int y0, in
     return own;
 }
 
-/* Premultiplied to what a blend mode takes */
-static PGB_ALWAYS_INLINE pgb_f4 f4_unit(pgb_f4 v) { return f4_min(f4_max(v, f4_all(0.0f)), f4_all(1.0f)); }
-
-/* What pgb_f2u8 gives of each lane, from 0 to 1. A product that is rounded up to a half does not count as one */
-static PGB_ALWAYS_INLINE pgb_i4 f4_level(pgb_f4 v) {
-    const pgb_f4 half = f4_all(0.5f);
-    const pgb_i4 n = f4_trunc(f4_add(f4_mul(v, f4_all(255.0f)), half));
-    return i4_add(n, f4_lt(f4_add(f4_sub(f4_mul(v, f4_all(256.0f)), i4_float(n)), half), v));
-}
-
-static PGB_ALWAYS_INLINE pgb_f4 lum_px(pgb_f4 c) { return f4_sum3(f4_mul(c, f4_of(0.3f, 0.59f, 0.11f, 0.0f))); }
-
-/* The colour c with the luminosity of another (§11.3.5.3) */
-static PGB_ALWAYS_INLINE pgb_f4 with_lum_px(pgb_f4 c, pgb_f4 of) {
-    const pgb_f4 zero = f4_all(0.0f), one = f4_all(1.0f), l = lum_px(of);
-    c = f4_add(c, f4_sub(l, lum_px(c)));
-    const pgb_f4 m = lum_px(c), least = f4_min3(c), most = f4_max3(c);
-    if (i4_bits(f4_lt(least, zero)) && i4_bits(f4_lt(least, m))) c = f4_add(m, f4_mul(f4_sub(c, m), f4_div(m, f4_sub(m, least))));
-    if (i4_bits(f4_lt(one, most)) && i4_bits(f4_lt(m, most))) c = f4_add(m, f4_mul(f4_sub(c, m), f4_div(f4_sub(one, m), f4_sub(most, m))));
-    return c;
-}
-
-/* The blend modes of pgb_blend_rgb_f, in the first three lanes */
-static PGB_ALWAYS_INLINE pgb_f4 blend_px(pgb_blend_mode bm, pgb_f4 b, pgb_f4 s) {
-    const pgb_f4 one = f4_all(1.0f), two = f4_all(2.0f), half = f4_all(0.5f);
-#define TWICE(x, y) f4_mul(f4_mul(two, x), y)
-#define TWICE_LEFT(x, y) f4_sub(one, TWICE(f4_sub(one, x), f4_sub(one, y)))
-    switch (bm) {
-    case PGB_BM_NORMAL:     return s;
-    case PGB_BM_MULTIPLY:   return f4_mul(b, s);
-    case PGB_BM_SCREEN:     return f4_sub(f4_add(b, s), f4_mul(b, s));
-    case PGB_BM_OVERLAY:    return f4_pick(f4_le(b, half), TWICE(b, s), TWICE_LEFT(b, s));
-    case PGB_BM_HARD_LIGHT: return f4_pick(f4_le(s, half), TWICE(b, s), TWICE_LEFT(b, s));
-    case PGB_BM_DARKEN:     return f4_min(b, s);
-    case PGB_BM_LIGHTEN:    return f4_max(b, s);
-    case PGB_BM_DIFFERENCE: return f4_max(f4_sub(b, s), f4_sub(s, b));
-    case PGB_BM_EXCLUSION:  return f4_sub(f4_add(b, s), TWICE(b, s));
-    case PGB_BM_COLOR:      return with_lum_px(s, b);
-    case PGB_BM_LUMINOSITY: return with_lum_px(b, s);
-    default: {
-        float vb[4], vs[4];
-        f4_store(vb, b);
-        f4_store(vs, s);
-        pgb_blend_rgb_f(bm, vb[0], vb[1], vb[2], vs[0], vs[1], vs[2], &vb[0], &vb[1], &vb[2]);
-        return f4_of(vb[0], vb[1], vb[2], 1.0f);
-    }
-    }
-#undef TWICE
-#undef TWICE_LEFT
-}
-
 /* The colour a source has once it is blended with a premultiplied backdrop: its own where there is none. One in the last lane */
 static PGB_ALWAYS_INLINE pgb_f4 blend_over(pgb_blend_mode bm, pgb_f4 back, pgb_f4 s) {
-    const pgb_f4 one = f4_all(1.0f), a = f4_last(back), b = f4_unit(f4_mul(back, f4_div(one, a)));
+    const pgb_f4 one = f4_all(1.0f), a = f4_last(back), b = f4_unit(f4_div(back, a));
     const pgb_f4 mixed = f4_add(f4_mul(f4_sub(one, a), s), f4_mul(a, blend_px(bm, b, s)));
     return f4_pick(i4_and(f4_lt(f4_all(1e-6f), a), i4_of(-1, -1, -1, 0)), mixed, s);
 }
@@ -311,6 +291,52 @@ static PGB_ALWAYS_INLINE void plane_put(float *px, float *F, const float *below,
     if (!ko) was = f4_add(was, f4_mul(f4_all(f - a), cur));
     f4_store(px, f4_add(was, f4_mul(f4_all(a), s)));
     if (F) *F = f + left * *F;
+}
+
+/* Pixels [x0, x1) of a row are going to be read and written. Those never touched are cleared again, though they are clear: a
+ * page of memory whose first use is a read is mapped twice, and the second time all the threads have to be told */
+static PGB_ALWAYS_INLINE void plane_first_use(pgb_group_plane *gp, int y, int x0, int x1) {
+    if (!gp->fresh || x0 >= x1) return;
+    const int a = gp->row[y][0], b = gp->row[y][1];
+    const size_t at = (size_t)y * (size_t)gp->w;
+    const int l1 = a < b ? PGB_MIN(x1, a) : x1, r0 = a < b ? PGB_MAX(x0, b) : x1;
+    if (x0 < l1) {
+        memset(gp->px + (at + (size_t)x0) * 4u, 0, (size_t)(l1 - x0) * 4u * sizeof(float));
+        if (gp->F) memset(gp->F + at + x0, 0, (size_t)(l1 - x0) * sizeof(float));
+    }
+    if (r0 < x1) {
+        memset(gp->px + (at + (size_t)r0) * 4u, 0, (size_t)(x1 - r0) * 4u * sizeof(float));
+        if (gp->F) memset(gp->F + at + r0, 0, (size_t)(x1 - r0) * sizeof(float));
+    }
+}
+
+/* How many of n pixels, from the first on, are opaque and whole within the clip */
+static PGB_ALWAYS_INLINE int plane_full_run(const uint8_t *o, const uint8_t *crow, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        uint32_t all = 0xFFu;
+        if (crow) {
+            memcpy(&w, crow + i, 8);
+            if (w != ~(uint64_t)0) break;
+        }
+        for (int k = 0; k < 8; k++) all &= o[(i + k) * 4 + 3];
+        if (all != 0xFFu) break;
+    }
+    while (i < n && o[i * 4 + 3] == 255u && (!crow || crow[i] == 255u)) i++;
+    return i;
+}
+
+/* plane_put of a colour s with shape one and opacity a over n pixels */
+static PGB_ALWAYS_INLINE void plane_put_run(float *px, float *F, int n, pgb_f4 s, float a, bool ko) {
+    const pgb_f4 add = f4_mul(f4_all(a), s);
+    for (int i = 0; F && i < n; i++) F[i] = 1.0f;
+    if (ko || a >= 1.0f) {
+        for (int i = 0; i < n; i++) f4_store(px + i * 4, add);
+        return;
+    }
+    const pgb_f4 left = f4_all(1.0f - a);
+    for (int i = 0; i < n; i++) f4_store(px + i * 4, f4_add(f4_mul(left, f4_load(px + i * 4)), add));
 }
 
 typedef struct plane_obj {
@@ -343,6 +369,9 @@ static PGB_ALWAYS_INLINE void plane_obj_row(const plane_obj *c, int y, pgb_blend
         while (sx0 < sx1 && o[sx0 * 4 + 3] == 0) sx0++;
         while (sx1 > sx0 && o[sx1 * 4 - 1] == 0) sx1--;
     }
+    plane_first_use(gp, gy, c->ox0 + sx0, c->ox0 + sx1);
+    /* One colour that does not depend on what is below */
+    const bool flat = c->one_color && !sh && !srow && (bm == PGB_BM_NORMAL || (ko && gp->isolated));
     for (int run = sx0; run < sx1; run += PLANE_RUN) {
         const int end = PGB_MIN(run + PLANE_RUN, sx1);
         const float *below = NULL;
@@ -353,6 +382,14 @@ static PGB_ALWAYS_INLINE void plane_obj_row(const plane_obj *c, int y, pgb_blend
             const int gx = c->ox0 + x;
             const uint8_t cv = crow ? crow[gx - rcx0] : 255u;
             if (fa == 0 || cv == 0) continue;
+            if (flat && oa == 255u && cv == 255u) {
+                const int n = plane_full_run(op, crow ? crow + (gx - rcx0) : NULL, end - x);
+                plane_put_run(row + (size_t)gx * 4u, frow ? frow + gx : NULL, n, color, c->q, ko);
+                if (gx < from) from = gx;
+                past = gx + n;
+                x += n - 1;
+                continue;
+            }
             if (!looked) {
                 looked = true;
                 below = plane_below(gp, gy, c->ox0 + run, c->ox0 + end, room);
@@ -365,7 +402,7 @@ static PGB_ALWAYS_INLINE void plane_obj_row(const plane_obj *c, int y, pgb_blend
             if (srow) q *= (float)srow[gx] * (1.0f / 255.0f);
             pgb_f4 s = color;
             if (!c->one_color) {
-                s = f4_min(f4_mul(f4_bytes(op), f4_all(1.0f / (float)PGB_MAX(oa, 1))), f4_all(1.0f));
+                s = f4_min(f4_div(f4_bytes(op), f4_all((float)PGB_MAX(oa, 1))), f4_all(1.0f));
                 if (gp->gray) {
                     float v[4];
                     f4_store(v, s);
@@ -469,6 +506,7 @@ static PGB_ALWAYS_INLINE void plane_exit_to_group(const group_exit_ctx *c, int y
     const bool ko = to->knockout;
     float room[PLANE_RUN * 4];
     int first = to->w, past = 0;
+    plane_first_use(to, py, gp->x0 + sx0, gp->x0 + sx1);
     for (int run = sx0; run < sx1; run += PLANE_RUN) {
         const int end = PGB_MIN(run + PLANE_RUN, sx1);
         const float *below = NULL;

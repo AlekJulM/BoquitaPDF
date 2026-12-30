@@ -1,5 +1,5 @@
 #include "pgb_internal.h"
-#include "pgb_v4.h"
+#include "pgb_modes.h"
 #include "pgb_words.h"
 #include <unistd.h>
 #include <stdarg.h>
@@ -304,122 +304,6 @@ static uint8_t *surf_cut_box(pgb_surface *s, const pgb_path *rect, pgb_mat ctm, 
 /* ============================================================================
  * ISO 32000-1 §11.3.5 Complete Float Blend Modes & Theorem 6 (F, A, R) Group Plane
  * ============================================================================ */
-static inline float bm_lum(float r, float g, float b) {
-    return 0.3f * r + 0.59f * g + 0.11f * b;
-}
-
-static inline void bm_clip_color(float *r, float *g, float *b) {
-    float l = bm_lum(*r, *g, *b);
-    float n = fminf(*r, fminf(*g, *b));
-    float x = fmaxf(*r, fmaxf(*g, *b));
-    if (n < 0.0f && l > n) {
-        float t = l / (l - n);
-        *r = l + (*r - l) * t;
-        *g = l + (*g - l) * t;
-        *b = l + (*b - l) * t;
-    }
-    if (x > 1.0f && x > l) {
-        float t = (1.0f - l) / (x - l);
-        *r = l + (*r - l) * t;
-        *g = l + (*g - l) * t;
-        *b = l + (*b - l) * t;
-    }
-}
-
-static inline void bm_set_lum(float *r, float *g, float *b, float l) {
-    float d = l - bm_lum(*r, *g, *b);
-    *r += d; *g += d; *b += d;
-    bm_clip_color(r, g, b);
-}
-
-static inline float bm_sat(float r, float g, float b) {
-    return fmaxf(r, fmaxf(g, b)) - fminf(r, fminf(g, b));
-}
-
-static inline void bm_set_sat(float *r, float *g, float *b, float s) {
-    float *c[3] = { r, g, b };
-    if (*c[0] > *c[1]) { float *t = c[0]; c[0] = c[1]; c[1] = t; }
-    if (*c[1] > *c[2]) { float *t = c[1]; c[1] = c[2]; c[2] = t; }
-    if (*c[0] > *c[1]) { float *t = c[0]; c[0] = c[1]; c[1] = t; }
-    if (*c[2] > *c[0]) {
-        *c[1] = ((*c[1] - *c[0]) * s) / (*c[2] - *c[0]);
-        *c[2] = s;
-    } else {
-        *c[1] = 0.0f;
-        *c[2] = 0.0f;
-    }
-    *c[0] = 0.0f;
-}
-
-static inline float bm_sep(pgb_blend_mode bm, float cb, float cs) {
-    switch (bm) {
-    case PGB_BM_MULTIPLY: return cb * cs;
-    case PGB_BM_SCREEN:   return cb + cs - cb * cs;
-    case PGB_BM_OVERLAY:  return (cb <= 0.5f) ? (2.0f * cb * cs) : (1.0f - 2.0f * (1.0f - cb) * (1.0f - cs));
-    case PGB_BM_DARKEN:   return cb < cs ? cb : cs;
-    case PGB_BM_LIGHTEN:  return cb > cs ? cb : cs;
-    case PGB_BM_COLOR_DODGE:
-        if (cb <= 0.0f) return 0.0f;
-        if (cs >= 1.0f) return 1.0f;
-        return fminf(1.0f, cb / (1.0f - cs));
-    case PGB_BM_COLOR_BURN:
-        if (cb >= 1.0f) return 1.0f;
-        if (cs <= 0.0f) return 0.0f;
-        return 1.0f - fminf(1.0f, (1.0f - cb) / cs);
-    case PGB_BM_HARD_LIGHT:
-        return (cs <= 0.5f) ? (2.0f * cb * cs) : (1.0f - 2.0f * (1.0f - cb) * (1.0f - cs));
-    case PGB_BM_SOFT_LIGHT:
-        if (cs <= 0.5f) {
-            return cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb);
-        } else {
-            float d = (cb <= 0.25f) ? (((16.0f * cb - 12.0f) * cb + 4.0f) * cb) : sqrtf(cb);
-            return cb + (2.0f * cs - 1.0f) * (d - cb);
-        }
-    case PGB_BM_DIFFERENCE: return fabsf(cb - cs);
-    case PGB_BM_EXCLUSION:  return cb + cs - 2.0f * cb * cs;
-    default: return cs;
-    }
-}
-
-static inline void pgb_blend_rgb_f(pgb_blend_mode bm,
-                                   float br, float bg, float bb,
-                                   float sr, float sg, float sb,
-                                   float *or_, float *og_, float *ob_) {
-    if (bm == PGB_BM_NORMAL) {
-        *or_ = sr; *og_ = sg; *ob_ = sb;
-        return;
-    }
-    if (bm == PGB_BM_HUE) {
-        float r = sr, g = sg, b = sb;
-        bm_set_sat(&r, &g, &b, bm_sat(br, bg, bb));
-        bm_set_lum(&r, &g, &b, bm_lum(br, bg, bb));
-        *or_ = r; *og_ = g; *ob_ = b;
-        return;
-    }
-    if (bm == PGB_BM_SATURATION) {
-        float r = br, g = bg, b = bb;
-        bm_set_sat(&r, &g, &b, bm_sat(sr, sg, sb));
-        bm_set_lum(&r, &g, &b, bm_lum(br, bg, bb));
-        *or_ = r; *og_ = g; *ob_ = b;
-        return;
-    }
-    if (bm == PGB_BM_COLOR) {
-        float r = sr, g = sg, b = sb;
-        bm_set_lum(&r, &g, &b, bm_lum(br, bg, bb));
-        *or_ = r; *og_ = g; *ob_ = b;
-        return;
-    }
-    if (bm == PGB_BM_LUMINOSITY) {
-        float r = br, g = bg, b = bb;
-        bm_set_lum(&r, &g, &b, bm_lum(sr, sg, sb));
-        *or_ = r; *og_ = g; *ob_ = b;
-        return;
-    }
-    *or_ = bm_sep(bm, br, sr);
-    *og_ = bm_sep(bm, bg, sg);
-    *ob_ = bm_sep(bm, bb, sb);
-}
-
 #include "pgb_planes.inc"
 
 typedef struct gs_state {
@@ -6420,7 +6304,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         if (want_hi) {
             evict_old_tex_cache(doc, cw * 2, ch, false);
             if (group_texture_fits(doc, cw * 2, ch)) {
-                tex.rgba16 = (uint16_t *)calloc((size_t)cw * (size_t)ch * 4u, sizeof(uint16_t));
+                tex.rgba16 = (uint16_t *)pgb_large_pages(calloc((size_t)cw * (size_t)ch * 4u, sizeof(uint16_t)), (size_t)cw * (size_t)ch * 8u);
                 if (tex.rgba16) {
                     tex.w = cw; tex.h = ch;
                     tex.hi_state = 1;
@@ -7560,6 +7444,8 @@ static void tile_sample_task(int band, int wid, void *v) {
     }
 }
 
+#include "pgb_turned.inc"
+
 /* Each fx x fy pixels become one, their average */
 static void shrink_whole(pgb_surface *s, int fx, int fy) {
     if (fx * fy == 1 || !s->rgba) return;
@@ -7728,7 +7614,9 @@ static bool render_tiling_general(render_ctx *rc, const pgb_obj *po, int num, pg
                 direct_dst != NULL, au8, d2t, box, x_taps
             };
             pgb_surface_mark_dirty(sc.dst, box.x0, box.y0, box.x1, box.y1);
-            pgb_parallel_for((box.y1 - box.y0 + 15) / 16, rc->nthreads, tile_sample_task, &sc);
+            const bool turned = !(fabs(d2t.b) < 1e-9 && fabs(d2t.c) < 1e-9);
+            if (!turned || !tile_lay_turned(&sc, rc->nthreads))
+                pgb_parallel_for((box.y1 - box.y0 + 15) / 16, rc->nthreads, tile_sample_task, &sc);
             if (x_taps && x_taps != x_taps_stk) free(x_taps);
             did_direct = (direct_dst != NULL);
         }
@@ -8326,12 +8214,12 @@ static void composite_cov_to_rgba16_task(int band_idx, int wid, void *v) {
                     float cbr = pgb_clampf(d0 / da, 0.0f, 1.0f);
                     float cbg = pgb_clampf(d1 / da, 0.0f, 1.0f);
                     float cbb = pgb_clampf(d2 / da, 0.0f, 1.0f);
-                    float br = 0.0f, bg = 0.0f, bb = 0.0f;
-                    pgb_blend_rgb_f(c->bm, cbr, cbg, cbb, c->cr, c->cg, c->cb, &br, &bg, &bb);
+                    float m[4];
+                    f4_store(m, blend_px(c->bm, f4_of(cbr, cbg, cbb, 1.0f), f4_of(c->cr, c->cg, c->cb, 1.0f)));
                     float ab_as = da * a, c1 = (1.0f - a) * da, c2 = (1.0f - da) * a;
-                    o0 = c1 * cbr + c2 * c->cr + ab_as * br;
-                    o1 = c1 * cbg + c2 * c->cg + ab_as * bg;
-                    o2 = c1 * cbb + c2 * c->cb + ab_as * bb;
+                    o0 = c1 * cbr + c2 * c->cr + ab_as * m[0];
+                    o1 = c1 * cbg + c2 * c->cg + ab_as * m[1];
+                    o2 = c1 * cbb + c2 * c->cb + ab_as * m[2];
                     oa = da + a - ab_as;
                 }
                 q[0] = (uint16_t)(pgb_clampf(o0, 0.0f, 1.0f) * 65535.0f + 0.5f);

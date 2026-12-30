@@ -669,6 +669,11 @@ t('clip_is_what_was_filled_pattern', _half, _paper + b'/Pattern cs /P scn 0 0 50
   {5: S(b'.8 0 .6 rg 0 0 40 40 re f', b'/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 40 40]/XStep 40/YStep 40/Resources<<>>')})
 t('clip_is_what_was_filled_shading', _half, _paper + b'/S sh Q',
   b'/Shading<</S<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 500 0]/Function<</FunctionType 2/Domain[0 1]/C0[.8 0 .6]/C1[.8 0 .6]/N 1>>>>>>')
+# Black burned into white of any opacity leaves the white: a colour that is all of its alpha is one, and not almost one
+t('burn_into_white', [(2 * k + 1, 250, (k, k, k)) for k in range(1, 250)], b'/F Do', b'/XObject<</F 5 0 R>>',
+  {5: S(b''.join(b'/A%d gs 1 g %d 0 2 500 re f ' % (k, 2 * k) for k in range(1, 250)) + b'/B gs 0 g 0 0 500 500 re f',
+        b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/I true>>/Resources<</ExtGState<</B<</BM/ColorBurn/ca 1>>'
+        + b''.join(b'/A%d<</BM/Normal/ca %.7f>>' % (k, k / 255) for k in range(1, 250)) + b'>>>>')})
 # A soft mask that is only a gradient, turned: half of the ink at its middle, a tenth near its start, and nothing out of its box
 _turn = lambda u, v: (int(200 + 2.6 * u - 1.5 * v), 500 - int(20 + 1.5 * u + 2.6 * v))
 _ramp = lambda n: b'<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 100 0]/Extend[true true]/Function<</FunctionType 2/Domain[0 1]/C0[0]/C1[1]/N %s>>>>' % n

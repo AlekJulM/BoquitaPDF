@@ -984,6 +984,7 @@ uint8_t *pgb_surface_drawn_map(const uint8_t *rgba, int w, int h);
 uint8_t *pgb_surface_drawn_map16(const uint16_t *rgba16, int w, int h);
 void pgb_surface_ink(const uint8_t *rgba, const uint16_t *rgba16, int w, int h, int box[4]);
 
+void *pgb_large_pages(void *p, size_t bytes); /* gives back p */
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba);
 void pgb_surface_free(pgb_surface *s);
 void pgb_surface_16_to_8(pgb_surface *s);

@@ -1,5 +1,8 @@
 #include "pgb_internal.h"
-#include "pgb_v4.h"
+#include "pgb_modes.h"
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -30,6 +33,21 @@ pgb_blend_mode pgb_parse_blend_mode(const char *name) {
 
 enum { SMALL_SURFACE = 1024 * 1024 }; /* pixels */
 
+/* Where the system can, large blocks come in large pages of memory: with small ones it stops thousands of times to give them, one
+ * by one. It is only an advice, before the first use */
+void *pgb_large_pages(void *p, size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    const uintptr_t page = (uintptr_t)1 << 21;
+    if (p && bytes >= 2 * page) {
+        const uintptr_t from = ((uintptr_t)p + page - 1u) & ~(page - 1u), to = ((uintptr_t)p + bytes) & ~(page - 1u);
+        if (to > from) (void)madvise((void *)from, to - from, MADV_HUGEPAGE);
+    }
+#else
+    (void)bytes;
+#endif
+    return p;
+}
+
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba) {
     pgb_surface s = { 0 };
     if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > 67108864ULL) return s;
@@ -41,6 +59,7 @@ pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba) {
     const bool untouched = bg_rgba == 0 && n > SMALL_SURFACE;
     s.rgba = untouched ? (uint8_t *)calloc(n, 4u) : (uint8_t *)malloc(n * 4u);
     if (!s.rgba) return s;
+    pgb_large_pages(s.rgba, n * 4u);
     if (bg_rgba == 0 && !untouched) memset(s.rgba, 0, n * 4u);
     if (bg_rgba == 0xFFFFFFFFu) {
         memset(s.rgba, 255, n * 4u);
@@ -173,174 +192,16 @@ void pgb_surface_8_to_16(pgb_surface *s) {
     pgb_parallel_for_work(nb, nt, (uint64_t)s->w * (uint64_t)s->h, surf_8_to_16_band, &ctx);
 }
 
-/* ISO 32000-1 non-separable blend mode helpers (Lum, SetLum, Sat, SetSat) */
-static inline float pdf_lum(float r, float g, float b) {
-    return 0.30f * r + 0.59f * g + 0.11f * b;
+/* A premultiplied pixel over another, neither of them empty, in a mode that is not Normal */
+static PGB_ALWAYS_INLINE void blend_px8(uint8_t *dst, const uint8_t *src, pgb_blend_mode bm) {
+    const float inv255 = 1.0f / 255.0f, as = src[3] * inv255, ab = dst[3] * inv255, both = ab * as;
+    const pgb_f4 one = f4_all(1.0f);
+    /* Divided, and not multiplied by an inverse: a colour that is all of its alpha has to be one, where some modes jump */
+    const pgb_f4 s = f4_min(f4_div(f4_bytes(src), f4_all(src[3])), one), b = f4_min(f4_div(f4_bytes(dst), f4_all(dst[3])), one);
+    pgb_f4 out = f4_add(f4_mul(f4_all((1.0f - as) * ab), b), f4_mul(f4_all((1.0f - ab) * as), s));
+    out = f4_add(out, f4_mul(f4_all(both), blend_px(bm, b, s)));
+    i4_to_bytes(dst, f4_level(f4_unit(f4_pick(i4_of(-1, -1, -1, 0), out, f4_all(ab + as - both)))));
 }
-
-static inline void pdf_clip_color(float *r, float *g, float *b) {
-    float l = pdf_lum(*r, *g, *b);
-    float n = fminf(*r, fminf(*g, *b));
-    float x = fmaxf(*r, fmaxf(*g, *b));
-    if (n < 0.0f && l > n) {
-        float t = l / (l - n);
-        *r = l + (*r - l) * t;
-        *g = l + (*g - l) * t;
-        *b = l + (*b - l) * t;
-    }
-    if (x > 1.0f && x > l) {
-        float t = (1.0f - l) / (x - l);
-        *r = l + (*r - l) * t;
-        *g = l + (*g - l) * t;
-        *b = l + (*b - l) * t;
-    }
-}
-
-static inline void pdf_set_lum(float *r, float *g, float *b, float l) {
-    float d = l - pdf_lum(*r, *g, *b);
-    *r += d; *g += d; *b += d;
-    pdf_clip_color(r, g, b);
-}
-
-static inline float pdf_sat(float r, float g, float b) {
-    return fmaxf(r, fmaxf(g, b)) - fminf(r, fminf(g, b));
-}
-
-static inline void pdf_set_sat(float *r, float *g, float *b, float s) {
-    float *c[3] = { r, g, b };
-    /* Sort pointers so *c[0] <= *c[1] <= *c[2] */
-    if (*c[0] > *c[1]) { float *t = c[0]; c[0] = c[1]; c[1] = t; }
-    if (*c[1] > *c[2]) { float *t = c[1]; c[1] = c[2]; c[2] = t; }
-    if (*c[0] > *c[1]) { float *t = c[0]; c[0] = c[1]; c[1] = t; }
-    if (*c[2] > *c[0]) {
-        *c[1] = ((*c[1] - *c[0]) * s) / (*c[2] - *c[0]);
-        *c[2] = s;
-    } else {
-        *c[1] = 0.0f;
-        *c[2] = 0.0f;
-    }
-    *c[0] = 0.0f;
-}
-
-static inline float pdf_soft_light_ch(float cb, float cs) {
-    if (cs <= 0.5f) {
-        return cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb);
-    }
-    float d = (cb <= 0.25f) ? (((16.0f * cb - 12.0f) * cb + 4.0f) * cb) : sqrtf(cb);
-    return cb + (2.0f * cs - 1.0f) * (d - cb);
-}
-
-static inline float pdf_color_dodge_ch(float cb, float cs) {
-    if (cb <= 0.0f) return 0.0f;
-    if (cs >= 1.0f) return 1.0f;
-    float v = cb / (1.0f - cs);
-    return v < 1.0f ? v : 1.0f;
-}
-
-static inline float pdf_color_burn_ch(float cb, float cs) {
-    if (cb >= 1.0f) return 1.0f;
-    if (cs <= 0.0f) return 0.0f;
-    float v = (1.0f - cb) / cs;
-    return v < 1.0f ? (1.0f - v) : 0.0f;
-}
-
-static inline void pdf_blend_rgb(pgb_blend_mode bm,
-                                 float br, float bg, float bb,
-                                 float sr, float sg, float sb,
-                                 float *or_, float *og, float *ob) {
-    switch (bm) {
-    case PGB_BM_NORMAL:
-        *or_ = sr; *og = sg; *ob = sb;
-        break;
-    case PGB_BM_MULTIPLY:
-        *or_ = br * sr; *og = bg * sg; *ob = bb * sb;
-        break;
-    case PGB_BM_SCREEN:
-        *or_ = br + sr - br * sr;
-        *og  = bg + sg - bg * sg;
-        *ob  = bb + sb - bb * sb;
-        break;
-    case PGB_BM_DIFFERENCE:
-        *or_ = fabsf(br - sr);
-        *og  = fabsf(bg - sg);
-        *ob  = fabsf(bb - sb);
-        break;
-    case PGB_BM_LUMINOSITY:
-        *or_ = br; *og = bg; *ob = bb;
-        pdf_set_lum(or_, og, ob, pdf_lum(sr, sg, sb));
-        break;
-    case PGB_BM_HUE:
-        *or_ = sr; *og = sg; *ob = sb;
-        pdf_set_sat(or_, og, ob, pdf_sat(br, bg, bb));
-        pdf_set_lum(or_, og, ob, pdf_lum(br, bg, bb));
-        break;
-    case PGB_BM_DARKEN:
-        *or_ = fminf(br, sr); *og = fminf(bg, sg); *ob = fminf(bb, sb);
-        break;
-    case PGB_BM_LIGHTEN:
-        *or_ = fmaxf(br, sr); *og = fmaxf(bg, sg); *ob = fmaxf(bb, sb);
-        break;
-    case PGB_BM_OVERLAY:
-        *or_ = br <= 0.5f ? 2.0f * br * sr : 1.0f - 2.0f * (1.0f - br) * (1.0f - sr);
-        *og  = bg <= 0.5f ? 2.0f * bg * sg : 1.0f - 2.0f * (1.0f - bg) * (1.0f - sg);
-        *ob  = bb <= 0.5f ? 2.0f * bb * sb : 1.0f - 2.0f * (1.0f - bb) * (1.0f - sb);
-        break;
-    case PGB_BM_HARD_LIGHT:
-        *or_ = sr <= 0.5f ? 2.0f * br * sr : 1.0f - 2.0f * (1.0f - br) * (1.0f - sr);
-        *og  = sg <= 0.5f ? 2.0f * bg * sg : 1.0f - 2.0f * (1.0f - bg) * (1.0f - sg);
-        *ob  = sb <= 0.5f ? 2.0f * bb * sb : 1.0f - 2.0f * (1.0f - bb) * (1.0f - sb);
-        break;
-    case PGB_BM_SOFT_LIGHT:
-        *or_ = pdf_soft_light_ch(br, sr);
-        *og  = pdf_soft_light_ch(bg, sg);
-        *ob  = pdf_soft_light_ch(bb, sb);
-        break;
-    case PGB_BM_COLOR_DODGE:
-        *or_ = pdf_color_dodge_ch(br, sr);
-        *og  = pdf_color_dodge_ch(bg, sg);
-        *ob  = pdf_color_dodge_ch(bb, sb);
-        break;
-    case PGB_BM_COLOR_BURN:
-        *or_ = pdf_color_burn_ch(br, sr);
-        *og  = pdf_color_burn_ch(bg, sg);
-        *ob  = pdf_color_burn_ch(bb, sb);
-        break;
-    case PGB_BM_EXCLUSION:
-        *or_ = br + sr - 2.0f * br * sr;
-        *og  = bg + sg - 2.0f * bg * sg;
-        *ob  = bb + sb - 2.0f * bb * sb;
-        break;
-    case PGB_BM_SATURATION:
-        *or_ = br; *og = bg; *ob = bb;
-        pdf_set_sat(or_, og, ob, pdf_sat(sr, sg, sb));
-        pdf_set_lum(or_, og, ob, pdf_lum(br, bg, bb));
-        break;
-    case PGB_BM_COLOR:
-        *or_ = sr; *og = sg; *ob = sb;
-        pdf_set_lum(or_, og, ob, pdf_lum(br, bg, bb));
-        break;
-    }
-}
-
-static const float k_inv_u8[256] = {
-    0.0f,
-    255.0f/1,255.0f/2,255.0f/3,255.0f/4,255.0f/5,255.0f/6,255.0f/7,255.0f/8,255.0f/9,255.0f/10,255.0f/11,255.0f/12,255.0f/13,255.0f/14,255.0f/15,
-    255.0f/16,255.0f/17,255.0f/18,255.0f/19,255.0f/20,255.0f/21,255.0f/22,255.0f/23,255.0f/24,255.0f/25,255.0f/26,255.0f/27,255.0f/28,255.0f/29,255.0f/30,255.0f/31,
-    255.0f/32,255.0f/33,255.0f/34,255.0f/35,255.0f/36,255.0f/37,255.0f/38,255.0f/39,255.0f/40,255.0f/41,255.0f/42,255.0f/43,255.0f/44,255.0f/45,255.0f/46,255.0f/47,
-    255.0f/48,255.0f/49,255.0f/50,255.0f/51,255.0f/52,255.0f/53,255.0f/54,255.0f/55,255.0f/56,255.0f/57,255.0f/58,255.0f/59,255.0f/60,255.0f/61,255.0f/62,255.0f/63,
-    255.0f/64,255.0f/65,255.0f/66,255.0f/67,255.0f/68,255.0f/69,255.0f/70,255.0f/71,255.0f/72,255.0f/73,255.0f/74,255.0f/75,255.0f/76,255.0f/77,255.0f/78,255.0f/79,
-    255.0f/80,255.0f/81,255.0f/82,255.0f/83,255.0f/84,255.0f/85,255.0f/86,255.0f/87,255.0f/88,255.0f/89,255.0f/90,255.0f/91,255.0f/92,255.0f/93,255.0f/94,255.0f/95,
-    255.0f/96,255.0f/97,255.0f/98,255.0f/99,255.0f/100,255.0f/101,255.0f/102,255.0f/103,255.0f/104,255.0f/105,255.0f/106,255.0f/107,255.0f/108,255.0f/109,255.0f/110,255.0f/111,
-    255.0f/112,255.0f/113,255.0f/114,255.0f/115,255.0f/116,255.0f/117,255.0f/118,255.0f/119,255.0f/120,255.0f/121,255.0f/122,255.0f/123,255.0f/124,255.0f/125,255.0f/126,255.0f/127,
-    255.0f/128,255.0f/129,255.0f/130,255.0f/131,255.0f/132,255.0f/133,255.0f/134,255.0f/135,255.0f/136,255.0f/137,255.0f/138,255.0f/139,255.0f/140,255.0f/141,255.0f/142,255.0f/143,
-    255.0f/144,255.0f/145,255.0f/146,255.0f/147,255.0f/148,255.0f/149,255.0f/150,255.0f/151,255.0f/152,255.0f/153,255.0f/154,255.0f/155,255.0f/156,255.0f/157,255.0f/158,255.0f/159,
-    255.0f/160,255.0f/161,255.0f/162,255.0f/163,255.0f/164,255.0f/165,255.0f/166,255.0f/167,255.0f/168,255.0f/169,255.0f/170,255.0f/171,255.0f/172,255.0f/173,255.0f/174,255.0f/175,
-    255.0f/176,255.0f/177,255.0f/178,255.0f/179,255.0f/180,255.0f/181,255.0f/182,255.0f/183,255.0f/184,255.0f/185,255.0f/186,255.0f/187,255.0f/188,255.0f/189,255.0f/190,255.0f/191,
-    255.0f/192,255.0f/193,255.0f/194,255.0f/195,255.0f/196,255.0f/197,255.0f/198,255.0f/199,255.0f/200,255.0f/201,255.0f/202,255.0f/203,255.0f/204,255.0f/205,255.0f/206,255.0f/207,
-    255.0f/208,255.0f/209,255.0f/210,255.0f/211,255.0f/212,255.0f/213,255.0f/214,255.0f/215,255.0f/216,255.0f/217,255.0f/218,255.0f/219,255.0f/220,255.0f/221,255.0f/222,255.0f/223,
-    255.0f/224,255.0f/225,255.0f/226,255.0f/227,255.0f/228,255.0f/229,255.0f/230,255.0f/231,255.0f/232,255.0f/233,255.0f/234,255.0f/235,255.0f/236,255.0f/237,255.0f/238,255.0f/239,
-    255.0f/240,255.0f/241,255.0f/242,255.0f/243,255.0f/244,255.0f/245,255.0f/246,255.0f/247,255.0f/248,255.0f/249,255.0f/250,255.0f/251,255.0f/252,255.0f/253,255.0f/254,1.0f
-};
 
 /* Composite premultiplied source (sr, sg, sb, sa) onto premultiplied dst[4] (division-free!) */
 void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa,
@@ -375,27 +236,8 @@ void pgb_composite_pixel_premul(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t sb
         return;
     }
 
-    const float inv255 = 1.0f / 255.0f;
-    float as = sa * inv255, ab = da * inv255;
-    float s_scale = inv255 * k_inv_u8[sa];
-    float b_scale = inv255 * k_inv_u8[da];
-    float csr = pgb_clampf(sr * s_scale, 0.0f, 1.0f);
-    float csg = pgb_clampf(sg * s_scale, 0.0f, 1.0f);
-    float csb = pgb_clampf(sb * s_scale, 0.0f, 1.0f);
-    float cbr = pgb_clampf(dst[0] * b_scale, 0.0f, 1.0f);
-    float cbg = pgb_clampf(dst[1] * b_scale, 0.0f, 1.0f);
-    float cbb = pgb_clampf(dst[2] * b_scale, 0.0f, 1.0f);
-
-    float br = 0.0f, bg = 0.0f, bb = 0.0f;
-    pdf_blend_rgb(bm, cbr, cbg, cbb, csr, csg, csb, &br, &bg, &bb);
-
-    float ab_as = ab * as;
-    float c1 = (1.0f - as) * ab;
-    float c2 = (1.0f - ab) * as;
-    dst[0] = pgb_f2u8(c1 * cbr + c2 * csr + ab_as * br);
-    dst[1] = pgb_f2u8(c1 * cbg + c2 * csg + ab_as * bg);
-    dst[2] = pgb_f2u8(c1 * cbb + c2 * csb + ab_as * bb);
-    dst[3] = pgb_f2u8(ab + as - ab_as);
+    const uint8_t src[4] = { sr, sg, sb, sa };
+    blend_px8(dst, src, bm);
 }
 
 /* pgb_composite_pixel_premul in Normal mode, two channels at a time */
@@ -743,6 +585,63 @@ static void multiply_row(uint8_t *dst, const uint8_t *src, int n) {
     }
 }
 
+/* The same in Screen mode */
+static void screen_row(uint8_t *dst, const uint8_t *src, int n) {
+    int i = 0;
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128(), half = _mm_set1_epi16(128);
+    for (; i + 4 <= n; i += 4) {
+        const __m128i s = _mm_loadu_si128((const __m128i *)(const void *)(src + (size_t)i * 4u)), d = _mm_loadu_si128((const __m128i *)(void *)(dst + (size_t)i * 4u));
+        __m128i lo = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(s, zero), _mm_unpacklo_epi8(d, zero)), half);
+        __m128i hi = _mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(s, zero), _mm_unpackhi_epi8(d, zero)), half);
+        lo = _mm_srli_epi16(_mm_add_epi16(lo, _mm_srli_epi16(lo, 8)), 8);
+        hi = _mm_srli_epi16(_mm_add_epi16(hi, _mm_srli_epi16(hi, 8)), 8);
+        _mm_storeu_si128((__m128i *)(void *)(dst + (size_t)i * 4u), _mm_add_epi8(d, _mm_sub_epi8(s, _mm_packus_epi16(lo, hi))));
+    }
+#elif PGB_ARM64
+    for (; i + 2 <= n; i += 2) {
+        const uint8x8_t s = vld1_u8(src + (size_t)i * 4u), d = vld1_u8(dst + (size_t)i * 4u);
+        const uint16x8_t t = vaddq_u16(vmull_u8(s, d), vdupq_n_u16(128));
+        vst1_u8(dst + (size_t)i * 4u, vadd_u8(d, vsub_u8(s, vshrn_n_u16(vsraq_n_u16(t, t, 8), 8))));
+    }
+#endif
+    for (; i < n; i++) {
+        const uint8_t *q = src + (size_t)i * 4u;
+        pgb_composite_pixel_premul(dst + (size_t)i * 4u, q[0], q[1], q[2], q[3], PGB_BM_SCREEN);
+    }
+}
+
+/* And in any of the others. Neighbours are often the same colour over the same: what came out for one is of use for the next */
+static PGB_ALWAYS_INLINE void mode_row(uint8_t *dst, const uint8_t *src, int n, pgb_blend_mode bm) {
+    uint32_t last_s = 0, last_d = 0, last = 0;
+    for (int i = 0; i < n; i++, dst += 4, src += 4) {
+        uint32_t s, d;
+        memcpy(&s, src, 4);
+        memcpy(&d, dst, 4);
+        if (src[3] == 0) continue;
+        if (s != last_s || d != last_d) {
+            last_s = s;
+            last_d = d;
+            if (dst[3] == 0) memcpy(dst, src, 4);
+            else blend_px8(dst, src, bm);
+            memcpy(&last, dst, 4);
+        } else {
+            memcpy(dst, &last, 4);
+        }
+    }
+}
+
+static void modes_row(uint8_t *dst, const uint8_t *src, int n, pgb_blend_mode bm) {
+    switch (bm) {
+#define MODE(m) case m: mode_row(dst, src, n, m); break
+    MODE(PGB_BM_OVERLAY); MODE(PGB_BM_DARKEN); MODE(PGB_BM_LIGHTEN); MODE(PGB_BM_COLOR_DODGE); MODE(PGB_BM_COLOR_BURN);
+    MODE(PGB_BM_HARD_LIGHT); MODE(PGB_BM_SOFT_LIGHT); MODE(PGB_BM_DIFFERENCE); MODE(PGB_BM_EXCLUSION);
+    MODE(PGB_BM_HUE); MODE(PGB_BM_SATURATION); MODE(PGB_BM_COLOR); MODE(PGB_BM_LUMINOSITY);
+#undef MODE
+    default: mode_row(dst, src, n, bm);
+    }
+}
+
 /* n pixels of src over dst, through up to two masks */
 static void blend_row(uint8_t *dst, const uint8_t *src, const uint8_t *m0, const uint8_t *m1, uint32_t alpha, int n, pgb_blend_mode bm) {
     uint8_t part[256 * 4];
@@ -760,7 +659,8 @@ static void blend_row(uint8_t *dst, const uint8_t *src, const uint8_t *m0, const
         }
         if (bm == PGB_BM_NORMAL) over_row(d, s, m);
         else if (bm == PGB_BM_MULTIPLY) multiply_row(d, s, m);
-        else for (int x = 0; x < m; x++, s += 4) if (s[3]) pgb_composite_pixel_premul(d + (size_t)x * 4u, s[0], s[1], s[2], s[3], bm);
+        else if (bm == PGB_BM_SCREEN) screen_row(d, s, m);
+        else modes_row(d, s, m, bm);
         i += m;
     }
 }
@@ -1605,14 +1505,65 @@ static inline void comp_surf_put_u32(uint8_t *dst_px, uint32_t rgba_u32, bool no
 #if defined(__SSE2__) || PGB_ARM64
 /* `n` pixels of a texture, from fx, fy on, each the mean of n2 points of it (1, 4, 9 or 16) that lie wholly within: the same as
  * sample_bilinear gives, one after the other */
-static void sample_row(const uint8_t *src, int sw, int64_t fx, int64_t fy, int64_t fdx, int64_t fdy,
+static void sample_row(const uint8_t *src, int sw, bool near, int64_t fx, int64_t fy, int64_t fdx, int64_t fdy,
                        const int64_t *ss_x, const int64_t *ss_y, int n2, int n, uint32_t *out) {
 #if defined(__SSE2__)
     /* With 32768 less, what goes in 16 bits is signed: 256 times that, for each point, is given back at the end */
     const __m128i zero = _mm_setzero_si128(), top = _mm_set1_epi16((short)0x8000), back = _mm_set1_epi32(n2 * (32768 * 256 + 32768));
 #endif
     const size_t line = (size_t)sw * 4u;
-    for (int i = 0; i < n; i++, fx += fdx, fy += fdy) {
+    int i = 0;
+    (void)near;
+#if PGB_AVX2
+    /* Four points at a time, all of one pixel or each of its own. `near`: the numbers fit in 32 bits */
+    if (near && n2 != 9) {
+        const long long *const above = (const long long *)(const void *)src, *const under = (const long long *)(const void *)(src + line);
+        const __m128i width = _mm_set1_epi32(sw), low = _mm_set1_epi32(255);
+        const __m256i back4 = _mm256_set1_epi32(n2 == 1 ? PGB_QUAD_LESS + 32768 : 2 * (PGB_QUAD_LESS + 32768)); /* half of the four of each vector */
+#define QUAD(x, y, s02, s13) do { \
+            const __m128i at_ = _mm_add_epi32(_mm_mullo_epi32(_mm_srli_epi32(y, 16), width), _mm_srli_epi32(x, 16)); \
+            pgb_quad_mix(_mm256_i32gather_epi64(above, at_, 4), _mm256_i32gather_epi64(under, at_, 4), \
+                         _mm_and_si128(_mm_srli_epi32(x, 8), low), _mm_and_si128(_mm_srli_epi32(y, 8), low), &s02, &s13); \
+        } while (0)
+        if (n2 == 1) {
+            const __m128i by_x = _mm_set1_epi32((int)(uint32_t)(4 * fdx)), by_y = _mm_set1_epi32((int)(uint32_t)(4 * fdy));
+            __m128i x = _mm_setr_epi32((int)fx, (int)(fx + fdx), (int)(uint32_t)(fx + 2 * fdx), (int)(uint32_t)(fx + 3 * fdx));
+            __m128i y = _mm_setr_epi32((int)fy, (int)(fy + fdy), (int)(uint32_t)(fy + 2 * fdy), (int)(uint32_t)(fy + 3 * fdy));
+            for (; i + 4 <= n; i += 4, x = _mm_add_epi32(x, by_x), y = _mm_add_epi32(y, by_y)) {
+                __m256i a, b;
+                QUAD(x, y, a, b);
+                a = _mm256_packs_epi32(_mm256_srli_epi32(_mm256_add_epi32(a, back4), 16), _mm256_srli_epi32(_mm256_add_epi32(b, back4), 16));
+                a = _mm256_permute4x64_epi64(_mm256_packus_epi16(a, a), 0x08);
+                _mm_storeu_si128((__m128i *)(void *)(out + i), _mm256_castsi256_si128(a));
+            }
+        } else {
+            const int quads = n2 / 4;
+            __m128i x[4], y[4];
+            for (int q = 0; q < quads; q++) {
+                x[q] = _mm_setr_epi32((int)(fx + ss_x[q * 4]), (int)(fx + ss_x[q * 4 + 1]), (int)(fx + ss_x[q * 4 + 2]), (int)(fx + ss_x[q * 4 + 3]));
+                y[q] = _mm_setr_epi32((int)(fy + ss_y[q * 4]), (int)(fy + ss_y[q * 4 + 1]), (int)(fy + ss_y[q * 4 + 2]), (int)(fy + ss_y[q * 4 + 3]));
+            }
+            const __m128i by_x = _mm_set1_epi32((int)fdx), by_y = _mm_set1_epi32((int)fdy);
+            for (; i < n; i++) {
+                __m256i sum = _mm256_setzero_si256();
+                for (int q = 0; q < quads; q++) {
+                    __m256i a, b;
+                    QUAD(x[q], y[q], a, b);
+                    sum = _mm256_add_epi32(sum, _mm256_add_epi32(_mm256_add_epi32(a, b), back4));
+                    x[q] = _mm_add_epi32(x[q], by_x);
+                    y[q] = _mm_add_epi32(y[q], by_y);
+                }
+                const __m128i s = _mm_srli_epi32(_mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1)), n2 == 4 ? 18 : 20);
+                const __m128i t = _mm_packs_epi32(s, s);
+                out[i] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(t, t));
+            }
+        }
+#undef QUAD
+        fx += i * fdx;
+        fy += i * fdy;
+    }
+#endif
+    for (; i < n; i++, fx += fdx, fy += fdy) {
 #if defined(__SSE2__)
         __m128i sum = back;
         for (int k = 0; k < n2; k++) {
@@ -2293,7 +2244,7 @@ static void comp_surf_task(int tile_idx, int wid, void *v) {
                 for (int n; x < in1; x += n, fx_cur += n * fdx, fy_cur += n * fdy) {
                     uint32_t part[256];
                     n = PGB_MIN(in1 - x, 256);
-                    sample_row(srgba, sw, fx_cur, fy_cur, fdx, fdy, ss_x, ss_y, n2, n, part);
+                    sample_row(srgba, sw, sw < 32768 && sh < 32768, fx_cur, fy_cur, fdx, fdy, ss_x, ss_y, n2, n, part);
                     blend_row(drow + (size_t)x * 4u, (const uint8_t *)part, crow ? crow + (x - rcx0) : NULL, mrow ? mrow + x : NULL, alpha_u8, n, bm);
                 }
                 if (x >= xb) break;
@@ -2366,21 +2317,9 @@ static inline void blend_premul_f(float d[4], const float s[4], pgb_blend_mode b
         d[3] = da + sa - da * sa;
         return;
     }
-    float inv_sa = 1.0f / sa, inv_da = 1.0f / da;
-    float csr = pgb_clampf(s[0] * inv_sa, 0.0f, 1.0f);
-    float csg = pgb_clampf(s[1] * inv_sa, 0.0f, 1.0f);
-    float csb = pgb_clampf(s[2] * inv_sa, 0.0f, 1.0f);
-    float cbr = pgb_clampf(d[0] * inv_da, 0.0f, 1.0f);
-    float cbg = pgb_clampf(d[1] * inv_da, 0.0f, 1.0f);
-    float cbb = pgb_clampf(d[2] * inv_da, 0.0f, 1.0f);
-    float br = 0.0f, bg = 0.0f, bb = 0.0f;
-    pdf_blend_rgb(bm, cbr, cbg, cbb, csr, csg, csb, &br, &bg, &bb);
-    float ab_as = da * sa;
-    float c1 = (1.0f - sa) * da;
-    float c2 = (1.0f - da) * sa;
-    d[0] = c1 * cbr + c2 * csr + ab_as * br;
-    d[1] = c1 * cbg + c2 * csg + ab_as * bg;
-    d[2] = c1 * cbb + c2 * csb + ab_as * bb;
+    const pgb_f4 cs = f4_unit(f4_div(f4_load(s), f4_all(sa))), cb = f4_unit(f4_div(f4_load(d), f4_all(da)));
+    const float ab_as = da * sa;
+    f4_store(d, f4_add(f4_add(f4_mul(f4_all((1.0f - sa) * da), cb), f4_mul(f4_all((1.0f - da) * sa), cs)), f4_mul(f4_all(ab_as), blend_px(bm, cb, cs))));
     d[3] = da + sa - ab_as;
 }
 

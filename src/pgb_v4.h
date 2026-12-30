@@ -41,6 +41,7 @@ static PGB_ALWAYS_INLINE pgb_f4 f4_words(const uint16_t *p) {
     return _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_loadl_epi64((const __m128i *)p), _mm_setzero_si128()));
 }
 static PGB_ALWAYS_INLINE pgb_f4 f4_last(pgb_f4 a) { return _mm_shuffle_ps(a, a, 0xff); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_sqrt(pgb_f4 a) { return _mm_sqrt_ps(a); }
 static PGB_ALWAYS_INLINE pgb_f4 f4_of(float a, float b, float c, float d) { return _mm_setr_ps(a, b, c, d); }
 /* Of the first three lanes, in all */
 static PGB_ALWAYS_INLINE pgb_f4 f4_sum3(pgb_f4 a) {
@@ -136,6 +137,7 @@ static PGB_ALWAYS_INLINE pgb_f4 f4_bytes(const uint8_t *p) {
 }
 static PGB_ALWAYS_INLINE pgb_f4 f4_words(const uint16_t *p) { return vcvtq_f32_u32(vmovl_u16(vld1_u16(p))); }
 static PGB_ALWAYS_INLINE pgb_f4 f4_last(pgb_f4 a) { return vdupq_laneq_f32(a, 3); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_sqrt(pgb_f4 a) { return vsqrtq_f32(a); }
 static PGB_ALWAYS_INLINE pgb_f4 f4_of(float a, float b, float c, float d) {
     return vsetq_lane_f32(d, vsetq_lane_f32(c, vsetq_lane_f32(b, vdupq_n_f32(a), 1), 2), 3);
 }
@@ -214,6 +216,7 @@ static PGB_ALWAYS_INLINE pgb_f4 i4_float(pgb_i4 a) { V4_EACH(pgb_f4, (float)a.v[
 static PGB_ALWAYS_INLINE pgb_f4 f4_bytes(const uint8_t *p) { V4_EACH(pgb_f4, (float)p[i]); }
 static PGB_ALWAYS_INLINE pgb_f4 f4_words(const uint16_t *p) { V4_EACH(pgb_f4, (float)p[i]); }
 static PGB_ALWAYS_INLINE pgb_f4 f4_last(pgb_f4 a) { return f4_all(a.v[3]); }
+static PGB_ALWAYS_INLINE pgb_f4 f4_sqrt(pgb_f4 a) { V4_EACH(pgb_f4, sqrtf(a.v[i])); }
 static PGB_ALWAYS_INLINE pgb_f4 f4_of(float a, float b, float c, float d) { return (pgb_f4){ { a, b, c, d } }; }
 static PGB_ALWAYS_INLINE pgb_f4 f4_sum3(pgb_f4 a) { return f4_all(a.v[0] + a.v[1] + a.v[2]); }
 static PGB_ALWAYS_INLINE pgb_f4 f4_min3(pgb_f4 a) { return f4_all(fminf(a.v[0], fminf(a.v[1], a.v[2]))); }
@@ -250,6 +253,26 @@ static PGB_ALWAYS_INLINE void i4_over(uint8_t *dst, pgb_i4 src, pgb_i4 a) {
     }
 }
 #undef V4_EACH
+#endif
+
+#if PGB_AVX2
+/* Four points, each between four texels: `a` has for each the two above, and `b` the two below. fx and fy go from 0 to 256, the
+ * part of the second one. Sums with weights that add up to 65536, less PGB_QUAD_LESS, of the points 0 and 2 (s02), and 1 and 3 */
+#define PGB_QUAD_LESS (32768 * 256)
+static PGB_ALWAYS_INLINE void pgb_quad_mix(__m256i a, __m256i b, __m128i fx, __m128i fy, __m256i *s02, __m256i *s13) {
+    const __m256i first = _mm256_setr_epi8(0, -1, 4, -1, 1, -1, 5, -1, 2, -1, 6, -1, 3, -1, 7, -1, 0, -1, 4, -1, 1, -1, 5, -1, 2, -1, 6, -1, 3, -1, 7, -1);
+    const __m256i second = _mm256_setr_epi8(8, -1, 12, -1, 9, -1, 13, -1, 10, -1, 14, -1, 11, -1, 15, -1, 8, -1, 12, -1, 9, -1, 13, -1, 10, -1, 14, -1, 11, -1, 15, -1);
+    const __m128i one = _mm_set1_epi32(256);
+    const __m256i wx = _mm256_permute4x64_epi64(_mm256_castsi128_si256(_mm_or_si128(_mm_slli_epi32(fx, 16), _mm_sub_epi32(one, fx))), 0x50);
+    const __m256i wy = _mm256_permute4x64_epi64(_mm256_castsi128_si256(_mm_or_si128(_mm_slli_epi32(fy, 16), _mm_sub_epi32(one, fy))), 0x50);
+    const __m256i wx0 = _mm256_shuffle_epi32(wx, 0x00), wx1 = _mm256_shuffle_epi32(wx, 0x55);
+    const __m256i a0 = _mm256_madd_epi16(_mm256_shuffle_epi8(a, first), wx0), a1 = _mm256_madd_epi16(_mm256_shuffle_epi8(a, second), wx1);
+    const __m256i b0 = _mm256_madd_epi16(_mm256_shuffle_epi8(b, first), wx0), b1 = _mm256_madd_epi16(_mm256_shuffle_epi8(b, second), wx1);
+    /* These go up to 65280, and the product of pairs takes numbers with sign: 32768 less */
+    const __m256i sign = _mm256_set1_epi16((short)0x8000);
+    *s02 = _mm256_madd_epi16(_mm256_xor_si256(_mm256_or_si256(a0, _mm256_slli_epi32(b0, 16)), sign), _mm256_shuffle_epi32(wy, 0x00));
+    *s13 = _mm256_madd_epi16(_mm256_xor_si256(_mm256_or_si256(a1, _mm256_slli_epi32(b1, 16)), sign), _mm256_shuffle_epi32(wy, 0x55));
+}
 #endif
 
 #endif
