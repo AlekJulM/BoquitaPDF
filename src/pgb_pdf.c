@@ -2267,18 +2267,56 @@ static bool pdf_pread_full(int fd, uint8_t *buf, size_t len, off_t off) {
 bool pgb_image_self_described(pgb_doc *doc, const pgb_obj *stm_obj) {
     bool own = false;
     pgb_obj *f = pgb_resolve(doc, pgb_dict_get(stm_obj, "Filter"), &own);
-    const pgb_obj *l = f && f->type == PGB_OBJ_ARRAY && f->u.arr.len ? f->u.arr.items[f->u.arr.len - 1] : f;
+    const pgb_obj *l = f && f->type == PGB_OBJ_ARRAY && f->u.arr.len ? pgb_val(doc, f->u.arr.items[f->u.arr.len - 1]) : f;
     bool r = l && l->type == PGB_OBJ_NAME && (strcmp(l->u.name, "DCTDecode") == 0 || strcmp(l->u.name, "DCT") == 0 ||
                                               strcmp(l->u.name, "JPXDecode") == 0);
     if (own) pgb_obj_free(f);
     return r;
 }
 
+/* The filters of a stream with their parameters: any of them, and the lists that hold them, may be somewhere else in the file */
+typedef struct stream_filters {
+    int n;
+    char name[8][24];
+    const pgb_obj *parms[8]; /* a dictionary, or NULL */
+    pgb_obj *own[9];
+    int n_own;
+} stream_filters;
+
+static pgb_obj *filters_value(pgb_doc *doc, stream_filters *s, pgb_obj *o) {
+    bool own = false;
+    pgb_obj *const v = pgb_resolve(doc, o, &own);
+    if (own) s->own[s->n_own++] = v;
+    return v;
+}
+
+static void filters_read(pgb_doc *doc, const pgb_obj *stm, stream_filters *s) {
+    s->n = s->n_own = 0;
+    bool own = false;
+    pgb_obj *const flt = pgb_resolve(doc, pgb_dict_get(stm, "Filter"), &own);
+    if (!flt) return;
+    const bool list = flt->type == PGB_OBJ_ARRAY;
+    pgb_obj *const top = filters_value(doc, s, pgb_dict_get(stm, "DecodeParms"));
+    for (size_t i = 0; i < (list ? flt->u.arr.len : 1u) && s->n < 8; i++) {
+        const pgb_obj *const name = list ? pgb_val(doc, flt->u.arr.items[i]) : flt;
+        if (!name || name->type != PGB_OBJ_NAME) continue;
+        const pgb_obj *parms = NULL;
+        if (!list) parms = top;
+        else if (top && top->type == PGB_OBJ_ARRAY && i < top->u.arr.len) parms = filters_value(doc, s, top->u.arr.items[i]);
+        snprintf(s->name[s->n], sizeof(s->name[0]), "%s", name->u.name);
+        s->parms[s->n++] = parms && parms->type == PGB_OBJ_DICT ? parms : NULL;
+    }
+    if (own) pgb_obj_free(flt);
+}
+
+static void filters_free(stream_filters *s) {
+    while (s->n_own > 0) pgb_obj_free(s->own[--s->n_own]);
+}
+
 /* ISO 32000-1 §7.6: what is encrypted is so after its filters (not so Identity, XRef nor plain Metadata) */
 static bool stream_decrypt(pgb_doc *doc, const pgb_obj *stm_obj, const uint8_t *raw, size_t *raw_len, uint8_t **plain) {
     if (!doc->crypt || !doc->crypt->active || *raw_len == 0 || stm_obj->u.stm.mem ||
         stm_obj->u.stm.obj_num == doc->crypt->enc_obj_num) return false;
-    pgb_obj *flt = pgb_dict_get(stm_obj, "Filter");
     bool skip_dec = false;
     pgb_obj *tp = pgb_dict_val(doc, stm_obj, "Type");
     if (tp && tp->type == PGB_OBJ_NAME) {
@@ -2287,29 +2325,18 @@ static bool stream_decrypt(pgb_doc *doc, const pgb_obj *stm_obj, const uint8_t *
     }
     int cfm = doc->crypt->stm_cfm;
     /* Check if first/sole filter is /Crypt with /Name /Identity */
-    if (!skip_dec && flt) {
-        const char *first_fn = NULL;
-        if (flt->type == PGB_OBJ_NAME) first_fn = flt->u.name;
-        else if (flt->type == PGB_OBJ_ARRAY && flt->u.arr.len > 0 &&
-                 flt->u.arr.items[0]->type == PGB_OBJ_NAME) {
-            first_fn = flt->u.arr.items[0]->u.name;
-        }
-        if (first_fn && strcmp(first_fn, "Crypt") == 0) {
-            pgb_obj *dp0 = pgb_dict_get(stm_obj, "DecodeParms");
-            bool dp0_own = false;
-            dp0 = pgb_resolve(doc, dp0, &dp0_own);
-            const pgb_obj *cdp = NULL;
-            if (dp0 && dp0->type == PGB_OBJ_DICT) cdp = dp0;
-            else if (dp0 && dp0->type == PGB_OBJ_ARRAY && dp0->u.arr.len > 0 &&
-                     dp0->u.arr.items[0]->type == PGB_OBJ_DICT) cdp = dp0->u.arr.items[0];
-            pgb_obj *cname = cdp ? pgb_dict_get(cdp, "Name") : NULL;
+    if (!skip_dec) {
+        stream_filters all;
+        filters_read(doc, stm_obj, &all);
+        if (all.n > 0 && strcmp(all.name[0], "Crypt") == 0) {
+            const pgb_obj *const cname = all.parms[0] ? pgb_dict_val(doc, all.parms[0], "Name") : NULL;
             if (!cname || (cname->type == PGB_OBJ_NAME && strcmp(cname->u.name, "Identity") == 0)) {
                 skip_dec = true;
             } else if (cname->type == PGB_OBJ_NAME) {
                 for (int i = 0; i < doc->crypt->n_cf; i++) if (!strcmp(doc->crypt->cf[i].name, cname->u.name)) cfm = doc->crypt->cf[i].cfm;
             }
-            if (dp0_own) pgb_obj_free(dp0);
         }
+        filters_free(&all);
     }
     size_t len = 0;
     if (skip_dec || cfm == PGB_CFM_NONE ||
@@ -2522,38 +2549,18 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
     }
 
     /* Multi-filter support: Flate, ASCIIHex, ASCII85, RLE, LZW, CCITTFax, DCT (+ short inline names) */
-    const char *fnames[8];
-    pgb_obj *fparms[8];
-    int nf = 0;
-    pgb_obj *dp_top = pgb_dict_get(stm_obj, "DecodeParms");
-    bool dp_top_owned = false;
-    dp_top = pgb_resolve(doc, dp_top, &dp_top_owned);
-    if (flt->type == PGB_OBJ_NAME) {
-        fnames[nf] = flt->u.name;
-        fparms[nf] = (dp_top && dp_top->type == PGB_OBJ_DICT) ? dp_top : NULL;
-        nf++;
-    } else if (flt->type == PGB_OBJ_ARRAY) {
-        for (size_t i = 0; i < flt->u.arr.len && nf < 8; i++) {
-            const pgb_obj *name = pgb_val(doc, flt->u.arr.items[i]);
-            if (name && name->type == PGB_OBJ_NAME) {
-                fnames[nf] = name->u.name;
-                fparms[nf] = (dp_top && dp_top->type == PGB_OBJ_ARRAY && i < dp_top->u.arr.len &&
-                              dp_top->u.arr.items[i]->type == PGB_OBJ_DICT)
-                             ? dp_top->u.arr.items[i] : NULL;
-                nf++;
-            }
-        }
-    }
+    stream_filters all;
+    filters_read(doc, stm_obj, &all);
 
     uint8_t *cur = (uint8_t *)malloc(raw_len + 16);
-    if (!cur) { if (dp_top_owned) pgb_obj_free(dp_top); free(raw_tmp); return -1; }
+    if (!cur) { filters_free(&all); free(raw_tmp); return -1; }
     memcpy(cur, raw, raw_len);
     free(raw_tmp);
     size_t cur_len = raw_len;
 
-    for (int f = 0; f < nf; f++) {
-        const char *fn = fnames[f];
-        const pgb_obj *dp = fparms[f];
+    for (int f = 0; f < all.n; f++) {
+        const char *fn = all.name[f];
+        const pgb_obj *dp = all.parms[f];
         if (strcmp(fn, "FlateDecode") == 0 || strcmp(fn, "Fl") == 0) {
             uint8_t *nxt = NULL; size_t nlen = 0;
             int irc = limit ? inflate_to_limit(cur, cur_len, limit, &nxt, &nlen) :
@@ -2561,7 +2568,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
                       ? pgb_inflate_zlib_parallel(cur, cur_len, nthreads, &nxt, &nlen)
                       : pgb_inflate_zlib(cur, cur_len, &nxt, &nlen, 0);
             if (irc != 0) {
-                free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
+                free(cur); filters_free(&all); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;
             if (dp) {
@@ -2575,13 +2582,13 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
         } else if (strcmp(fn, "ASCIIHexDecode") == 0 || strcmp(fn, "AHx") == 0) {
             uint8_t *nxt = NULL; size_t nlen = 0;
             if (pgb_decode_asciihex(cur, cur_len, &nxt, &nlen) != 0) {
-                free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
+                free(cur); filters_free(&all); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;
         } else if (strcmp(fn, "ASCII85Decode") == 0 || strcmp(fn, "A85") == 0) {
             uint8_t *nxt = NULL; size_t nlen = 0;
             if (pgb_decode_ascii85(cur, cur_len, nthreads, &nxt, &nlen) != 0) {
-                free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
+                free(cur); filters_free(&all); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;
         } else if (strcmp(fn, "LZWDecode") == 0 || strcmp(fn, "LZW") == 0 || strcmp(fn, "BrotliDecode") == 0) {
@@ -2591,7 +2598,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             int drc = fn[0] == 'B' ? pgb_decode_brotli(cur, cur_len, &nxt, &nlen)
                                    : pgb_decode_lzw(cur, cur_len, (int)ec, &nxt, &nlen);
             if (drc != 0) {
-                free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
+                free(cur); filters_free(&all); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;
             if (dp) {
@@ -2605,7 +2612,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
         } else if (strcmp(fn, "RunLengthDecode") == 0 || strcmp(fn, "RL") == 0) {
             size_t cap = limit ? limit : cur_len * 2 + 64, o = 0;
             uint8_t *nxt = (uint8_t *)malloc(cap);
-            if (!nxt) { free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1; }
+            if (!nxt) { free(cur); filters_free(&all); return -1; }
             size_t i = 0;
             while (i < cur_len) {
                 uint8_t b = cur[i++];
@@ -2648,7 +2655,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             cp.columns = cols > 0 && cols <= 100000 ? (int)cols : 1728;
             uint8_t *nxt = NULL; size_t nlen = 0;
             if (pgb_decode_ccitt(cur, cur_len, &cp, rows > 100000 ? 0 : (int)rows, black_is_1, &nxt, &nlen) != 0) {
-                free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
+                free(cur); filters_free(&all); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;
         } else if (strcmp(fn, "JBIG2Decode") == 0) {
@@ -2670,7 +2677,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             int jr = iw > 0 && ih > 0 && iw <= 100000 && ih <= 100000
                          ? pgb_decode_jbig2(cur, cur_len, gl, gl_len, (int)iw, (int)ih, &nxt, &nlen) : -1;
             free(gl);
-            if (jr != 0) { free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1; }
+            if (jr != 0) { free(cur); filters_free(&all); return -1; }
             free(cur); cur = nxt; cur_len = nlen;
         } else if (strcmp(fn, "Crypt") == 0) {
             /* Already decrypted (or skipped for /Identity) prior to filter pipeline */
@@ -2678,7 +2685,7 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
         } else if (strcmp(fn, "JPXDecode") == 0) {
             uint8_t *nxt = NULL; size_t nlen = 0;
             if (pgb_decode_jpx(cur, cur_len, info && info->raw_index, nthreads, info, &nxt, &nlen) != 0) {
-                free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
+                free(cur); filters_free(&all); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;
         } else if (strcmp(fn, "DCTDecode") == 0 || strcmp(fn, "DCT") == 0) {
@@ -2686,12 +2693,12 @@ int pgb_decode_image(pgb_doc *doc, const pgb_obj *stm_obj, int nthreads, pgb_ima
             if (dp) pgb_obj_as_int(pgb_dict_val(doc, dp, "ColorTransform"), &ct);
             uint8_t *nxt = NULL; size_t nlen = 0;
             if (pgb_decode_dct(cur, cur_len, (int)ct, nthreads, info, &nxt, &nlen) != 0) {
-                free(cur); if (dp_top_owned) pgb_obj_free(dp_top); return -1;
+                free(cur); filters_free(&all); return -1;
             }
             free(cur); cur = nxt; cur_len = nlen;
         }
     }
-    if (dp_top_owned) pgb_obj_free(dp_top);
+    filters_free(&all);
 
     *out_data = cur;
     *out_len = cur_len;

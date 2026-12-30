@@ -3672,6 +3672,50 @@ static PGB_ALWAYS_INLINE __m128i sse2_sample_in_u32_1px(const uint16_t *s16, con
 }
 #endif
 
+#if PGB_AVX2
+/* The same for n2 points (4, 9 or 16) of a surface of 16 bits, two in each vector. Nothing if none of them has any colour */
+static PGB_ALWAYS_INLINE __m128i avx2_sample_in_u32_1px(const uint16_t *s16, int sw, int32_t fx, int32_t fy, int n2,
+                                                        const int32_t *ss_x, const int32_t *ss_y) {
+    const __m256i sign = _mm256_set1_epi16((short)0x8000), round_y = _mm256_set1_epi32(8192), round_x = _mm256_set1_epi32(536879104);
+    const __m128i width = _mm_set1_epi32(sw), low = _mm_set1_epi32(0xFFFF), two = _mm_set1_epi32(2), whole = _mm_set1_epi32(16384);
+    const __m256i weights = _mm256_setr_epi8(0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7);
+    const size_t line = (size_t)sw * 4u;
+    __m256i sum = _mm256_setzero_si256(), some = sum;
+    for (int k = 0; k + 4 <= n2; k += 4) {
+        const __m128i x = _mm_add_epi32(_mm_set1_epi32(fx), _mm_loadu_si128((const __m128i *)(ss_x + k)));
+        const __m128i y = _mm_add_epi32(_mm_set1_epi32(fy), _mm_loadu_si128((const __m128i *)(ss_y + k)));
+        const __m128i tx = _mm_srli_epi32(_mm_add_epi32(_mm_and_si128(x, low), two), 2), ty = _mm_srli_epi32(_mm_add_epi32(_mm_and_si128(y, low), two), 2);
+        const __m128i wx = _mm_or_si128(_mm_slli_epi32(tx, 16), _mm_sub_epi32(whole, tx)), wy = _mm_or_si128(_mm_slli_epi32(ty, 16), _mm_sub_epi32(whole, ty));
+        uint32_t at[4];
+        _mm_storeu_si128((__m128i *)at, _mm_add_epi32(_mm_mullo_epi32(_mm_srli_epi32(y, 16), width), _mm_srli_epi32(x, 16)));
+        for (int j = 0; j < 4; j += 2) {
+            const uint16_t *const a = s16 + (size_t)at[j] * 4u, *const b = s16 + (size_t)at[j + 1] * 4u;
+            const __m256i t = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)a)), _mm_loadu_si128((const __m128i *)b), 1);
+            const __m256i u = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(a + line))), _mm_loadu_si128((const __m128i *)(b + line)), 1);
+            some = _mm256_or_si256(some, _mm256_or_si256(t, u));
+            const __m256i ts = _mm256_xor_si256(t, sign), us = _mm256_xor_si256(u, sign);
+            const __m256i py = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(j ? _mm_srli_si128(wy, 8) : wy), weights);
+            const __m256i px = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(j ? _mm_srli_si128(wx, 8) : wx), weights);
+            const __m256i v0 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_mm256_unpacklo_epi16(ts, us), py), round_y), 14);
+            const __m256i v1 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_mm256_unpackhi_epi16(ts, us), py), round_y), 14);
+            const __m256i v = _mm256_packs_epi32(v0, v1);
+            sum = _mm256_add_epi32(sum, _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_mm256_unpacklo_epi16(v, _mm256_srli_si256(v, 8)), px), round_x), 14));
+        }
+    }
+    __m128i all = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+    if (n2 == 9) {
+        const int32_t x = fx + ss_x[8], y = fy + ss_y[8];
+        const uint16_t *const a = s16 + ((size_t)(y >> 16) * (size_t)sw + (size_t)(x >> 16)) * 4u;
+        all = _mm_add_epi32(all, sse2_bilerp_u16_pair(_mm_loadu_si128((const __m128i *)a), _mm_loadu_si128((const __m128i *)(a + line)), x, y));
+        uint32_t c[4];
+        _mm_storeu_si128((__m128i *)c, all);
+        return _mm_set_epi32((int)((c[3] + 4u) / 9u), (int)((c[2] + 4u) / 9u), (int)((c[1] + 4u) / 9u), (int)((c[0] + 4u) / 9u));
+    }
+    if (_mm256_testz_si256(some, some)) return _mm_setzero_si128();
+    return n2 == 4 ? _mm_srli_epi32(_mm_add_epi32(all, two), 2) : _mm_srli_epi32(_mm_add_epi32(all, _mm_set1_epi32(8)), 4);
+}
+#endif
+
 static PGB_ALWAYS_INLINE void comp_surf_hi_ss_row_int(uint16_t *d16row, uint8_t *d8row,
                                                       const uint16_t *s16, const uint8_t *s8, int sw,
                                                       int xi0, int xi1, int64_t fx, int64_t fy, int64_t fdx, int64_t fdy,
@@ -3679,11 +3723,26 @@ static PGB_ALWAYS_INLINE void comp_surf_hi_ss_row_int(uint16_t *d16row, uint8_t 
                                                       const uint8_t *crow, int rcx0, const uint8_t *mrow,
                                                       uint32_t alpha_u16, bool no_masks, pgb_blend_mode bm) {
     int x = xi0;
+#if PGB_AVX2
+    int32_t near_x[16], near_y[16];
+    const bool fours = s16 && n2 > 1 && !((fx | fy | (fx + (xi1 - xi0 - 1) * fdx) | (fy + (xi1 - xi0 - 1) * fdy)) >> 30); /* so they all fit in 32 bits */
+    for (int k = 0; fours && k < n2; k++) { near_x[k] = (int32_t)ss_x[k]; near_y[k] = (int32_t)ss_y[k]; }
+#define SAMPLE_IN(x, y) (fours ? avx2_sample_in_u32_1px(s16, sw, (int32_t)(x), (int32_t)(y), n2, near_x, near_y) \
+                               : sse2_sample_in_u32_1px(s16, s8, sw, x, y, nss, n2, ss_x, ss_y))
+#else
+#define SAMPLE_IN(x, y) sse2_sample_in_u32_1px(s16, s8, sw, x, y, nss, n2, ss_x, ss_y)
+#endif
     for (; x + 2 <= xi1; x += 2) {
         int64_t fx0 = fx, fy0 = fy; fx += fdx; fy += fdy;
         int64_t fx1 = fx, fy1 = fy; fx += fdx; fy += fdy;
         if (crow && (crow[x - rcx0] | crow[x + 1 - rcx0]) == 0u) continue;
         if (mrow && (mrow[x] | mrow[x + 1]) == 0u) continue;
+#if PGB_AVX2
+        if (fours && n2 == 16) { /* at a slant, each pixel is in other lines of the memory: those of some pixels later */
+            const intptr_t at = (intptr_t)s16 + (intptr_t)((((fy1 + 6 * fdy) >> 16) * sw + ((fx1 + 6 * fdx) >> 16)) * 8);
+            for (int r = -2; r <= 3; r++) _mm_prefetch((const char *)(at + (intptr_t)r * sw * 8), _MM_HINT_T0);
+        }
+#endif
 #if PGB_ARM64
         uint16x4_t p0 = neon_sample_in_u16_1px(s16, s8, sw, fx0, fy0, nss, n2, ss_x, ss_y);
         uint16x4_t p1 = neon_sample_in_u16_1px(s16, s8, sw, fx1, fy1, nss, n2, ss_x, ss_y);
@@ -3719,8 +3778,8 @@ static PGB_ALWAYS_INLINE void comp_surf_hi_ss_row_int(uint16_t *d16row, uint8_t 
             vst1_u8(dst, neon_u16_to_u8_8(neon_blend_premul16_2px(dv, sv, bm)));
         }
 #else
-        __m128i r0 = sse2_sample_in_u32_1px(s16, s8, sw, fx0, fy0, nss, n2, ss_x, ss_y);
-        __m128i r1 = sse2_sample_in_u32_1px(s16, s8, sw, fx1, fy1, nss, n2, ss_x, ss_y);
+        __m128i r0 = SAMPLE_IN(fx0, fy0);
+        __m128i r1 = SAMPLE_IN(fx1, fy1);
         __m128i sv = sse2_pack_u32_to_u16_8_sat(r0, r1);
         uint16_t a0 = (uint16_t)_mm_extract_epi16(sv, 3), a1 = (uint16_t)_mm_extract_epi16(sv, 7);
         if ((a0 | a1) == 0u) continue;
@@ -3761,7 +3820,7 @@ static PGB_ALWAYS_INLINE void comp_surf_hi_ss_row_int(uint16_t *d16row, uint8_t 
 #if PGB_ARM64
         vst1q_u32(px, vmovl_u16(neon_sample_in_u16_1px(s16, s8, sw, fx, fy, nss, n2, ss_x, ss_y)));
 #else
-        _mm_storeu_si128((__m128i *)px, sse2_sample_in_u32_1px(s16, s8, sw, fx, fy, nss, n2, ss_x, ss_y));
+        _mm_storeu_si128((__m128i *)px, SAMPLE_IN(fx, fy));
 #endif
         if (px[3] == 0u) return;
         if (!no_masks) {
@@ -3778,6 +3837,7 @@ static PGB_ALWAYS_INLINE void comp_surf_hi_ss_row_int(uint16_t *d16row, uint8_t 
         if (d16row) blend_premul16_px(d16row + (size_t)x * 4u, px[0], px[1], px[2], px[3], bm);
         else blend_premul16_to_u8(d8row + (size_t)x * 4u, px[0], px[1], px[2], px[3], bm);
     }
+#undef SAMPLE_IN
 }
 #endif
 
@@ -5793,6 +5853,8 @@ static inline void row_resolve_pair_span(const row_edge *r0, const row_edge *r1,
     if (in0 != in1) row_add_edge(o->row, o->x0, o->x1, PGB_MIN(xa1, xb1), PGB_MAX(xa1, xb1), in1 == (o->sign > 0) ? WHOLE : -WHOLE);
 }
 
+#include "pgb_crossed.inc"
+
 /* Adds the true outline of these edges, with winding w0 before them */
 static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_t w0, row_scratch *rs, const row_out *o) {
     enum { MAX_SPLITS = 1024 };
@@ -5842,7 +5904,7 @@ static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_
         } else {
             sort_strip(se, m, true);
         }
-        for (;;) {
+        for (bool whole = true;; whole = false) {
             /* Two that change places: up to where the first of them do */
             float cut = yb;
             for (size_t i = 1; i < m; i++) {
@@ -5853,6 +5915,7 @@ static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_
                 }
             }
             if (cut < yb && splits < MAX_SPLITS && yb - cut > 1e-3f) {
+                if (whole && m >= CROSSED_FEW && strip_crossed(se, m, ya, yb, ytop, w0, o)) { ya = yend; break; }
                 splits++;
                 yb = cut;
                 for (size_t i = 0; i < m; i++) se[i].xb = strip_x_at(&se[i], yb);

@@ -1,4 +1,5 @@
 #include "pgb_internal.h"
+#include "pgb_v4.h"
 #include <sys/mman.h>
 
 #if PGB_APPLE && PGB_ARM64
@@ -2978,6 +2979,7 @@ typedef struct ps_grid_ctx {
     uint16_t *out_rgba16;
     const uint8_t *clip_mask;
     int aa_n;
+    uint8_t *rough; /* or NULL. Set to 1 for the pixels where 16 points are not on a plane: something ends within them */
     double d0, d1, d2, d3;
     pgb_mat dev_to_dom;
     double *col, *row; /* the middle of each pixel, from the origin of the domain, and what takes it there: see dom_u */
@@ -2992,7 +2994,8 @@ typedef struct ps_grid_ctx {
 static inline double dom_u(const ps_grid_ctx *g, int x, double ry) { return g->k[0] * g->col[x] + g->k[1] * ry; }
 static inline double dom_v(const ps_grid_ctx *g, int x, double ry) { return g->k[2] * g->col[x] + g->k[3] * ry; }
 
-static bool dom_points(ps_grid_ctx *g, const pgb_pixels *px, pgb_mat to) {
+/* x0, y0: of the first pixel */
+static bool dom_points(ps_grid_ctx *g, const pgb_pixels *px, pgb_mat to, int x0, int y0) {
     static const pgb_pixels same = { { 0.0, 0.0 }, { 1.0, 1.0 }, { 1.0, 1.0 }, false };
     if (!px) px = &same;
     pgb_mat in;
@@ -3003,8 +3006,8 @@ static bool dom_points(ps_grid_ctx *g, const pgb_pixels *px, pgb_mat to) {
     if (!g->col) return false;
     g->row = g->col + g->w;
     const double e = px->turned ? to.f : to.e, f = px->turned ? to.e : to.f;
-    for (int i = 0; i < g->w; i++) g->col[i] = (px->base[0] + ((double)i + 0.5) * px->num[0] / px->den[0]) - e;
-    for (int i = 0; i < g->h; i++) g->row[i] = (px->base[1] + ((double)i + 0.5) * px->num[1] / px->den[1]) - f;
+    for (int i = 0; i < g->w; i++) g->col[i] = (px->base[0] + ((double)(i + x0) + 0.5) * px->num[0] / px->den[0]) - e;
+    for (int i = 0; i < g->h; i++) g->row[i] = (px->base[1] + ((double)(i + y0) + 0.5) * px->num[1] / px->den[1]) - f;
     if (px->turned) { g->k[0] = in.c; g->k[1] = in.a; g->k[2] = in.d; g->k[3] = in.b; }
     else            { g->k[0] = in.a; g->k[1] = in.c; g->k[2] = in.b; g->k[3] = in.d; }
     return true;
@@ -6189,6 +6192,24 @@ static void ps_cols_run(const struct ps_cols *c, double *mem, int len) {
     }
 }
 
+/* The bytes of the pixels, with their alpha, out of three columns: as write_rgba_both */
+static void cols_to_u8(uint32_t *restrict px, const double *const out[3], const double *range, int n_out, int n) {
+    for (int i = 0; i < n; i++) px[i] = 255u << 24;
+    for (int k = 0; k < 3; k++) {
+        const double *const v = out[k];
+        const double lo = range[n_out == 1 ? 0 : 2 * k], hi = range[n_out == 1 ? 1 : 2 * k + 1];
+        const int by = 8 * k;
+        for (int i = 0; i < n; i++) {
+            double t = v[i];
+            t = t < lo ? lo : t;
+            t = t > hi ? hi : t;
+            t = t > 0.0 ? t : 0.0;
+            t = t < 1.0 ? t : 1.0;
+            px[i] |= (uint32_t)(int32_t)(t * 255.0 + 0.5) << by;
+        }
+    }
+}
+
 /* One strip of the pixels in x, y: writes them */
 static void ps_cols_flush(const ps_grid_ctx *g, double *mem, const uint32_t *at, int n) {
     const pgb_ps_func *fn = g->fn;
@@ -6200,6 +6221,27 @@ static void ps_cols_flush(const ps_grid_ctx *g, double *mem, const uint32_t *at,
         for (int i = n; i < len; i++) in[i] = in[0];
     }
     ps_cols_run(c, mem, len);
+    if (c->n_out == fn->n_out && (c->n_out == 1 || c->n_out == 3)) { /* a whole column at a time */
+        double *const own = (double *)(mem + (size_t)c->slots * c->pitch);
+        const double *out[3];
+        for (int k = 0; k < c->n_out; k++) {
+            if (c->out_slot[k] < 0) for (int i = 0; i < n; i++) own[(size_t)k * c->pitch + (size_t)i] = c->out_k[k];
+            out[k] = c->out_slot[k] < 0 ? own + (size_t)k * c->pitch : (const double *)SLOT(c->out_slot[k]);
+        }
+        for (int k = c->n_out; k < 3; k++) out[k] = out[0];
+        uint32_t px[COLS_STRIP];
+        cols_to_u8(px, out, fn->range, c->n_out, n);
+        for (int i = 0; i < n; i++) memcpy(g->out_rgba + (size_t)at[i] * 4u, &px[i], 4);
+        for (int i = 0; g->out_rgba16 && i < n; i++) {
+            uint16_t *const p = g->out_rgba16 + (size_t)at[i] * 4u;
+            for (int k = 0; k < 3; k++) {
+                const int r = c->n_out == 1 ? 0 : 2 * k;
+                p[k] = ps_f2u16(pgb_clampd(out[k][i], fn->range[r], fn->range[r + 1]));
+            }
+            p[3] = 65535u;
+        }
+        return;
+    }
     for (int i = 0; i < n; i++) {
         double rgb[4] = { 0 };
         for (int k = 0; k < c->n_out; k++) {
@@ -6209,6 +6251,32 @@ static void ps_cols_flush(const ps_grid_ctx *g, double *mem, const uint32_t *at,
         size_t off = (size_t)at[i] * 4u;
         write_rgba_both(g->out_rgba + off, g->out_rgba16 ? g->out_rgba16 + off : NULL, fn->n_out, rgb, 1.0);
     }
+}
+
+/* Whether 16 values with that mean are some of them out of the plane that goes nearest to them */
+static bool off_plane(const float *v, float mean) {
+    pgb_f4 x[4], y[4], t[4], sx = f4_all(0.0f), sy = sx, xx = sx, xy = sx, yy = sx;
+    for (int i = 0; i < 4; i++) {
+        const double *const px = k_cmj16_x + 4 * i, *const py = k_cmj16_y + 4 * i; /* their mean is 1/2 */
+        x[i] = f4_of((float)px[0] - 0.5f, (float)px[1] - 0.5f, (float)px[2] - 0.5f, (float)px[3] - 0.5f);
+        y[i] = f4_of((float)py[0] - 0.5f, (float)py[1] - 0.5f, (float)py[2] - 0.5f, (float)py[3] - 0.5f);
+        t[i] = f4_sub(f4_load(v + 4 * i), f4_all(mean));
+        sx = f4_add(sx, f4_mul(t[i], x[i])); sy = f4_add(sy, f4_mul(t[i], y[i]));
+        xx = f4_add(xx, f4_mul(x[i], x[i])); xy = f4_add(xy, f4_mul(x[i], y[i])); yy = f4_add(yy, f4_mul(y[i], y[i]));
+    }
+    f4_turn(&sx, &sy, &xx, &xy);
+    float s[4], c[4];
+    f4_store(s, f4_add(f4_add(sx, sy), f4_add(xx, xy))); /* the sums of each one */
+    f4_store(c, yy);
+    const float yys = c[0] + c[1] + c[2] + c[3], by = 1.0f / (s[2] * yys - s[3] * s[3]);
+    const pgb_f4 gx = f4_all((s[0] * yys - s[1] * s[3]) * by), gy = f4_all((s[1] * s[2] - s[0] * s[3]) * by);
+    pgb_f4 lo = f4_all(0.0f), hi = lo;
+    for (int i = 0; i < 4; i++) {
+        const pgb_f4 off = f4_sub(t[i], f4_add(f4_mul(gx, x[i]), f4_mul(gy, y[i])));
+        lo = f4_min(lo, off);
+        hi = f4_max(hi, off);
+    }
+    return i4_bits(f4_lt(f4_all(0.03f), f4_max(hi, f4_sub(f4_all(0.0f), lo)))) != 0;
 }
 
 /* Area-integrated strip: n_px pixels, each with aa_n subsamples packed contiguously in mem */
@@ -6226,14 +6294,32 @@ static void ps_cols_flush_aa(const ps_grid_ctx *g, double *mem, const uint32_t *
     ps_cols_run(c, mem, len);
     const double inv_n = 1.0 / (double)aa_n;
     const double *out_p[4] = { NULL, NULL, NULL, NULL };
+    float near[4][COLS_STRIP]; /* the same, within their range */
     for (int k = 0; k < c->n_out && k < 4; k++) {
         out_p[k] = c->out_slot[k] < 0 ? NULL : (const double *)SLOT(c->out_slot[k]);
+        const double lo = fn->range[2 * k], hi = fn->range[2 * k + 1];
+        for (int i = 0; out_p[k] && i < n_sub; i++) {
+            const double t = out_p[k][i] < lo ? lo : out_p[k][i];
+            near[k][i] = (float)(t > hi ? hi : t);
+        }
     }
     for (int p = 0; p < n_px; p++) {
         double acc[4] = { 0.0, 0.0, 0.0, 0.0 };
         int cnt = 0;
         const int base = p * aa_n;
-        for (int s = 0; s < aa_n; s++) {
+        unsigned within = 1u;
+        for (int s = 0; s < aa_n; s++) within &= valid[base + s];
+        if (within && (aa_n & 3) == 0) { /* by fours */
+            cnt = aa_n;
+            for (int k = 0; k < c->n_out && k < 4; k++) {
+                pgb_f4 sum = f4_all(0.0f);
+                for (int s = 0; out_p[k] && s < aa_n; s += 4) sum = f4_add(sum, f4_load(near[k] + base + s));
+                float each[4];
+                f4_store(each, sum);
+                acc[k] = out_p[k] ? each[0] + each[1] + each[2] + each[3] : pgb_clampd(c->out_k[k], fn->range[2 * k], fn->range[2 * k + 1]) * aa_n;
+            }
+        }
+        for (int s = 0; s < aa_n && cnt < aa_n; s++) {
             if (!valid[base + s]) continue;
             cnt++;
             for (int k = 0; k < c->n_out && k < 4; k++) {
@@ -6247,10 +6333,38 @@ static void ps_cols_flush_aa(const ps_grid_ctx *g, double *mem, const uint32_t *
             if (g->out_rgba16) memset(g->out_rgba16 + off, 0, 8);
         } else {
             for (int k = 0; k < c->n_out && k < 4; k++) acc[k] *= inv_n;
+            if (g->rough && aa_n == 16) {
+                bool rough = cnt < 16;
+                for (int k = 0; k < c->n_out && k < 4 && !rough; k++) {
+                    if (out_p[k]) rough = off_plane(near[k] + base, (float)acc[k]);
+                }
+                g->rough[at_px[p]] = rough;
+            }
             write_rgba_both(g->out_rgba + off, g->out_rgba16 ? g->out_rgba16 + off : NULL,
                             fn->n_out, acc, (double)cnt * inv_n);
         }
     }
+}
+
+/* Fills the inputs of 64 pixels of a row, or those there are, if all of them are within the domain and the clip. How many, or 0 */
+static int cols_run_in(const ps_grid_ctx *g, const uint8_t *crow, int x, int most, double ry, double *restrict iu, double *restrict iv) {
+    enum { RUN = 64 };
+    const int n = PGB_MIN(most, RUN);
+    double u[RUN], w[RUN];
+    int out = 0;
+    for (int i = 0; crow && i < n; i++) out |= crow[x + i] == 0;
+    if (out) return 0;
+    for (int i = 0; i < n; i++) {
+        u[i] = dom_u(g, x + i, ry);
+        w[i] = dom_v(g, x + i, ry);
+    }
+    /* Each one goes the same way along the row */
+    for (int i = 0; i < n; i += PGB_MAX(n - 1, 1)) out |= !(u[i] >= g->d0 && u[i] <= g->d1 && w[i] >= g->d2 && w[i] <= g->d3);
+    if (out) return 0;
+    const double *const d = g->fn->domain;
+    for (int i = 0; iu && i < n; i++) { const double t = u[i] < d[0] ? d[0] : u[i]; iu[i] = t > d[1] ? d[1] : t; }
+    for (int i = 0; iv && i < n; i++) { const double t = w[i] < d[2] ? d[2] : w[i]; iv[i] = t > d[3] ? d[3] : t; }
+    return n;
 }
 
 static void ps_cols_task(int idx, int wid, void *v) {
@@ -6258,7 +6372,7 @@ static void ps_cols_task(int idx, int wid, void *v) {
     const ps_grid_ctx *g = (const ps_grid_ctx *)v;
     const pgb_ps_func *fn = g->fn;
     const struct ps_cols *c = g->cols;
-    double *room = (double *)malloc(((size_t)c->slots * (size_t)c->pitch + 8u) * sizeof(double));
+    double *room = (double *)malloc((((size_t)c->slots + 3u) * (size_t)c->pitch + 8u) * sizeof(double));
     if (!room) return;
     double *mem = (double *)(((uintptr_t)room + 63u) & ~(uintptr_t)63u);
     double *in[2] = { c->in_slot[0] < 0 ? NULL : (double *)SLOT(c->in_slot[0]), c->in_slot[1] < 0 ? NULL : (double *)SLOT(c->in_slot[1]) };
@@ -6275,6 +6389,14 @@ static void ps_cols_task(int idx, int wid, void *v) {
             const uint8_t *crow = g->clip_mask ? g->clip_mask + (size_t)y * (size_t)g->w : NULL;
             for (int x = g->bx0; x < g->bx1; x++) {
                 if (crow && !crow[x]) continue;
+                const int run = cols_run_in(g, crow, x, PGB_MIN(g->bx1 - x, c->strip - n), ry, in[0] ? in[0] + n : NULL, in[1] ? in[1] + n : NULL);
+                if (run > 0) {
+                    for (int i = 0; i < run; i++) at[n + i] = (uint32_t)y * (uint32_t)g->w + (uint32_t)(x + i);
+                    x += run - 1;
+                    n += run;
+                    if (n == c->strip) { ps_cols_flush(g, mem, at, n); n = 0; }
+                    continue;
+                }
                 const double u = dom_u(g, x, ry), w = dom_v(g, x, ry);
                 const uint32_t px = (uint32_t)y * (uint32_t)g->w + (uint32_t)x;
                 if (!(u >= g->d0 && u <= g->d1 && w >= g->d2 && w <= g->d3)) {
@@ -6290,21 +6412,10 @@ static void ps_cols_task(int idx, int wid, void *v) {
         }
         if (n > 0) ps_cols_flush(g, mem, at, n);
     } else {
-        double ox[64], oy[64];
-        if (aa_n == 64) {
-            for (int j = 0; j < 8; j++) {
-                for (int i = 0; i < 8; i++) {
-                    ox[j * 8 + i] = ((double)(i * 8 + j) + 0.5) * (1.0 / 64.0);
-                    oy[j * 8 + i] = ((double)(j * 8 + (7 - i)) + 0.5) * (1.0 / 64.0);
-                }
-            }
-        } else {
-            for (int s = 0; s < aa_n; s++) { ox[s] = k_cmj16_x[s]; oy[s] = k_cmj16_y[s]; }
-        }
-        double du[64], dv[64];
+        double du[16], dv[16];
         for (int s = 0; s < aa_n; s++) {
-            du[s] = m.a * ox[s] + m.c * oy[s];
-            dv[s] = m.b * ox[s] + m.d * oy[s];
+            du[s] = m.a * k_cmj16_x[s] + m.c * k_cmj16_y[s];
+            dv[s] = m.b * k_cmj16_x[s] + m.d * k_cmj16_y[s];
         }
         const int max_px = PGB_MAX(c->strip / aa_n, 1);
         uint32_t at_px[COLS_STRIP];
@@ -6344,6 +6455,7 @@ static void ps_cols_task(int idx, int wid, void *v) {
 
 typedef struct ps_cols_aa_ctx {
     const ps_grid_ctx *g;
+    int aa_n; /* 16 or 64 */
     const uint32_t *coords;
     size_t n_coords;
 } ps_cols_aa_ctx;
@@ -6357,18 +6469,21 @@ static void ps_cols_edge_aa_task(int chunk_idx, int wid, void *v) {
     size_t i0 = (size_t)chunk_idx * 64u;
     size_t i1 = i0 + 64u;
     if (i1 > a->n_coords) i1 = a->n_coords;
-    double *room = (double *)malloc(((size_t)c->slots * (size_t)c->pitch + 8u) * sizeof(double));
+    double *room = (double *)malloc((((size_t)c->slots + 3u) * (size_t)c->pitch + 8u) * sizeof(double));
     if (!room) return;
     double *mem = (double *)(((uintptr_t)room + 63u) & ~(uintptr_t)63u);
     double *in[2] = { c->in_slot[0] < 0 ? NULL : (double *)(mem + (size_t)c->in_slot[0] * c->pitch),
                       c->in_slot[1] < 0 ? NULL : (double *)(mem + (size_t)c->in_slot[1] * c->pitch) };
     const pgb_mat m = g->dev_to_dom;
-    double du[16], dv[16];
-    for (int s = 0; s < 16; s++) {
-        du[s] = m.a * k_cmj16_x[s] + m.c * k_cmj16_y[s];
-        dv[s] = m.b * k_cmj16_x[s] + m.d * k_cmj16_y[s];
+    const int aa_n = a->aa_n;
+    double du[64], dv[64];
+    for (int s = 0; s < aa_n; s++) {
+        const double ox = aa_n == 16 ? k_cmj16_x[s] : ((double)((s & 7) * 8 + (s >> 3)) + 0.5) * (1.0 / 64.0);
+        const double oy = aa_n == 16 ? k_cmj16_y[s] : ((double)((s >> 3) * 8 + (7 - (s & 7))) + 0.5) * (1.0 / 64.0);
+        du[s] = m.a * ox + m.c * oy;
+        dv[s] = m.b * ox + m.d * oy;
     }
-    const int max_px = PGB_MAX(c->strip / 16, 1);
+    const int max_px = PGB_MAX(c->strip / aa_n, 1);
     uint32_t at_px[COLS_STRIP];
     uint8_t valid[COLS_STRIP];
     int n_px = 0;
@@ -6378,9 +6493,9 @@ static void ps_cols_edge_aa_task(int chunk_idx, int wid, void *v) {
         const uint32_t px = (uint32_t)y * (uint32_t)g->w + (uint32_t)x;
         const double u0 = m.a * (double)x + m.c * (double)y + m.e;
         const double v0 = m.b * (double)x + m.d * (double)y + m.f;
-        const int base = n_px * 16;
+        const int base = n_px * aa_n;
         int any = 0;
-        for (int s = 0; s < 16; s++) {
+        for (int s = 0; s < aa_n; s++) {
             const double u = u0 + du[s], w2 = v0 + dv[s];
             const bool ok = (u >= g->d0 && u <= g->d1 && w2 >= g->d2 && w2 <= g->d3);
             valid[base + s] = ok ? 1u : 0u;
@@ -6394,9 +6509,9 @@ static void ps_cols_edge_aa_task(int chunk_idx, int wid, void *v) {
             continue;
         }
         at_px[n_px++] = px;
-        if (n_px == max_px) { ps_cols_flush_aa(g, mem, at_px, valid, n_px, 16); n_px = 0; }
+        if (n_px == max_px) { ps_cols_flush_aa(g, mem, at_px, valid, n_px, aa_n); n_px = 0; }
     }
-    if (n_px > 0) ps_cols_flush_aa(g, mem, at_px, valid, n_px, 16);
+    if (n_px > 0) ps_cols_flush_aa(g, mem, at_px, valid, n_px, aa_n);
     free(room);
 }
 
@@ -6450,15 +6565,62 @@ static void ps_probe_variation(const ps_grid_ctx *g, double *out_mean, double *o
     }
 }
 
+/* Not 0 where two rows of pixels are more than 6 levels apart, or not equally opaque */
+static void bytes_apart(uint8_t *restrict d, const uint8_t *p, const uint8_t *q, size_t n) {
+    for (size_t i = 0; i < n; i += 4) {
+        for (size_t k = 0; k < 4; k++) {
+            const uint8_t a = p[i + k], b = q[i + k], apart = (uint8_t)(a > b ? a - b : b - a);
+            d[i + k] = apart > (k == 3 ? 0 : 6);
+        }
+    }
+}
+
+/* The pixels that are so from one of the four around them */
+enum { EDGE_ROWS = 16 };
+typedef struct ps_edge_marks { const ps_grid_ctx *g; uint8_t *marks; } ps_edge_marks;
+static void ps_edge_marks_task(int idx, int wid, void *v) {
+    (void)wid;
+    const ps_edge_marks *const c = (const ps_edge_marks *)v;
+    const ps_grid_ctx *const g = c->g;
+    const int bw = g->bx1 - g->bx0, x0 = PGB_MAX(g->bx0 - 1, 0), x1 = PGB_MIN(g->bx1 + 1, g->w);
+    const int from = g->by0 + idx * EDGE_ROWS, to = PGB_MIN(from + EDGE_ROWS, g->by1);
+    const size_t n = (size_t)(x1 - x0);
+    uint8_t *const room = (uint8_t *)calloc(n * 4u + 4u, 3u); /* from the row above; below; and from the one on the left */
+    for (int y = from; y < to; y++) {
+        const uint8_t *const p = g->out_rgba + ((size_t)y * (size_t)g->w + (size_t)x0) * 4u, *const crow = g->clip_mask ? g->clip_mask + (size_t)y * (size_t)g->w : NULL;
+        uint8_t *const mark = c->marks + (size_t)(y - g->by0) * (size_t)bw;
+        if (!room) { memset(mark, 0, (size_t)bw); continue; }
+        uint8_t *const above = room + (size_t)((y - from) & 1) * (n * 4u + 4u), *const below = room + (size_t)((y - from + 1) & 1) * (n * 4u + 4u);
+        uint8_t *const side = room + 2u * (n * 4u + 4u);
+        if (y == from && y > 0) bytes_apart(above, p, p - (size_t)g->w * 4u, n * 4u);
+        if (y + 1 < g->h) bytes_apart(below, p, p + (size_t)g->w * 4u, n * 4u);
+        else              memset(below, 0, n * 4u);
+        bytes_apart(side + 4, p + 4, p, (n - 1u) * 4u);
+        for (int i = 0; i < bw; i++) {
+            const size_t k = (size_t)(i + g->bx0 - x0) * 4u;
+            uint32_t a, b, l, r;
+            memcpy(&a, above + k, 4);
+            memcpy(&b, below + k, 4);
+            memcpy(&l, side + k, 4);
+            memcpy(&r, side + k + 4u, 4); /* past the last one it stays 0 */
+            mark[i] = (a | b | l | r) != 0u;
+        }
+        for (int i = 0; crow && i < bw; i++) mark[i] = mark[i] && crow[g->bx0 + i];
+    }
+    free(room);
+}
+
 void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
                              const pgb_pixels *pixels, pgb_mat dom_to_there,
-                             int w, int h, int nthreads,
+                             int x0, int y0, int w, int h, int nthreads,
                              uint8_t *out_rgba,
                              uint16_t *out_rgba16,
                              const uint8_t *clip_mask,
                              const double *clip_domain,
                              pgb_mat dev_to_dom) {
     if (w <= 0 || h <= 0) return;
+    dev_to_dom.e += dev_to_dom.a * x0 + dev_to_dom.c * y0;
+    dev_to_dom.f += dev_to_dom.b * x0 + dev_to_dom.d * y0;
 
     int bx0 = 0, by0 = 0, bx1 = w, by1 = h;
     uint64_t active_px = (uint64_t)w * (uint64_t)h;
@@ -6498,7 +6660,7 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
     ctx.d2 = clip_domain ? clip_domain[2] : fn->domain[2];
     ctx.d3 = clip_domain ? clip_domain[3] : fn->domain[3];
     ctx.dev_to_dom = dev_to_dom;
-    if (!dom_points(&ctx, pixels, dom_to_there)) return;
+    if (!dom_points(&ctx, pixels, dom_to_there, x0, y0)) return;
 
     /* The kernels for the loops found, unless a good part of the program is out of them */
     const bool kept = fn->main_loop_pc >= 0;
@@ -6512,7 +6674,8 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
             double mean_sp = 0.0, max_sp = 0.0;
             ps_probe_variation(&ctx, &mean_sp, &max_sp);
             if (mean_sp > 0.03) {
-                if (cols->strip >= 64 && active_px * ops_per_px * 64ULL <= 200000000ULL) ctx.aa_n = 64;
+                if (cols->strip >= 64 && active_px * ops_per_px * 64ULL <= 200000000ULL) ctx.rough = (uint8_t *)calloc((size_t)w, (size_t)h);
+                if (ctx.rough) ctx.aa_n = 16;
                 else if (cols->strip >= 16 && active_px * ops_per_px * 16ULL <= 400000000ULL) ctx.aa_n = 16;
                 else if (cols->strip >= 4 && active_px * ops_per_px * 4ULL <= 400000000ULL) ctx.aa_n = 4;
             } else if (max_sp > 0.15) {
@@ -6525,45 +6688,55 @@ void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
         const int rows = PGB_MAX(px_per_strip / PGB_MAX(bw, 1), 1);
         ctx.rows_per_task = rows;
         pgb_parallel_for((bh + rows - 1) / rows, nthreads, ps_cols_task, &ctx);
+        /* Those, and the ones around them, where it may end without reaching any of the 16 points, are done again with 64 */
+        if (ctx.rough) {
+            size_t n = 0;
+            uint32_t *const coords = w <= 65535 && h <= 65535 ? (uint32_t *)malloc((size_t)bw * (size_t)bh * sizeof(uint32_t)) : NULL;
+            for (int y = by0; coords && y < by1; y++) {
+                const int above = PGB_MAX(y - 1, 0), below = PGB_MIN(y + 1, h - 1);
+                const uint8_t *const r[3] = { ctx.rough + (size_t)above * (size_t)w, ctx.rough + (size_t)y * (size_t)w, ctx.rough + (size_t)below * (size_t)w };
+                int was = bx0 > 0 ? r[0][bx0 - 1] | r[1][bx0 - 1] | r[2][bx0 - 1] : 0, is = r[0][bx0] | r[1][bx0] | r[2][bx0];
+                for (int x = bx0; x < bx1; x++) {
+                    const int next = x + 1 < w ? r[0][x + 1] | r[1][x + 1] | r[2][x + 1] : 0;
+                    if ((was | is | next) && !(clip_mask && !clip_mask[(size_t)y * (size_t)w + (size_t)x])) coords[n++] = ((uint32_t)y << 16) | (uint32_t)x;
+                    was = is;
+                    is = next;
+                }
+            }
+            ps_cols_aa_ctx again = { &ctx, 64, coords, n };
+            if (n > 0) pgb_parallel_for((int)((n + 63u) / 64u), nthreads, ps_cols_edge_aa_task, &again);
+            free(coords);
+            free(ctx.rough);
+            ctx.rough = NULL;
+        }
         /* Edge refinement for sharp boundaries in smooth non-loop Type 1 shadings */
         if (ctx.aa_n == 1 && fn->n_in == 2 && (cols->in_slot[0] >= 0 || cols->in_slot[1] >= 0) &&
             cols->strip >= 16 && active_px <= 1048576ULL && active_px * ops_per_px <= 20000000ULL &&
             w <= 65535 && h <= 65535) {
             uint32_t *coords = NULL;
             size_t n_aa = 0, cap_aa = 0;
-            for (int y = by0; y < by1; y++) {
-                for (int x = bx0; x < bx1; x++) {
-                    const size_t px = (size_t)y * (size_t)w + (size_t)x;
-                    if (clip_mask && !clip_mask[px]) continue;
-                    const uint8_t *p = out_rgba + px * 4u;
-                    bool edge = false;
-                    const int dx4[4] = { -1, 1, 0, 0 }, dy4[4] = { 0, 0, -1, 1 };
-                    for (int k = 0; k < 4; k++) {
-                        int nx = x + dx4[k], ny = y + dy4[k];
-                        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
-                        const uint8_t *q = out_rgba + ((size_t)ny * (size_t)w + (size_t)nx) * 4u;
-                        if (q[3] != p[3] ||
-                            abs((int)q[0] - (int)p[0]) > 6 ||
-                            abs((int)q[1] - (int)p[1]) > 6 ||
-                            abs((int)q[2] - (int)p[2]) > 6) {
-                            edge = true;
-                            break;
-                        }
+            uint8_t *const marks = (uint8_t *)malloc((size_t)bw * (size_t)bh);
+            if (marks) pgb_parallel_for_work((bh + EDGE_ROWS - 1) / EDGE_ROWS, nthreads, active_px, ps_edge_marks_task, &(ps_edge_marks){ &ctx, marks });
+            for (int y = by0; marks && y < by1; y++) {
+                const uint8_t *const at = marks + (size_t)(y - by0) * (size_t)bw;
+                for (int i = 0; i < bw; i++) {
+                    uint64_t none;
+                    while (i + 8 <= bw && (memcpy(&none, at + i, 8), none == 0u)) i += 8;
+                    if (i >= bw) break;
+                    if (!at[i]) continue;
+                    if (n_aa == cap_aa) {
+                        size_t ncap = cap_aa ? cap_aa * 2u : 256u;
+                        uint32_t *nc = (uint32_t *)realloc(coords, ncap * sizeof(uint32_t));
+                        if (!nc) { free(coords); coords = NULL; n_aa = 0; break; }
+                        coords = nc; cap_aa = ncap;
                     }
-                    if (edge) {
-                        if (n_aa == cap_aa) {
-                            size_t ncap = cap_aa ? cap_aa * 2u : 256u;
-                            uint32_t *nc = (uint32_t *)realloc(coords, ncap * sizeof(uint32_t));
-                            if (!nc) { free(coords); coords = NULL; n_aa = 0; break; }
-                            coords = nc; cap_aa = ncap;
-                        }
-                        coords[n_aa++] = ((uint32_t)y << 16) | (uint32_t)x;
-                    }
+                    coords[n_aa++] = ((uint32_t)y << 16) | (uint32_t)(bx0 + i);
                 }
                 if (n_aa == 0 && cap_aa > 0) break;
             }
+            free(marks);
             if (n_aa > 0 && n_aa * ops_per_px * 16ULL <= 50000000ULL) {
-                ps_cols_aa_ctx caa = { &ctx, coords, n_aa };
+                ps_cols_aa_ctx caa = { &ctx, 16, coords, n_aa };
                 pgb_parallel_for((int)((n_aa + 63u) / 64u), nthreads, ps_cols_edge_aa_task, &caa);
             }
             free(coords);

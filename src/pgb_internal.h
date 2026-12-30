@@ -790,6 +790,7 @@ void pgb_ps_eval_scalar(const pgb_ps_func *fn, const double *in, double *out);
 /* Batch-evaluate N points (xs[i], ys[i]) -> rgb_out[i*3 + 0..2] (or out_floats[i*n_out]). */
 void pgb_ps_eval_grid_2d_rgb(const pgb_ps_func *fn,
                              const pgb_pixels *pixels, pgb_mat dom_to_there, /* NULL: dom_to_there is to the pixels */
+                             int x0, int y0, /* of the first pixel of the output, and inv_mat is still from the pixel 0, 0 */
                              int w, int h, int nthreads,
                              uint8_t *out_rgba, /* premult RGBA8, alpha=255 inside domain */
                              uint16_t *out_rgba16, /* optional premult RGBA16 (NULL if unused) */

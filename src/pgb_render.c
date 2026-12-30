@@ -4455,31 +4455,35 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                 pgb_mat_apply(dev_to_dom, (i & 1) ? rc->surf->w : 0, (i & 2) ? rc->surf->h : 0, &u, &v);
                 if (u < dom[0] || u > dom[1] || v < dom[2] || v > dom[3]) covers = false;
             }
-            if (ps_direct && !covers) {
-                size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
-                dom_clip = (uint8_t *)calloc(npx, 1);
-                if (dom_clip) {
-                    if (old_clip.clip) surf_copy_clip_to_full(rc->surf, dom_clip);
-                    pgb_path quad;
-                    pgb_path_init(&quad);
-                    pgb_path_rect(&quad, dom[0], dom[2], dom[1] - dom[0], dom[3] - dom[2]);
-                    pgb_raster_clip_mask_mt(&quad, dom_to_dev, false, rc->surf->w, rc->surf->h, dom_clip, old_clip.clip != NULL, rc->nthreads);
-                    pgb_path_free(&quad);
-                    pgb_surf_set_clip_full(rc->surf, dom_clip);
+            /* Only what is within the clip and the domain, and one pixel more, to which those at the border are compared */
+            px_box box = { 0, 0, rc->surf->w, rc->surf->h };
+            if (ps_direct && !clip_px_box(rc->surf, &box)) box.x1 = box.x0;
+            if (ps_direct && !covers && box.x0 < box.x1) {
+                pgb_path quad;
+                pgb_path_init(&quad);
+                pgb_path_rect(&quad, dom[0], dom[2], dom[1] - dom[0], dom[3] - dom[2]);
+                double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+                for (int i = 0; i < 4; i++) {
+                    double x, y;
+                    pgb_mat_apply(dom_to_dev, dom[i & 1], dom[2 + (i >> 1)], &x, &y);
+                    x0 = fmin(x0, x); y0 = fmin(y0, y);
+                    x1 = fmax(x1, x); y1 = fmax(y1, y);
+                }
+                box.x0 = pgb_ifloor(fmax(x0, box.x0)); box.y0 = pgb_ifloor(fmax(y0, box.y0));
+                box.x1 = pgb_iceil(fmin(x1, box.x1)); box.y1 = pgb_iceil(fmin(y1, box.y1));
+                if (box.x0 < box.x1 && box.y0 < box.y1) {
+                    dom_clip = surf_cut_box(rc->surf, &quad, dom_to_dev, box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0, rc->nthreads);
                     /* Border pixels are only partly inside: evaluate them just past the edge */
                     double ex = 2.0 * hypot(dev_to_dom.a, dev_to_dom.c), ey = 2.0 * hypot(dev_to_dom.b, dev_to_dom.d);
                     dom[0] -= ex; dom[1] += ex;
                     dom[2] -= ey; dom[3] += ey;
                 }
-            } else if (ps_direct && rc->surf->clip && rc->surf->clip_bounded) {
-                size_t npx = (size_t)rc->surf->w * (size_t)rc->surf->h;
-                dom_clip = (uint8_t *)malloc(npx);
-                if (dom_clip) {
-                    surf_copy_clip_to_full(rc->surf, dom_clip);
-                    pgb_surf_set_clip_full(rc->surf, dom_clip);
-                }
+                pgb_path_free(&quad);
             }
-            if (ps_direct && fobj->type == PGB_OBJ_STREAM) {
+            const bool seen = box.x0 < box.x1 && box.y0 < box.y1;
+            box.x0 = PGB_MAX(box.x0 - 1, 0); box.y0 = PGB_MAX(box.y0 - 1, 0);
+            box.x1 = PGB_MIN(box.x1 + 1, rc->surf->w); box.y1 = PGB_MIN(box.y1 + 1, rc->surf->h);
+            if (ps_direct && seen && fobj->type == PGB_OBJ_STREAM) {
                 {
                     double fdom[4] = { dom[0], dom[1], dom[2], dom[3] };
                     double frng[8] = { 0, 1, 0, 1, 0, 1, 0, 1 };
@@ -4510,22 +4514,28 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
                                     rc->surf->rgba = (uint8_t *)calloc((size_t)rc->surf->w * (size_t)rc->surf->h * 4u, 1);
                                 }
                                 if (rc->surf->rgba) {
-                                    pgb_ps_eval_grid_2d_rgb(ps, pixels, dom_to_there, rc->surf->w, rc->surf->h,
+                                    pgb_ps_eval_grid_2d_rgb(ps, pixels, dom_to_there, 0, 0, rc->surf->w, rc->surf->h,
                                                             rc->nthreads, rc->surf->rgba, dst16, NULL, dom,
                                                             dev_to_dom);
                                 }
                             } else {
-                                pgb_surface tmp = pgb_surface_create(rc->surf->w, rc->surf->h, 0);
+                                const int bw = box.x1 - box.x0, bh = box.y1 - box.y0;
+                                pgb_surface tmp = pgb_surface_create(bw, bh, 0);
                                 if (rc->surf->rgba16 && rc->surf->hi_state == 1 &&
                                     (uint64_t)tmp.w * (uint64_t)tmp.h <= 4194304ULL) {
                                     tmp.rgba16 = (uint16_t *)calloc((size_t)tmp.w * (size_t)tmp.h * 4u, sizeof(uint16_t));
                                     if (tmp.rgba16) tmp.hi_state = 1;
                                 }
-                                pgb_ps_eval_grid_2d_rgb(ps, pixels, dom_to_there, tmp.w, tmp.h,
-                                                        rc->nthreads, tmp.rgba, tmp.rgba16, rc->surf->clip, dom,
-                                                        dev_to_dom);
-                                pgb_composite_surface(rc->surf, &tmp, pgb_mat_ident(),
-                                                      g->ca, g->bm, g->smask, rc->nthreads);
+                                uint8_t *const in = rc->surf->clip ? (uint8_t *)malloc((size_t)bw * (size_t)bh) : NULL;
+                                if (tmp.rgba && (in || !rc->surf->clip)) {
+                                    if (in) surf_copy_clip_subrect(rc->surf, box.x0, box.y0, bw, bh, in);
+                                    pgb_ps_eval_grid_2d_rgb(ps, pixels, dom_to_there, box.x0, box.y0, tmp.w, tmp.h,
+                                                            rc->nthreads, tmp.rgba, tmp.rgba16, in, dom,
+                                                            dev_to_dom);
+                                    pgb_composite_surface(rc->surf, &tmp, (pgb_mat){ 1.0, 0.0, 0.0, 1.0, box.x0, box.y0 },
+                                                          g->ca, g->bm, g->smask, rc->nthreads);
+                                }
+                                free(in);
                                 pgb_surface_free(&tmp);
                             }
                             pgb_ps_free(ps);

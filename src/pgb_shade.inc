@@ -64,10 +64,10 @@ static void shade_run(const shade_ink *k, const float *u, int n, const uint8_t *
     for (int i = 0; i < n; i++) a[i] = u[i] < 0.0f ? 0.0f : ca;
     if (clip) for (int i = 0; i < n; i++) a[i] *= (float)clip[i] * (1.0f / 255.0f);
     if (mask) for (int i = 0; i < n; i++) a[i] *= (float)mask[i] * (1.0f / 255.0f);
-    float least = 1.0f;
-    for (int i = 0; i < n; i++) least = PGB_MIN(least, a[i]);
-    const bool all = k->bm == PGB_BM_NORMAL && least >= 0.999f;
-    for (int i = n; i & 3; i++) r[i] = g[i] = b[i] = a[i] = 0.0f;
+    for (int i = n; i & 3; i++) { r[i] = g[i] = b[i] = 0.0f; a[i] = 1.0f; }
+    pgb_f4 least = f4_all(1.0f);
+    for (int i = 0; i < n; i += 4) least = f4_min(least, f4_load(a + i));
+    const bool all = k->bm == PGB_BM_NORMAL && i4_bits(f4_lt(least, f4_all(0.999f))) == 0;
     const pgb_f4 none = f4_all(0.0f), one = f4_all(1.0f), full = f4_all(255.0f), half = f4_all(0.5f);
     for (int i = 0; i < n; i += 4) {
         pgb_f4 v[4] = { f4_load(r + i), f4_load(g + i), f4_load(b + i), f4_load(a + i) };
@@ -92,21 +92,44 @@ typedef struct shade_ctx {
     shade_ink ink;
 } shade_ctx;
 
-/* The circle that passes over a point: of the two that do, the one farther along, if it is there and has a radius */
-static inline float shade_circle(const shade_ctx *c, double ox, double oy, double inv_2a, double inv_dr, bool same) {
+/* For n points from (ox, oy) on, (ax, ay) apart, the circle that passes over each one: of the two that do, the one farther along, if it
+ * is there and has a radius. All that does not change is taken out of the loops, so that several points go at once */
+static void shade_circles(const shade_ctx *c, double ox, double oy, double ax, double ay, bool same, int n, float *restrict u) {
+    const double before = c->ext0 ? 0.0 : -1.0, after = c->ext1 ? 1.0 : -1.0, r0 = c->r0, dr = c->dr, dx = c->dx, dy = c->dy;
     if (same) {
-        const double t = (sqrt(ox * ox + oy * oy) - c->r0) * inv_dr;
-        const double in = t < 0.0 ? (c->ext0 ? 0.0 : -1.0) : t > 1.0 ? (c->ext1 ? 1.0 : -1.0) : t;
-        return (float)in;
+        const double inv_dr = 1.0 / dr;
+        for (int i = 0; i < n; i++) {
+            const double x = ox + i * ax, y = oy + i * ay;
+            const double t = (sqrt(x * x + y * y) - r0) * inv_dr, in = t > 1.0 ? after : t;
+            u[i] = (float)(t < 0.0 ? before : in);
+        }
+        return;
     }
-    const double B = 2.0 * (ox * c->dx + oy * c->dy + c->r0 * c->dr), C = ox * ox + oy * oy - c->r0 * c->r0;
-    const double disc = B * B - 4.0 * c->A * C, sd = sqrt(PGB_MAX(disc, 0.0));
-    const double p = inv_2a != 0.0 ? (B + sd) * inv_2a : C / (B + 1e-12), q = inv_2a != 0.0 ? (B - sd) * inv_2a : p;
-    const double hi = PGB_MAX(p, q), lo = PGB_MIN(p, q);
-    const double hi_in = hi < 0.0 ? (c->ext0 ? 0.0 : -1.0) : hi > 1.0 ? (c->ext1 ? 1.0 : -1.0) : hi;
-    const double lo_in = lo < 0.0 ? (c->ext0 ? 0.0 : -1.0) : lo > 1.0 ? (c->ext1 ? 1.0 : -1.0) : lo;
-    const double hi_ok = c->r0 + hi * c->dr >= 0.0 ? hi_in : -1.0, lo_ok = c->r0 + lo * c->dr >= 0.0 ? lo_in : -1.0;
-    return (float)(disc >= 0.0 ? (hi_ok >= 0.0 ? hi_ok : lo_ok) : -1.0);
+    const double inv_2a = fabs(c->A) > 1e-12 ? 0.5 / c->A : 0.0, by_4a = 4.0 * c->A, rr = r0 * r0, r_dr = r0 * dr;
+    double p[SHADE_RUN], q[SHADE_RUN], disc[SHADE_RUN];
+    for (int i = 0; i < n; i++) {
+        const double x = ox + i * ax, y = oy + i * ay;
+        const double B = 2.0 * (x * dx + y * dy + r_dr), C = x * x + y * y - rr;
+        disc[i] = B * B - by_4a * C;
+        p[i] = B;
+        q[i] = C;
+    }
+    if (inv_2a != 0.0) {
+        for (int i = 0; i < n; i++) {
+            const double B = p[i], d = disc[i] > 0.0 ? disc[i] : 0.0, sd = sqrt(d);
+            p[i] = (B + sd) * inv_2a;
+            q[i] = (B - sd) * inv_2a;
+        }
+    } else {
+        for (int i = 0; i < n; i++) p[i] = q[i] = q[i] / (p[i] + 1e-12);
+    }
+    for (int i = 0; i < n; i++) {
+        const double hi = p[i] > q[i] ? p[i] : q[i], lo = p[i] > q[i] ? q[i] : p[i];
+        const double hi_a = hi > 1.0 ? after : hi, hi_b = hi < 0.0 ? before : hi_a, lo_a = lo > 1.0 ? after : lo, lo_b = lo < 0.0 ? before : lo_a;
+        const double hi_ok = r0 + hi * dr >= 0.0 ? hi_b : -1.0, lo_ok = r0 + lo * dr >= 0.0 ? lo_b : -1.0;
+        const double at = hi_ok >= 0.0 ? hi_ok : lo_ok;
+        u[i] = (float)(disc[i] >= 0.0 ? at : -1.0);
+    }
 }
 
 static void shade_band_task(int band, int wid, void *v) {
@@ -115,7 +138,6 @@ static void shade_band_task(int band, int wid, void *v) {
     const int W = c->surf->w, y0 = c->box.y0 + band * 16, y1 = PGB_MIN(y0 + 16, c->box.y1);
     const pgb_mat m = c->m;
     const bool same = c->radial && fabs(c->dx) < 1e-9 && fabs(c->dy) < 1e-9 && fabs(c->dr) > 1e-9;
-    const double inv_dr = same ? 1.0 / c->dr : 0.0, inv_2a = fabs(c->A) > 1e-12 ? 0.5 / c->A : 0.0;
     const float under = c->ext0 ? 0.0f : -1.0f, over = c->ext1 ? 1.0f : -1.0f;
     for (int y = y0; y < y1; y++) {
         int cx0 = 0, cx1 = W;
@@ -141,8 +163,7 @@ static void shade_band_task(int band, int wid, void *v) {
                     u[i] = t < 0.0f ? under : t > 1.0f ? over : t;
                 }
             }
-            else if (same) for (int i = 0; i < n; i++) u[i] = shade_circle(c, ox + (x + i) * m.a, oy + (x + i) * m.b, inv_2a, inv_dr, true);
-            else for (int i = 0; i < n; i++) u[i] = shade_circle(c, ox + (x + i) * m.a, oy + (x + i) * m.b, inv_2a, inv_dr, false);
+            else shade_circles(c, ox + x * m.a, oy + x * m.b, m.a, m.b, same, n, u);
             shade_run(&c->ink, u, n, clip ? clip + (x - cx0) : NULL, mask ? mask + x : NULL, row + (size_t)x * 4u);
         }
     }
