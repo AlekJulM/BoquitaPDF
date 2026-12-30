@@ -2469,7 +2469,7 @@ static inline void later_seams_take(const pgb_later *l, const later_job *j, int 
 }
 static inline void later_seams_give(const pgb_later *l, const later_job *j, int y0, int y1) {
     const float rgb[3] = { j->r, j->g, j->b };
-    if (j->seamed) pgb_seams_give(j->seamed, l->surf, j->kind == LATER_FIELD ? NULL : rgb, j->shape, y0, y1);
+    if (j->seamed) pgb_seams_give(j->seamed, l->surf, l->seams + j->seams, j->n_seams, j->kind == LATER_FIELD ? NULL : rgb, j->shape, y0, y1);
 }
 
 /* It may be mixed with those around before it gets to the page */

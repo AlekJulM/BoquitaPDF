@@ -5707,7 +5707,7 @@ static struct ps_cols *ps_cols_build(const pgb_ps_func *fn) {
     out = (struct ps_cols *)calloc(1, sizeof(*out));
     if (!out) goto done;
     out->n_out = fn->n_out;
-    int32_t res[4];
+    int32_t res[4] = { -1, -1, -1, -1 };
     for (int i = 0; i < fn->n_out; i++) res[i] = base + i < sp ? slot[stk[base + i]] : -1;
     col_fuse(v, n, slot, last, res, fn->n_out);
     for (size_t i = 0; i < n; i++) last[i] = -1;

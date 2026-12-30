@@ -14741,7 +14741,7 @@ static void field_default_appearance(form_field *f) {
     if (o) pgb_obj_free(da);
     char *tok[8];
     int nt = 0;
-    for (char *p = s, *const end = s + n; p && p < end;) {
+    for (char *p = s, *const end = s ? s + n : s; p && p < end;) {
         while (p < end && (unsigned char)*p <= ' ') p++;
         char *const t = p;
         while (p < end && (unsigned char)*p > ' ') p++;

@@ -1521,7 +1521,7 @@ typedef struct pgb_seamed { pgb_seams *m; const pgb_seam *of; size_t n; uint32_t
 pgb_seams *pgb_seams_new(int w, int h);
 void pgb_seams_free(pgb_seams *m);
 void pgb_seams_take(pgb_seams *m, const pgb_surface *s, const pgb_seam *e, size_t n, uint32_t run, uint32_t shape, int y0, int y1);
-void pgb_seams_give(pgb_seams *m, const pgb_surface *s, const float rgb[3], uint32_t shape, int y0, int y1);
+void pgb_seams_give(pgb_seams *m, const pgb_surface *s, const pgb_seam *e, size_t n, const float rgb[3], uint32_t shape, int y0, int y1);
 
 bool pgb_later_fill(pgb_later *l, const pgb_surface *surf, pgb_mask_ref *clip_ref, const pgb_path *path, pgb_mat m, bool even_odd,
                     float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, pgb_mask_ref *smask_ref, const pgb_seamed *seamed);
