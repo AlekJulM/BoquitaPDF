@@ -7,11 +7,14 @@ enum {
     TREE_FINEST = 4096,       /* points of a drawing, at most along each side, and those of any, if it is asked for as many */
     TREE_DRAWN = 1024,
     TREE_KEPT = 72 << 20,     /* points kept, all together: 288 MiB */
+    TREE_SMALL = 4 << 20,
     TREE_COST = 1200000000    /* points blended, read or drawn: about half a second of four threads */
 };
 /* How much edge the drawings of a tree have to have for each pixel, once laid all the times they are, for it to matter
  * that they are blended before they are averaged: with less, few pixels hold parts of two of them */
 #define TREE_EDGES 0.05
+/* The part of the points of a drawing with an edge between them and the next, at most, for it to be read between its points */
+#define TREE_CLEAR 0.05
 
 typedef struct tree_node {
     int num;                  /* the object */
@@ -19,6 +22,7 @@ typedef struct tree_node {
     double across, up;        /* points along each side of it, where it is seen largest */
     double seen;              /* points of it that the ones above ask for */
     double edges;             /* pixels around it, all the times it is laid */
+    double holds;             /* how much edge there is in it, for each unit of that around it */
     bool draws;               /* it is not made of layers: it is drawn, and its points kept */
     int cap;
 } tree_node;
@@ -33,6 +37,7 @@ struct layer_tree {
     pgb_mask_ref **masks;     /* kept until the end */
     int n_masks, cap_masks;
     bool ok, bends;           /* whether anything in it is not linear */
+    bool clear;               /* few points are at an edge: they are read between them */
     bool plain;               /* what `now` holds are layers, so far */
 };
 
@@ -203,6 +208,15 @@ static double tree_plan(layer_tree *b, int root, pgb_mat to_px, double w, double
     top->seen = fmin(fabs(to_px.a * to_px.d - to_px.b * to_px.c), w * h) * side * side;
     top->edges = 2.0 * (wide + high);
     double cost = 0.0, room = TREE_KEPT;
+    for (int i = 0; i <= root; i++) {
+        double sum = 0.0;
+        for (int k = 0; k < t->nodes[i].n; k++) {
+            const pgb_pt_layer *const l = &t->nodes[i].layers[k];
+            pgb_mat m;
+            if (pgb_mat_invert(l->m, &m)) sum += b->of[l->node].holds * (hypot(m.a, m.b) + hypot(m.c, m.d)) * 0.5;
+        }
+        b->of[i].holds = b->of[i].draws ? 1.0 : sum;
+    }
     for (int i = root; i >= 0; i--) {
         tree_node *const of = &b->of[i];
         pgb_pt_node *const g = &t->nodes[i];
@@ -213,8 +227,10 @@ static double tree_plan(layer_tree *b, int root, pgb_mat to_px, double w, double
         double f = fmax(1.0, sqrt(fmin(of->seen, most) / (of->across * of->up)));
         if (of->draws) f = fmin(f, TREE_FINEST / fmax(of->across, of->up));
         const double gw = pgb_clampd(ceil(of->across * f), 1.0, 65536.0), gh = pgb_clampd(ceil(of->up * f), 1.0, 65536.0);
-        if (of->draws || (i != root && gw * gh < of->seen * 1.5 && gw * gh <= room / 2.0)) {
+        /* A large one is only worth keeping if it is read many times */
+        if (of->draws || (i != root && gw * gh < of->seen * (gw * gh < TREE_SMALL ? 1.5 : 0.35) && gw * gh <= room / 2.0)) {
             g->w = (int)gw; g->h = (int)gh;
+            g->smooth = b->clear && g->w > 1 && g->h > 1 && 2.0 * (gw + gh) * of->holds < TREE_CLEAR * gw * gh;
             room -= gw * gh;
             if (room < 0.0) return 1e30;
         }
@@ -262,10 +278,10 @@ static bool tree_draw_node(layer_tree *b, int i, int depth) {
     }
     if (form) pgb_obj_free(form);
     if (!ok) { pgb_surface_free(&s); return false; }
-    g->tex = (uint32_t *)(void *)s.rgba;
+    uint32_t *const rows = (uint32_t *)(void *)s.rgba;
     s.rgba = NULL;
     pgb_surface_free(&s);
-    return true;
+    return pgb_points_take(g, rows, b->nthreads);
 }
 
 /* Draws a group whose layers are groups that lay groups in turn, where blends or masks see what each has. What is seen of it,
@@ -295,9 +311,13 @@ static bool draw_as_tree(pgb_doc *doc, int num, const pgb_obj *form, pgb_mat to_
     if (ok && nests) {
         int side = TREE_SIDE;
         double cost = tree_plan(&b, root, unit_to_px, w, h, side);
-        const bool matters = tree_edges(&b, root, side) >= TREE_EDGES;
+        const double edges = tree_edges(&b, root, side);
+        const bool matters = edges >= TREE_EDGES;
         while (matters && side > 4 && !(cost < fmin(left, TREE_COST))) cost = tree_plan(&b, root, unit_to_px, w, h, side -= 4);
         ok = matters && cost < fmin(left, TREE_COST);
+        /* Read between its points, three for each four come out nearer */
+        b.clear = ok && edges < TREE_CLEAR * side;
+        if (b.clear) cost = tree_plan(&b, root, unit_to_px, w, h, side = side * 3 / 4);
         if (ok) doc->tree_work += (uint64_t)cost;
         for (int i = 0; ok && i < root; i++) {
             pgb_pt_node *const g = &b.t.nodes[i];

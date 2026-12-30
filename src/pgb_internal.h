@@ -996,11 +996,13 @@ typedef struct pgb_pt_node {
     int n;
     uint32_t *tex;       /* or NULL: its points, w x h, already blended */
     int w, h;
+    bool smooth;         /* few of those points are at an edge: it is read between them */
 } pgb_pt_node;
 typedef struct pgb_pt_tree {
     pgb_pt_node *nodes;  /* each after those it lays */
     int n, mw, mh;
 } pgb_pt_tree;
+bool pgb_points_take(pgb_pt_node *g, uint32_t *rows, int nthreads);
 bool pgb_points_keep(const pgb_pt_tree *t, pgb_pt_node *g, int w, int h, int nthreads);
 void pgb_points_draw(const pgb_pt_tree *t, const pgb_pt_node *g, pgb_mat m, uint16_t *dst, int w, int h, int side, int nthreads);
 

@@ -217,14 +217,24 @@ static inline pt_walk pt_walk_on(double x, double y, double dx, double dy, int n
     return (pt_walk){ (uint64_t)x0, (uint64_t)y0, (uint64_t)((int64_t)(x1 - x0) / m), (uint64_t)((int64_t)(y1 - y0) / m) };
 }
 
+/* Points kept to be read in any direction go by squares of 4 x 4, a line of the cache, within others of 32 x 32, a page:
+ * by rows, each step of a walk that is not along them would be somewhere else */
+static inline size_t pt_tiles(int w, int h) { return (size_t)((w + 31) >> 5) * (size_t)((h + 31) >> 5) * 1024u; }
+static inline uint32_t pt_tiled_x(uint32_t x) { return (x & 3u) | (x & 28u) << 2 | (x >> 5) << 10; }
+static inline uint32_t pt_tiled_y(uint32_t y, uint32_t across) { return (y & 3u) << 2 | (y & 28u) << 5 | (y >> 5) * across; }
+
 static bool pt_take(const uint32_t *tex, int w, pt_walk q, int n, pt_run *out) {
     _Alignas(32) uint32_t t[PT_RUN + PT_PAD];
+    const uint32_t across = (uint32_t)((w + 31) >> 5) << 10;
     uint32_t any = 0;
     if ((q.y >> 32) == ((q.y + q.dy * (uint64_t)(n - 1)) >> 32)) {
-        const uint32_t *row = tex + (size_t)(q.y >> 32) * (size_t)w;
-        for (int i = 0; i < n; i++, q.x += q.dx) any |= t[i] = row[q.x >> 32];
+        const uint32_t *row = tex + pt_tiled_y((uint32_t)(q.y >> 32), across);
+        for (int i = 0; i < n; i++) t[i] = pt_tiled_x((uint32_t)((q.x + (uint64_t)i * q.dx) >> 32));
+        for (int i = 0; i < n; i++) any |= t[i] = row[t[i]];
     } else {
-        for (int i = 0; i < n; i++, q.x += q.dx, q.y += q.dy) any |= t[i] = tex[(q.y >> 32) * (uint64_t)w + (q.x >> 32)];
+        for (int i = 0; i < n; i++)
+            t[i] = pt_tiled_x((uint32_t)((q.x + (uint64_t)i * q.dx) >> 32)) + pt_tiled_y((uint32_t)((q.y + (uint64_t)i * q.dy) >> 32), across);
+        for (int i = 0; i < n; i++) any |= t[i] = tex[t[i]];
     }
     if (!any) return false;
     for (int i = n; i < n + PT_PAD; i++) t[i] = 0;
@@ -257,6 +267,90 @@ static bool pt_take(const uint32_t *tex, int w, pt_walk q, int n, pt_run *out) {
     return true;
 }
 
+/* The same, between the four points around. What comes at an edge is a mean of its sides, so that where it falls
+ * among the points of a pixel hardly matters; where there is an edge at most points it would be a mean of all */
+static bool pt_take_between(const uint32_t *tex, int w, int h, double x, double y, double dx, double dy, int n, pt_run *out) {
+    enum { BITS = 6, ONE = 1 << BITS };
+    uint32_t x0[PT_RUN], x1[PT_RUN], y0[PT_RUN], y1[PT_RUN];
+    int32_t fx[PT_RUN], fy[PT_RUN];
+    const uint32_t across = (uint32_t)((w + 31) >> 5) << 10;
+    const double one = 4294967296.0;
+    int64_t u = (int64_t)((x * w - 0.5) * one), v = (int64_t)((y * h - 0.5) * one);
+    const int64_t du = (int64_t)(dx * w * one), dv = (int64_t)(dy * h * one);
+    const int32_t mx = (w - 1) * ONE - 1, my = (h - 1) * ONE - 1;
+    for (int i = 0; i < n; i++) {
+        const int32_t a = (int32_t)((u + i * du) >> (32 - BITS)), b = (int32_t)((v + i * dv) >> (32 - BITS));
+        const int32_t p = PGB_MAX(PGB_MIN(a, mx), 0), q = PGB_MAX(PGB_MIN(b, my), 0);
+        x0[i] = pt_tiled_x((uint32_t)(p >> BITS));
+        x1[i] = pt_tiled_x((uint32_t)(p >> BITS) + 1);
+        y0[i] = pt_tiled_y((uint32_t)(q >> BITS), across);
+        y1[i] = pt_tiled_y((uint32_t)(q >> BITS) + 1, across);
+        fx[i] = p & (ONE - 1);
+        fy[i] = q & (ONE - 1);
+    }
+    uint32_t any = 0;
+    int i = 0;
+#if PGB_ARM64
+    for (; i < n; i += 4) {
+        uint16x4_t r[4];
+        for (int j = 0; j < 4; j++) {
+            const int k = i + j < n ? i + j : n - 1;
+            const uint8x8_t a = vreinterpret_u8_u32(vld1_lane_u32(tex + y0[k] + x1[k], vld1_dup_u32(tex + y0[k] + x0[k]), 1));
+            const uint8x8_t b = vreinterpret_u8_u32(vld1_lane_u32(tex + y1[k] + x1[k], vld1_dup_u32(tex + y1[k] + x0[k]), 1));
+            const uint16x8_t m = vmlal_u8(vmull_u8(a, vdup_n_u8((uint8_t)(ONE - fy[k]))), b, vdup_n_u8((uint8_t)fy[k]));
+            const uint32x4_t s = vmlal_n_u16(vmull_n_u16(vget_low_u16(m), (uint16_t)(ONE - fx[k])), vget_high_u16(m), (uint16_t)fx[k]);
+            r[j] = vshrn_n_u32(vsraq_n_u32(s, s, 8), 5);
+        }
+        const uint16x4x2_t a = vtrn_u16(r[0], r[1]), b = vtrn_u16(r[2], r[3]);
+        const uint32x2x2_t c = vtrn_u32(vreinterpret_u32_u16(a.val[0]), vreinterpret_u32_u16(b.val[0]));
+        const uint32x2x2_t d = vtrn_u32(vreinterpret_u32_u16(a.val[1]), vreinterpret_u32_u16(b.val[1]));
+        const uint16x4_t alpha = vreinterpret_u16_u32(d.val[1]);
+        vst1_s16(out->c[0] + i, vreinterpret_s16_u32(c.val[0]));
+        vst1_s16(out->c[1] + i, vreinterpret_s16_u32(d.val[0]));
+        vst1_s16(out->c[2] + i, vreinterpret_s16_u32(c.val[1]));
+        vst1_s16(out->c[3] + i, vreinterpret_s16_u16(alpha));
+        any |= vmaxv_u16(alpha);
+    }
+#elif defined(__AVX2__)
+    __m128i some = _mm_setzero_si128();
+    for (; i < n; i += 4) {
+        __m128i r[4];
+        for (int j = 0; j < 4; j++) {
+            const int k = i + j < n ? i + j : n - 1;
+            const uint32_t *const a = tex + y0[k], *const b = tex + y1[k];
+            const __m128i l = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)a[x0[k]]), _mm_cvtsi32_si128((int)b[x0[k]]));
+            const __m128i t = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)a[x1[k]]), _mm_cvtsi32_si128((int)b[x1[k]]));
+            const __m128i m = _mm_maddubs_epi16(_mm_unpacklo_epi64(l, t), _mm_set1_epi16((int16_t)((fy[k] << 8) | (ONE - fy[k]))));
+            const __m128i s = _mm_madd_epi16(_mm_unpacklo_epi16(m, _mm_unpackhi_epi64(m, m)), _mm_set1_epi32((fx[k] << 16) | (ONE - fx[k])));
+            r[j] = _mm_srli_epi32(_mm_add_epi32(s, _mm_srli_epi32(s, 8)), 5);
+        }
+        const __m128i lo = _mm_packs_epi32(r[0], r[1]), hi = _mm_packs_epi32(r[2], r[3]);
+        const __m128i a = _mm_unpacklo_epi16(lo, _mm_unpackhi_epi64(lo, lo)), b = _mm_unpacklo_epi16(hi, _mm_unpackhi_epi64(hi, hi));
+        const __m128i rg = _mm_unpacklo_epi32(a, b), ba = _mm_unpackhi_epi32(a, b);
+        _mm_storel_epi64((__m128i *)(void *)(out->c[0] + i), rg);
+        _mm_storel_epi64((__m128i *)(void *)(out->c[1] + i), _mm_unpackhi_epi64(rg, rg));
+        _mm_storel_epi64((__m128i *)(void *)(out->c[2] + i), ba);
+        _mm_storel_epi64((__m128i *)(void *)(out->c[3] + i), _mm_unpackhi_epi64(ba, ba));
+        some = _mm_or_si128(some, ba);
+    }
+    any = !_mm_testz_si128(some, _mm_set_epi32(-1, -1, 0, 0));
+#else
+    for (; i < n; i++) {
+        const uint8_t *a = (const uint8_t *)(tex + y0[i] + x0[i]), *b = (const uint8_t *)(tex + y1[i] + x0[i]);
+        const uint8_t *c = (const uint8_t *)(tex + y0[i] + x1[i]), *d = (const uint8_t *)(tex + y1[i] + x1[i]);
+        for (int k = 0; k < 4; k++) {
+            const uint32_t l = (uint32_t)(a[k] * (ONE - fy[i]) + b[k] * fy[i]), r = (uint32_t)(c[k] * (ONE - fy[i]) + d[k] * fy[i]);
+            const uint32_t s = l * (uint32_t)(ONE - fx[i]) + r * (uint32_t)fx[i];
+            out->c[k][i] = (int16_t)((s + (s >> 8)) >> 5);
+        }
+        any |= (uint32_t)out->c[3][i];
+    }
+#endif
+    if (!any) return false;
+    for (int k = 0; k < 4; k++) memset(out->c[k] + n, 0, PT_PAD * sizeof(int16_t));
+    return true;
+}
+
 static void pt_scale(pt_run *s, int n, int alpha, const uint8_t *mask, int mw, pt_walk q) {
     if (alpha >= PT_ONE && !mask) return;
     _Alignas(32) int16_t f[PT_RUN + PT_PAD];
@@ -275,6 +369,7 @@ static void pt_scale(pt_run *s, int n, int alpha, const uint8_t *mask, int mw, p
 
 /* What the group has at n points from (x, y), each (dx, dy) past the one before. False if nothing */
 static bool pt_eval(const pgb_pt_tree *t, const pgb_pt_node *g, double x, double y, double dx, double dy, int n, pt_run *out) {
+    if (g->tex && g->smooth) return pt_take_between(g->tex, g->w, g->h, x, y, dx, dy, n, out);
     if (g->tex) return pt_take(g->tex, g->w, pt_walk_on(x, y, dx, dy, n, g->w, g->h), n, out);
     bool any = false;
     pt_run s;
@@ -312,27 +407,48 @@ static void pt_keep_task(int band, int wid, void *v) {
     const pt_job *c = (const pt_job *)v;
     pt_run o;
     for (int y = band * PT_ROWS; y < PGB_MIN(c->h, (band + 1) * PT_ROWS); y++) {
-        uint32_t *row = c->tex + (size_t)y * (size_t)c->w;
+        uint32_t *row = c->tex + pt_tiled_y((uint32_t)y, (uint32_t)((c->w + 31) >> 5) << 10);
         for (int x = 0; x < c->w; x += PT_RUN) {
             const int n = PGB_MIN(PT_RUN, c->w - x);
             if (!pt_eval(c->t, c->g, (x + 0.5) / c->w, (y + 0.5) / c->h, 1.0 / c->w, 0.0, n, &o)) {
-                memset(row + x, 0, (size_t)n * 4u);
+                for (int i = 0; i < n; i++) row[pt_tiled_x((uint32_t)(x + i))] = 0;
                 continue;
             }
-            uint8_t *q = (uint8_t *)(row + x);
-            for (int i = 0; i < n; i++) for (int k = 0; k < 4; k++) q[i * 4 + k] = (uint8_t)((o.c[k][i] * 255 + 16384) >> 15);
+            for (int i = 0; i < n; i++) {
+                uint8_t *q = (uint8_t *)(row + pt_tiled_x((uint32_t)(x + i)));
+                for (int k = 0; k < 4; k++) q[k] = (uint8_t)((o.c[k][i] * 255 + 16384) >> 15);
+            }
         }
     }
 }
 
 /* Keeps the points of the group, w x h of them */
 bool pgb_points_keep(const pgb_pt_tree *t, pgb_pt_node *g, int w, int h, int nthreads) {
-    pt_job c = { .t = t, .g = g, .w = w, .h = h, .tex = (uint32_t *)malloc((size_t)w * (size_t)h * 4u) };
+    pt_job c = { .t = t, .g = g, .w = w, .h = h, .tex = (uint32_t *)malloc(pt_tiles(w, h) * 4u) };
     if (!c.tex) return false;
     pgb_parallel_for_work((h + PT_ROWS - 1) / PT_ROWS, nthreads, (uint64_t)w * (uint64_t)h * 8u, pt_keep_task, &c);
     g->tex = c.tex;
     g->w = w; g->h = h;
     return true;
+}
+
+static void pt_tile_task(int band, int wid, void *v) {
+    (void)wid;
+    const pt_job *c = (const pt_job *)v;
+    const uint32_t *from = (const uint32_t *)(const void *)c->dst;
+    for (int y = band * 32; y < PGB_MIN(c->h, (band + 1) * 32); y++) {
+        uint32_t *row = c->tex + pt_tiled_y((uint32_t)y, (uint32_t)((c->w + 31) >> 5) << 10);
+        for (int x = 0; x < c->w; x++) row[pt_tiled_x((uint32_t)x)] = from[(size_t)y * (size_t)c->w + (size_t)x];
+    }
+}
+
+/* Takes the points drawn by rows, in the order they are read best. They are of the group from now on */
+bool pgb_points_take(pgb_pt_node *g, uint32_t *rows, int nthreads) {
+    pt_job c = { .w = g->w, .h = g->h, .dst = (uint16_t *)(void *)rows, .tex = (uint32_t *)malloc(pt_tiles(g->w, g->h) * 4u) };
+    if (c.tex) pgb_parallel_for_work((c.h + 31) / 32, nthreads, (uint64_t)c.w * (uint64_t)c.h, pt_tile_task, &c);
+    free(rows);
+    g->tex = c.tex;
+    return c.tex != NULL;
 }
 
 static inline uint32_t pt_sum(const int16_t *p, int n) {
