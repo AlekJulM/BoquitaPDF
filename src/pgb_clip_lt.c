@@ -22,6 +22,7 @@
 #define LT_CHUNK_MAX    64
 #define LT_CHUNK_SPLIT  32
 #define LT_DEAD_BATCH   8192
+#define LT_MOST_PX      ((int64_t)64 << 20) /* 16 bytes for each one that a boundary crosses, by blocks */
 
 /* Nested clips wait to be merged many at once, by sectors of the plane around the witness: what happens in one does not depend on
  * the others. How many sectors there are never depends on the threads, since an arc is cut where they meet, and that rounds */
@@ -118,6 +119,7 @@ struct pgb_clip_lt {
     bool diff_ready;
     bool overlay_mode;
     bool disk_mode;
+    bool arcs_only; /* a chain of disks met what is not one: from then on they go as the rest */
     bool has_ink; /* something was painted since it began */
 
     /* Current witness point inside S_t */
@@ -1720,6 +1722,9 @@ bool pgb_clip_lt_is_disk_mode(const pgb_clip_lt *lt) {
     return lt && lt->active && lt->disk_mode;
 }
 
+/* Whether a disk may be given by its centre and radius alone */
+bool pgb_clip_lt_takes_disks(const pgb_clip_lt *lt) { return !lt || (lt->active ? lt->disk_mode : !lt->arcs_only); }
+
 static inline uint32_t lt_pack_q23_rgba8(const int32_t q[4]) {
     uint32_t r = (uint32_t)lt_q23_to_u8(q[0]);
     uint32_t g = (uint32_t)lt_q23_to_u8(q[1]);
@@ -1836,8 +1841,10 @@ bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_
 
     double r_in = sqrt(r2_min);
     double r_out = sqrt(r2_max);
-    /* Tighten wide degree-6 Bernstein hull via one midpoint de Casteljau split (e.g. large-R 4-cubic circles!) */
-    if (r_in >= 0.5 && (r_out - r_in) > 0.35 && (r_out - r_in) < 8.0) {
+    /* Tighten wide degree-6 Bernstein hull via one midpoint de Casteljau split (e.g. large-R 4-cubic circles!). The hull is as
+     * wide as the circle is large, and what it may be goes with it: it bounds only what lies between the points checked below */
+    const double scale = PGB_MAX(1.0, r_in / 300.0);
+    if (r_in >= 0.5 && (r_out - r_in) > 0.35 && (r_out - r_in) < 8.0 * scale) {
         double tr2_min = 1e300, tr2_max = 0.0;
         for (int i = 0; i < n_cubics; i++) {
             lt_cubic cL, cR;
@@ -1853,7 +1860,7 @@ bool pgb_clip_lt_certify_disk_cubics(const double *cubics_8d, int n_cubics, pgb_
         r_in = sqrt(tr2_min);
         r_out = sqrt(tr2_max);
     }
-    if (!(r_in >= 0.5) || (r_out - r_in) > 0.35) return false;
+    if (!(r_in >= 0.5) || (r_out - r_in) > 0.35 * scale) return false;
 
     /* Certify strict star-monotonicity on every cubic */
     for (int i = 0; i < n_cubics; i++) {
@@ -1943,7 +1950,7 @@ bool pgb_clip_lt_add_disk(pgb_clip_lt *lt, const pgb_disk *disk, bool overlay) {
     if (lt->active && lt->is_empty) return true;
 
     if (!lt->active) {
-        if ((int64_t)lt->w * (int64_t)lt->h > 4194304) return false;
+        if ((int64_t)lt->w * (int64_t)lt->h > LT_MOST_PX) return false;
         lt_init_uniform_state(lt, overlay);
         lt->disk_mode = true;
         lt->active = true;
@@ -2082,16 +2089,17 @@ bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bo
     if (lt->active && lt->is_empty) return true;
 
     /* Astra P5 Fast Certified Disk-Chain admission (O(1) per clip, parallel block-tree materialize!) */
-    if (!lt->active || lt->disk_mode) {
+    if (lt->active ? lt->disk_mode : !lt->arcs_only) {
         pgb_disk disk;
         if (lt_certify_disk_path(path, ctm, &disk)) return pgb_clip_lt_add_disk(lt, &disk, overlay);
         if (lt->active && lt->disk_mode) {
+            lt->arcs_only = true;
             return false; /* Non-disk clip arrived -> materialize disk chain + live clip mask & hand off! */
         }
     }
 
     if (!lt->active) {
-        if ((int64_t)lt->w * (int64_t)lt->h > 2097152) return false;
+        if ((int64_t)lt->w * (int64_t)lt->h > LT_MOST_PX) return false;
         if (!overlay && lt->bg_a < 0.999f) overlay = true;
         double cx, cy, bx0, by0, bx1, by1;
         if (!lt_path_centroid(path, ctm, &cx, &cy, &bx0, &by0, &bx1, &by1)) return false;

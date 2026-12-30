@@ -111,6 +111,9 @@ jobs:
       - name: Paths filled and stroked at once
         run: /tmp/venv/bin/python3 tests/both.py /tmp/boquita-bin/boquitapdf
 
+      - name: No page takes far longer for being larger
+        run: /tmp/venv/bin/python3 tests/grows.py /tmp/boquita-bin/boquitapdf
+
       - name: Lines wider than their segments are long
         run: /tmp/venv/bin/python3 tests/thick_strokes.py /tmp/boquita-bin/boquitapdf
 

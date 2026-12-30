@@ -1254,6 +1254,7 @@ void pgb_clip_lt_free(pgb_clip_lt *lt);
 bool pgb_clip_lt_is_active(const pgb_clip_lt *lt);
 bool pgb_clip_lt_has_ink(const pgb_clip_lt *lt);
 bool pgb_clip_lt_is_disk_mode(const pgb_clip_lt *lt);
+bool pgb_clip_lt_takes_disks(const pgb_clip_lt *lt);
 bool pgb_clip_lt_color(const pgb_clip_lt *lt, uint8_t color[4]); /* that of all that is inside its clips, premultiplied. False if part of it is what was there */
 /* A clip that is a disk. `r` is the radius of the circle with the same area, and the outline is within `slack` of it. `bezier`: it
  * goes around it as four cubics do, each a quarter from an axis to the next: see lt_bezier_radius */

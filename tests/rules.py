@@ -650,6 +650,9 @@ t('image_mask_overrides', [(100, 100, (255, 0, 0)), (100, 400, (255, 0, 0)), (35
   b'/ExtGState<</M<</SMask<</S/Luminosity/G 5 0 R>>>>>>/XObject<</I 6 0 R/J 8 0 R>>',
   {5: S(b'1 g 0 0 500 250 re f', b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/CS/DeviceGray>>/Resources<<>>'),
    6: IM(b'/SMask 7 0 R', b'\xff\x00\x00', b'DeviceRGB'), 7: IM(b'', b'\xff', b'DeviceGray'), 8: IM(b'', b'\x00\x00\xff', b'DeviceRGB')})
+# A line of no length with round ends is a dot, translucent too, and by itself or closed
+t('dots_translucent', [(100, 400, (255, 128, 128)), (300, 400, (255, 128, 128)), (100, 200, W3), (300, 200, (255, 128, 128))],
+  b'/A gs 1 J 4 w 1 0 0 RG 101 99 m 101 99 l S 301 99 m h S 101 299 m S 301 299 m 301 299 l 301 299 l S', b'/ExtGState<</A<</CA .5>>>>')
 # Blanks after the keyword of a stream are not data, unless no line ends there
 for i, sep in enumerate((b' \r\n', b' \n', b'\t \r\n')):
     c = flate(b'1 0 0 rg 0 0 500 500 re f')

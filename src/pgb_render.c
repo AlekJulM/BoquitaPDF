@@ -588,6 +588,8 @@ typedef struct render_ctx {
     int dot_x0, dot_x1;
     bool dot_specks;        /* the pending ones are in `specks`, not in dot_mask */
     struct speck_px *specks;
+    uint32_t *specks_in;    /* the pixels that have any, while they are few; past that, the whole box is looked at */
+    uint32_t n_specks_in;
     struct speck_tab *speck_tab;
 
     /* Reusable parallel IR slice pool (eliminates 2,500+ realloc/free cycles on abismo/cebolla) */
@@ -964,11 +966,14 @@ static inline int specks_of_rect(double x0, double y0, double x1, double y1, int
     return n;
 }
 
+/* The largest page for which something is kept beside each pixel. It is touched only where there are marks */
+#define PLANE_MOST_PX ((int64_t)64 << 20)
+
 /* A round pen of up to a pixel, opaque: its dots are specks, and so are the tiny squares filled with it at hand */
 static bool pen_is_fine(const gs_state *g, double lw, int W, int H) {
     const double wpx = lw * g->ctm_scale;
     return g->line_cap == 1 && wpx > 0.0 && wpx <= 1.0 && g->dash_len == 0 && g->CA >= 0.999f && ctm_is_isotropic(g->ctm) &&
-           (int64_t)W * (int64_t)H <= 4194304 && W < 65536 && H < 65536;
+           (int64_t)W * (int64_t)H <= PLANE_MOST_PX && W < 65536 && H < 65536;
 }
 /* An open line shorter than 1/20 of a pixel is a dot at its middle; one of no length, whether it is closed or not */
 static inline bool line_is_speck(const pgb_pt *p, uint32_t n, bool closed, double scale) {
@@ -1009,30 +1014,35 @@ static inline void rc_apply_clip(render_ctx *rc) {
     }
 }
 
+enum { SPECKS_IN = 1 << 16 };
+static inline void flush_speck(render_ctx *rc, const uint32_t ink[3], int x, int y, size_t at) {
+    speck_px *q = &rc->specks[at];
+    if (q->area == 0) return;
+    float cov = (float)q->area * (1.0f / 65536.0f);
+    if (q->hits) cov *= (float)__builtin_popcountll(q->held) / (float)q->hits;
+    if (cov > 1.0f || q->held == UINT64_MAX) cov = 1.0f;
+    *q = (speck_px){ 0, 0, 0 };
+    uint32_t sa = (uint32_t)(cov * 255.0f + 0.5f);
+    if (rc->surf->clip) {
+        sa = (sa * pgb_surf_clip_px(rc->surf, x, y) + 127u) / 255u;
+        if (sa == 0u) return;
+    }
+    const uint32_t inv = 255u - sa;
+    uint8_t *dp = rc->surf->rgba + at * 4u;
+    for (int k = 0; k < 3; k++) dp[k] = (uint8_t)((ink[k] * sa + dp[k] * inv + 127u) / 255u);
+    dp[3] = (uint8_t)(sa + (dp[3] * inv + 127u) / 255u);
+}
 static void flush_specks(render_ctx *rc) {
-    const int W = rc->surf->w;
+    const uint32_t W = (uint32_t)rc->surf->w;
     pgb_surface_mark_dirty(rc->surf, rc->dot_x0, rc->dot_y0, rc->dot_x1, rc->dot_y1);
     const uint32_t ink[3] = { rc->dot_r, rc->dot_g, rc->dot_b };
-    for (int y = rc->dot_y0; y < rc->dot_y1; y++) {
-        const size_t row = (size_t)y * (size_t)W;
-        for (int x = rc->dot_x0; x < rc->dot_x1; x++) {
-            speck_px *q = &rc->specks[row + (size_t)x];
-            if (q->area == 0) continue;
-            float cov = (float)q->area * (1.0f / 65536.0f);
-            if (q->hits) cov *= (float)__builtin_popcountll(q->held) / (float)q->hits;
-            if (cov > 1.0f || q->held == UINT64_MAX) cov = 1.0f;
-            *q = (speck_px){ 0, 0, 0 };
-            uint32_t sa = (uint32_t)(cov * 255.0f + 0.5f);
-            if (rc->surf->clip) {
-                sa = (sa * pgb_surf_clip_px(rc->surf, x, y) + 127u) / 255u;
-                if (sa == 0u) continue;
-            }
-            const uint32_t inv = 255u - sa;
-            uint8_t *dp = rc->surf->rgba + (row + (size_t)x) * 4u;
-            for (int k = 0; k < 3; k++) dp[k] = (uint8_t)((ink[k] * sa + dp[k] * inv + 127u) / 255u);
-            dp[3] = (uint8_t)(sa + (dp[3] * inv + 127u) / 255u);
-        }
+    if (rc->specks_in && rc->n_specks_in < SPECKS_IN) {
+        for (uint32_t i = 0; i < rc->n_specks_in; i++) flush_speck(rc, ink, (int)(rc->specks_in[i] % W), (int)(rc->specks_in[i] / W), rc->specks_in[i]);
+    } else {
+        for (int y = rc->dot_y0; y < rc->dot_y1; y++)
+            for (int x = rc->dot_x0; x < rc->dot_x1; x++) flush_speck(rc, ink, x, y, (size_t)y * W + (size_t)x);
     }
+    rc->n_specks_in = 0;
 }
 
 /* Draws what waits, before something else is painted or the clip changes */
@@ -6088,6 +6098,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             free(sub->dot_mask);
             free(sub->hair_room.p);
             free(sub->specks);
+            free(sub->specks_in);
             free(sub->speck_tab);
             free(sub->stroke_batch);
             free(sub->md_flushed);
@@ -6240,6 +6251,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         free(sub->dot_mask);
         free(sub->hair_room.p);
         free(sub->specks);
+        free(sub->specks_in);
         free(sub->speck_tab);
         free(sub->stroke_batch);
         free(sub->md_flushed);
@@ -6346,6 +6358,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
             free(sub->dot_mask);
             free(sub->hair_room.p);
             free(sub->specks);
+            free(sub->specks_in);
             free(sub->speck_tab);
             free(sub->stroke_batch);
             free(sub->md_flushed);
@@ -6564,6 +6577,7 @@ static bool specks_begin(render_ctx *rc, float r, float gr, float b) {
     const uint8_t cr = pgb_f2u8(r), cg = pgb_f2u8(gr), cb = pgb_f2u8(b);
     if (rc->dot_active && (!rc->dot_specks || rc->dot_r != cr || rc->dot_g != cg || rc->dot_b != cb)) flush_dot_batch(rc);
     if (!rc->specks && !(rc->specks = (speck_px *)calloc((size_t)W * (size_t)H, sizeof(speck_px)))) return false;
+    if (!rc->specks_in) rc->specks_in = (uint32_t *)malloc(SPECKS_IN * sizeof(uint32_t));
     if (!rc->dot_active) {
         rc->dot_y0 = H; rc->dot_y1 = 0;
         rc->dot_x0 = W; rc->dot_x1 = 0;
@@ -6576,14 +6590,17 @@ static inline void specks_add(render_ctx *rc, const speck *s, size_t n) {
     speck_px *const all = rc->specks;
     const size_t W = (size_t)rc->surf->w;
     int x0 = rc->dot_x0, x1 = rc->dot_x1, y0 = rc->dot_y0, y1 = rc->dot_y1;
+    uint32_t in = rc->specks_in ? rc->n_specks_in : SPECKS_IN;
     for (size_t i = 0; i < n; i++, s++) {
         speck_px *q = &all[s->y * W + s->x];
+        if (in < SPECKS_IN && q->area == 0) rc->specks_in[in++] = (uint32_t)(s->y * W + s->x);
         q->held |= s->held;
         q->area = q->area > UINT32_MAX - s->area ? UINT32_MAX : q->area + s->area;
         q->hits = q->hits > UINT32_MAX - s->hits ? UINT32_MAX : q->hits + s->hits;
         x0 = PGB_MIN(x0, s->x); x1 = PGB_MAX(x1, s->x + 1);
         y0 = PGB_MIN(y0, s->y); y1 = PGB_MAX(y1, s->y + 1);
     }
+    rc->n_specks_in = in;
     rc->dot_x0 = x0; rc->dot_x1 = x1; rc->dot_y0 = y0; rc->dot_y1 = y1;
 }
 
@@ -6643,7 +6660,7 @@ static bool try_stroke_zero_len_dots(render_ctx *rc, const gs_state *g) {
     if (wpx <= 0.0) wpx = PGB_THINNEST_PX;
     int W = rc->surf->w, H = rc->surf->h;
     if (g->bm == PGB_BM_NORMAL && g->CA >= 0.999f && !g->smask && g->dash_len == 0 &&
-        wpx <= 8.0 && (int64_t)W * (int64_t)H <= 4194304) {
+        wpx <= 8.0 && (int64_t)W * (int64_t)H <= PLANE_MOST_PX) {
         if (rc->stroke_len > 0) flush_stroke_batch(rc);
         uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb);
         if (rc->dot_active && (rc->dot_specks || rc->dot_r != cr || rc->dot_g != cg || rc->dot_b != cb)) {
@@ -6704,6 +6721,17 @@ static inline bool stroke_is_many(const pgb_path *path) {
         if (sp->count >= 2) seg += sp->closed ? sp->count : sp->count - 1u; /* two points and back: joined at both */
     }
     return seg > 1;
+}
+/* A line of no length with round ends is a dot, which has no direction to go with the segments in */
+static inline bool stroke_has_dots(const gs_state *g, const pgb_path *path) {
+    for (size_t si = 0; g->line_cap == 1 && si < path->subs_len; si++) {
+        const pgb_subpath *sp = &path->subs[si];
+        const pgb_pt *const p = path->pts + sp->start;
+        uint32_t k = 1;
+        while (k < sp->count && p[k].x == p[0].x && p[k].y == p[0].y) k++;
+        if (k >= sp->count && (sp->count > 1 || sp->closed)) return true;
+    }
+    return false;
 }
 /* Does a stroke have the same width whatever its direction? */
 static inline bool stroke_is_even(const gs_state *g) {
@@ -8708,7 +8736,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
             double wpx = g->lw * scale;
             if (wpx <= 0.0) wpx = PGB_THINNEST_PX;
             const bool even = stroke_is_even(g);
-            bool joins_matter = !(even || stroke_is_boxes(g, &rc->path)) || stroke_is_many(&rc->path);
+            bool joins_matter = !(even || stroke_is_boxes(g, &rc->path)) || stroke_is_many(&rc->path) || stroke_has_dots(g, &rc->path);
             if (!joins_matter && (g->line_cap != 1 || wpx <= THIN_CAP)) {
                 float eff_a = g->CA;
                 bool can_batch = true;
@@ -8826,18 +8854,9 @@ static void end_path(render_ctx *rc, path_end_op op) {
         bool admitted = false;
         const bool was_active = pgb_clip_lt_is_active(rc->lt);
         const bool over_mask = !was_active && rc->clip_ref && rc->surf->clip == rc->clip_ref->data && ++rc->lt_run >= rc->lt_run_need;
-        bool skip_lt_small_hi = false;
-        if (!was_active && !rc->surf->clip && !rc->path.has_deferred_cubics) {
-            uint64_t npx_u = (uint64_t)rc->surf->w * (uint64_t)rc->surf->h;
-            if (npx_u > 4000000ULL && rc->path.pts_len <= 4096) {
-                int pbox[4];
-                if (!pgb_path_dev_box(&rc->path, g->ctm, 1.0, rc->surf->w, rc->surf->h, pbox) ||
-                    (uint64_t)(pbox[2] - pbox[0]) * (uint64_t)(pbox[3] - pbox[1]) * 4ULL < npx_u) {
-                    skip_lt_small_hi = true;
-                }
-            }
-        }
-        if (!rc->grp && rc->lt && !skip_lt_small_hi && (!rc->surf->clip || over_mask || rc->lt_session > 0)) {
+        /* What a session costs goes with the page. On a large one it pays only for a run of clips, one within another */
+        const bool too_soon = !was_active && !over_mask && rc->lt_session == 0 && (uint64_t)rc->surf->w * (uint64_t)rc->surf->h > (2u << 20);
+        if (!rc->grp && rc->lt && !too_soon && (!rc->surf->clip || over_mask || rc->lt_session > 0)) {
             bool use_overlay = !rc->surf_is_uniform || rc->sp > 0 || over_mask;
             float q[4];
             const bool box = !rc->surf->clip && !over_mask && rc->lt_session == 0 && (!was_active || rc->lt_is_box) &&
@@ -8850,6 +8869,19 @@ static void end_path(render_ctx *rc, path_end_op op) {
                 admitted = true;
                 if (!was_active) rc->lt_base_sp = rc->sp;
                 if (over_mask || rc->lt_session > 0) rc->lt_session++;
+                rc->lt_run = 0;
+                rc->path.defer_flatten = true;
+            }
+        }
+        /* A chain of disks that met something else goes on as arcs, over the mask that the disks left */
+        if (!admitted && pgb_clip_lt_is_disk_mode(rc->lt)) {
+            materialize_lt_if_active(rc, true);
+            if (!rc->grp && pgb_clip_lt_add_clip(rc->lt, &rc->path, g->ctm, true)) {
+                rc->lt_is_box = false;
+                rc->lt_box_paints = 0;
+                admitted = true;
+                rc->lt_base_sp = rc->sp;
+                rc->lt_session = 1;
                 rc->lt_run = 0;
                 rc->path.defer_flatten = true;
             }
@@ -10925,7 +10957,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
                     double wpx = g->lw * g->ctm_scale;
                     if (wpx <= 0.0) wpx = PGB_THINNEST_PX;
                     const bool even = stroke_is_even(g);
-                    bool joins_matter = !(even || stroke_is_boxes(g, &rc->path)) || stroke_is_many(&rc->path);
+                    bool joins_matter = !(even || stroke_is_boxes(g, &rc->path)) || stroke_is_many(&rc->path) || stroke_has_dots(g, &rc->path);
                     if (!joins_matter && (g->line_cap != 1 || wpx <= THIN_CAP)) {
                         uint8_t cr = pgb_f2u8(g->sr), cg = pgb_f2u8(g->sg), cb = pgb_f2u8(g->sb), ca = pgb_f2u8(g->CA);
                         if (ca > 0) {
@@ -13099,7 +13131,7 @@ static void ir_owed_pay(render_ctx *rc, ir_owed *o) {
 /* Whether what a slice was reduced to is still right with the state its turn finds */
 static bool slice_fits(const render_ctx *rc, const ir_wave_ctx *w, const ir_slice *sl) {
     const gs_state *g = &rc->stk[rc->sp];
-    bool slice_lt_ok = (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt));
+    const bool slice_lt_ok = pgb_clip_lt_takes_disks(rc->lt);
     bool slice_clip_ok = (!rc->surf->clip && !w->has_rect_clip && !w->has_mask_clip) ||
                          (rc->surf->clip && w->has_mask_clip && !g->clip_is_rect) ||
                          (rc->surf->clip && w->has_rect_clip && g->clip_is_rect &&
@@ -13250,7 +13282,7 @@ enum { HALFWAY_MOST = 65536 };
 static bool wave_state_is_plain(render_ctx *rc) {
     const gs_state *g = &rc->stk[rc->sp];
     ir_collect_cs(rc);
-    return !rc->grp && rc->bi_len == 0 && (!pgb_clip_lt_is_active(rc->lt) || pgb_clip_lt_is_disk_mode(rc->lt)) && rc->oc_hidden_depth == 0 &&
+    return !rc->grp && rc->bi_len == 0 && pgb_clip_lt_takes_disks(rc->lt) && rc->oc_hidden_depth == 0 &&
            !g->smask && g->bm == PGB_BM_NORMAL && g->ca >= 0.999f && !g->fill_is_pat &&
            !g->stroke_is_pat && g->text_render_mode < 4 &&
            ir_lookup_cs_id(rc->ir_cs_names, rc->ir_n_cs, g->fill_cs_name) >= 0 &&
@@ -13292,10 +13324,10 @@ static void wave_ctx_of(render_ctx *rc, ir_wave_ctx *w, ir_slice *slices, speck_
     w->dot_radius = (float)(0.5 * wpx0);
     w->allow_disk_clip = (!rc->surf->clip && rc->lt != NULL &&
                             (!pgb_clip_lt_is_active(rc->lt) || rc->sp <= rc->lt_base_sp) &&
-                            (int64_t)rc->surf->w * (int64_t)rc->surf->h <= 4194304);
+                            (pgb_clip_lt_is_active(rc->lt) || (int64_t)rc->surf->w * (int64_t)rc->surf->h <= 4194304));
     w->allow_full_fill = (!rc->surf->clip);
     w->stroke_dot_ok = (g0->dash_len == 0 && g0->CA >= 0.999f && wpx0 <= 8.0 &&
-                          (int64_t)rc->surf->w * (int64_t)rc->surf->h <= 4194304);
+                          (int64_t)rc->surf->w * (int64_t)rc->surf->h <= PLANE_MOST_PX);
     w->pen_could = pen_is_fine(g0, 1.0 / g0->ctm_scale, rc->surf->w, rc->surf->h);
     const bool fine0 = pen_is_fine(g0, g0->lw, rc->surf->w, rc->surf->h);
     if (tab && fine0 && speck_tab_for(tab, 0.5 * g0->lw * g0->ctm_scale)) {
@@ -15064,6 +15096,7 @@ static int render_page_on(pgb_doc *doc, int page_index, int w, int h,
     free(rc.dot_mask);
     free(rc.hair_room.p);
     free(rc.specks);
+    free(rc.specks_in);
     free(rc.speck_tab);
     free(rc.stroke_batch);
     free(rc.md_flushed);
