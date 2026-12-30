@@ -643,6 +643,24 @@ t('font_unreadable', [(113, 390, B0), (113, 200, B0), (230, 390, W3)], b'BT /F 5
 prof_cmyk = icc_wrap(b'CMYK', b'Lab ', b'A2B0', icc_mft1(4, [v for i in range(16) for v in ((64, 128, 128) if i & 1 else (255 - 12 * bin(i).count('1'), 128, 128))]))
 t('icc_cmyk_black', [(100, 250, B0), (400, 250, W3)], b'/C cs 0 0 0 1 scn 0 0 250 500 re f 0 0 0 0 scn 250 0 250 500 re f', b'/ColorSpace<</C[/ICCBased 5 0 R]>>', {5: S(prof_cmyk, b'/N 4')})
 
+# The soft mask of an image takes the place of that of the state, which stays for what comes after
+IM = lambda x, d, cs: S(d, b'/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/' + cs + x)
+t('image_mask_overrides', [(100, 100, (255, 0, 0)), (100, 400, (255, 0, 0)), (350, 100, W3), (350, 400, (0, 0, 255))],
+  b'/M gs q 200 0 0 500 0 0 cm /I Do Q q 200 0 0 500 250 0 cm /J Do Q',
+  b'/ExtGState<</M<</SMask<</S/Luminosity/G 5 0 R>>>>>>/XObject<</I 6 0 R/J 8 0 R>>',
+  {5: S(b'1 g 0 0 500 250 re f', b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/CS/DeviceGray>>/Resources<<>>'),
+   6: IM(b'/SMask 7 0 R', b'\xff\x00\x00', b'DeviceRGB'), 7: IM(b'', b'\xff', b'DeviceGray'), 8: IM(b'', b'\x00\x00\xff', b'DeviceRGB')})
+# Blanks after the keyword of a stream are not data, unless no line ends there
+for i, sep in enumerate((b' \r\n', b' \n', b'\t \r\n')):
+    c = flate(b'1 0 0 rg 0 0 500 500 re f')
+    t('blank_after_stream_%d' % i, [(250, 250, (255, 0, 0))], b'', b'', {4: b'<</Length %d/Filter/FlateDecode>>\nstream' % len(c) + sep + c + b'\nendstream'})
+# A photo or a shading in strips, each within its own clip, leaves no paper where they meet
+def strips(paint): return b' '.join(b'q %.2f 0 33.34 500 re W n %s Q q 0 %.2f 500 33.34 re W n Q' % (33.34 * i + .5, paint, 33.34 * i) for i in range(14))
+MEET = [(int(33.34 * i + .5), 250, (255, 0, 0)) for i in range(1, 14)]
+t('image_in_strips', MEET, strips(b'q 500 0 0 500 0 0 cm /I Do Q'), b'/XObject<</I 5 0 R>>', {5: IM(b'', b'\xff\x00\x00', b'DeviceRGB')})
+t('shading_in_strips', MEET, strips(b'/S sh'), b'/Shading<</S<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 500 0]/Function<</FunctionType 2/Domain[0 1]/C0[1 0 0]/C1[1 0 0]/N 1>>/Extend[true true]>>>>')
+t('shading_in_strips_of_group', MEET, b'/G Do', b'/XObject<</G 5 0 R>>',
+  {5: S(strips(b'/S sh'), b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency/I true>>/Resources<</Shading<</S<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 500 0]/Function<</FunctionType 2/Domain[0 1]/C0[1 0 0]/C1[1 0 0]/N 1>>/Extend[true true]>>>>>>')})
 # Groups wait to be laid with what is under and over them, in the order of the page
 GR = lambda x, c, r=b'': S(c, b'/Type/XObject/Subtype/Form/BBox[0 0 500 500]/Group<</S/Transparency%s>>/Resources<<%s>>' % (x, r))
 t('group_among_rects', [(100, 100, (128, 0, 128)), (250, 250, (0, 255, 0)), (400, 400, (128, 0, 128)), (20, 480, (0, 0, 255))],

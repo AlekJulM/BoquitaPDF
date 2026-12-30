@@ -92,6 +92,16 @@ static inline bool is_delim(uint8_t c) {
            c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%';
 }
 
+/* Where the data of a stream starts, with `pos` past the keyword. Some writers leave blanks before the end of its line */
+static inline size_t stream_data_at(const uint8_t *buf, size_t len, size_t pos) {
+    size_t p = pos;
+    while (p < len && (buf[p] == ' ' || buf[p] == '\t')) p++;
+    if (p < len && (buf[p] == '\r' || buf[p] == '\n')) pos = p;
+    if (pos < len && buf[pos] == '\r') pos++;
+    if (pos < len && buf[pos] == '\n') pos++;
+    return pos;
+}
+
 static inline void skip_ws_comments(const uint8_t *buf, size_t len, size_t *pos) {
     size_t i = *pos;
     while (i < len) {
@@ -1491,9 +1501,7 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
     if (!dict || dict->type != PGB_OBJ_DICT) { pgb_obj_free(dict); return -1; }
     skip_ws_comments(buf, len, &pos);
     if (pos + 6 > len || memcmp(buf + pos, "stream", 6) != 0) { pgb_obj_free(dict); return -1; }
-    pos += 6;
-    if (pos < len && buf[pos] == '\r') pos++;
-    if (pos < len && buf[pos] == '\n') pos++;
+    pos = stream_data_at(buf, len, pos + 6);
 
     int64_t slen = 0;
     if (!pgb_obj_as_int(pgb_dict_get(dict, "Length"), &slen) || slen < 0 || pos + (size_t)slen > len) {
@@ -1834,9 +1842,7 @@ static pgb_obj *load_uncompressed_obj(pgb_doc *doc, size_t off, int expected_num
         size_t save = pos;
         skip_ws_comments(buf, len, &save);
         if (save + 6 <= len && memcmp(buf + save, "stream", 6) == 0) {
-            save += 6;
-            if (save < len && buf[save] == '\r') save++;
-            if (save < len && buf[save] == '\n') save++;
+            save = stream_data_at(buf, len, save + 6);
             pgb_obj *stm = obj_alloc(PGB_OBJ_STREAM);
             if (!stm) { pgb_obj_free(o); return NULL; }
             stm->u.stm.dict = o;
@@ -3098,9 +3104,7 @@ static void scan_objstm_slice_task(int slice_idx, int wid, void *v) {
 
             const uint8_t *stm_kw = (const uint8_t *)memmem(hdr, hdr_len, "stream", 6);
             if (!stm_kw) continue;
-            size_t data_rel = (size_t)(stm_kw - hdr) + 6u;
-            if (data_rel < hdr_len && hdr[data_rel] == '\r') data_rel++;
-            if (data_rel < hdr_len && hdr[data_rel] == '\n') data_rel++;
+            const size_t data_rel = stream_data_at(hdr, hdr_len, (size_t)(stm_kw - hdr) + 6u);
 
             int n_objs = 0, first = 0, slen = 0;
             const uint8_t *p_n = (const uint8_t *)memmem(hdr, (size_t)(stm_kw - hdr), "/N", 2);

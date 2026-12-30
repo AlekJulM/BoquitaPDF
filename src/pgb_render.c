@@ -3311,7 +3311,7 @@ static uint8_t image_joins(render_ctx *rc, pgb_mat ctm, bool by_area) {
     return joins;
 }
 
-static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
+static int draw_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     int64_t iw = 0, ih = 0, bpc = 8;
     pgb_obj_as_int(pgb_dict_val(rc->doc, img_obj, "Width"), &iw);
     pgb_obj_as_int(pgb_dict_val(rc->doc, img_obj, "Height"), &ih);
@@ -4011,6 +4011,48 @@ static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
     }
     pgb_surface_free(&src);
     return 0;
+}
+
+/* An image takes whole pixels, so one cut by a rectangle does too, and so does a shading: what comes in strips, each within its
+ * own clip, would let the paper through where they meet. The clip in place of that of the page, or NULL: to be freed */
+static uint8_t *clip_whole_pixels(const render_ctx *rc) {
+    pgb_surface *const s = rc->surf;
+    const gs_state *const g = &rc->stk[rc->sp];
+    if (!s->clip || !g->clip_is_rect || !rc->clip_ref || s->clip != rc->clip_ref->data) return NULL;
+    const double least = 1.0 / 64.0; /* of a pixel, to be in it */
+    const int x0 = (int)pgb_clampd(floor(g->clip_x0 + least), 0.0, s->w), x1 = (int)pgb_clampd(ceil(g->clip_x1 - least), 0.0, s->w);
+    const int y0 = (int)pgb_clampd(floor(g->clip_y0 + least), 0.0, s->h), y1 = (int)pgb_clampd(ceil(g->clip_y1 - least), 0.0, s->h);
+    uint8_t *const whole = x1 > x0 && y1 > y0 ? (uint8_t *)malloc((size_t)(x1 - x0) * 3u) : NULL;
+    if (!whole) return NULL;
+    memset(whole, 255, (size_t)(x1 - x0) * 3u);
+    pgb_surf_set_clip_box(s, whole, x0, y0, x1 - x0, y1 - y0, true);
+    return whole;
+}
+
+static int render_image_xobject(render_ctx *rc, const pgb_obj *img_obj) {
+    gs_state *g = &rc->stk[rc->sp];
+    if (!g->smask && !g->clip_is_rect) return draw_image_xobject(rc, img_obj);
+    const pgb_obj *const bits = pgb_dict_val(rc->doc, img_obj, "ImageMask");
+    if (bits && bits->type == PGB_OBJ_BOOL && bits->u.b) return draw_image_xobject(rc, img_obj);
+
+    /* Its soft mask takes the place of that of the state (ISO 32000-1 11.6.5.3) */
+    const uint8_t *const smask = g->smask;
+    if (smask) {
+        int64_t in_data = 0;
+        bool owned = false;
+        pgb_obj *const own = pgb_resolve(rc->doc, pgb_dict_get(img_obj, "SMask"), &owned);
+        pgb_obj_as_int(pgb_dict_val(rc->doc, img_obj, "SMaskInData"), &in_data);
+        if ((own && own->type == PGB_OBJ_STREAM) || in_data > 0) g->smask = NULL;
+        if (owned) pgb_obj_free(own);
+    }
+    pgb_surface *const surf = rc->surf;
+    const pgb_clip_state clip = pgb_surf_save_clip(surf);
+    uint8_t *const whole = clip_whole_pixels(rc);
+    const int r = draw_image_xobject(rc, img_obj);
+    pgb_surf_restore_clip(surf, clip);
+    free(whole);
+    rc->stk[rc->sp].smask = smask;
+    return r;
 }
 
 /* ============================================================================
@@ -9496,6 +9538,9 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 if (!rc->grp) ensure_bg_cleared(rc);
                 flush_stroke_batch(rc);
                 rc->surf_is_uniform = false;
+                pgb_surface *const page = rc->surf;
+                const pgb_clip_state clip = pgb_surf_save_clip(page);
+                uint8_t *const whole = clip_whole_pixels(rc);
                 if (rc->grp) {
                     int x0, y0, x1, y1;
                     pgb_surf_clip_bounds(rc->surf, &x0, &y0, &x1, &y1);
@@ -9518,6 +9563,8 @@ static void dispatch_op(render_ctx *rc, const uint8_t *os, size_t olen) {
                 } else {
                     render_shading(rc, rc->last_name);
                 }
+                pgb_surf_restore_clip(page, clip);
+                free(whole);
             }
         } else if (memcmp(os, "Do", 2) == 0) {
             bool repeated=rc->repeat_do;
