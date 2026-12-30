@@ -1334,6 +1334,9 @@ void pgb_inside_end(pgb_surface *s);
 void pgb_inside_set(pgb_surface *s, const uint8_t color[4]);
 void pgb_inside_set_box(pgb_surface *s, uint32_t id, const float box[4], const uint8_t color[4]);
 bool pgb_inside_get(const pgb_surface *s, int x, int y, float q[4]);
+/* For a painter that knows nothing of this: between the two, the box has what is inside of the clip. NULL if there is no need */
+struct pgb_inside_all *pgb_inside_open(const pgb_surface *s, const int box[4], int nthreads);
+void pgb_inside_close(struct pgb_inside_all *a, int nthreads);
 
 /* The same fill in two steps: what it takes to know what to draw, and then drawing it, some rows here and some there, as
  * long as no row is drawn twice. NULL if it is to be drawn at once. The path is not needed for the second one */

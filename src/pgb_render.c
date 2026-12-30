@@ -4718,6 +4718,13 @@ static int render_shading_body(render_ctx *rc, const pgb_obj *sh, int sh_num, pg
     return res_rc;
 }
 
+/* What there is inside of the clip, for a painter of many parts, up to pgb_inside_close */
+static struct pgb_inside_all *open_inside(render_ctx *rc, const int box[4]) {
+    if (rc->grp || !rc->surf->inside || !rc->surf->clip_of) return NULL;
+    later_settle(rc);
+    return pgb_inside_open(rc->surf, box, rc->nthreads);
+}
+
 static int render_shading(render_ctx *rc, const char *sh_name) {
     if (!rc->resources) return -1;
     pgb_obj *sh_dict = pgb_dict_get(resources_with(rc, "Shading", sh_name), "Shading");
@@ -4730,7 +4737,9 @@ static int render_shading(render_ctx *rc, const char *sh_name) {
     pgb_obj *sh = pgb_resolve(rc->doc, sh_ref, &sh_owned);
     int res_rc = -1;
     if (sh) {
+        struct pgb_inside_all *const in = open_inside(rc, (const int[4]){ 0, 0, rc->surf->w, rc->surf->h });
         res_rc = render_shading_obj(rc, sh, sh_num, rc->stk[rc->sp].ctm);
+        pgb_inside_close(in, rc->nthreads);
     }
     if (sh_owned) pgb_obj_free(sh);
     if (sd_owned) pgb_obj_free(sh_dict);
@@ -7910,7 +7919,7 @@ static bool stroke_mask_box(render_ctx *rc, const pgb_path *path, pgb_mat path_m
     return true;
 }
 
-static void paint_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, bool eo, bool stroke) {
+static void pattern_over_path(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, bool eo, bool stroke) {
     gs_state *g = &rc->stk[rc->sp];
     int num = 0;
     bool own = false;
@@ -7968,6 +7977,17 @@ static void paint_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_ma
         }
     }
     if (own) pgb_obj_free(po);
+}
+
+static void paint_path_with_pattern(render_ctx *rc, const pgb_path *path, pgb_mat path_mat, bool eo, bool stroke) {
+    int box[4];
+    if (!(stroke ? stroke_box(rc, path, path_mat, box) : pgb_path_dev_box(path, path_mat, 2.0, rc->surf->w, rc->surf->h, box))) {
+        box[0] = box[1] = 0;
+        box[2] = rc->surf->w; box[3] = rc->surf->h;
+    }
+    struct pgb_inside_all *const in = open_inside(rc, box);
+    pattern_over_path(rc, path, path_mat, eo, stroke);
+    pgb_inside_close(in, rc->nthreads);
 }
 
 /* Composites an 8-bit coverage box [bx0..bx1) x [by0..by1) with exact float color onto a 16-bit surface,
@@ -8789,6 +8809,29 @@ static bool show_type3_text(render_ctx *rc, const pgb_obj *font, bool paints, do
     return ok;
 }
 
+/* The path that was just filled is the clip from now on. All there is within it is of that colour, and what comes next covers it
+ * whole, also in the pixels that the edge splits */
+static void clip_to_what_was_filled(render_ctx *rc) {
+    const gs_state *const g = &rc->stk[rc->sp];
+    if (rc->grp || g->fill_is_pat || g->smask || g->bm != PGB_BM_NORMAL || g->ca < 0.999f || rc->surf->rgba16) return;
+    float b[4];
+    if (path_is_axis_aligned_rect(&rc->path, g->ctm, &b[0], &b[1], &b[2], &b[3])) {
+        bool whole = true;
+        for (int i = 0; i < 4; i++) whole = whole && (fabsf(b[i] - roundf(b[i])) <= 1.0f / 512.0f || b[i] <= 0.0f || b[i] >= (float)(i % 2 ? rc->surf->h : rc->surf->w));
+        if (whole) return;
+    }
+    if (rc->dot_active || rc->stroke_len > 0) flush_stroke_batch(rc);
+    materialize_lt_if_active(rc, true);
+    pgb_path_ensure_flat(&rc->path);
+    commit_clip_path_cow(rc, &rc->path, g->ctm, rc->clip_eo, true);
+    rc->clip_pending = false;
+    const pgb_rim *const rim = rc->surf->clip_of ? pgb_mask_ref_rim(rc->surf->clip_of) : NULL;
+    if (!rim || rim->h <= 0) return;
+    later_settle(rc);
+    const uint8_t color[4] = { pgb_f2u8(g->fr), pgb_f2u8(g->fg), pgb_f2u8(g->fb), 255u };
+    pgb_inside_set(rc->surf, color);
+}
+
 static void end_path(render_ctx *rc, path_end_op op) {
     gs_state *g = &rc->stk[rc->sp];
     bool do_close  = (op == PGB_END_S_CLOSE || op == PGB_END_B_CLOSE || op == PGB_END_B_CLOSE_EO);
@@ -8915,6 +8958,8 @@ static void end_path(render_ctx *rc, path_end_op op) {
             }
         }
     }
+
+    if (rc->clip_pending && do_fill && !do_stroke && fill_eo == rc->clip_eo) clip_to_what_was_filled(rc);
 
     /* An upright rectangle that leaves out less than half an 8-bit level of the edge cuts nothing;
      * one seen before over an unclipped surface reuses its CoW mask instead of redrawing it */

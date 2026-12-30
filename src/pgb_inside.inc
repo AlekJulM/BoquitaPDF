@@ -174,7 +174,7 @@ static void inside_give(const pgb_surface *s, inside_set *set) {
 }
 
 /* The same for a paint that is not of one strip: a big one is taken, and given, by many threads */
-typedef struct inside_all { const pgb_surface *s; int box[4], n, rows; inside_set one, *many; bool *any; } inside_all;
+typedef struct pgb_inside_all { const pgb_surface *s; int box[4], n, rows; inside_set one, *many; bool *any; } inside_all;
 
 static void inside_take_task(int i, int wid, void *v) {
     (void)wid;
@@ -217,6 +217,20 @@ static void inside_give_all(inside_all *a, int nthreads) {
     if (!a->many) { inside_give(a->s, &a->one); return; }
     pgb_parallel_for_work(a->n, nthreads, inside_work(a), inside_give_task, a);
     free(a->many);
+}
+
+struct pgb_inside_all *pgb_inside_open(const pgb_surface *s, const int box[4], int nthreads) {
+    if (!s->inside || !s->clip || !s->clip_of || s->rgba16) return NULL;
+    inside_all *const a = (inside_all *)malloc(sizeof(*a));
+    if (a && inside_take_all(s, box, nthreads, a)) return a;
+    free(a);
+    return NULL;
+}
+
+void pgb_inside_close(struct pgb_inside_all *a, int nthreads) {
+    if (!a) return;
+    inside_give_all(a, nthreads);
+    free(a);
 }
 
 /* The box of a path, `pad` pixels wider */
