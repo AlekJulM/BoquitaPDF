@@ -5168,9 +5168,7 @@ static bool mat_turns(pgb_mat m) {
 /* Size of the texture for a group that measures proj_w x proj_h on its destination. Groups are drawn finer than the
  * page, once: what they nest already lands on a fine surface. A group that cannot be kept is drawn again wherever it
  * appears, and nested ones multiply, so when room runs out the texture gets smaller instead. */
-static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, double proj_h, int max_dim, bool turned, uint64_t look,
-                                    int *w, int *h) {
-    int fine = doc->tex_nesting > 0 ? 1 : turned ? PGB_TURNED_OVERSAMPLE : PGB_GROUP_OVERSAMPLE;
+static void fine_texture_size(double proj_w, double proj_h, int max_dim, int fine, int *w, int *h) {
     *w = quantize_res_bucket(proj_w, max_dim, fine);
     *h = quantize_res_bucket(proj_h, max_dim, fine);
     while (fine > 1 && (uint64_t)*w * (uint64_t)*h > 8000000ULL) {
@@ -5178,6 +5176,11 @@ static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, do
         *w = quantize_res_bucket(proj_w, max_dim, fine);
         *h = quantize_res_bucket(proj_h, max_dim, fine);
     }
+}
+
+static void pick_group_texture_size(pgb_doc *doc, int obj_num, double proj_w, double proj_h, int max_dim, bool turned, uint64_t look,
+                                    int *w, int *h) {
+    fine_texture_size(proj_w, proj_h, max_dim, doc->tex_nesting > 0 ? 1 : turned ? PGB_TURNED_OVERSAMPLE : PGB_GROUP_OVERSAMPLE, w, h);
     while (*w > 64 && *h > 64) {
         const pgb_tex_cache_entry *e = find_tex_cache_entry(doc, obj_num, *w, *h, look, false);
         if ((e && (e->rgba || e->rgba16)) || group_texture_fits(doc, *w, *h)) break;
@@ -5722,19 +5725,42 @@ static uint64_t form_look(const pgb_doc *doc, const render_ctx *from, bool *own)
     return h ? h : 1;
 }
 
-/* A few outlines or words. Turned, drawing them again costs less than reading them from a texture, with many points for each pixel */
-static bool form_is_brief(pgb_doc *doc, const pgb_obj *form_obj) {
-    static const char *const others[] = { "XObject", "Pattern", "Shading" };
+enum brief_with { BRIEF_PLAIN, BRIEF_SHADED, BRIEF_MASKED };
+
+/* A few outlines or words, and perhaps shadings and soft masks: `more` tells if there may be any */
+static bool form_is_brief(pgb_doc *doc, const pgb_obj *form_obj, enum brief_with *more) {
+    *more = BRIEF_PLAIN;
     if (form_obj->type != PGB_OBJ_STREAM || form_obj->u.stm.data_len > 512 || content_is_long(form_obj)) return false;
-    bool ro = false;
+    static const char *const kinds[] = { "XObject", "Pattern", "Shading" };
+    bool ro = false, brief = true;
     pgb_obj *res = form_resources_named(doc, form_obj, &ro);
-    bool brief = true;
-    for (size_t i = 0; i < 3 && res && res->type == PGB_OBJ_DICT && brief; i++) {
-        const pgb_obj *const d = pgb_dict_val(doc, res, others[i]);
-        brief = !d || d->type != PGB_OBJ_DICT || d->u.dict.len == 0;
+    if (res && res->type == PGB_OBJ_DICT) {
+        for (int i = 0; i < 3; i++) {
+            const pgb_obj *const d = pgb_dict_val(doc, res, kinds[i]);
+            if (!d || d->type != PGB_OBJ_DICT || d->u.dict.len == 0) continue;
+            if (i < 2) brief = false;
+            else *more = BRIEF_SHADED;
+        }
+        const pgb_obj *const states = pgb_dict_val(doc, res, "ExtGState");
+        for (size_t i = 0; brief && states && states->type == PGB_OBJ_DICT && i < states->u.dict.len; i++) {
+            const pgb_obj *const gs = pgb_val(doc, states->u.dict.items[i].val);
+            const pgb_obj *const mask = gs && gs->type == PGB_OBJ_DICT ? pgb_dict_val(doc, gs, "SMask") : NULL;
+            if (mask && mask->type == PGB_OBJ_DICT) *more = BRIEF_MASKED;
+        }
     }
     if (ro) pgb_obj_free(res);
     return brief;
+}
+
+/* Turned, a brief form costs less drawn again than read from a texture with many points for each pixel. To shade a pixel costs like
+ * some of those points, and a mask is one more drawing */
+static bool form_is_cheap(pgb_doc *doc, const pgb_obj *form_obj, double proj_w, double proj_h, int max_dim) {
+    enum brief_with more;
+    if (!form_is_brief(doc, form_obj, &more)) return false;
+    if (more == BRIEF_PLAIN) return true;
+    int w, h;
+    fine_texture_size(proj_w, proj_h, max_dim, PGB_TURNED_OVERSAMPLE, &w, &h);
+    return (double)w * h >= (more == BRIEF_MASKED ? 9.0 : 4.0) * proj_w * proj_h;
 }
 
 /* A group drawn few times on a page is drawn on a surface that matches its pixels one to one, only where it is seen:
@@ -5747,7 +5773,7 @@ static bool group_in_place(pgb_doc *doc, int num, uint64_t look, uint64_t place,
     enum { USES = 8, DEEP = 2, ROOM = 256 * 1024 * 1024 };
     const uint64_t work = (uint64_t)seen + 64u * (uint64_t)data_len + 20000u;
     *again = false;
-    if (doc->tex_nesting > 0 || doc->dissolved_work + work > ROOM) return false;
+    if (doc->tex_nesting > 0 || (!brief && doc->dissolved_work + work > ROOM)) return false;
     const unsigned slot = (unsigned)num % (sizeof(doc->window_memo) / sizeof(doc->window_memo[0]));
     if (num > 0) {
         if (doc->window_memo[slot].num != num) {
@@ -5766,7 +5792,7 @@ static bool group_in_place(pgb_doc *doc, int num, uint64_t look, uint64_t place,
         *again = doc->window_memo[slot].place == place;
         doc->window_memo[slot].place = place;
     }
-    doc->dissolved_work += work;
+    if (!brief) doc->dissolved_work += work;
     return true;
 }
 
@@ -5828,7 +5854,7 @@ typedef struct plane_key {
 } plane_key;
 typedef struct pgb_kept_planes {
     struct { plane_key key; pgb_group_plane *plane; float *below; size_t bytes; uint32_t used; } at[PLANES_KEPT];
-    uint32_t clock;
+    uint32_t clock, idle; /* idle: how many were drawn since one was of use */
     size_t bytes;
 } pgb_kept_planes;
 
@@ -5863,6 +5889,7 @@ static const pgb_group_plane *kept_plane(pgb_doc *doc, const plane_key *key, con
         }
         if (!same) continue;
         k->at[i].used = ++k->clock;
+        k->idle = 0;
         return was;
     }
     return NULL;
@@ -5871,6 +5898,8 @@ static const pgb_group_plane *kept_plane(pgb_doc *doc, const plane_key *key, con
 static void keep_plane(pgb_doc *doc, const plane_key *key, const pgb_group_plane *gp) {
     if (!doc->kept_planes) doc->kept_planes = (pgb_kept_planes *)calloc(1, sizeof(pgb_kept_planes));
     pgb_kept_planes *const k = doc->kept_planes;
+    /* Where none is ever of use, only one of many goes on being kept */
+    if (k && ++k->idle > PLANES_KEPT && (k->idle & 15u)) return;
     int x0 = gp->w, y0 = gp->h, x1 = 0, y1 = 0;
     for (int y = 0; y < gp->h; y++) {
         if (gp->row[y][0] >= gp->row[y][1]) continue;
@@ -6159,7 +6188,7 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         uint64_t place = (look ^ 14695981039346656037ull) * 1099511628211ull;
         for (size_t i = 0; i < sizeof(at); i++) place = (place ^ ((const uint8_t *)at)[i]) * 1099511628211ull;
         window = group_in_place(doc, form_obj_num, look, place, (double)(wx1 - wx0) * (wy1 - wy0), form_obj->u.stm.data_len,
-                                mat_turns(full_ctm) && form_is_brief(doc, form_obj), &keep_window);
+                                mat_turns(full_ctm) && form_is_cheap(doc, form_obj, proj_w, proj_h, max_dim), &keep_window);
         if (window) {
             kept_as = place ? place : 1;
             cut_sides = !mat_turns(full_ctm) && bmaxx - bminx > 2.0 && bmaxy - bminy > 2.0;
