@@ -28,15 +28,20 @@ pgb_blend_mode pgb_parse_blend_mode(const char *name) {
     return PGB_BM_NORMAL;
 }
 
+enum { SMALL_SURFACE = 1024 * 1024 }; /* pixels */
+
 pgb_surface pgb_surface_create(int w, int h, uint32_t bg_rgba) {
     pgb_surface s = { 0 };
     if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > 67108864ULL) return s;
     s.w = w;
     s.h = h;
     size_t n = (size_t)w * (size_t)h;
-    /* calloc knows when the memory is new and already clear, and then what is never drawn is never touched. */
-    s.rgba = bg_rgba == 0 ? (uint8_t *)calloc(n, 4u) : (uint8_t *)malloc(n * 4u);
+    /* calloc knows when the memory is new and already clear, and then what is never drawn is never touched. But what is read there
+     * before it is written makes the system stop twice, and all the cores with it: a small one is better cleared at once */
+    const bool untouched = bg_rgba == 0 && n > SMALL_SURFACE;
+    s.rgba = untouched ? (uint8_t *)calloc(n, 4u) : (uint8_t *)malloc(n * 4u);
     if (!s.rgba) return s;
+    if (bg_rgba == 0 && !untouched) memset(s.rgba, 0, n * 4u);
     if (bg_rgba == 0xFFFFFFFFu) {
         memset(s.rgba, 255, n * 4u);
     } else if (bg_rgba != 0) {
