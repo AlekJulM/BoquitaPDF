@@ -7642,6 +7642,44 @@ done:
     free(cov);
 }
 
+/* Whether the shapes of a path seem to cross each other all over a box of bw x bh. If they are much thinner than a pixel, few are enough */
+enum { CROSSING_EDGES = 256 };
+static bool shapes_cross(const pgb_path *path, pgb_mat m, int bw, int bh) {
+    double twice = 0.0, length = 0.0; /* the area inside, and that around */
+    for (size_t s = 0; s < path->subs_len; s++) {
+        const pgb_pt *const p = path->pts + path->subs[s].start;
+        const uint32_t n = path->subs[s].count;
+        for (uint32_t i = 0; i < n; i++) {
+            const pgb_pt *const q = &p[i + 1 < n ? i + 1 : 0];
+            const double x = p[i].x - p[0].x, y = p[i].y - p[0].y, dx = q->x - p[i].x, dy = q->y - p[i].y;
+            twice += x * dy - y * dx;
+            length += fabs(m.a * dx + m.c * dy) + fabs(m.b * dx + m.d * dy);
+        }
+    }
+    const bool thin = fabs(twice * (m.a * m.d - m.b * m.c)) * 0.5 * 4.0 <= length * (1.0 / 12.0);
+    return length >= (thin ? 0.5 : 4.0) * bw * bh;
+}
+
+/* What is covered of each pixel is known. It is used up: each row is turned into whole numbers where it is */
+typedef struct known_cover {
+    const band_scan_ctx *c;
+    float *cover;
+    size_t stride;
+} known_cover;
+
+static void known_cover_row(int idx, int wid, void *v) {
+    (void)wid;
+    const known_cover *k = (const known_cover *)v;
+    const band_scan_ctx *c = k->c;
+    const int y = c->y_min + idx, bw = c->x_max - c->x_min;
+    float *const from = k->cover + (size_t)idx * k->stride;
+    for (int i = 0; i < bw; i++) {
+        const uint32_t whole = (uint32_t)(from[i] * 65536.0f + 0.5f);
+        memcpy(&from[i], &whole, sizeof(whole));
+    }
+    emit_cover_row(c, y, (uint32_t *)(void *)from, 65536u);
+}
+
 /* A large rectangle that has to be blended pixel by pixel, a few rows at a time */
 enum { FILL_ROWS = 24 };
 typedef struct fill_rows_ctx {
@@ -8281,6 +8319,32 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     }
     if (sub_ne) sub_ne[path->subs_len - 1] = (uint32_t)ne;
     const bool ring = path->ring_from > 0 && sub_ne;
+    if (ne >= CROSSING_EDGES && !path->simple && !ring && !even_odd && !pairs && row0 == 0 && row1 == H && y_min < y_max && x_min < x_max &&
+        shapes_cross(path, ctm, x_max - x_min, y_max - y_min)) {
+        const pgb_mat from_box = { ctm.a, ctm.b, ctm.c, ctm.d, ctm.e - x_min, ctm.f - y_min };
+        known_cover k = { NULL, NULL, 0 };
+        float *const cover = plan ? NULL : pgb_union_cover(path, from_box, x_max - x_min, y_max - y_min, &k.stride);
+        if (plan) plan->need_exact = true;
+        if (cover) {
+            band_scan_ctx c = { .W = W, .H = H, .x_min = x_min, .x_max = x_max, .y_min = y_min, .y_max = y_max, .surf = surf, .out_mask = out_mask,
+                                .mask_intersect = mask_intersect, .r = r, .g = g, .b = b, .alpha = alpha, .bm = bm, .smask = smask };
+            k.c = &c;
+            k.cover = cover;
+            if (out_mask) {
+                memset(out_mask, 0, (size_t)y_min * (size_t)W);
+                memset(out_mask + (size_t)y_max * (size_t)W, 0, (size_t)(H - y_max) * (size_t)W);
+            } else {
+                pgb_surface_mark_dirty(surf, x_min, y_min, x_max, y_max);
+            }
+            pgb_parallel_for_work(y_max - y_min, nthreads > 0 ? nthreads : 1, (uint64_t)(y_max - y_min) * (uint64_t)(x_max - x_min) * 4u, known_cover_row, &k);
+            free(cover);
+        }
+        if (cover || plan) {
+            if (sub_ne != sub_ne_stk) free(sub_ne);
+            free(heap);
+            return;
+        }
+    }
     for (size_t i = ring ? sub_ne[path->ring_from - 1] : ne; i < ne; i++) edges[i].dir *= RING;
     enum { FEW_EDGES = 4096, MANY_EDGES = 32768, LONG_EDGE = 2 };
     const bool many = ne >= MANY_EDGES;

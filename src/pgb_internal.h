@@ -1244,6 +1244,10 @@ static inline void pgb_path_mark_curve(pgb_path *p, size_t i, bool quadratic) {
     p->ctl[p->n_ctl++] = (uint32_t)(i << 1) | quadratic;
 }
 
+/* What a nonzero fill of many shapes that cross each other covers of each pixel, 0 to 1, row by row, *stride apart (pgb_union.c).
+ * NULL if it is something else, if it would take too long or without memory */
+float *pgb_union_cover(const pgb_path *path, pgb_mat ctm, int W, int H, size_t *stride);
+
 /* The outline of a glyph, as it is or with the vertices that one size needs (pgb_outline.c). In one block */
 typedef struct pgb_outline {
     uint32_t n_pts, n_subs, n_ctl;

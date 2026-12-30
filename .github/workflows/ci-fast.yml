@@ -84,6 +84,13 @@ jobs:
           cc -O2 -Isrc -Iinclude tests/numbers.c build/libboquitapdf.a -lm -lpthread $ARCH_FLAGS -o /tmp/numbers
           /tmp/numbers
 
+      - name: Verify what shapes that cross each other cover together
+        run: |
+          ARCH_FLAGS=""
+          if [ "$(uname)" = Darwin ]; then ARCH_FLAGS="-mcpu=apple-m1 -lz"; elif [ "$(uname -m)" = x86_64 ]; then ARCH_FLAGS="-mavx2 -mfma"; fi
+          cc -O2 -std=gnu11 -D_GNU_SOURCE -Isrc -Iinclude tests/union.c build/libboquitapdf.a -lm -lpthread $ARCH_FLAGS -o /tmp/union
+          /tmp/union
+
       - name: Verify that every decimal gives the nearest double, in any language
         run: |
           ARCH_FLAGS=""
