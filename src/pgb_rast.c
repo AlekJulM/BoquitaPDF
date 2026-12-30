@@ -562,6 +562,34 @@ uint8_t *pgb_surface_drawn_map(const uint8_t *rgba, int w, int h) {
     return map;
 }
 
+/* The first and the last pixel with anything in a row of them, of 4 or 8 bytes: false if there is none */
+static bool row_ink(const uint8_t *row, int px, int w, int *from, int *to) {
+    uint64_t v;
+    const size_t n = (size_t)w * (size_t)px;
+    size_t a = 0, b = n;
+    while (a + 8u <= n && (memcpy(&v, row + a, 8), v == 0)) a += 8u;
+    while (a < n && !row[a]) a++;
+    if (a == n) return false;
+    while (b >= 8u && (memcpy(&v, row + b - 8u, 8), v == 0)) b -= 8u;
+    while (!row[b - 1u]) b--;
+    *from = (int)(a / (size_t)px);
+    *to = (int)((b - 1u) / (size_t)px) + 1;
+    return true;
+}
+void pgb_surface_ink(const uint8_t *rgba, const uint16_t *rgba16, int w, int h, int box[4]) {
+    const uint8_t *const p = rgba16 ? (const uint8_t *)rgba16 : rgba;
+    const int px = rgba16 ? 8 : 4;
+    int from = 0, to = 0;
+    box[0] = w; box[1] = h; box[2] = box[3] = 0;
+    for (int y = 0; y < h; y++) {
+        if (!row_ink(p + (size_t)y * (size_t)w * (size_t)px, px, w, &from, &to)) continue;
+        if (y < box[1]) box[1] = y;
+        box[3] = y + 1;
+        box[0] = PGB_MIN(box[0], from);
+        box[2] = PGB_MAX(box[2], to);
+    }
+}
+
 uint8_t *pgb_surface_drawn_map16(const uint16_t *rgba16, int w, int h) {
     const size_t nb = ((size_t)w + PGB_DRAWN_PX - 1u) / PGB_DRAWN_PX;
     uint8_t *map = (uint8_t *)malloc(nb * (size_t)h);
@@ -4545,6 +4573,26 @@ static void comp_surf_hi_task(int tile_idx, int wid, void *v) {
 #endif
 }
 
+/* An upright image takes the pixels whose middle is in it. If there is none, because it is so thin, it takes the one where its own
+ * middle is: whatever measures something leaves a mark (ISO 32000-1 10.6.5) */
+static void image_seen_along(double *a, double *e, int n) {
+    const double u = -*e / *a, v = (n - *e) / *a, lo = PGB_MIN(u, v), hi = PGB_MAX(u, v);
+    if (!(hi - lo < 1.0) || !(fabs(lo) < 1e6) || ceil(lo - 0.5) + 0.5 < hi) return;
+    const double at = floor(0.5 * (lo + hi));
+    const double by = *a > 0.0 ? n : -(double)n;
+    *a = by;
+    *e = by > 0.0 ? -at * by : -(at + 1.0) * by;
+}
+static void image_seen(const pgb_surface *src, pgb_mat *m) {
+    if (fabs(m->b) < 1e-6 * fabs(m->a) && fabs(m->c) < 1e-6 * fabs(m->d)) {
+        image_seen_along(&m->a, &m->e, src->w);
+        image_seen_along(&m->d, &m->f, src->h);
+    } else if (fabs(m->a) < 1e-6 * fabs(m->b) && fabs(m->d) < 1e-6 * fabs(m->c)) {
+        image_seen_along(&m->c, &m->e, src->w);
+        image_seen_along(&m->b, &m->f, src->h);
+    }
+}
+
 static void composite_surface(pgb_surface *dst, const pgb_surface *src,
                               pgb_mat src_to_dst, double alpha,
                               pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
@@ -4554,6 +4602,15 @@ static void composite_surface(pgb_surface *dst, const pgb_surface *src,
     /* Compute tight destination bounding box of src corners */
     double cx[4] = { 0, (double)src->w, (double)src->w, 0 };
     double cy[4] = { 0, 0, (double)src->h, (double)src->h };
+    if (src->ink) { /* and as far as a pixel looks */
+        const int *const ink = src->ink;
+        if (ink[0] >= ink[2]) return;
+        const double u = 2.0 + fabs(dst_to_src.a) + fabs(dst_to_src.c), v = 2.0 + fabs(dst_to_src.b) + fabs(dst_to_src.d);
+        cx[0] = cx[3] = fmax(0.0, ink[0] - u);
+        cx[1] = cx[2] = fmin(src->w, ink[2] + u);
+        cy[0] = cy[1] = fmax(0.0, ink[1] - v);
+        cy[2] = cy[3] = fmin(src->h, ink[3] + v);
+    }
     double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
     for (int i = 0; i < 4; i++) {
         double dx, dy;
@@ -4584,8 +4641,9 @@ static void composite_surface(pgb_surface *dst, const pgb_surface *src,
         dst->hi_state = 1;
     }
 
-    const pgb_mat m = dst_to_src;
     const bool image = src->is_image;
+    if (image && !src->by_area) image_seen(src, &dst_to_src);
+    const pgb_mat m = dst_to_src;
     const bool sharp = src->sharp_enlarge;
     const bool upright = fabs(m.b) < 1e-6 * fabs(m.a) && fabs(m.c) < 1e-6 * fabs(m.d);
     const bool turned = !upright && fabs(m.a) < 1e-6 * fabs(m.b) && fabs(m.d) < 1e-6 * fabs(m.c);
@@ -4989,7 +5047,45 @@ static size_t cancel_opposite_edges(rast_edge *edges, size_t ne, uint32_t *ends,
     return out;
 }
 
-/* Points of the paths whose strokes are resolved as outlines */
+/* A path that goes over the same lines again and again: those that are the same become one, whose `dir` counts them. Gives
+ * how many are left, or 0 if there are not that many, and then nothing has changed */
+static size_t join_equal_edges(rast_edge *edges, size_t ne) {
+    enum { LOOK = 4096, MOST = 32768, SLOTS = 4 * MOST };
+    if (ne < 2u * MOST) return 0;
+    uint32_t *const table = (uint32_t *)calloc(SLOTS, sizeof(uint32_t)); /* index + 1 */
+    rast_edge *const one = (rast_edge *)malloc((size_t)MOST * sizeof(rast_edge));
+    size_t n = 0;
+    for (size_t i = 0; table && one && i < ne; i++) {
+        if (i == LOOK && n > LOOK / 2) n = MOST + 1u; /* the first ones tell */
+        if (n > MOST) break;
+        const edge_key key = key_of(&edges[i]);
+        size_t slot = key_hash(key) & (SLOTS - 1u);
+        for (;; slot = (slot + 1u) & (SLOTS - 1u)) {
+            if (!table[slot]) {
+                if (n == MOST) n++;
+                else {
+                    one[n] = edges[i];
+                    table[slot] = (uint32_t)++n;
+                }
+                break;
+            }
+            rast_edge *const e = &one[table[slot] - 1u];
+            const edge_key k = key_of(e);
+            if (k.p != key.p || k.q != key.q) continue;
+            e->dir += edges[i].dir;
+            break;
+        }
+    }
+    const bool good = table && one && n <= MOST;
+    size_t left = 0;
+    for (size_t i = 0; good && i < n; i++) if (one[i].dir != 0) edges[left++] = one[i];
+    if (good && left == 0) edges[left++] = one[0]; /* they are all cancelled: with a `dir` of 0 it does nothing */
+    free(table);
+    free(one);
+    return left;
+}
+
+/* Points of the paths whose strokes are resolved in one outline; the others, by bands of the page */
 #define MAX_STROKE_PTS 65536u
 
 
@@ -4998,7 +5094,7 @@ typedef struct overlap_box { float x0, x1, y0, y1; } overlap_box;
 
 /* A pixel as two scanlines see it: how much is covered, how much more in one than in the other, and how squarely they
  * cross the outline there */
-typedef struct line_pair { float cover, apart, seen; } line_pair;
+typedef struct line_pair { float cover, apart, seen; } line_pair; /* apart: between the odd lines and the even ones */
 
 typedef struct band_scan_ctx {
     const rast_edge *edges;
@@ -5625,7 +5721,7 @@ static inline void row_resolve_pair_span(const row_edge *r0, const row_edge *r1,
 
 /* Adds the true outline of these edges, with winding w0 before them */
 static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_t w0, row_scratch *rs, const row_out *o) {
-    enum { MAX_SPLITS = 64 };
+    enum { MAX_SPLITS = 1024 };
     int splits = 0;
     const float *ys = rs->ys;
     strip_edge *se = rs->se;
@@ -5679,10 +5775,10 @@ static void row_walk(const row_edge *re, size_t n, size_t nu, float ybot, int32_
                 float da = se[i].xa - se[i - 1].xa, db = se[i].xb - se[i - 1].xb;
                 if ((da < -1e-3f && db > 1e-3f) || (da > 1e-3f && db < -1e-3f)) {
                     float yc = ya + (yb - ya) * (da / (da - db));
-                    if (yc < cut) cut = yc;
+                    if (yc < cut && yc - ya > 1e-3f) cut = yc;
                 }
             }
-            if (cut < yb && splits < MAX_SPLITS && cut - ya > 1e-3f && yb - cut > 1e-3f) {
+            if (cut < yb && splits < MAX_SPLITS && yb - cut > 1e-3f) {
                 splits++;
                 yb = cut;
                 for (size_t i = 0; i < m; i++) se[i].xb = strip_x_at(&se[i], yb);
@@ -6486,9 +6582,10 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
                 if (seen_row) seen_row[op[o].px - 1].seen += (float)seen * (1.0f / 32767.0f);
             }
             if (seen_row) {
-                for (int px = 0; px < bw; px++) { /* s is 0 or 1 */
-                    const float so_far = (float)cov_row[px + 1] * (1.0f / 131072.0f);
-                    seen_row[px].apart = 2.0f * (so_far - 2.0f * seen_row[px].cover);
+                const float part = 1.0f / (float)full_cq, turn = s & 1 ? 2.0f : -2.0f;
+                for (int px = 0; px < bw; px++) {
+                    const float so_far = (float)cov_row[px + 1] * part;
+                    seen_row[px].apart += turn * (so_far - seen_row[px].cover);
                     seen_row[px].cover = so_far;
                 }
             }
@@ -6513,6 +6610,54 @@ static void exact_scan_band_task(int band_idx, int wid, void *v) {
 done:
     aet_free(&aet);
     free(cov_row); free(cnt); free(op); free(cx); free(ev); free(tmp);
+}
+
+/* The same for edges that count for many, see join_equal_edges */
+typedef struct cross_many { uint32_t at; int32_t dir; } cross_many; /* 16 bits of pixel, 16 of fraction */
+static int cross_many_cmp(const void *a, const void *b) {
+    const uint32_t x = ((const cross_many *)a)->at, y = ((const cross_many *)b)->at;
+    return x < y ? -1 : x > y;
+}
+static void joined_scan_band_task(int band_idx, int wid, void *v) {
+    (void)wid;
+    enum { LINES = 16 };
+    const band_scan_ctx *const c = (const band_scan_ctx *)v;
+    const int by0 = c->y_min + band_idx * c->band_h, by1 = PGB_MIN(by0 + c->band_h, c->y_max), bw = c->x_max - c->x_min;
+    uint32_t *const cov = (uint32_t *)malloc((size_t)(bw + 1) * sizeof(uint32_t));
+    uint32_t *const here = (uint32_t *)malloc(c->ne * sizeof(uint32_t));
+    cross_many *const at = (cross_many *)malloc(c->ne * sizeof(cross_many));
+    for (int y = by0; cov && here && at && y < by1; y++) {
+        size_t n_here = 0;
+        for (size_t i = 0; i < c->ne; i++) if (c->edges[i].y0 < (float)(y + 1) && c->edges[i].y1 > (float)y) here[n_here++] = (uint32_t)i;
+        if (n_here == 0 && !c->out_mask) continue;
+        memset(cov, 0, (size_t)(bw + 1) * sizeof(uint32_t));
+        for (int s = 0; s < LINES; s++) {
+            const double fy = y + (s + 0.5) / LINES;
+            size_t n = 0;
+            for (size_t k = 0; k < n_here; k++) {
+                const rast_edge *const e = &c->edges[here[k]];
+                if ((double)e->y0 > fy || (double)e->y1 <= fy) continue;
+                const double x = e->x0 + (fy - e->y0) * ((double)e->x1 - e->x0) / ((double)e->y1 - e->y0) - c->x_min;
+                at[n++] = (cross_many){ (uint32_t)(pgb_clampd(x, 0.0, bw) * 65536.0), e->dir };
+            }
+            qsort(at, n, sizeof(*at), cross_many_cmp);
+            int64_t w = 0;
+            for (size_t k = 0; k + 1 < n; k++) {
+                w += at[k].dir;
+                if (!(c->even_odd ? (w & 1) : w)) continue;
+                const uint32_t a = at[k].at, b = at[k + 1].at, pa = a >> 16, pb = b >> 16;
+                if (pa == pb) {
+                    cov[pa] += b - a;
+                    continue;
+                }
+                cov[pa] += 65536u - (a & 65535u);
+                for (uint32_t px = pa + 1u; px < pb; px++) cov[px] += 65536u;
+                cov[pb] += b & 65535u;
+            }
+        }
+        emit_cover_row(c, y, cov, 65536u * LINES);
+    }
+    free(cov); free(here); free(at);
 }
 
 /* Parallel solid opaque/alpha rect fill band task for huge fills (e.g. 4000px zoom background!) */
@@ -7376,7 +7521,7 @@ bool pgb_path_piece_apart(const pgb_path *p, size_t prev, size_t mid, float ux, 
  * instead of across, and each pixel believes more those that cross its outline squarely */
 typedef struct two_ways {
     const band_scan_ctx *c;
-    const line_pair *across, *down; /* `down` by columns: H by W */
+    const line_pair *across, *down; /* `down` by columns: H by W; without `across`, it alone */
 } two_ways;
 
 static void two_ways_row(int idx, int wid, void *v) {
@@ -7391,6 +7536,11 @@ static void two_ways_row(int idx, int wid, void *v) {
     column *const col = (column *)calloc((size_t)bw + 2 * NEAR, sizeof(*col));
     uint32_t *const cov = (uint32_t *)malloc((size_t)bw * sizeof(*cov));
     if (!cov || !col) goto done;
+    if (!t->across) {
+        for (int i = 0; i < bw; i++) cov[i] = (uint32_t)(t->down[(size_t)(x0 + i) * (size_t)H + (size_t)y].cover * 65536.0f + 0.5f);
+        emit_cover_row(c, y, cov, 65536u);
+        goto done;
+    }
     for (int i = 0; i < bw + 2 * NEAR; i++) {
         const int x = x0 + i - NEAR;
         if (x < 0 || x >= W) continue;
@@ -7549,6 +7699,27 @@ bool pgb_raster_clip_mask_flat(const pgb_path *path, pgb_mat ctm, int w, int h, 
     static const int8_t at[3] = { 0, 1, -1 };
     for (int i = 0; i < 3; i++) mask_rect_row(&q, at[i] < 0 ? h - 1 : at[i], w, mask + (size_t)i * (size_t)w, intersect);
     return true;
+}
+
+/* Whether an edge shares its rows with very many others, as a mean. `rows`: those that they all go through, added up */
+static bool crowded_rows(const rast_edge *edges, size_t ne, int y_min, int y_max, uint64_t rows) {
+    enum { CROWD = 1024 };
+    const size_t n = (size_t)(y_max - y_min);
+    int32_t *const come = (int32_t *)calloc(n + 1u, sizeof(int32_t));
+    if (!come) return rows / n >= CROWD;
+    for (size_t i = 0; i < ne; i++) {
+        come[PGB_MIN(PGB_MAX((int)PGB_MAX(edges[i].y0, 0.0f), y_min), y_max - 1) - y_min]++;
+        come[PGB_MIN(PGB_MAX((int)PGB_MIN(edges[i].y1, (float)y_max), y_min), y_max - 1) - y_min + 1]--;
+    }
+    uint64_t all = 0, squares = 0;
+    int64_t here = 0;
+    for (size_t r = 0; r < n; r++) {
+        here += come[r];
+        all += (uint64_t)here;
+        squares += (uint64_t)here * (uint64_t)here;
+    }
+    free(come);
+    return squares >= all * CROWD;
 }
 
 static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_intersect,
@@ -8039,8 +8210,12 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     for (size_t i = ring ? sub_ne[path->ring_from - 1] : ne; i < ne; i++) edges[i].dir *= RING;
     enum { FEW_EDGES = 4096, MANY_EDGES = 32768, LONG_EDGE = 2 };
     const bool many = ne >= MANY_EDGES;
-    if (many) ne = cancel_opposite_edges(edges, ne, sub_ne, path->subs_len);
+    const size_t joined = many && !pairs && !ring && x_max - x_min < 65535 ? join_equal_edges(edges, ne) : 0;
+    if (joined) ne = joined;
+    else if (many) ne = cancel_opposite_edges(edges, ne, sub_ne, path->subs_len);
 
+    if (y_min < row0) y_min = row0;
+    if (y_max > row1) y_max = row1;
     if (ne == 0 || y_min >= y_max || x_min >= x_max) {
         if (out_mask) memset(out_mask, 0, (size_t)W * (size_t)H);
         if (sub_ne != sub_ne_stk) free(sub_ne);
@@ -8060,6 +8235,20 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         if (y_max < H) memset(out_mask + (size_t)y_max * (size_t)W, 0, (size_t)(H - y_max) * (size_t)W);
     }
 
+    if (joined) {
+        if (sub_ne != sub_ne_stk) free(sub_ne);
+        if (plan) plan->need_exact = true;
+        else {
+            band_scan_ctx jc = { .edges = edges, .ne = ne, .W = W, .H = H, .x_min = x_min, .x_max = x_max, .y_min = y_min, .y_max = y_max,
+                                 .band_h = 8, .even_odd = even_odd, .surf = surf, .out_mask = out_mask, .mask_intersect = mask_intersect,
+                                 .r = r, .g = g, .b = b, .alpha = alpha, .bm = bm, .smask = smask };
+            const uint64_t work = (uint64_t)(y_max - y_min) * (ne * 64u + (uint64_t)(x_max - x_min) * 4u);
+            pgb_parallel_for_all_cpus_work((y_max - y_min + jc.band_h - 1) / jc.band_h, work, joined_scan_band_task, &jc);
+        }
+        free(heap);
+        return;
+    }
+
     /* Adaptive sub-pixel Y sampling (SUB_Y=4 ONLY when sub-pixel-height horizontal features exist,
      * else SUB_Y=2) and tight band partitioning to minimize AET seeding overhead! */
     int bw = x_max - x_min;
@@ -8070,7 +8259,9 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             float a = edges[ei].y0 > 0.0f ? edges[ei].y0 : 0.0f, b2 = edges[ei].y1 < (float)H ? edges[ei].y1 : (float)H;
             rows += (uint64_t)(b2 - a) + 1u;
         }
-        use_exact = pairs || rows / (uint64_t)(y_max - y_min) >= 1024u;
+        /* Those of a stroke are resolved one by one, see piled_sweep, unless there are far too many */
+        const bool swept = path->piled && !even_odd && rows <= (4u << 20) && rows / (uint64_t)(y_max - y_min) <= 4096u;
+        use_exact = pairs || (!swept && crowded_rows(edges, ne, y_min, y_max, rows));
     }
     if (plan && use_exact) {
         plan->need_exact = true;
@@ -8080,12 +8271,15 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     }
     int nt = nthreads > 0 ? nthreads : 1;
     int sub_y_cnt = 2;
+    bool both_ways = false, only_down = false;
     int band_h;
     if (use_exact) {
         size_t short_y = 0, lying = 0;
+        double level = 0.0, upright = 0.0; /* how long the edges that lie are, and those that stand */
         for (size_t ei = 0; ei < ne; ei++) {
             const float dy = edges[ei].y1 - edges[ei].y0, dx = fabsf(edges[ei].x1 - edges[ei].x0);
             lying += dx > dy;
+            if (dx > dy) level += PGB_MIN(dx, (float)W); else upright += dy;
             cols += (uint64_t)PGB_MIN(dx, (float)W) + 1u;
             if (dy < 0.75f && dx > 2.0f * dy) short_y++;
         }
@@ -8104,7 +8298,22 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
             if (hi - lo < 0.75f) flat++;
         }
         if (flat * 20u > path->subs_len) sub_y_cnt = 16;
-        if (pairs) sub_y_cnt = 2;
+        /* Lines enough to see what is much thinner than a pixel, if that does not take too long: across what they have to see */
+        enum { LINES = 32, MOST = 32 << 20 };
+        const bool can_turn = !pairs && (uint64_t)W * (uint64_t)H <= (1u << 24) && H <= 65535;
+        if (can_turn && level > 19.0 * upright && cols <= MOST) {
+            sub_y_cnt = LINES;
+            only_down = true;
+        } else if (can_turn && 19.0 * level > upright && rows + cols <= MOST) {
+            sub_y_cnt = LINES / 2;
+            both_ways = true;
+        } else if (rows <= MOST) {
+            sub_y_cnt = LINES;
+        } else if (can_turn && sub_y_cnt == 4 && cols <= 4u * rows + 48000000u) { /* more would cost too much */
+            sub_y_cnt = 2;
+            both_ways = true;
+        }
+        if (pairs) { sub_y_cnt = (int)pairs[0].seen; pairs[0].seen = 0.0f; }
         int target_bands = pgb_num_all_cpus() * 3;
         if (target_bands < 8) target_bands = 8;
         if (target_bands > 32) target_bands = 32;
@@ -8169,17 +8378,16 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
         return;
     }
     line_pair *across = NULL, *down = NULL;
-    if (use_exact && !pairs && sub_y_cnt == 4 && cols <= 4u * rows + 48000000u && /* more would cost too much */
-        (uint64_t)W * (uint64_t)H <= (1u << 24) && H <= 65535) {
-        across = (line_pair *)calloc((size_t)W * (size_t)H, sizeof(*across));
+    bool drawn_down = false;
+    if (use_exact && (both_ways || only_down)) {
+        across = both_ways ? (line_pair *)calloc((size_t)W * (size_t)H, sizeof(*across)) : NULL;
         down = (line_pair *)calloc((size_t)W * (size_t)H, sizeof(*down));
-        if (across && down) {
+        if (down && (across || only_down)) {
+            down[0].seen = (float)sub_y_cnt; /* to say how many lines */
             const pgb_mat turned = { ctm.b, ctm.a, ctm.d, ctm.c, ctm.f, ctm.e };
             raster_fill_impl(NULL, NULL, false, H, W, path, turned, even_odd, 0, 0, 0, 1.0f, PGB_BM_NORMAL, NULL, nthreads, 0, W, NULL, down);
-            if (down[0].seen >= 0.0f) {
-                bctx.pairs = across;
-                bctx.sub_y_cnt = 2;
-            }
+            drawn_down = down[0].seen >= 0.0f;
+            if (drawn_down) bctx.pairs = across;
         }
     }
     overlap_list over = { NULL, 0, 0, false };
@@ -8233,7 +8441,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
     }
     if (use_exact) {
         const uint64_t exact_work = (uint64_t)ne * 256u + (uint64_t)(y_max - y_min) * (uint64_t)bw * 4u;
-        pgb_parallel_for_all_cpus_work(n_bands, exact_work, task_fn, &bctx);
+        if (!(only_down && drawn_down)) pgb_parallel_for_all_cpus_work(n_bands, exact_work, task_fn, &bctx);
     } else {
         const uint64_t px_wt = ((surf && surf->rgba16 && surf->hi_state == 1) || bm != PGB_BM_NORMAL) ? 4u : 2u;
         const uint64_t scan_work = (uint64_t)(dy_sum + (double)ne) * 20u
@@ -8241,7 +8449,7 @@ static void raster_fill_impl(pgb_surface *surf, uint8_t *out_mask, bool mask_int
                                  + (uint64_t)(y_max - y_min) * (uint64_t)bw * px_wt;
         pgb_parallel_for_work(n_bands, nt, scan_work, task_fn, &bctx);
     }
-    if (bctx.pairs && !pairs) {
+    if (drawn_down) {
         two_ways t = { &bctx, across, down };
         pgb_parallel_for_work(y_max - y_min, nt, (uint64_t)(y_max - y_min) * (uint64_t)bw * 4u, two_ways_row, &t);
     }
@@ -9371,7 +9579,7 @@ void pgb_raster_stroke_segs_rows(const pgb_surface *surf, pgb_clip_state clip, c
     pgb_surf_restore_clip(&s_local, clip);
     inside_set in;
     const bool rim = surf->inside && clip.of && segs_take(&s_local, segs, n, y0, y1, &in);
-    stroke_batch_ctx ctx = { &s_local, segs, n, 0, surf->w, y0, y1, 1, NULL };
+    stroke_batch_ctx ctx = { &s_local, segs, n, 0, surf->w, y0, y1, 1, NULL, NULL };
     stroke_batch_band_task(0, 0, &ctx);
     if (rim) inside_give(&s_local, &in);
 }
@@ -9383,10 +9591,8 @@ void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size
 /* Hairlines by the thousand (the outlines of a whole map in one path). A stroke that thin covers, in each pixel, its length
  * there times its width, so the lengths are added up, in fixed point so the threads do not matter, and painted once. Where
  * strokes lie on one another the sum counts them twice, so it only stands if no pixel gathers more than HAIR_MOST: then
- * whatever it gets wrong is under seven levels of 255. Otherwise the caller resolves the outlines, except with more than
- * MAX_STROKE_PTS, that nobody resolves: the sum stands then as well. */
+ * whatever it gets wrong is under seven levels of 255. Otherwise the caller resolves the outlines. */
 #define HAIR_MOST 0.025
-#define HAIR_WIDEST 0.0625
 #define HAIR_ONE 1048576.0f
 
 typedef struct hair_ctx {
@@ -9529,8 +9735,7 @@ static void hair_paint_task(int idx, int wid, void *v) {
 
 static bool raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
                              float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_room *room) {
-    const bool any = path->pts_len > MAX_STROKE_PTS;
-    if (!(width > 0.0) || width > (any ? HAIR_WIDEST : HAIR_MOST) || path->subs_len < 4096) return false;
+    if (!(width > 0.0) || width > HAIR_MOST || path->subs_len < 4096) return false;
     const size_t area = (size_t)surf->w * (size_t)surf->h;
     int n = nthreads < 1 ? 1 : nthreads > 16 ? 16 : nthreads;
     while (n > 0 && area * (size_t)n > ((size_t)1 << 26)) n--;
@@ -9544,11 +9749,11 @@ static bool raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ct
     }
     hair_ctx c = { surf, path, (float)ctm.a, (float)ctm.b, (float)ctm.c, (float)ctm.d, (float)ctm.e, (float)ctm.f,
                    (uint32_t *)room->p, surf->h, n, 0, 0, (float)width, r, g, b, alpha, bm, smask, 0, false };
-    c.most = any ? UINT32_MAX : (uint32_t)fmin(HAIR_MOST / width * (double)HAIR_ONE, 4294967294.0);
+    c.most = (uint32_t)fmin(HAIR_MOST / width * (double)HAIR_ONE, 4294967294.0);
     pgb_parallel_for(n, nthreads, hair_length_task, &c);
     const int bands = (surf->h + 63) / 64;
     pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
-    if (!c.over && !any) {
+    if (!c.over) {
         c.measured = true;
         pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
     }
@@ -10770,18 +10975,6 @@ static inline bool stroke_too_near(pgb_mat m, double dx, double dy, double px) {
     return x * x + y * y < px * px;
 }
 
-/* How many vertices of a subpath are at least `px` pixels away from the last one that counted */
-static size_t stroke_vertices_left(const pgb_path *path, const pgb_subpath *sp, pgb_mat m, double px) {
-    const pgb_pt *p = path->pts + sp->start;
-    size_t n = sp->count > 0 ? 1 : 0, last = 0;
-    for (size_t i = 1; i < sp->count; i++) {
-        if (stroke_too_near(m, (double)p[i].x - p[last].x, (double)p[i].y - p[last].y, px)) continue;
-        last = i;
-        n++;
-    }
-    return n;
-}
-
 /* Leaves out the vertices of a polyline that a chord passes by: no edge of its stroke, half_w wide on each side, moves
  * more than FLAT_PX, neither for where they are nor for how much the line turns there. Curves come in chords made
  * for filling, several times finer than that. The ends stay, and with them the corners */
@@ -10883,7 +11076,7 @@ typedef struct stroke_outline_ctx {
     const size_t *s_lo;
     const size_t *s_hi;
     pgb_mat ctm;
-    double same, thin, half_w, tol_u;
+    double same, half_w, tol_u;
     int line_cap, line_join;
     double miter_limit;
 } stroke_outline_ctx;
@@ -10906,7 +11099,7 @@ static void stroke_outline_chunk_task(int bi, int wid, void *v) {
             if (vy != vy_stk) free(vy);
             continue;
         }
-        size_t nv = stroke_vertices(path, sp, c->ctm, c->same, c->thin, vx, vy);
+        size_t nv = stroke_vertices(path, sp, c->ctm, c->same, 0.0, vx, vy);
         nv = stroke_drop_flat(vx, vy, nv, c->ctm, c->half_w);
         if (nv == 1) {
             if ((sp->count >= 2 || sp->closed) && c->line_cap == 1) {
@@ -10919,6 +11112,336 @@ static void stroke_outline_chunk_task(int bi, int wid, void *v) {
         if (vx != vx_stk) free(vx);
         if (vy != vy_stk) free(vy);
     }
+}
+
+/* A stroke of very many vertices, by bands of the page: each one takes the segments that touch it, once those that are the same, and
+ * resolves them as one outline. What the cuts add at their ends is out of the band */
+typedef struct long_line { size_t at, n; bool closed; float y0, y1; } long_line; /* its vertices, and the rows they are in */
+typedef struct long_stroke {
+    const double *vx, *vy; /* in user space */
+    const float *y;        /* on the page */
+    const long_line *lines;
+    size_t n_lines;
+    double half_w, miter_limit, tol_u;
+    int line_cap, line_join;
+} long_stroke;
+
+static inline uint64_t corner_hash(double ax, double ay, double bx, double by) {
+    uint64_t k[4];
+    memcpy(k, (const double[4]){ ax, ay, bx, by }, sizeof(k));
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 4; i++) h = (h ^ k[i] ^ h >> 29) * 0xBF58476D1CE4E5B9ull;
+    return h ^ h >> 32;
+}
+
+/* The four vertices of a segment and its two corners; one that ends the line repeats its end */
+typedef struct long_segment { size_t v[4]; } long_segment;
+static inline long_segment long_segment_at(const long_line *l, size_t i) {
+    const size_t last = l->n - 1u, j = i == last ? 0 : i + 1u;
+    return (long_segment){ { l->at + (i > 0 ? i - 1u : l->closed ? last : i), l->at + i, l->at + j, l->at + (j < last ? j + 1u : l->closed ? 0 : j) } };
+}
+
+static bool long_segment_same(const long_stroke *s, const long_segment *a, const long_segment *b) {
+    bool there = true, back = true;
+    for (int k = 0; k < 4; k++) {
+        const size_t p = a->v[k], q = b->v[k], r = b->v[3 - k];
+        there = there && s->vx[p] == s->vx[q] && s->vy[p] == s->vy[q];
+        back = back && s->vx[p] == s->vx[r] && s->vy[p] == s->vy[r];
+    }
+    return there || back;
+}
+
+/* The end of a line at vertex `at`, that comes from vertex `from` */
+static void long_line_cap(const long_stroke *s, size_t at, size_t from, pgb_path *out) {
+    const double x = s->vx[at], y = s->vy[at], dx = x - s->vx[from], dy = y - s->vy[from], l = hypot(dx, dy);
+    if (s->line_cap == 0 || !(l > 0.0)) return;
+    const double ux = dx / l, uy = dy / l, hw = s->half_w;
+    pgb_path_moveto(out, x + hw * uy, y - hw * ux);
+    stroke_emit_cap(out, x, y, ux, uy, hw, s->line_cap, s->tol_u);
+    pgb_path_lineto(out, x - hw * uy, y + hw * ux);
+    pgb_path_close(out);
+}
+
+/* The segments that were already taken */
+typedef struct long_seen { long_segment *v; uint32_t *table; size_t n, slots; } long_seen; /* the table has index + 1 */
+
+static size_t long_seen_slot(const long_seen *t, const long_stroke *s, const long_segment *g) {
+    const uint64_t h = corner_hash(s->vx[g->v[0]], s->vy[g->v[0]], s->vx[g->v[1]], s->vy[g->v[1]]) +
+                       corner_hash(s->vx[g->v[3]], s->vy[g->v[3]], s->vx[g->v[2]], s->vy[g->v[2]]); /* the same in both directions */
+    size_t at = (size_t)(h ^ h >> 31) & (t->slots - 1u);
+    while (t->table[at] && !long_segment_same(s, &t->v[t->table[at] - 1u], g)) at = (at + 1u) & (t->slots - 1u);
+    return at;
+}
+
+/* False if it was there, or there is no room for it */
+static bool long_seen_new(long_seen *t, const long_stroke *s, const long_segment *g) {
+    if (2u * t->n >= t->slots) {
+        long_seen more = { NULL, NULL, t->n, t->slots ? 2u * t->slots : 4096u };
+        if (more.slots > UINT32_MAX / 2u) return false;
+        uint32_t *const table = (uint32_t *)calloc(more.slots, sizeof(uint32_t));
+        long_segment *const v = table ? (long_segment *)realloc(t->v, more.slots / 2u * sizeof(long_segment)) : NULL;
+        if (!v) { free(table); return false; }
+        more.v = v;
+        more.table = table;
+        for (size_t i = 0; i < t->n; i++) table[long_seen_slot(&more, s, &v[i])] = (uint32_t)i + 1u;
+        free(t->table);
+        *t = more;
+    }
+    const size_t at = long_seen_slot(t, s, g);
+    if (t->table[at]) return false;
+    t->v[t->n] = *g;
+    t->table[at] = (uint32_t)++t->n;
+    return true;
+}
+
+/* What there is between rows y0 and y1 */
+static void long_stroke_band(const long_stroke *s, float y0, float y1, pgb_path *out) {
+    enum { RUN = 4096 }; /* vertices that are outlined together */
+    long_seen seen = {0};
+    double *const rx = (double *)malloc(2u * RUN * sizeof(double)), *const ry = rx ? rx + RUN : NULL;
+    for (size_t li = 0; rx && li < s->n_lines; li++) {
+        const long_line *const l = &s->lines[li];
+        if (l->y1 < y0 || l->y0 > y1) continue;
+        if (l->n == 1) {
+            if (long_seen_new(&seen, s, &(long_segment){ { l->at, l->at, l->at, l->at } })) stroke_emit_round_dot_path(out, s->vx[l->at], s->vy[l->at], s->half_w, s->tol_u);
+            continue;
+        }
+        const size_t n = l->closed ? l->n : l->n - 1u;
+        size_t run = 0; /* vertices of the piece that goes on */
+        bool whole = l->closed, ends = false, before = false;
+        for (size_t i = 0; i < n; i++) {
+            const long_segment g = long_segment_at(l, i);
+            const float ya = s->y[g.v[1]], yb = s->y[g.v[2]];
+            const bool first = i == 0, last = i + 1u == n;
+            bool in = !(ya < y0 && yb < y0) && !(ya > y1 && yb > y1);
+            if (in && !long_seen_new(&seen, s, &g)) { /* the way back of the one before: the corner between both is still to be drawn */
+                in = before && s->vx[g.v[0]] == s->vx[g.v[2]] && s->vy[g.v[0]] == s->vy[g.v[2]];
+                before = false;
+            } else {
+                before = in;
+            }
+            if (in) {
+                if (run == 0) { rx[0] = s->vx[g.v[1]]; ry[0] = s->vy[g.v[1]]; run = 1; }
+                rx[run] = s->vx[g.v[2]];
+                ry[run++] = s->vy[g.v[2]];
+                ends |= first || last;
+                if (!l->closed && first) long_line_cap(s, g.v[1], g.v[2], out);
+                if (!l->closed && last) long_line_cap(s, g.v[2], g.v[1], out);
+            }
+            if (!in || (run == RUN && !last)) whole = false;
+            if (run > 1 && (!in || last || run == RUN)) {
+                if (whole) run--; /* the last one is the first */
+                stroke_emit_polyline_outline(out, rx, ry, run, whole, 0, s->half_w, 0, s->line_join, s->miter_limit, s->tol_u);
+                if (in && !last) { /* the next piece has the corner between both */
+                    rx[0] = rx[run - 2]; ry[0] = ry[run - 2];
+                    rx[1] = rx[run - 1]; ry[1] = ry[run - 1];
+                    run = 2;
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        if (l->closed && !whole && ends) { /* the corner where it was cut to begin with */
+            const long_segment a = long_segment_at(l, n - 1u), b = long_segment_at(l, 0);
+            const double px[3] = { s->vx[a.v[1]], s->vx[b.v[1]], s->vx[b.v[2]] }, py[3] = { s->vy[a.v[1]], s->vy[b.v[1]], s->vy[b.v[2]] };
+            stroke_emit_polyline_outline(out, px, py, 3, false, 0, s->half_w, 0, s->line_join, s->miter_limit, s->tol_u);
+        }
+    }
+    free(seen.v);
+    free(seen.table);
+    free(rx);
+}
+
+typedef struct long_bands { const long_stroke *s; const int *rows; pgb_path *out; double reach; } long_bands;
+static void long_bands_task(int i, int wid, void *v) {
+    (void)wid;
+    const long_bands *const c = (const long_bands *)v;
+    long_stroke_band(c->s, (float)(c->rows[i] - c->reach), (float)(c->rows[i + 1] + c->reach), &c->out[i]);
+}
+
+/* Lines that are gathered to be stroked together */
+typedef struct long_lines { double *vx, *vy; long_line *v; size_t n_pts, cap_pts, n, cap; bool failed; } long_lines;
+
+static bool long_room(long_lines *g, size_t more) {
+    if (g->n_pts + more > g->cap_pts) {
+        const size_t cap = PGB_MAX(PGB_MAX(g->n_pts + more, 2u * g->cap_pts), 4096u);
+        double *const x = (double *)realloc(g->vx, cap * sizeof(double));
+        if (x) g->vx = x;
+        double *const y = x ? (double *)realloc(g->vy, cap * sizeof(double)) : NULL;
+        if (y) { g->vy = y; g->cap_pts = cap; }
+        else g->failed = true;
+    }
+    if (g->n == g->cap) {
+        const size_t cap = PGB_MAX(2u * g->cap, 256u);
+        long_line *const v = (long_line *)realloc(g->v, cap * sizeof(long_line));
+        if (v) { g->v = v; g->cap = cap; }
+        else g->failed = true;
+    }
+    return !g->failed;
+}
+/* One more line, of the last n vertices put after the others */
+static void long_add(long_lines *g, size_t n, bool closed) {
+    g->v[g->n++] = (long_line){ g->n_pts, n, closed, INFINITY, -INFINITY };
+    g->n_pts += n;
+}
+static void long_dash(long_lines *g, const double *x, const double *y, size_t n) {
+    if (!long_room(g, n)) return;
+    memcpy(g->vx + g->n_pts, x, n * sizeof(double));
+    memcpy(g->vy + g->n_pts, y, n * sizeof(double));
+    long_add(g, n, false);
+}
+
+/* What a segment has within a box of the page: *t0 and *t1 say from where to where along it. False if nothing */
+static bool long_within(const double *box, double ax, double ay, double bx, double by, double *t0, double *t1) {
+    const double from[2] = { ax, ay }, go[2] = { bx - ax, by - ay };
+    double lo = 0.0, hi = 1.0;
+    for (int k = 0; k < 2; k++) {
+        if (go[k] == 0.0) {
+            if (!(from[k] >= box[k] && from[k] <= box[k + 2])) return false;
+            continue;
+        }
+        const double a = (box[k] - from[k]) / go[k], b = (box[k + 2] - from[k]) / go[k];
+        lo = fmax(lo, fmin(a, b));
+        hi = fmin(hi, fmax(a, b));
+    }
+    *t0 = lo;
+    *t1 = hi;
+    return lo <= hi;
+}
+
+/* Cuts the lines to a box around the page, so far that no end shows: one that comes from very far would count in rows where it is not */
+static void long_lines_cut(long_lines *g, pgb_mat m, const double *box) {
+    long_lines out = {0};
+    if (g->failed || !long_room(&out, g->n_pts)) { g->failed = true; free(out.vx); free(out.vy); free(out.v); return; }
+    for (size_t li = 0; li < g->n && !out.failed; li++) {
+        const long_line l = g->v[li];
+        const double *const x = g->vx + l.at, *const y = g->vy + l.at;
+        bool all_in = true;
+        size_t from = 0; /* a closed one is walked from a vertex that is out */
+        for (size_t i = 0; i < l.n && all_in; i++) {
+            const double px = m.a * x[i] + m.c * y[i] + m.e, py = m.b * x[i] + m.d * y[i] + m.f;
+            if (px >= box[0] && px <= box[2] && py >= box[1] && py <= box[3]) continue;
+            all_in = false;
+            from = l.closed ? i : 0;
+        }
+        if (!long_room(&out, 2u * l.n + 2u)) break;
+        if (all_in) {
+            memcpy(out.vx + out.n_pts, x, l.n * sizeof(double));
+            memcpy(out.vy + out.n_pts, y, l.n * sizeof(double));
+            long_add(&out, l.n, l.closed);
+            continue;
+        }
+        const size_t n_seg = l.closed ? l.n : l.n - 1u;
+        size_t run = 0;
+        for (size_t k = 0; k <= n_seg; k++) {
+            const size_t i = (from + k) % l.n, j = i + 1u == l.n ? 0 : i + 1u;
+            double ax = x[i], ay = y[i], bx = x[j], by = y[j], t0, t1;
+            const bool turned = ax > bx || (ax == bx && ay > by); /* the cut is the same in both directions */
+            if (turned) { double t = ax; ax = bx; bx = t; t = ay; ay = by; by = t; }
+            const bool in = k < n_seg && long_within(box, m.a * ax + m.c * ay + m.e, m.b * ax + m.d * ay + m.f, m.a * bx + m.c * by + m.e, m.b * bx + m.d * by + m.f, &t0, &t1);
+            bool goes_on = false;
+            if (in) {
+                double p[2][2] = { { t0 > 0.0 ? ax + (bx - ax) * t0 : ax, t0 > 0.0 ? ay + (by - ay) * t0 : ay },
+                                   { t1 < 1.0 ? ax + (bx - ax) * t1 : bx, t1 < 1.0 ? ay + (by - ay) * t1 : by } };
+                const int a = turned ? 1 : 0;
+                if (run == 0) { out.vx[out.n_pts] = p[a][0]; out.vy[out.n_pts] = p[a][1]; run = 1; }
+                if (p[0][0] != p[1][0] || p[0][1] != p[1][1]) {
+                    out.vx[out.n_pts + run] = p[!a][0];
+                    out.vy[out.n_pts + run++] = p[!a][1];
+                }
+                goes_on = turned ? t0 <= 0.0 : t1 >= 1.0;
+            }
+            if (!goes_on && run > 0) {
+                if (run > 1 && long_room(&out, 2u * (n_seg - k) + 2u)) long_add(&out, run, false);
+                run = 0;
+                if (out.failed || !long_room(&out, 2u * (n_seg - k) + 2u)) break;
+            }
+        }
+    }
+    out.failed |= g->failed;
+    free(g->vx); free(g->vy); free(g->v);
+    *g = out;
+}
+
+/* Draws and frees them. False if there was no room for it */
+static bool long_lines_draw(long_lines *g, pgb_surface *surf, pgb_mat ctm, double half_w, int line_cap, int line_join, double miter_limit,
+                            float r, float gr, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    enum { BAND = 1 << 17, AT_ONCE = 16 }; /* segments that make a band, and bands that are outlined together */
+    const double reach = (hypot(ctm.a, ctm.b) + hypot(ctm.c, ctm.d)) * half_w * fmax(line_join == 0 ? miter_limit : 1.0, 1.5) + 2.0;
+    int cx0, y_min, cx1, y_max;
+    pgb_surf_clip_bounds(surf, &cx0, &y_min, &cx1, &y_max);
+    const int rows = PGB_MAX(y_max - y_min, 0);
+    long_lines_cut(g, ctm, (const double[4]){ cx0 - 2.0 * reach - 8.0, y_min - 2.0 * reach - 8.0, cx1 + 2.0 * reach + 8.0, y_max + 2.0 * reach + 8.0 });
+    float *const y = (float *)malloc((g->n_pts + 1u) * sizeof(float));
+    size_t *const starts = (size_t *)calloc((size_t)rows + 1u, sizeof(size_t)), *const ends = (size_t *)calloc((size_t)rows + 1u, sizeof(size_t));
+    const bool ok = y && starts && ends && !g->failed;
+    for (size_t li = 0; ok && li < g->n; li++) {
+        long_line *const l = &g->v[li];
+        for (size_t i = l->at; i < l->at + l->n; i++) {
+            const double on = ctm.b * g->vx[i] + ctm.d * g->vy[i] + ctm.f;
+            y[i] = isfinite(on) ? (float)pgb_clampd(on, -1e9, 1e9) : 0.0f;
+            l->y0 = PGB_MIN(l->y0, y[i]);
+            l->y1 = PGB_MAX(l->y1, y[i]);
+        }
+        const size_t n_seg = l->n == 1 || l->closed ? l->n : l->n - 1u;
+        for (size_t i = 0; i < n_seg; i++) {
+            const float ya = y[l->at + i], yb = y[l->at + (i + 1u == l->n ? 0 : i + 1u)];
+            const double lo = PGB_MIN(ya, yb) - reach - 1.0 - y_min, hi = PGB_MAX(ya, yb) + reach + 1.0 - y_min;
+            if (hi < 0.0 || lo >= rows) continue;
+            starts[lo > 0.0 ? (int)lo : 0]++;
+            ends[hi < rows - 1 ? (int)hi : rows - 1]++;
+        }
+    }
+    const long_stroke s = { g->vx, g->vy, y, g->v, g->n, half_w, miter_limit, 0.01 / pgb_mat_scale(ctm), line_cap, line_join };
+    const int at_once = PGB_MAX(1, PGB_MIN(2 * nthreads, AT_ONCE));
+    size_t held = 0; /* segments of the row before that go on in the next */
+    for (int row = 0; ok && row < rows;) {
+        int cut[AT_ONCE + 1], n = 0;
+        pgb_path out[AT_ONCE];
+        cut[0] = y_min + row;
+        for (; n < at_once && row < rows; n++) {
+            size_t in = held;
+            do {
+                in += starts[row];
+                held += starts[row] - ends[row];
+                row++;
+            } while (row < rows && in + starts[row] <= BAND);
+            cut[n + 1] = y_min + row;
+            pgb_path_init(&out[n]);
+        }
+        long_bands c = { &s, cut, out, reach };
+        pgb_parallel_for_work(n, nthreads, (uint64_t)n * BAND * 40u, long_bands_task, &c);
+        for (int i = 0; i < n; i++) {
+            out[i].piled = true;
+            if (out[i].subs_len > 0) {
+                raster_fill_impl(surf, NULL, false, surf->w, surf->h, &out[i], ctm, false, r, gr, b, alpha, bm, smask, nthreads, cut[i], cut[i + 1], NULL, NULL);
+            }
+            pgb_path_free(&out[i]);
+        }
+    }
+    free(y); free(starts); free(ends);
+    free(g->vx); free(g->vy); free(g->v);
+    *g = (long_lines){0};
+    return ok;
+}
+
+static bool raster_stroke_long(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double line_width, int line_cap, int line_join,
+                               double miter_limit, float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads) {
+    const double half_w = 0.5 * line_width, same = fmin(1e-9, 1e-9 / pgb_mat_scale(ctm)), thin = 0.05;
+    long_lines all = {0};
+    size_t total = 0;
+    for (size_t i = 0; i < path->subs_len; i++) total += stroke_vertices_most(path, &path->subs[i]);
+    long_room(&all, total);
+    for (size_t si = 0; !all.failed && si < path->subs_len; si++) {
+        const pgb_subpath *const sp = &path->subs[si];
+        if (sp->count == 0 || !long_room(&all, 0)) continue;
+        double *const x = all.vx + all.n_pts, *const y = all.vy + all.n_pts;
+        size_t n = stroke_vertices(path, sp, ctm, same, thin, x, y);
+        n = stroke_drop_flat(x, y, n, ctm, half_w);
+        if (n == 0 || (n == 1 && !((sp->count >= 2 || sp->closed) && line_cap == 1))) continue;
+        long_add(&all, n, sp->closed && n > 1);
+    }
+    return long_lines_draw(&all, surf, ctm, half_w, line_cap, line_join, miter_limit, r, g, b, alpha, bm, smask, nthreads);
 }
 
 static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
@@ -11035,22 +11558,19 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
     bool isotropic = (fabs(dot12) <= 1e-6 * (l1_2 + l2_2 + 1e-18) &&
                       fabs(l1_2 - l2_2) <= 1e-5 * (l1_2 + l2_2 + 1e-18));
 
+    if (path->pts_len > MAX_STROKE_PTS && !has_dash &&
+        raster_stroke_long(surf, path, ctm, line_width, line_cap, line_join, miter_limit, r, g, b, eff_alpha, bm, smask, nthreads)) {
+        free(d_heap);
+        return;
+    }
+
     /* All that a stroke covers, in one outline; not needed for a single segment, that is a box or a capsule */
     size_t n_seg = 0;
     for (size_t i = 0; i < path->subs_len && n_seg < 2; i++) n_seg += path->subs[i].count > 1 ? path->subs[i].count - (path->subs[i].closed ? 0u : 1u) : 0;
     bool use_outline = !isotropic || n_seg > 1 || path->n_bends > 0 || (has_dash && wpx >= 0.75);
-    /* Guard huge path counts (e.g. hairline maps) from building massive outline paths */
-    double thin = 0.0; /* vertices this near the one before, in pixels, add nothing */
-    if (use_outline && path->pts_len > MAX_STROKE_PTS) {
-        if (!has_dash) {
-            size_t left = 0;
-            thin = 0.05;
-            for (size_t i = 0; i < path->subs_len; i++) left += stroke_vertices_left(path, &path->subs[i], ctm, thin);
-            if (left > MAX_STROKE_PTS * 8u) use_outline = false;
-        } else {
-            use_outline = false;
-        }
-    }
+    long_lines many = {0}; /* the dashes of a path of very many vertices, that are not resolved in one outline */
+    const bool gather = has_dash && path->pts_len > MAX_STROKE_PTS;
+    use_outline |= gather;
     /* Under this, in user space, two points are one, and a dash is over */
     const double same = fmin(1e-9, 1e-9 / scale), tiny = has_dash ? fmin(1e-12, 1e-12 * total_p) : 1e-12;
 
@@ -11083,7 +11603,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
             n_parts++;
         }
         stroke_outline_ctx sctx = {
-            path, parts, s_lo, s_hi, ctm, same, thin, half_w, tol_u, line_cap, line_join, miter_limit
+            path, parts, s_lo, s_hi, ctm, same, half_w, tol_u, line_cap, line_join, miter_limit
         };
         pgb_parallel_for_work(n_parts, nthreads, stroke_work, stroke_outline_chunk_task, &sctx);
         size_t tot_pts = 0, tot_subs = 0;
@@ -11144,7 +11664,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
             if (vy != vy_stk) free(vy);
             continue;
         }
-        size_t nv = stroke_vertices(path, sp, ctm, same, thin, vx, vy);
+        size_t nv = stroke_vertices(path, sp, ctm, same, 0.0, vx, vy);
 
         if (!has_dash) nv = stroke_drop_flat(vx, vy, nv, ctm, half_w);
 
@@ -11327,7 +11847,11 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                             const double f0 = t / slen, px = ux0 + (ux1 - ux0) * f0, py = uy0 + (uy1 - uy0) * f0;
                             if (dot && line_cap == 2) {
                                 const double hx = (ux1 - ux0) / slen * half_w, hy = (uy1 - uy0) / slen * half_w;
-                                if (use_outline) {
+                                if (gather) {
+                                    enum { SHORT = 1 << 20 }; /* what it is long is all of its caps */
+                                    const double qx[2] = { px - hx / SHORT, px + hx / SHORT }, qy[2] = { py - hy / SHORT, py + hy / SHORT };
+                                    long_dash(&many, qx, qy, 2);
+                                } else if (use_outline) {
                                     if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
                                     pgb_path_moveto(&outline, px - hx + hy, py - hy - hx);
                                     pgb_path_lineto(&outline, px + hx + hy, py + hy - hx);
@@ -11341,7 +11865,9 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                                     draw_segment_analytic(surf, x0, y0, x1, y1, wpx, 0, r, g, b, eff_alpha, bm, smask);
                                 }
                             } else if (dot && line_cap == 1) {
-                                if (use_outline) {
+                                if (gather) {
+                                    long_dash(&many, &px, &py, 1);
+                                } else if (use_outline) {
                                     if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
                                     stroke_emit_round_dot_path(&outline, px, py, half_w, tol_u);
                                 } else {
@@ -11367,12 +11893,17 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                                 }
                                 if (cur_n < 128) {
                                     cur_dx[cur_n] = bx; cur_dy[cur_n] = by; cur_n++;
-                                } else {
-                                    if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
-                                    stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false, 0,
-                                                                 half_w, line_cap, line_join, miter_limit, tol_u);
-                                    cur_dx[0] = cur_dx[cur_n - 1]; cur_dy[0] = cur_dy[cur_n - 1];
-                                    cur_dx[1] = bx; cur_dy[1] = by; cur_n = 2;
+                                } else { /* the next piece has the corner between both */
+                                    if (gather) {
+                                        long_dash(&many, cur_dx, cur_dy, cur_n);
+                                    } else {
+                                        if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
+                                        stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false, 0,
+                                                                     half_w, line_cap, line_join, miter_limit, tol_u);
+                                    }
+                                    cur_dx[0] = cur_dx[cur_n - 2]; cur_dy[0] = cur_dy[cur_n - 2];
+                                    cur_dx[1] = cur_dx[cur_n - 1]; cur_dy[1] = cur_dy[cur_n - 1];
+                                    cur_dx[2] = bx; cur_dy[2] = by; cur_n = 3;
                                 }
                             } else {
                                 double x0, y0, x1, y1;
@@ -11385,9 +11916,13 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                         rem -= step;
                         if (rem <= tiny) {
                             if (on && use_outline && cur_n >= 2) {
-                                if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
-                                stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false, 0,
-                                                             half_w, line_cap, line_join, miter_limit, tol_u);
+                                if (gather) {
+                                    long_dash(&many, cur_dx, cur_dy, cur_n);
+                                } else {
+                                    if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
+                                    stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false, 0,
+                                                                 half_w, line_cap, line_join, miter_limit, tol_u);
+                                }
                                 cur_n = 0;
                             }
                             di = (di + 1) % d_cnt;
@@ -11396,7 +11931,9 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
                         }
                     }
                 }
-                if (use_outline && cur_n >= 2) {
+                if (gather && cur_n >= 2) {
+                    long_dash(&many, cur_dx, cur_dy, cur_n);
+                } else if (use_outline && cur_n >= 2) {
                     if (!outline_inited) { pgb_path_init(&outline); outline_inited = true; }
                     stroke_emit_polyline_outline(&outline, cur_dx, cur_dy, cur_n, false, 0,
                                                  half_w, line_cap, line_join, miter_limit, tol_u);
@@ -11422,6 +11959,7 @@ static void raster_stroke(pgb_surface *surf, const pgb_path *path, pgb_mat ctm,
         }
         pgb_path_free(&outline);
     }
+    if (gather) long_lines_draw(&many, surf, ctm, half_w, line_cap, line_join, miter_limit, r, g, b, eff_alpha, bm, smask, nthreads);
     free(d_heap);
 }
 
@@ -11552,17 +12090,7 @@ pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, 
         n_seg += path->subs[i].count > 1 ? path->subs[i].count - (path->subs[i].closed ? 0u : 1u) : 0;
     }
     bool use_outline = !isotropic || n_seg > 1 || path->n_bends > 0 || (has_dash && wpx >= 0.75);
-    double thin = 0.0;
-    if (use_outline && path->pts_len > MAX_STROKE_PTS) {
-        if (!has_dash) {
-            size_t left = 0;
-            thin = 0.05;
-            for (size_t i = 0; i < path->subs_len; i++) left += stroke_vertices_left(path, &path->subs[i], ctm, thin);
-            if (left > MAX_STROKE_PTS * 8u) use_outline = false;
-        } else {
-            use_outline = false;
-        }
-    }
+    if (path->pts_len > MAX_STROKE_PTS) return NULL; /* see raster_stroke_long */
     if (has_dash) return NULL; /* keep dashed strokes on direct path for bit-exact parity */
     const double same = fmin(1e-9, 1e-9 / scale);
     double half_w = 0.5 * line_width;
@@ -11629,7 +12157,7 @@ pgb_stroke_plan *pgb_raster_stroke_plan(pgb_surface *surf, pgb_clip_state clip, 
             pgb_path_free(&outline);
             return NULL;
         }
-        size_t nv = stroke_vertices(path, sub, ctm, same, thin, vx, vy);
+        size_t nv = stroke_vertices(path, sub, ctm, same, 0.0, vx, vy);
         nv = stroke_drop_flat(vx, vy, nv, ctm, half_w);
         if (nv == 1) {
             if ((sub->count >= 2 || sub->closed) && line_cap == 1) {
