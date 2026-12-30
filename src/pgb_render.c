@@ -125,6 +125,18 @@ static bool rim_scan(const uint8_t *row, int n, int x0, rim_room *to) {
             to->px = more;
             to->cap = to->cap * 2u + 128u;
         }
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        for (; x + 8 <= end; x += 8) {
+            const uint64_t ones = 0x0101010101010101u, low = 0x7F7F7F7F7F7F7F7Fu;
+            uint64_t v;
+            memcpy(&v, row + x, sizeof(v));
+            const uint64_t off = v ^ (v >> 7 & ones) * 255u; /* how far each byte is from the nearer of 0 and 255 */
+            for (uint64_t in = (((off & low) + low) | off) & ~low; in; in &= in - 1u) {
+                const int k = __builtin_ctzll(in) >> 3;
+                to->px[to->n++] = (pgb_rim_px){ .x = (uint32_t)(x0 + x + k), .a = row[x + k] };
+            }
+        }
+#endif
         for (; x < end; x++) {
             to->px[to->n] = (pgb_rim_px){ .x = (uint32_t)(x0 + x), .a = row[x] };
             to->n += (uint8_t)(row[x] + 1u) > 1u;
@@ -520,6 +532,8 @@ typedef struct render_ctx {
     bool lt_is_box;         /* rc->lt began over no clip, and has cut nothing but this upright rectangle */
     int lt_box_paints;      /* what has been painted since then */
     float lt_box[4];
+    bool lt_has_reach;      /* what all of its clips leave is within this, in pixels of the page */
+    double lt_reach[4];
     /* Clips over a mask, one after another, since the last q, Q or session of rc->lt; one is opened on that mask when they
      * reach lt_run_need, which doubles each time it gathers too few to pay */
     int lt_run, lt_run_need, lt_session;
@@ -1351,6 +1365,48 @@ static void lt_over_mask(render_ctx *rc, bool need_clip_mask) {
     pgb_surface_free(&own);
 }
 
+/* A box around all the points of a path, its control points too, with `pad` around: x0, y0, x1, y1. Without any, one that touches nothing */
+static void path_reach(const pgb_path *path, pgb_mat m, double pad, double r[4]) {
+    r[0] = r[1] = 1e30; r[2] = r[3] = -1e30;
+    const size_t n = path->has_deferred_cubics ? (size_t)path->raw_len : path->pts_len;
+    for (size_t i = 0; i < n; i++) {
+        double q[8] = { 0 };
+        int k = 1;
+        if (path->has_deferred_cubics) {
+            const pgb_raw_seg *const s = &path->raw[i];
+            if (s->kind == 3) continue;
+            if (s->kind == 2) k = 4;
+            memcpy(q, &s->x0, (size_t)k * 2u * sizeof(double));
+        } else {
+            q[0] = path->pts[i].x; q[1] = path->pts[i].y;
+        }
+        for (int j = 0; j < k; j++) {
+            double x, y;
+            pgb_mat_apply(m, q[2 * j], q[2 * j + 1], &x, &y);
+            if (!isfinite(x) || !isfinite(y)) { r[0] = r[1] = -1e30; r[2] = r[3] = 1e30; return; }
+            r[0] = fmin(r[0], x - pad); r[1] = fmin(r[1], y - pad);
+            r[2] = fmax(r[2], x + pad); r[3] = fmax(r[3], y + pad);
+        }
+    }
+}
+
+/* Whether a path goes where the chain of clips lets nothing through */
+static bool lt_leaves_out(const render_ctx *rc, const pgb_path *path, pgb_mat m, double pad) {
+    double r[4];
+    if (!rc->lt_has_reach || !pgb_clip_lt_is_active(rc->lt)) return false;
+    path_reach(path, m, pad + 1.0, r);
+    return r[0] >= rc->lt_reach[2] || r[2] <= rc->lt_reach[0] || r[1] >= rc->lt_reach[3] || r[3] <= rc->lt_reach[1];
+}
+
+/* The chain has one clip more */
+static void lt_reach_cut(render_ctx *rc, bool first, const pgb_path *path, pgb_mat m) {
+    double r[4];
+    if (!first && !rc->lt_has_reach) return;
+    path_reach(path, m, 0.0, r);
+    for (int i = 0; i < 4; i++) rc->lt_reach[i] = first ? r[i] : i < 2 ? fmax(rc->lt_reach[i], r[i]) : fmin(rc->lt_reach[i], r[i]);
+    rc->lt_has_reach = true;
+}
+
 static inline void materialize_lt_if_active(render_ctx *rc, bool need_clip_mask) {
     if (PGB_UNLIKELY(pgb_clip_lt_is_active(rc->lt))) {
         const bool ink = pgb_clip_lt_has_ink(rc->lt) || rc->surf->rgba16;
@@ -1383,7 +1439,7 @@ static inline void materialize_lt_if_active(render_ctx *rc, bool need_clip_mask)
             }
             if (rc->clip_ref && rc->clip_ref->bw > 0) mask_is_rect(rc->clip_ref, true, rc->lt_box[0], rc->lt_box[1], rc->lt_box[2], rc->lt_box[3]);
         }
-        rc->lt_is_box = false;
+        rc->lt_is_box = rc->lt_has_reach = false;
         if (any_deferred_q) {
             for (int k = rc->lt_base_sp + 1; k <= rc->sp; k++) {
                 if (rc->stk[k].lt_saved_clip) {
@@ -5792,13 +5848,28 @@ static uint64_t form_look(const pgb_doc *doc, const render_ctx *from, bool *own)
     return h ? h : 1;
 }
 
+/* A few outlines or words. Turned, drawing them again costs less than reading them from a texture, with many points for each pixel */
+static bool form_is_brief(pgb_doc *doc, const pgb_obj *form_obj) {
+    static const char *const others[] = { "XObject", "Pattern", "Shading" };
+    if (form_obj->type != PGB_OBJ_STREAM || form_obj->u.stm.data_len > 512 || content_is_long(form_obj)) return false;
+    bool ro = false;
+    pgb_obj *res = form_resources_named(doc, form_obj, &ro);
+    bool brief = true;
+    for (size_t i = 0; i < 3 && res && res->type == PGB_OBJ_DICT && brief; i++) {
+        const pgb_obj *const d = pgb_dict_val(doc, res, others[i]);
+        brief = !d || d->type != PGB_OBJ_DICT || d->u.dict.len == 0;
+    }
+    if (ro) pgb_obj_free(res);
+    return brief;
+}
+
 /* A group drawn few times on a page is drawn on a surface that matches its pixels one to one, only where it is seen:
  * what it holds is never resampled. Groups that reach each other many times go back to shared textures, and
  * those that lie deep as soon as they come twice: drawn in place at each level, their cost would multiply.
  * A group that changes its look each time goes on being drawn in place: a texture would serve once, and they would
- * fill the cache. `place` identifies the form with its look, matrix and window. *again: it was the last place of this
+ * fill the cache, and so does what is `brief`. `place` identifies the form with its look, matrix and window. *again: it was the last place of this
  * form too */
-static bool group_in_place(pgb_doc *doc, int num, uint64_t look, uint64_t place, double seen, size_t data_len, bool *again) {
+static bool group_in_place(pgb_doc *doc, int num, uint64_t look, uint64_t place, double seen, size_t data_len, bool brief, bool *again) {
     enum { USES = 8, DEEP = 2, ROOM = 256 * 1024 * 1024 };
     const uint64_t work = (uint64_t)seen + 64u * (uint64_t)data_len + 20000u;
     *again = false;
@@ -5816,7 +5887,7 @@ static bool group_in_place(pgb_doc *doc, int num, uint64_t look, uint64_t place,
         }
         const bool new_look = doc->window_nesting == 0 && doc->window_memo[slot].look != look;
         doc->window_memo[slot].look = look;
-        if (doc->window_memo[slot].uses >= (doc->window_nesting < DEEP ? USES : 1) && !new_look) return false;
+        if (!brief && doc->window_memo[slot].uses >= (doc->window_nesting < DEEP ? USES : 1) && !new_look) return false;
         if (doc->window_memo[slot].uses < USES) doc->window_memo[slot].uses++;
         *again = doc->window_memo[slot].place == place;
         doc->window_memo[slot].place = place;
@@ -5972,6 +6043,9 @@ static void keep_plane(pgb_doc *doc, const plane_key *key, const pgb_group_plane
     k->at[slot].used = ++k->clock;
     k->bytes += bytes;
 }
+
+/* Whether a side of a box is between two pixels, or out of the `n` there are */
+static bool whole_side(double at, int n) { return at <= 0.0 || at >= n || fabs(at - rint(at)) < 1.0 / 512.0; }
 
 static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj *form_obj,
                                   pgb_mat ctm, pgb_surface *dst, pgb_group_plane *parent_grp,
@@ -6176,7 +6250,8 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
         const double at[] = { full_ctm.a, full_ctm.b, full_ctm.c, full_ctm.d, full_ctm.e, full_ctm.f, wx0, wy0 };
         uint64_t place = (look ^ 14695981039346656037ull) * 1099511628211ull;
         for (size_t i = 0; i < sizeof(at); i++) place = (place ^ ((const uint8_t *)at)[i]) * 1099511628211ull;
-        window = group_in_place(doc, form_obj_num, look, place, (double)(wx1 - wx0) * (wy1 - wy0), form_obj->u.stm.data_len, &keep_window);
+        window = group_in_place(doc, form_obj_num, look, place, (double)(wx1 - wx0) * (wy1 - wy0), form_obj->u.stm.data_len,
+                                mat_turns(full_ctm) && form_is_brief(doc, form_obj), &keep_window);
         if (window) {
             kept_as = place ? place : 1;
             cut_sides = !mat_turns(full_ctm) && bmaxx - bminx > 2.0 && bmaxy - bminy > 2.0;
@@ -6219,14 +6294,19 @@ static int render_form_xobject_ex(pgb_doc *doc, int form_obj_num, const pgb_obj 
     /* Without /Group the content blends straight with the page, so its blend modes must see it (§8.10.1) */
     bool sees_page = !is_group && !parent_grp && !force_isolated && bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask &&
                      depth <= 2 && form_may_use_backdrop(doc, form_obj);
-    bool direct_ok = sees_page || (!is_group && !parent_grp && !force_isolated &&
+    /* The group of a soft mask, on its own surface. If it only lays one thing over another, that is the same as laying them there. Not if
+     * its box splits a pixel: what ends right at it would lose that edge twice */
+    const bool as_laid = force_isolated && whole_side(bminx, dst->w) && whole_side(bminy, dst->h) && whole_side(bmaxx, dst->w) &&
+                         whole_side(bmaxy, dst->h) && !mat_turns(full_ctm) && !parent_grp && bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask && !dst->rgba16 && !has_cached &&
+                         !grp_knockout && !form_nests_groups(doc, form_obj) && !form_may_use_backdrop(doc, form_obj);
+    bool direct_ok = sees_page || as_laid || (!is_group && !parent_grp && !force_isolated &&
                       bm == PGB_BM_NORMAL && alpha >= 0.999 && !smask &&
                       !has_cached &&
                       ((depth <= 1 && (uint64_t)cw * (uint64_t)ch > 8000000ULL && bbox_covers_dst) ||
                        (depth == 0 && (!ce || ce->use_count < 2) && bbox_covers_dst)));
     if (direct_ok) {
         SETTLE_DST();
-        if (!sees_page && !ce && form_obj_num > 0 && !too_big_for_cache) {
+        if (!sees_page && !as_laid && !ce && form_obj_num > 0 && !too_big_for_cache) {
             pgb_tex_cache_entry *ne = alloc_tex_cache_slot(doc);
             if (ne) {
                 memset(ne, 0, sizeof(*ne));
@@ -6549,6 +6629,7 @@ static void exec_cell(pgb_doc *doc, const pgb_obj *resources,
     free(sub.dot_mask);
     free(sub.hair_room.p);
     free(sub.specks);
+    free(sub.specks_in);
     free(sub.speck_tab);
     free(sub.stroke_batch);
     free(sub.md_flushed);
@@ -8707,6 +8788,10 @@ static void end_path(render_ctx *rc, path_end_op op) {
         do_stroke = false;
     }
 
+    const double stroke_pad = !do_stroke ? 0.0 : 0.5 * fabs(g->lw) * fmax(g->line_join == 0 ? g->miter_limit : 1.0, 1.5) *
+                              hypot(hypot(g->ctm.a, g->ctm.b), hypot(g->ctm.c, g->ctm.d)) + 3.0;
+    if ((do_fill || do_stroke) && lt_leaves_out(rc, &rc->path, g->ctm, stroke_pad)) do_fill = do_stroke = false;
+
     /* 1. Submit requested painting operation under OLD clip */
     if (do_fill && !do_stroke && !pgb_clip_lt_is_active(rc->lt) && try_fill_speck(rc, g)) {
         rc->surf_is_uniform = false;
@@ -8722,9 +8807,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
         if (!handled_by_lt) {
             materialize_lt_if_active(rc, true);
             pgb_path_ensure_flat(&rc->path);
-            double pad = do_stroke ? (0.5 * fabs(g->lw) * fmax(g->line_join == 0 ? g->miter_limit : 1.0, 1.5) *
-                                      hypot(hypot(g->ctm.a, g->ctm.b), hypot(g->ctm.c, g->ctm.d)) + 3.0) : 2.0;
-            flush_stroke_batch_for_path(rc, &rc->path, g->ctm, pad);
+            flush_stroke_batch_for_path(rc, &rc->path, g->ctm, do_stroke ? stroke_pad : 2.0);
             if (!rc->grp && rc->bg_pending) {
                 if (!g->fill_is_pat && g->bm == PGB_BM_NORMAL && g->ca >= 0.999f &&
                     !rc->surf->clip && !g->smask &&
@@ -8807,9 +8890,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
             }
         }
         if (!batched) {
-            double pad = 0.5 * fabs(g->lw) * fmax(g->line_join == 0 ? g->miter_limit : 1.0, 1.5) *
-                         hypot(hypot(g->ctm.a, g->ctm.b), hypot(g->ctm.c, g->ctm.d)) + 3.0;
-            flush_stroke_batch_for_path(rc, &rc->path, g->ctm, pad);
+            flush_stroke_batch_for_path(rc, &rc->path, g->ctm, stroke_pad);
             paint_stroke(rc, &rc->path, g->ctm);
             if (!rc->clip_pending && rc->path.pts_cap > 262144) { /* a path that large is rarely followed by another */
                 pgb_path_free(&rc->path);
@@ -8881,6 +8962,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
                     rc->lt_box[i] = !was_active ? q[i] : i < 2 ? PGB_MAX(q[i], rc->lt_box[i]) : PGB_MIN(q[i], rc->lt_box[i]);
                 rc->lt_is_box = box;
                 rc->lt_box_paints = 0;
+                lt_reach_cut(rc, !was_active, &rc->path, g->ctm);
                 admitted = true;
                 if (!was_active) rc->lt_base_sp = rc->sp;
                 if (over_mask || rc->lt_session > 0) rc->lt_session++;
@@ -8894,6 +8976,7 @@ static void end_path(render_ctx *rc, path_end_op op) {
             if (!rc->grp && pgb_clip_lt_add_clip(rc->lt, &rc->path, g->ctm, true)) {
                 rc->lt_is_box = false;
                 rc->lt_box_paints = 0;
+                lt_reach_cut(rc, true, &rc->path, g->ctm);
                 admitted = true;
                 rc->lt_base_sp = rc->sp;
                 rc->lt_session = 1;
@@ -8997,6 +9080,7 @@ static bool keep_form(render_ctx *rc, const pgb_obj *form_obj, const double bbox
     free(sub.dot_mask);
     free(sub.hair_room.p);
     free(sub.specks);
+    free(sub.specks_in);
     free(sub.speck_tab);
     free(sub.stroke_batch);
     free(sub.md_flushed);
@@ -13478,7 +13562,7 @@ static bool wave_commit(render_ctx *rc, const ir_wave_ctx *w, const ir_wave_item
                     const pgb_disk disk = { op->u.disk.cx, op->u.disk.cy, op->u.disk.r, op->u.disk.slack, op->flags != 0 };
                     if (pgb_clip_lt_add_disk(rc->lt, &disk, use_overlay)) {
                         if (!was_active) rc->lt_base_sp = rc->sp;
-                        rc->lt_is_box = false;
+                        rc->lt_is_box = rc->lt_has_reach = false;
                     }
                     break;
                 }
