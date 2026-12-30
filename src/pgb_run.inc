@@ -15,6 +15,7 @@ typedef struct run_fill {
     bool even_odd, simple, piled;
     size_t ring_from, pts, n_pts, subs, n_subs, rects, n_rects; /* it has either points or rectangles */
     uint32_t seams; /* 1 more than the index of the last one, or 0 */
+    uint32_t link;  /* how many links there were before its own */
     pgb_clip_state clip;
     pgb_mask_ref *clip_ref;
 } run_fill;
@@ -245,7 +246,8 @@ static bool run_edge_in(struct fill_run *r, uint32_t fill, const float p[2], con
 }
 
 static void run_match(struct fill_run *r, uint32_t k) {
-    const run_fill *const f = &r->fill[k];
+    run_fill *const f = &r->fill[k];
+    f->link = r->n_links;
     if (!run_room((void **)&r->at, &r->cap_at, f->n_pts, sizeof(*r->at))) return;
     for (size_t i = 0; i < f->n_pts; i++) {
         double x, y;
@@ -310,6 +312,7 @@ static void run_let(render_ctx *rc, uint32_t n) {
     }
     pgb_surf_restore_clip(s, was);
     run_drop(r, n);
+    r->from = n < r->matched ? r->fill[n].link : r->n_links; /* those before are of what leaves: not even to be read */
     r->first += n;
     r->n -= n;
     r->matched = r->matched > n ? r->matched - n : 0;

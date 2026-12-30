@@ -9,10 +9,10 @@
 enum { STRIP = 32, PARTS = 6, SAYS = 4, STRIP_MOST = 1 << 15 };
 
 /* What a pixel has: `u` of it is still of the colour q, and each part, of the shape that was painted there. All is premultiplied */
-typedef struct seam_part { float a; uint32_t shape; uint8_t c[3], half; } seam_part;
+typedef struct seam_part { float a; uint32_t who; uint8_t c[4]; } seam_part; /* who: the shape, and above which half of it */
 typedef struct seam_px {
     uint16_t x, y;
-    uint32_t seen;      /* its bytes when that was written: if they are others, something else was painted */
+    uint8_t seen[4];    /* its bytes when that was written: if they are others, something else was painted */
     uint32_t taken;     /* by which shape it was, the last time, and */
     uint32_t at;        /* where in the list of those that it took */
     float u;
@@ -91,11 +91,14 @@ static seam_px *strip_at(seam_strip *t, int x, int y) {
     p->taken = 0;
     p->n = 0;
     p->u = 0.0f;
-    p->seen = 0;
+    memset(p->seen, 0, 4);
     t->slot[h] = ++t->n;
     return p;
 }
 
+static inline uint32_t who_is(uint32_t shape, uint32_t half) { return (shape & 0x3fffffffu) | half << 30; }
+static inline uint32_t shape_of(uint32_t who) { return who & 0x3fffffffu; }
+static inline uint32_t half_of(uint32_t who) { return who >> 30; }
 static inline uint32_t bytes_of(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
 static void strip_take(seam_strip *t, const pgb_surface *s, const pgb_seam *e, uint32_t shape, int y0, int y1) {
@@ -123,7 +126,7 @@ static void strip_take(seam_strip *t, const pgb_surface *s, const pgb_seam *e, u
                     t->cap_took = cap;
                 }
                 const uint32_t is = bytes_of(px);
-                if (!at->taken || at->seen != is) {
+                if (!at->taken || bytes_of(at->seen) != is) {
                     at->n = 0;
                     at->u = 1.0f;
                     memcpy(at->q, px, 4);
@@ -157,9 +160,10 @@ static void seam_cover(seam_px *p, const seam_took *t, float b, const uint8_t in
     bool known = false, locked[PARTS] = { false };
     for (int k = 0; k < t->n_says; k++) {
         for (uint32_t i = 0; i < p->n; i++) {
-            if (p->part[i].shape != t->with[k]) continue;
+            if (shape_of(p->part[i].who) != shape_of(t->with[k])) continue;
             known = locked[i] = true;
-            if (p->part[i].half ? p->part[i].half == t->half[k] : t->same[k]) {
+            const uint32_t half = half_of(p->part[i].who);
+            if (half ? half == t->half[k] : t->same[k]) {
                 const float o = PGB_MIN(p->part[i].a, left);
                 p->part[i].a -= o;
                 left -= o;
@@ -189,14 +193,12 @@ static void seam_cover(seam_px *p, const seam_took *t, float b, const uint8_t in
         const float a = f->a + g->a;
         for (int k = 0; k < 3; k++) f->c[k] = (uint8_t)((f->c[k] * f->a + g->c[k] * g->a) / a + 0.5f);
         f->a = a;
-        f->shape = 0;
-        f->half = 0;
+        f->who = 0;
         memmove(g, g + 1, (size_t)(PARTS - 2) * sizeof(*g));
         n--;
     }
     p->part[n].a = b;
-    p->part[n].shape = shape;
-    p->part[n].half = 0;
+    p->part[n].who = who_is(shape, 0);
     memcpy(p->part[n].c, ink, sizeof(p->part[n].c));
     p->n = n + 1u;
     if (known && p->u < 0.0025f * (float)(n + 1)) p->u = 0.0f; /* each comes rounded to a byte */
@@ -209,8 +211,9 @@ static bool seam_halves(seam_px *p, const seam_took *t, const uint8_t *px, uint3
     p->u = 0.0f;
     p->n = 2;
     for (int i = 0; i < 2; i++) {
-        p->part[i] = (seam_part){ .a = i ? 1.0f - t->cut : t->cut, .shape = shape, .half = (uint8_t)(i + 1) };
+        p->part[i] = (seam_part){ .a = i ? 1.0f - t->cut : t->cut, .who = who_is(shape, (uint32_t)i + 1u) };
         memcpy(p->part[i].c, t->two[i], 3);
+        p->part[i].c[3] = 255;
     }
     return true;
 }
@@ -222,6 +225,7 @@ static void strip_give(seam_strip *t, const pgb_surface *s, const uint8_t *ink, 
         uint8_t *const px = s->rgba + ((size_t)p->y * (size_t)s->w + (size_t)p->x) * 4u;
         if (px[3] == 0) {
             memcpy(px, &k->old, 4);
+            memcpy(p->seen, &k->old, 4);
         } else if (ink || !seam_halves(p, k, px, shape)) {
             uint8_t own[4] = { 0, 0, 0, 255 };
             for (int k = 0; !ink && k < 3; k++) own[k] = (uint8_t)PGB_MIN((px[k] * 255u + px[3] / 2u) / px[3], 255u);
@@ -230,13 +234,13 @@ static void strip_give(seam_strip *t, const pgb_surface *s, const uint8_t *ink, 
             for (int k = 0; k < 4; k++) v[k] = p->u * p->q[k];
             for (uint32_t j = 0; j < p->n; j++) {
                 sum += p->part[j].a;
-                for (int k = 0; k < 3; k++) v[k] += p->part[j].a * p->part[j].c[k];
-                v[3] += p->part[j].a * 255.0f;
+                for (int k = 0; k < 4; k++) v[k] += p->part[j].a * p->part[j].c[k];
             }
             const float f = sum > 0.0f ? 1.0f / sum : 0.0f;
-            for (int k = 0; k < 4; k++) px[k] = (uint8_t)PGB_MIN(v[k] * f + 0.5f, 255.0f);
+            for (int k = 0; k < 4; k++) px[k] = p->seen[k] = (uint8_t)PGB_MIN(v[k] * f + 0.5f, 255.0f);
+        } else {
+            memcpy(p->seen, px, 4);
         }
-        p->seen = bytes_of(px);
     }
     t->n_took = 0;
 }
@@ -256,13 +260,16 @@ void pgb_seams_take(pgb_seams *m, const pgb_surface *s, const pgb_seam *e, size_
     seam_strips(m, e, n, y0, y1, &first, &end);
     for (int i = first; i < end && i * STRIP < y1; i++) {
         seam_strip *const t = &m->strip[i];
-        if (t->run != run) {
-            if (t->n) memset(t->slot, 0, t->slots * sizeof(*t->slot));
-            t->n = 0;
-            t->run = run;
-        }
-        const int a = PGB_MAX(y0, i * STRIP), b = PGB_MIN(PGB_MIN(y1, s->h), (i + 1) * STRIP);
-        for (size_t k = 0; k < n; k++) if (e[k].y1 > (float)a && e[k].y0 < (float)b) strip_take(t, s, &e[k], shape, a, b);
+        if (t->run == run) continue;
+        if (t->n) memset(t->slot, 0, t->slots * sizeof(*t->slot));
+        t->n = 0;
+        t->run = run;
+    }
+    y0 = PGB_MAX(y0, 0);
+    y1 = PGB_MIN(y1, s->h);
+    for (size_t k = 0; k < n; k++) {
+        const int a = e[k].y0 > (float)y0 ? (int)PGB_MIN(e[k].y0, (float)y1) : y0, b = e[k].y1 < (float)y1 ? (int)ceilf(PGB_MAX(e[k].y1, 0.0f)) : y1;
+        for (int i = a / STRIP; i * STRIP < b; i++) strip_take(&m->strip[i], s, &e[k], shape, PGB_MAX(a, i * STRIP), PGB_MIN(b, (i + 1) * STRIP));
     }
 }
 
