@@ -688,7 +688,7 @@ static inline void stamp_dot_4x4_subpx(uint16_t *mask, int W, float scx, float s
                                        float r4, float r2_16,
                                        int cgx0, int cgx1, int cgy0, int cgy1,
                                        int *dy0, int *dy1) {
-    /* Astra §3.6 single-site fast path: when diameter < 0.25 px (r4 < 0.5 subpixels),
+    /* Single-site fast path: when diameter < 0.25 px (r4 < 0.5 subpixels),
      * at most ONE 4x4 lattice site (nearest integer) can ever lie inside the disk! */
     if (PGB_LIKELY(r4 < 0.5f)) {
         float sx = scx + 0.5f;
@@ -739,7 +739,7 @@ static inline void stamp_dot_4x4_subpx(uint16_t *mask, int W, float scx, float s
     }
 }
 
-/* Exact Astra §3.6 adjugate quadratic form ||adj(A)(z - c)||^2 <= r_u^2 * det(A)^2
+/* Exact adjugate quadratic form ||adj(A)(z - c)||^2 <= r_u^2 * det(A)^2
  * for non-isotropic / sheared / reflected CTMs (zero division by det(A)). */
 static inline void stamp_dot_4x4_ellipse(uint16_t *mask, int W, float scx, float scy,
                                          pgb_mat A, double r_u,
@@ -11317,7 +11317,7 @@ static size_t exec_tokens(render_ctx *rc, const uint8_t *buf, size_t len, size_t
 }
 
 /* ============================================================================
- * Astra P6 Parallel Content-Stream IR Pre-Parser & Sub-Pixel Reducer
+ * Parallel Content-Stream IR Pre-Parser & Sub-Pixel Reducer
  *   - Splits large decoded chunks (>= 128 KB) at newline boundaries across P-cores.
  *   - Parses ASCII numbers, flattens cubics, skips invisible sub-pixel BT..ET text,
  *     and reduces closed sub-pixel polygons to 8-byte premultiplied dots IN PARALLEL.

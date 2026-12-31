@@ -540,7 +540,7 @@ struct pgb_doc {
     size_t file_size;
     int fd;
 
-    /* Raw XRef stream (zero-copy O(1) lookup!) OR Astra §4 4-byte compact locators OR classic xref table */
+    /* Raw XRef stream (zero-copy O(1) lookup!) OR 4-byte compact locators OR classic xref table */
     bool has_raw_xref;
     uint8_t *raw_xref;
     size_t raw_xref_len;

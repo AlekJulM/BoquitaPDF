@@ -3698,7 +3698,7 @@ static void exec_avx2_cycle_fast(const ps_rerolled_loop *L, double s4[16][4], in
 static void ps_grid_row_task(int tile_idx, int wid, void *v);
 
 /* ============================================================================
- * Certified Outward Interval-Arithmetic Tile Coarsening (Astra Pass 1 §4 C2)
+ * Certified Outward Interval-Arithmetic Tile Coarsening
  * Evaluates 16x16 -> 8x8 -> 4x4 tiles in outward-rounded IEEE-754 interval
  * arithmetic over the SSA DAG. Certifies uniform escape counts AND invariant
  * interior boxes (period 1..4, trap-free) before falling back to per-pixel JIT.
@@ -4126,7 +4126,7 @@ static void certify_quad_complex_disk(ps_rerolled_loop *L) {
 /* Exact general symbolic extractor for trigonometric product traps:
  *   cond: theta < sin(k_x * x + off_x) * sin(k_y * y + off_y)  (or <=, or cos shifted +90 deg)
  * Allows exact Euclidean parity-box distance certification for disks D((cx, cy), r) even when
- * axis-aligned interval sin([u_lo, u_hi]) wraps past 360 deg (Astra Pass 1 §2B Step 4). */
+ * axis-aligned interval sin([u_lo, u_hi]) wraps past 360 deg. */
 #if !PGB_AVX2
 typedef struct sin_prod_guard {
     bool valid;
@@ -4298,7 +4298,7 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
     double disk_R = 0.0;
 
     if (L->is_quad_complex) {
-        /* Zero-wrapping Euclidean disk enclosure + Astra P3 Period-p Forward-Invariant Tube Certificate:
+        /* Zero-wrapping Euclidean disk enclosure + period-p Forward-Invariant Tube Certificate:
          * Contracts exponentially across the main cardioid (p=1) AND period-2,3,4,6,8 hyperbolic bulbs! */
         double c_xlo = (L->qc_cx_slot >= 0) ? (s_iv[L->qc_cx_slot].lo + L->qc_cx_const) : L->qc_cx_const;
         double c_xhi = (L->qc_cx_slot >= 0) ? (s_iv[L->qc_cx_slot].hi + L->qc_cx_const) : L->qc_cx_const;
@@ -4312,7 +4312,7 @@ static bool eval_tile_interval_cert(const ps_grid_ctx *g, const ps_rerolled_loop
         disk_r   = hypot(0.5 * (s_iv[L->qc_sx].hi - s_iv[L->qc_sx].lo),
                          0.5 * (s_iv[L->qc_sy].hi - s_iv[L->qc_sy].lo)) * (1.0 + 1e-12) + 1e-14;
         disk_R   = sqrt(L->qc_r2);
-        /* Astra Pass 1 §2B Step 3: First-order parameter-affine complex enclosure
+        /* First-order parameter-affine complex enclosure
          * z_i(delta) = a_i + b_i * delta + e_i eliminates wrapping on Mandelbrot/quadratic orbits! */
         bool use_aff = (disk_rc > 0.0 &&
                         s_iv[L->qc_sx].lo == s_iv[L->qc_sx].hi &&

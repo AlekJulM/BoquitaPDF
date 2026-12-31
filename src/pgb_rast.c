@@ -9225,7 +9225,7 @@ typedef struct stroke_batch_ctx {
 } stroke_batch_ctx;
 
 /* Exact projected unit-square CDF for R = a*U + b*V (U,V ~ Uniform[-0.5,0.5], a >= b >= 0).
- * Astra Pass 2 §1.2-1.4: gives exact clipped square area inside [-hw, +hw] in 8 FLOPs! */
+ * Gives exact clipped square area inside [-hw, +hw] in 8 FLOPs! */
 static inline double sq_proj_cdf(double t, double a, double b, double h) {
     if (t <= -h) return 0.0;
     if (t >= h) return 1.0;
@@ -10195,7 +10195,7 @@ static void draw_dashed_segment_moments(pgb_surface *surf,
     double inv_dr_dx = (fabs(dr_dx) > 1e-12) ? (1.0 / dr_dx) : 0.0;
     double inv_ds_dx = (fabs(ds_dx) > 1e-12) ? (1.0 / ds_dx) : 0.0;
 
-    /* Astra Pass 2 §1.2: 2nd-order divergence bound < 1e-8 byte when >10^4 periods span every pixel */
+    /* 2nd-order divergence bound < 1e-8 byte when >10^4 periods span every pixel */
     double dev_period_x = dm->T * hypot(ctm.a, ctm.b);
     double dev_period_y = dm->T * hypot(ctm.c, ctm.d);
     bool duty_exact_ok = (dev_period_x < 1e-4 && dev_period_y < 1e-4 && a_n > 1e-15);

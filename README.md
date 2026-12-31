@@ -72,7 +72,7 @@ include(FetchContent)
 FetchContent_Declare(
   boquitapdf
   GIT_REPOSITORY https://github.com/AlekJulM/BoquitaPDF.git
-  GIT_TAG v3.1.0
+  GIT_TAG v3.3.0
   GIT_SHALLOW ON
 )
 set(BOQUITA_BUILD_CLI OFF CACHE BOOL "" FORCE)
@@ -107,31 +107,31 @@ if (doc) {
 
 Para validar corrección, tiempo de respuesta y consumo de memoria bajo casos límite, la CI ejecuta la batería pública de [pdf-arena](https://github.com/devruso-php-caca/pdf-arena) con semillas aleatorias nuevas en cada corrida (13 documentos y 16 sesiones generadas dinámicamente que cubren imágenes de 46k x 46k px, 1 millón de páginas anidadas, 36 millones de triángulos en mallas Gouraud, patrones de 42 niveles con zoom 10^20, funciones PostScript de más de 1.1 millones de operadores, 100 000 recortes anidados y trazos sub-píxel unidos por puentes).
 
-Medición de la rama `v5-wip` (semilla `82905655`) en un contenedor Linux x86_64 de 4 núcleos, con las 16 sesiones verificadas:
+Tiempos de la 3.3.0 en un contenedor Linux x86_64 de 4 núcleos en reposo (semilla `730155284`):
 
 | Caso de estrés | Tiempo (s) | CPU (s) |
 | :--- | ---: | ---: |
-| `fractal/portada` (Form XObjects recursivos) | 0.35 | 1.00 |
-| `gigapixel/portada` (imagen RGB gigante) | 8.72 | 30.72 |
-| `abismo/portada` (plano con millones de trazos y letras) | 0.79 | 2.55 |
-| `malla/portada` (triángulos Gouraud) | 0.71 | 2.36 |
-| `infinito/portada` (1M páginas) | 0.34 | 0.92 |
-| `infinito/aleatoria` (página aleatoria en 1M) | 0.52 | 1.67 |
-| `infinito/honda` (página 999 999) | 0.62 | 1.98 |
-| `babel/portada` (patrones anidados, 42 niveles) | 0.77 | 2.89 |
-| `babel/zoom` (ampliación 10^20) | 0.52 | 1.98 |
-| `oraculo/portada` (PostScript tipo 4) | 1.57 | 6.16 |
-| `firmamento/portada` (PostScript tipo 4, trampas sin) | 0.40 | 1.51 |
-| `enigma/portada` (100k rondas Feistel) | 1.46 | 5.42 |
-| `guiones/portada` (10^13 guiones sub-píxel) | 0.03 | 0.11 |
-| `ovillo/portada` (1M aristas con puentes) | 2.40 | 8.88 |
-| `cebolla/portada` (100k recortes anidados) | 3.33 | 4.28 |
-| `helipuerto/portada` (nube de puntos) | 1.27 | 4.45 |
-| **Total** | **23.81** | **76.87** |
+| `fractal/portada` (Form XObjects recursivos) | 0.57 | 2.15 |
+| `gigapixel/portada` (imagen RGB gigante) | 10.65 | 24.39 |
+| `abismo/portada` (plano con millones de trazos y letras) | 1.27 | 3.94 |
+| `malla/portada` (triángulos Gouraud) | 0.82 | 2.78 |
+| `infinito/portada` (1M páginas) | 0.15 | 0.28 |
+| `infinito/aleatoria` (página aleatoria en 1M) | 0.74 | 2.52 |
+| `infinito/honda` (página 999 999) | 0.62 | 2.05 |
+| `babel/portada` (patrones anidados, 42 niveles) | 0.88 | 3.39 |
+| `babel/zoom` (ampliación 10^20) | 0.64 | 2.44 |
+| `oraculo/portada` (PostScript tipo 4) | 1.82 | 7.16 |
+| `firmamento/portada` (PostScript tipo 4, trampas sin) | 0.62 | 2.30 |
+| `enigma/portada` (100k rondas Feistel) | 1.42 | 5.18 |
+| `guiones/portada` (10^13 guiones sub-píxel) | 0.03 | 0.07 |
+| `ovillo/portada` (1M aristas con puentes) | 0.94 | 3.09 |
+| `cebolla/portada` (100k recortes anidados) | 1.04 | 3.25 |
+| `helipuerto/portada` (nube de puntos) | 1.06 | 3.91 |
+| **Total** | **23.27** | **68.90** |
 
-En los casos que comparte con `v3.1.1` no siempre es más rápida: `babel` y `ovillo` tardan más porque ahora muestrean lo necesario para salir bien.
+Frente a la 3.2.1, en la misma máquina, `ovillo`, `cebolla` y `helipuerto` tardan un tercio o menos y `abismo` dos tercios. `fractal` es la excepción: tarda un 18 % más.
 
-En la suite de CI (macOS arm64, Ubuntu x86_64 y Ubuntu arm64, generando semillas aleatorias en cada corrida) se verifican con cero avisos de compilación en AppleClang y GCC los ejes de la arena: 68/68 pruebas de conformidad ISO 32000-1, 58/58 PDFs hostiles más 150/150 ficheros de fuzzing bajo AddressSanitizer y UBSan sin cierres ni cuelgues ni errores de sanitizer, latencias interactivas de scroll/salto/zoom 4000 px en `pergamino`, las sesiones de estrés con sus referencias exactas y los casos a escala completa (`malla` de 36M triángulos, `abismo` de 520 MB, `helipuerto` de 22.5M puntos y `gigapixel` con margen). El adaptador listo para usar el motor dentro de `pdf-arena` está en [adapters/pdf-arena/](adapters/pdf-arena/).
+En la suite de CI (macOS arm64, Ubuntu x86_64 y Ubuntu arm64, generando semillas aleatorias en cada corrida) se verifican con cero avisos de compilación en AppleClang y GCC los ejes de la arena: 239/239 pruebas de conformidad ISO 32000-1, las páginas corrientes, 277/277 PDFs hostiles más 150/150 ficheros de fuzzing bajo AddressSanitizer y UBSan sin cierres ni cuelgues ni errores de sanitizer, latencias interactivas de scroll/salto/zoom 4000 px en `pergamino`, las sesiones de estrés con sus referencias exactas y los casos a escala completa (`malla` de 36M triángulos, `abismo` de 520 MB, `helipuerto` de 22.5M puntos y `gigapixel` con margen). El adaptador listo para usar el motor dentro de `pdf-arena` está en [adapters/pdf-arena/](adapters/pdf-arena/).
 
 ## Licencia
 

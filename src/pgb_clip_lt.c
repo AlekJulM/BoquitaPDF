@@ -54,7 +54,7 @@ typedef struct lt_dead_arc {
     int32_t dr, dg, db, da; /* Q23 weight = U_end - U_before */
 } lt_dead_arc;
 
-/* Certified near-circular disk record for Astra P5 Temporal Block-Envelope Tree */
+/* Certified near-circular disk record for the temporal Block-Envelope Tree */
 typedef struct lt_disk {
     float cx, cy;
     float r_in, r_out;   /* the outline is between them */
@@ -146,7 +146,7 @@ struct pgb_clip_lt {
     lt_dead_arc *dead;
     int n_dead, dead_cap;
 
-    /* Certified Disk-Chain storage (Astra P5: O(N) compact 24B/disk, parallel tile-exact!) */
+    /* Certified Disk-Chain storage (O(N) compact 24B/disk, parallel tile-exact!) */
     lt_disk *disks;
     int n_disks, disks_cap;
 
@@ -2088,7 +2088,7 @@ bool pgb_clip_lt_add_clip(pgb_clip_lt *lt, const pgb_path *path, pgb_mat ctm, bo
     if (!lt || path->raw_overflow || path->raw_len < 2) return false;
     if (lt->active && lt->is_empty) return true;
 
-    /* Astra P5 Fast Certified Disk-Chain admission (O(1) per clip, parallel block-tree materialize!) */
+    /* Fast certified Disk-Chain admission (O(1) per clip, parallel block-tree materialize!) */
     if (lt->active ? lt->disk_mode : !lt->arcs_only) {
         pgb_disk disk;
         if (lt_certify_disk_path(path, ctm, &disk)) return pgb_clip_lt_add_disk(lt, &disk, overlay);
@@ -2450,7 +2450,7 @@ static void lt_mask_from_plane(pgb_clip_lt *lt, const pgb_lt_mask *mask) {
 }
 
 /* ============================================================================
- * Astra P5 Parallel 2-Level Temporal Block-Envelope Tree Materializer
+ * Parallel 2-level Temporal Block-Envelope Tree Materializer
  *   Evaluates 8x8 tiles in parallel across P-cores, skipping 2048-disk & 64-disk
  *   blocks in O(1) via exact triangle-inequality inner-disk certificates!
  * ============================================================================ */

@@ -1518,7 +1518,7 @@ static int parse_xref_at(pgb_doc *doc, size_t xref_off, bool is_primary, bool ov
     pgb_obj *idx_arr = pgb_dict_get(dict, "Index");
 
     /* ZERO-COPY O(1) FAST PATH: single contiguous primary XRef stream!
-     * For large streams (cnt >= 65536, stride > 4), compact immediately into Astra §4
+     * For large streams (cnt >= 65536, stride > 4), compact immediately into the
      * 4-byte locators (cuts 36.9 MB raw XRef -> 16.4 MB and frees raw before page indexing!). */
     bool single_range = (!idx_arr) || (idx_arr->type == PGB_OBJ_ARRAY && idx_arr->u.arr.len == 2);
     if (is_primary && !has_prev && single_range && !doc->has_raw_xref && !doc->compact_xref) {
@@ -3263,7 +3263,7 @@ static void build_fast_page_index(pgb_doc *doc) {
     if (!items) return;
 
     if (doc->compact_xref) {
-        /* O(#ObjStms) direct list from Astra §4 compact XRef (zero 4.1M scan, zero seen bitmap!) */
+        /* O(#ObjStms) direct list from the compact XRef (zero 4.1M scan, zero seen bitmap!) */
         for (int i = 0; i < doc->xref_objstm_len; i++) {
             int snum = (int)doc->xref_objstm_nums[i];
             if (snum > 0 && snum < max_obj) {
