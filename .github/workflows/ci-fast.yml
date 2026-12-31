@@ -149,6 +149,9 @@ jobs:
       - name: Lines wider than their segments are long
         run: /tmp/venv/bin/python3 tests/thick_strokes.py /tmp/boquita-bin/boquitapdf
 
+      - name: Thousands of lines much thinner than a pixel
+        run: /tmp/venv/bin/python3 tests/hairlines.py /tmp/boquita-bin/boquitapdf
+
       - name: Verify seamless micro-dash bands across interrupting figures (costuras.py)
         run: /tmp/venv/bin/python3 tests/costuras.py /tmp/boquita-bin/boquitapdf
 

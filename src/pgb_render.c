@@ -8490,7 +8490,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
                 pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)box[0], -(double)box[1] };
                 pgb_mat sm = pgb_mat_mul(g->ctm, shift);
                 if (!(g->dash_len == 0 && stroke_is_even(g) &&
-                      pgb_raster_hairlines(&obj, path, sm, g->lw * g->ctm_scale, 1.0f, 1.0f, 1.0f, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads, &rc->hair_room))) {
+                      pgb_raster_hairlines(&obj, path, sm, g->lw * g->ctm_scale, g->line_cap == 0, 1.0f, 1.0f, 1.0f, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads, &rc->hair_room))) {
                     pgb_raster_stroke(&obj, path, sm, g->lw, g->line_cap, g->line_join, g->miter_limit,
                                       gs_dash(g), g->dash_len, g->dash_phase, 1.0f, 1.0f, 1.0f,
                                       1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
@@ -8522,7 +8522,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
                 pgb_mat shift = { 1.0, 0.0, 0.0, 1.0, -(double)box[0], -(double)box[1] };
                 pgb_mat sm = pgb_mat_mul(g->ctm, shift);
                 if (!(g->dash_len == 0 && stroke_is_even(g) &&
-                      pgb_raster_hairlines(&obj, path, sm, g->lw * g->ctm_scale, g->sr, g->sg, g->sb, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads, &rc->hair_room))) {
+                      pgb_raster_hairlines(&obj, path, sm, g->lw * g->ctm_scale, g->line_cap == 0, g->sr, g->sg, g->sb, 1.0f, PGB_BM_NORMAL, NULL, rc->nthreads, &rc->hair_room))) {
                     pgb_raster_stroke(&obj, path, sm, g->lw, g->line_cap, g->line_join, g->miter_limit,
                                       gs_dash(g), g->dash_len, g->dash_phase, g->sr, g->sg, g->sb,
                                       1.0f, PGB_BM_NORMAL, NULL, rc->nthreads);
@@ -8534,7 +8534,7 @@ static void paint_stroke(render_ctx *rc, const pgb_path *path, pgb_mat path_mat)
         }
     } else {
         if (rc->surf->rgba && !(g->dash_len == 0 && stroke_is_even(g) &&
-                           pgb_raster_hairlines(rc->surf, path, g->ctm, g->lw * g->ctm_scale, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, rc->nthreads, &rc->hair_room))) {
+                           pgb_raster_hairlines(rc->surf, path, g->ctm, g->lw * g->ctm_scale, g->line_cap == 0, g->sr, g->sg, g->sb, g->CA, g->bm, g->smask, rc->nthreads, &rc->hair_room))) {
             pgb_raster_stroke(rc->surf, path, g->ctm, g->lw, g->line_cap, g->line_join, g->miter_limit,
                               gs_dash(g), g->dash_len, g->dash_phase, g->sr, g->sg, g->sb,
                               g->CA, g->bm, g->smask, rc->nthreads);

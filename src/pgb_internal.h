@@ -1422,7 +1422,7 @@ typedef struct pgb_room {
     void *p;
     size_t cap;
 } pgb_room;
-bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
+bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width, bool butt,
                           float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_room *room);
 
 /* Rasterize stroked path (handles sub-pixel strokes & sub-pixel dash duty-cycle!). */

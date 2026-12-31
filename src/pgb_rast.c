@@ -9876,8 +9876,11 @@ void pgb_raster_stroke_batch(pgb_surface *surf, const pgb_stroke_seg *segs, size
 /* Hairlines by the thousand (the outlines of a whole map in one path). A stroke that thin covers, in each pixel, its length
  * there times its width, so the lengths are added up, in fixed point so the threads do not matter, and painted once. Where
  * strokes lie on one another the sum counts them twice, so it only stands if no pixel gathers more than HAIR_MOST: then
- * whatever it gets wrong is under seven levels of 255. Otherwise the caller resolves the outlines. */
+ * whatever it gets wrong is under seven levels of 255. With more than that, up to HAIR_FULL, what lines cover together is
+ * worked out, see hair_once. Otherwise the caller resolves the outlines. */
 #define HAIR_MOST 0.025
+#define HAIR_FULL 0.125 /* the lines that cross there share S * S / 2 at most, which is two levels */
+#define HAIR_WIDEST 0.0625
 #define HAIR_ONE 1048576.0f
 
 typedef struct hair_ctx {
@@ -9892,7 +9895,7 @@ typedef struct hair_ctx {
     pgb_blend_mode bm;
     const uint8_t *smask;
     atomic_size_t taken; /* subpaths */
-    bool measured;
+    bool measured, butt;
 } hair_ctx;
 
 static inline void hair_add(uint32_t *at, float len) {
@@ -10018,9 +10021,11 @@ static void hair_paint_task(int idx, int wid, void *v) {
     }
 }
 
-static bool raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
+#include "pgb_hairs.inc"
+
+static bool raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width, bool butt,
                              float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_room *room) {
-    if (!(width > 0.0) || width > HAIR_MOST || path->subs_len < 4096) return false;
+    if (!(width > 0.0) || width > HAIR_WIDEST || path->subs_len < 4096) return false;
     const size_t area = (size_t)surf->w * (size_t)surf->h;
     int n = nthreads < 1 ? 1 : nthreads > 16 ? 16 : nthreads;
     while (n > 0 && area * (size_t)n > ((size_t)1 << 26)) n--;
@@ -10033,11 +10038,21 @@ static bool raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ct
         if (!room->p) return false;
     }
     hair_ctx c = { surf, path, (float)ctm.a, (float)ctm.b, (float)ctm.c, (float)ctm.d, (float)ctm.e, (float)ctm.f,
-                   (uint32_t *)room->p, surf->h, n, 0, 0, (float)width, r, g, b, alpha, bm, smask, 0, false };
+                   (uint32_t *)room->p, surf->h, n, 0, 0, (float)width, r, g, b, alpha, bm, smask, 0, false, butt };
     c.most = (uint32_t)fmin(HAIR_MOST / width * (double)HAIR_ONE, 4294967294.0);
-    pgb_parallel_for(n, nthreads, hair_length_task, &c);
     const int bands = (surf->h + 63) / 64;
-    pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
+    if (width <= HAIR_MOST) {
+        pgb_parallel_for(n, nthreads, hair_length_task, &c);
+        pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
+    } else {
+        c.over = 1;
+    }
+    if (c.over && hair_once(&c, nthreads)) {
+        c.over = 0;
+        c.n_tasks = 1;
+        c.most = (uint32_t)fmin(HAIR_FULL / width * (double)HAIR_ONE, 4294967294.0);
+        pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
+    }
     if (!c.over) {
         c.measured = true;
         pgb_parallel_for(bands, nthreads, hair_paint_task, &c);
@@ -10045,12 +10060,12 @@ static bool raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ct
     return !c.over;
 }
 
-bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width,
+bool pgb_raster_hairlines(pgb_surface *surf, const pgb_path *path, pgb_mat ctm, double width, bool butt,
                           float r, float g, float b, float alpha, pgb_blend_mode bm, const uint8_t *smask, int nthreads, pgb_room *room) {
     if (path->subs_len < 4096) return false;
     inside_set in;
     const bool rim = inside_take(surf, 0, 0, surf->w, surf->h, &in);
-    const bool done = raster_hairlines(surf, path, ctm, width, r, g, b, alpha, bm, smask, nthreads, room);
+    const bool done = raster_hairlines(surf, path, ctm, width, butt, r, g, b, alpha, bm, smask, nthreads, room);
     if (rim) inside_give(surf, &in);
     return done;
 }

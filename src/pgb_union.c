@@ -1470,6 +1470,37 @@ static inline bool strip_same(const strip *p, const strip *q) {
     return p->a == q->a && p->b == q->b && p->c == q->c && p->d == q->d && p->lo == q->lo && p->hi == q->hi && p->turned == q->turned;
 }
 
+typedef struct twin { strip s; uint32_t at; } twin;
+static int twin_order(const void *a, const void *b) {
+    const twin *const p = (const twin *)a, *const q = (const twin *)b;
+    const double u[6] = { p->s.b, p->s.c, p->s.d, p->s.lo, p->s.hi, p->s.turned }, v[6] = { q->s.b, q->s.c, q->s.d, q->s.lo, q->s.hi, q->s.turned };
+    for (int i = 0; i < 6; i++) if (u[i] != v[i]) return u[i] < v[i] ? -1 : 1;
+    return (p->at > q->at) - (p->at < q->at);
+}
+
+/* Leaves the first of each strip that is repeated, in the same order. All have the same key and the same a */
+static size_t strips_once(strip *v, size_t n) {
+    enum { FEW = 16 };
+    twin *const t = n > FEW ? (twin *)malloc(n * sizeof(*t)) : NULL;
+    size_t left = 0;
+    if (t) {
+        for (size_t i = 0; i < n; i++) t[i] = (twin){ v[i], (uint32_t)i };
+        qsort(t, n, sizeof(*t), twin_order);
+        bool *const again = (bool *)calloc(n, sizeof(bool));
+        for (size_t i = 1; again && i < n; i++) if (strip_same(&t[i - 1].s, &t[i].s)) again[t[i].at] = true;
+        for (size_t i = 0; again && i < n; i++) if (!again[i]) v[left++] = v[i];
+        free(again);
+        free(t);
+        if (again) return left;
+    }
+    for (size_t i = 0; i < n; i++) {
+        bool there = false;
+        for (size_t j = 0; j < left && !there; j++) there = strip_same(&v[j], &v[i]);
+        if (!there) v[left++] = v[i];
+    }
+    return left;
+}
+
 /* The strips by direction, and those of the same one by where they are. Repeated ones, once: n is how many are left */
 static strip *strips_sorted(const strip *from, const loops_part *part, int parts, size_t *n_all) {
     const size_t n = *n_all;
@@ -1502,11 +1533,11 @@ static strip *strips_sorted(const strip *from, const loops_part *part, int parts
         i = j;
     }
     size_t left = 0;
-    for (size_t i = 0; i < n; i++) {
-        const strip *const q = &from[t[i].id];
-        bool there = false;
-        for (size_t j = left; j && !there && out[j - 1].key == q->key && out[j - 1].a == q->a; j--) there = strip_same(&out[j - 1], q);
-        if (!there) out[left++] = *q;
+    for (size_t i = 0; i < n;) {
+        const size_t first = left;
+        out[left++] = from[t[i++].id];
+        while (i < n && from[t[i].id].key == out[first].key && from[t[i].id].a == out[first].a) out[left++] = from[t[i++].id];
+        if (left - first > 1) left = first + strips_once(out + first, left - first);
     }
     *n_all = left;
     free(ties);
